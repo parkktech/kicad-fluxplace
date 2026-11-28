@@ -1369,9 +1369,13 @@ def _r_unseal(base, out, gaps, ctx):
             res.setdefault("krt", {})[net] = res.get("krt", {}).get(net, 0) + 1     # connection is no grid-search job)
             lay = f"{out}.unseal{len(tmps)}.kicad_pcb"
             tmps.append(lay)
-            before = _krt_open(mv, cp)
-            if _relay_open(mv, lay, [net], ctx) == lay and net not in (after := _krt_open(lay, cp)) and not after - before:
+            before, t_k = _krt_open(mv, cp), time.monotonic()
+            after = _krt_open(lay, cp) if _relay_open(mv, lay, [net], ctx) == lay else None
+            res["krt_s"] = res.get("krt_s", 0.0) + time.monotonic() - t_k      # router time is not move-search time (UNSEAL_NET_S)
+            if after is not None and net not in after and not after - before:
                 return lay
+            res.setdefault("krt_fail", []).append(f"{net}: " + ("no board (router failed or timed out)" if after is None else
+                                                                 "still open" if net in after else f"opened {sorted(after - before)[:3]}"))
         return None
 
     try:
@@ -1391,7 +1395,7 @@ def _r_unseal(base, out, gaps, ctx):
                 room = UNSEAL_KRT_ROOM if rec.get("straight_mm", 0) > UNSEAL_GRID_MM else UNSEAL_GRID_ROOM   # a long net goes to KRT
                 pockets = [(e, rec[k].get("layer")) for e, k in zip(ends, ("a", "b"))
                            if not _escapes(M, net, e, rec[k].get("layer"), lays, extra=room)]
-                t_net, res["open_fails"] = time.monotonic(), 0
+                t_net, res["open_fails"], res["krt_s"] = time.monotonic(), 0, 0.0
                 legal = [m for m in dict.fromkeys((id(v), nx, ny) for v, nx, ny in _unseal_moves(cands, B["segs"]))]
                 byid = {id(v): v for _d, v, _e in cands}
                 legal = [(byid[i], nx, ny) for i, nx, ny in legal if _via_probe(M, byid[i], nx, ny)]
@@ -1401,7 +1405,7 @@ def _r_unseal(base, out, gaps, ctx):
                     combos += [[a, b] for i, a in enumerate(legal) for b in legal[i + 1:]     # crystal via 0.15 left + supply via slid 0.2)
                                if a[0] is not b[0] and not opens([a]) and not opens([b]) and opens([a, b])][:UNSEAL_PAIRS]
                 for ms in combos:
-                    if time.monotonic() - t_net > ctx.get("unseal_net_s", UNSEAL_NET_S) or res["open_fails"] >= UNSEAL_OPEN_FAILS:
+                    if time.monotonic() - t_net - res["krt_s"] > ctx.get("unseal_net_s", UNSEAL_NET_S) or res["open_fails"] >= UNSEAL_OPEN_FAILS:
                         res.setdefault("stopped", []).append(net)
                         break
                     lay = _try_move(cur, net, rec, ms, pockets, room)
