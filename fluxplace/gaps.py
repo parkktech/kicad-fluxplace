@@ -775,17 +775,18 @@ def _r_region(base, out, gaps, ctx):
                             constraints=ctx["cons_path"], kicad_cli=ctx["kicad_cli"], log=ctx["log"]))
 
 
-def _rail_link(cur, out, net, ctx):
+def _rail_link(cur, out, net, ctx, left_s=None):
     """fable-opens: each open connection of the routed rail `net` is laid alone (grid search + guarded lay) at a width of its own
     D71da ladder (railbranch.conn_ladder of the open pad group with the most current, widest rung first), signal layers only.
     KRT is not asked: given a routed many-pad rail it re-lays the whole net (W16 VBATT_PROT, one open capacitor branch: 35
     widened pieces removed, 18 vias and 0.2 mm runs added, power-width mag 0 -> 61), and handroute.lay alone refuses any rail
-    piece under the trunk width that is longer than a pad neck. -> (board, [{pads, width}])."""
+    piece under the trunk width that is longer than a pad neck.  `left_s()` (the caller's seconds left): no new connection is
+    started at 0. -> (board, [{pads, width}])."""
     from . import critroute as CR, handroute as HR, railbranch as RB, routerules as RR
     cp, cons, laid, k = ctx.get("cons_path"), ctx["cons"], [], 0
     track = RR.rules(cons, cur, default=RR.DEFAULT_SIZE)["track"]
     lays = signal_layers(cur)
-    while k < 8:
+    while k < 8 and (left_s is None or left_s() > 0):
         comps = (RB.plan(cur, cons, [net], track, len(copper_layers(cur))).get(net) or {}).get("comps") or []
         M = HR._model(cur, cp)
         recs = [r for r in HR.open_nets(cur, constraints=cp, M=M)["connections"] if r["net"] == net]

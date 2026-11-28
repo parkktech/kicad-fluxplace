@@ -273,3 +273,55 @@ def test_fix_undersized_second_phase_relays_unlocked_copper_a_branch_step_did_no
     RB.fix_undersized(narrow, str(tmp_path / "o.kicad_pcb"), CHAIN, ["N"], 0.15, 6, ["F.Cu", "B.Cu"],
                       lambda s, o, lay, widths, ns: ["py", "route.py", s, o, widths], runner, lambda: 100.0, {}, rec)       # laid = {}
     assert rec["N"]["reladed"] and not rec["N"].get("undersized")
+
+
+def test_stripped_branch_is_relaid_in_the_route_stage_and_the_record_made_true(tmp_path, monkeypatch):
+    """ledger 2026-11-28 (W16 VBATT_PROT C113.1): rails-branch said "routed 0.6", the contract strip removed the copper, nothing
+    laid it again.  The strip of a branch net now re-lays its open connections; what stays open leaves "routed" for "open"."""
+    from test_krtchain import _ctx
+    from fluxplace import boardwrite as BW, gaps as GP
+    c, calls, runner = _ctx(tmp_path, monkeypatch, [0, 0, 0])
+    c.cons["power"] = {"X": {"max_current_ma": 500, "max_v": 3.3}}
+    monkeypatch.setattr(K.RC, "open_by_net", lambda b, **k: {})
+    monkeypatch.setattr(K, "_all_nets", lambda b: ["USB_DP", "USB_DM", "X", "Y"])
+    pads_a, pads_b = [("C1", "1")], [("C2", "1")]
+
+    def route(s, o, cons, nets, trk, nl, sig, mk, rn, left, rec, **k):
+        open(o, "w").write("routed")
+        rec["X"] = {"routed": [{"pads": pads_a, "width": 0.6, "amps": 0.1, "how": "t"}, {"pads": pads_b, "width": 0.6, "amps": 0.1, "how": "t"}]}
+        return 0
+    monkeypatch.setattr(RB, "route", route)
+    monkeypatch.setattr(RB, "track_keys", lambda b, nets: {n: set() for n in nets})
+    strips = []
+
+    def strip(prev, cand, cons, spec=None):
+        strips.append((os.path.basename(prev), os.path.basename(cand)))
+        hit = open(cand).read() == "routed"                           # the branch step's copper is off contract; the re-lay is not
+        if hit:
+            open(cand, "w").write("stripped")
+        return {"removed": 13 if hit else 0, "nets": {"X": 13} if hit else {}}
+    monkeypatch.setattr(BW, "strip_contract", strip)
+    links = []
+
+    def link(cur, out, net, ctx, left_s=None):
+        links.append((net, open(cur).read(), left_s() > 0))
+        open(out + ".rail0.kicad_pcb", "w").write("relaid")
+        return out + ".rail0.kicad_pcb", [{"pads": pads_a, "width": 0.6}, {"pads": pads_b, "failed": [0.6, 0.3]}]
+    monkeypatch.setattr(GP, "_rail_link", link)
+    monkeypatch.setattr(RB, "plan", lambda b, cons, nets, *a, **k: {"X": {"comps": [{"pads": pads_b}]}} if open(b).read() != "routed" else {})
+    r = K.run(c, 5, str(tmp_path / "in.kicad_pcb"), runner)
+    row = next(s for s in r["steps"] if s["step"] == "rails-branch")
+    assert row["contract_stripped"]["removed"] == 13
+    assert row["contract_relaid"]["X"] == {"relaid": [{"pads": pads_a, "width": 0.6}], "open": 1}
+    assert links[0] == ("X", "stripped", True) and open(row["board"]).read() == "relaid"
+    assert "rail branches routed 1 (0 neck-down(s) proven), 1 left open" in r["line"]
+    # a re-lay that is itself off contract is dropped: the stripped board stands and both rows are open
+    rec = {"X": {"routed": [{"pads": pads_a, "width": 0.6}, {"pads": pads_b, "width": 0.6}]}}
+    monkeypatch.setattr(BW, "strip_contract", lambda *a, **k: {"removed": 2, "nets": {"X": 2}})
+    monkeypatch.setattr(RB, "plan", lambda *a, **k: {"X": {"comps": [{"pads": pads_a}, {"pads": pads_b}]}})
+    d = str(tmp_path / "s.kicad_pcb")
+    open(d, "w").write("stripped")
+    out = K._relay_stripped(d, ["X"], c, 0.2, 6, rec, lambda: 10.0)
+    assert out["X"]["refused"] and out["X"]["open"] == 2 and open(d).read() == "stripped"
+    assert rec["X"]["routed"] == [] and [o["pads"] for o in rec["X"]["open"]] == [pads_a, pads_b]
+    assert K._relay_stripped(d, [], c, 0.2, 6, rec, lambda: 10.0) == {}

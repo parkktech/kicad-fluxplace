@@ -586,6 +586,10 @@ def run(c, n, board, runner=run_step):
             st = BW.strip_contract(cur, dst, c.cons, getattr(c, "spec", None))
             if st["removed"]:
                 rows[-1]["contract_stripped"] = st
+                rl = _relay_stripped(dst, sorted(set(st["nets"]) & set(branch_nets)), c, R_TRACK(base, a), nl, branch_rec,
+                                     lambda: budget - (time.time() - t0))
+                if rl:
+                    rows[-1]["contract_relaid"] = rl
         except Exception as e:                               # noqa: BLE001 - the commit point still enforces the contract
             rows[-1]["contract_strip_error"] = f"{type(e).__name__}: {str(e)[:100]}"
         changed = _restore_project(board, dst)
@@ -757,6 +761,48 @@ def _rails_ladder(a, c, base, rails, nets, sig, src, dst, xtra, rec, runner, spa
         k += 1
     shutil_copy(cur, dst)
     return 0
+
+
+def _relay_stripped(dst, nets, c, track_mm, nlayers, rec, left_s):
+    """ledger 2026-11-28 (W16 VBATT_PROT C113.1): the contract strip removed new copper of the rail branch `nets` on `dst`; the
+    branch record still said "routed" and nothing laid the connection again, so it reached close open.  Each open connection of
+    those nets is laid again here (gaps._rail_link: one guarded lay at a width of its own ladder, no router); a re-lay that is
+    itself off contract is dropped.  `rec` (the branch record) is then made true: a "routed" row whose pads are open again moves
+    to "open".  `dst` is rewritten in place.  -> {net: {"relaid": [...], "open": n}} ({} when no branch net was stripped)."""
+    if not nets:
+        return {}
+    from . import boardwrite as BW, gaps as GP, railbranch as RB
+    out, ctx = {}, {"cons": c.cons, "cons_path": getattr(c, "cons_path", None)}
+    for net in nets:
+        row = out.setdefault(net, {"relaid": []})
+        if left_s() <= 0:
+            row["skipped"] = "no time left"
+            continue
+        try:
+            cur, laid = GP._rail_link(dst, dst[:-10] + ".relay", net, ctx, left_s=left_s)
+            if cur != dst and BW.strip_contract(dst, cur, c.cons, getattr(c, "spec", None))["removed"]:
+                row["refused"] = "re-lay off contract"
+            elif cur != dst:
+                shutil_copy(cur, dst)
+                row["relaid"] = [x for x in laid if not x.get("failed")]
+        except Exception as e:                               # noqa: BLE001 - the stripped board stands; the record below still tells the truth
+            row["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    try:
+        still = {net: {tuple(x["pads"]) for x in p["comps"]} for net, p in RB.plan(dst, c.cons, nets, track_mm, nlayers).items()}
+    except Exception as e:                                   # noqa: BLE001
+        out["_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        return out
+    for net in nets:
+        opn, r = still.get(net, set()), rec.setdefault(net, {})
+        back = [x for x in r.get("routed", []) if tuple(x["pads"]) in opn]
+        for k in ("routed", "necked"):
+            if k in r:
+                r[k] = [x for x in r[k] if tuple(x["pads"]) not in opn]
+        known = {tuple(x["pads"]) for x in r.get("open", [])}
+        r.setdefault("open", []).extend({"pads": x["pads"], "amps": x.get("amps"), "tried": [x["width"]],
+                                         "reason": "laid off contract, stripped; re-lay failed"} for x in back if tuple(x["pads"]) not in known)
+        out[net]["open"] = len(opn)
+    return out
 
 
 def _contract_layers(board, c, nets):
