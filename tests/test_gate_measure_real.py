@@ -34,6 +34,7 @@ def test_measured_pair_gate_is_clean(laid, tmp_path):
 
 def test_an_unmeasured_gated_pair_is_an_open_gate(laid, tmp_path, monkeypatch):
     monkeypatch.setattr(netlen, "pair_lengths", lambda *a, **k: None)             # kicad-cli length probe fails
+    monkeypatch.setenv("FLUXPLACE_NO_ISOLATE", "1")                               # the patch above is inside the isolated pair audit: one process
     r = GP.gate_measure(laid, str(tmp_path / "gate"), cons=CONS, kinds=PAIR_KINDS)
     assert r["stop"] == "open" and r["exit"] == 5
     assert [g["kind"] for g in r["left"]] == ["pair-unmeasured"] and r["left"][0]["class"] == "hs-pair"

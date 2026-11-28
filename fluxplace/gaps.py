@@ -87,7 +87,7 @@ def _pair_audit(board, cons, opn=None):
     except Exception:
         sig = {}
     todo = [pr for pr in pairs if sig.get(pr) not in _PAIR_ROWS]
-    fresh = {r["pair"]: r for r in QA.pair_rows(B, cls, cons, opn, pairs=todo)} if todo else {}
+    fresh = {r["pair"]: r for r in _iso(QA.pair_rows, B, cls, cons, opn, pairs=todo)} if todo else {}     # one pcbnew load per pair
     rows = []
     for pr in pairs:
         s = sig.get(pr)
@@ -124,7 +124,8 @@ def review_gaps(board, cons, opn=None):
     not_p = C.not_pairs(cons)
     out, failed = [], []
     try:
-        for f in power.check(boardfile.facts_from_file(board), cons, power.dcdrop_status(board, cons), board=board):
+        dc = _iso(power.dcdrop_status, board, cons)                          # one pcbnew load each: outside this process
+        for f in _iso(power.check, boardfile.facts_from_file(board), cons, dc, board=board):
             if f.get("code") not in ("POWER_WIDTH", "POWER_VIAS"):
                 continue
             net = (f.get("refs") or [""])[0]
@@ -946,15 +947,16 @@ RUNG_MEM_GB = 12.0                              # resident memory one rung child
 
 
 def _rung_mem_mb(cons):
-    """MB cap for one rung's process tree: [flow] rung_mem_gb (default RUNG_MEM_GB), never over half of the machine's RAM; None = off."""
-    gb = float(((cons or {}).get("flow") or {}).get("rung_mem_gb", RUNG_MEM_GB))
-    if gb <= 0:
-        return None
-    try:
-        gb = min(gb, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2.0 ** 30 / 2)
-    except (ValueError, OSError):
-        pass
-    return gb * 1024.0
+    """MB cap for one rung's process tree, taken when the rung starts: [flow] rung_mem_gb (default RUNG_MEM_GB), never over half of
+    the machine's RAM nor over half of the memory the host has available now (procs.mem_cap_mb); None = off."""
+    return _procs.mem_cap_mb(((cons or {}).get("flow") or {}).get("rung_mem_gb", RUNG_MEM_GB))
+
+
+def _iso(fn, *args, **kw):
+    """fn(*args, **kw) in a fresh interpreter (procs.isolated): a step that loads a pcbnew board and hands back plain data. pcbnew
+    never frees a board and close() read 3-5 per attempt in its own process: the supervisor grew ~0.3 GB per measured candidate
+    (2.5 GB after the first measure, 10.8 GB after 15 attempts: killed by the host). The child may take what a rung may."""
+    return _procs.isolated(fn, *args, mem_cap_mb=_procs.mem_cap_mb(RUNG_MEM_GB), **kw)
 
 
 SPLIT_MAX = 6                                   # PHASE3F A3: extra attempts per (kind, rung) per round for split halves
@@ -2564,7 +2566,7 @@ def _board_rows(board):
     if key not in _ROWS:
         if len(_ROWS) >= 2:
             _ROWS.pop(next(iter(_ROWS)))
-        _ROWS[key] = _load_rows(board)
+        _ROWS[key] = _iso(_load_rows, board)
     return _ROWS[key]
 
 
@@ -3270,12 +3272,17 @@ GROUPED = ("open-gap", "open-pour", "open-free")          # B6a: kinds whose gap
 _ZONES = {}
 
 
+def _fingerprint(board):
+    """versions.copper_fingerprint (one pcbnew load) outside the supervisor's memory."""
+    return _iso(versions.copper_fingerprint, board)
+
+
 def _zones_of(board, fp):
     """Zone nets of `board` (cached per copper fingerprint)."""
     if fp not in _ZONES:
         if len(_ZONES) > 4:
             _ZONES.clear()
-        _ZONES[fp] = _zone_nets(board)
+        _ZONES[fp] = _iso(_zone_nets, board)
     return _ZONES[fp]
 
 
@@ -3406,7 +3413,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
     from . import boardwrite as BW
     man = BW.fresh_manifest(board, log)                  # A3: the input board's protected copper (empty: nothing; stale: ManifestStale unless the registry recorded it)
     if man["nets"]:
-        BW.seed(best, keep=man, locked=False)            # the work copy carries it, so a release is a logged edit of that file
+        _iso(BW.seed, best, keep=man, locked=False)            # the work copy carries it, so a release is a logged edit of that file
     man0 = json.loads(json.dumps(man))                   # the input's manifest: the baseline the pipeline's commit point judges the final board against
     released = {}                                        # {net: reason} released by an accepted attempt (cumulative; handed to the commit point)
     snaps = []                                           # [(label, path, frozenset(released), allowed)] after each accepted attempt, newest last
@@ -3414,7 +3421,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
     relax = relax_nets(m["gaps"])
     start = _vitals(m)
     clock.switch("idle")
-    board_fp0 = versions.copper_fingerprint(best)
+    board_fp0 = _fingerprint(best)
     if runs is None and calllog.enabled():
         runs = calllog.runs_log_path()         # w97: a data log outside the code tree (the frozen .code copy is lost with the workdir)
     tries = []
@@ -3458,7 +3465,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
         nonlocal m, n_att, level, n_packets, protect, relax, man, allowed
         clock.switch("queue")
         nets = _nets(targets)
-        fp = versions.copper_fingerprint(best)
+        fp = _fingerprint(best)
         # PHASE3I B3: memo key = rung, kind, gap signature and the copper in each gap window (not the whole board)
         sigs = sorted(f"{g['kind']}|{','.join(sorted(g.get('nets') or []))}|{g.get('at')}" for g in targets)
         wins = sorted(window_hash(best, g) for g in targets)
@@ -3557,7 +3564,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     why_ai = summ.get("why") if rung == "ai" else None
                     why = str(why_ai or summ.get("status") or summ.get("reason") or "no board written")[:120]
                     outcome = CX.classify_no_board(summ)
-                elif versions.copper_fingerprint(out) == fp:
+                elif _fingerprint(out) == fp:
                     result, why, outcome = "refused", "no change", "no_change"
                 elif CX.truncated_board(out):
                     result, why, outcome = "refused", "candidate board truncated", "invalid_output"
@@ -3600,15 +3607,15 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     clock.switch("commit")
                     if ok and man0["nets"]:                 # A3: protected copper (boardwrite manifest) stays; a pair rung releases its target pairs
                         # least release: only the target pair nets this candidate re-laid (an untouched target pair is not released)
-                        rel = (_release_nets(kind, targets, man) | _rung_release(summ, cons, final)) & set(BW.changed(final, man))
+                        rel = (_release_nets(kind, targets, man) | _rung_release(summ, cons, final)) & set(_iso(BW.changed, final, man))
                         # the same verify the final commit point runs: against the INPUT manifest with every release so far
                         # D71gn: the unseal rung may move a FREE/SOFT via a little; only those items are let go, the nets stay protected
                         al_now, al_no = _unseal_allow(summ, best, final, man, cons, m, cm, protect, origins) if rung == "unseal" else ({}, {})
-                        v0 = BW.verify(best, final, release=set(released) | rel, manifest=man0, allow=_allow_sum(allowed, al_now))
+                        v0 = _iso(BW.verify, best, final, release=set(released) | rel, manifest=man0, allow=_allow_sum(allowed, al_now))
                         if not v0["ok"]:
                             ok, why = False, ("input manifest: " + v0["why"] + "".join(f"; {n}: {w}" for n, w in sorted(al_no.items())))[:200]
                         else:
-                            v = BW.commit(best, final, best, release=rel, manifest=man, reason=f"{kind} {rung}", allow=al_now,
+                            v = _iso(BW.commit, best, final, best, release=rel, manifest=man, reason=f"{kind} {rung}", allow=al_now,
                                           complete={n: man["nets"][n].get("why", "kept") for n in rel if n in man["nets"]
                                                     and man["nets"][n].get("why") != "locked"})   # re-sealed: a released pair stays protected
                             if not v["written"]:
@@ -3769,7 +3776,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
         by_kind = {}
         for g in gs:
             by_kind.setdefault(g["kind"], []).append(g)
-        fpn = versions.copper_fingerprint(best)
+        fpn = _fingerprint(best)
         skip = protect | _zones_of(best, fpn)
         units = []
         for kind in ORDER:
@@ -3873,12 +3880,12 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
     clock.switch("commit")
     broke = None
     if man0["nets"]:                                     # the final board must pass the commit point's verify; else the newest accepted state that does
-        vf = BW.verify(board, best, release=set(released), manifest=man0, allow=allowed)
+        vf = _iso(BW.verify, board, best, release=set(released), manifest=man0, allow=allowed)
         if not vf["ok"]:
             log(f"close: final board fails protection ({vf['why'][:100]}); falling back to the newest accepted state that verifies")
             for i in range(len(snaps) - 1, -1, -1):
                 label, sp, rl, al_s = snaps[i]
-                if BW.verify(board, sp, release=set(rl), manifest=man0, allow=al_s)["ok"]:
+                if _iso(BW.verify, board, sp, release=set(rl), manifest=man0, allow=al_s)["ok"]:
                     broke = snaps[i + 1][0] if i + 1 < len(snaps) else f"an edit after {label}"
                     _copy(sp, best)
                     _sidecars(sp, best)

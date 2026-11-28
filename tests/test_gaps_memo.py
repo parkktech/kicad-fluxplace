@@ -112,8 +112,8 @@ def test_window_key_sees_a_blocker_removed_on_the_net_path(tmp_path):
 
 def test_window_hash_loads_the_board_once_for_many_gaps(tmp_path, monkeypatch):
     board = make(str(tmp_path / "a.kicad_pcb"))
-    loads, real = [], pcbnew.LoadBoard
-    monkeypatch.setattr(pcbnew, "LoadBoard", lambda p: loads.append(p) or real(p))
+    loads, real = [], G._load_rows                          # the pcbnew load itself runs outside this process (procs.isolated)
+    monkeypatch.setattr(G, "_load_rows", lambda p: loads.append(p) or real(p))
     gaps = [{"id": str(i), "kind": "pair-open", "nets": ["GND"], "at": [10.0, 10.0]} for i in range(50)]
     assert len({G.window_hash(board, g) for g in gaps}) == 1
     assert len(loads) == 1

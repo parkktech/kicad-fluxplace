@@ -32,6 +32,7 @@ def _setup(tmp_path, monkeypatch, tuned, broken=None):
     def remeasure(path, cli="kicad-cli"):
         return _m(pending["gaps"] if "r0" not in os.path.basename(path) and "best" in os.path.basename(path) else
                   ([OPEN] if "tune" in path else []), 2 if "best" in path else 1)
+    monkeypatch.setenv("FLUXPLACE_NO_ISOLATE", "1")     # these tests patch BW.verify, which the real BW.commit calls: one process
     monkeypatch.setattr(G, "_remeasure", remeasure)
     monkeypatch.setattr(G, "_classify_into", lambda *a, **k: None)
     monkeypatch.setattr(G, "_protect", lambda *a, **k: set())
@@ -140,6 +141,7 @@ def test_final_commit_falls_back_to_the_tuned_state_when_a_later_connection_stat
         if "(40 40)" in t:
             return _m([SKEW, o2], 1)
         return _m([SKEW, o1, o2], 2)
+    monkeypatch.setenv("FLUXPLACE_NO_ISOLATE", "1")     # BW.verify is patched below and the real BW.commit calls it: one process
     monkeypatch.setattr(G, "_remeasure", remeasure)
     monkeypatch.setattr(G, "_classify_into", lambda *a, **k: None)
     monkeypatch.setattr(G, "_protect", lambda *a, **k: set())

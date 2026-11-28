@@ -158,6 +158,7 @@ def test_tree_rss_counts_descendants():
 
 
 def test_rung_over_the_cap_is_a_rung_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(procs, "mem_available_mb", lambda: 64000.0)
     def over(cmd, **kw):
         assert kw["mem_cap_mb"] == 2048.0                                    # [flow] rung_mem_gb reaches the launcher
         raise procs.MemoryExceeded(cmd, 2300.0, kw["mem_cap_mb"], stderr="last words")
@@ -170,7 +171,19 @@ def test_rung_over_the_cap_is_a_rung_failure(monkeypatch, tmp_path):
     assert not (tmp_path / "o.kicad_pcb.job.json").exists()
 
 
-def test_rung_mem_cap_config():
+def test_rung_mem_cap_config(monkeypatch):
+    monkeypatch.setattr(procs, "mem_available_mb", lambda: 64000.0)
     assert gaps._rung_mem_mb({"flow": {"rung_mem_gb": 0}}) is None
     assert gaps._rung_mem_mb({"flow": {"rung_mem_gb": 0.5}}) == 512.0
     assert 0 < gaps._rung_mem_mb({}) <= gaps.RUNG_MEM_GB * 1024
+
+
+def test_rung_mem_cap_follows_the_memory_available_now(monkeypatch):
+    """resume-6: the fixed 12 GB cap never fired; the host (other work, swap full) OOM-killed at 10.8 GB."""
+    monkeypatch.setattr(procs, "mem_available_mb", lambda: 9000.0)
+    assert gaps._rung_mem_mb({}) == 4500.0                               # half of what is available at the rung's start
+    assert gaps._rung_mem_mb({"flow": {"rung_mem_gb": 2}}) == 2048.0     # a smaller configured cap stays
+    assert gaps._rung_mem_mb({"flow": {"rung_mem_gb": 0}}) is None       # off stays off
+    monkeypatch.setattr(procs, "mem_available_mb", lambda: None)         # /proc unreadable: the configured cap
+    assert gaps._rung_mem_mb({"flow": {"rung_mem_gb": 2}}) == 2048.0
+    assert procs.mem_available_mb.__name__ and procs.MEM_AVAIL_FRAC == 0.5

@@ -9,6 +9,9 @@ SIGTERM first, SIGKILL after GRACE_S.
                                resident memory (a watchdog, not RLIMIT_AS: a JVM or pcbnew reserves address space it never uses)
   popen(cmd, **kw)             subprocess.Popen in a new session, registered for reap_all()
   forget(p)                    a popen() child the caller has finished with
+  isolated(fn, *a, **kw)       fn in a fresh interpreter -> its result: what the call leaves in memory (a pcbnew board is never
+                               freed) dies with the child; mem_cap_mb / timeout as in run()
+  mem_cap_mb(gb)               a tree cap in MB that also fits the memory the host has free now
   reap_all()                   kill every registered group
   install()                    atexit reap_all + SIGTERM/SIGHUP -> reap, exit 128+sig; SIGINT -> reap, KeyboardInterrupt
 
@@ -84,6 +87,113 @@ def _mem_watch(p, cap_mb, stop, hit):
             hit.append(mb)
             _reap_proc(p, SIGNAL_GRACE_S)
             return
+
+
+MEM_AVAIL_FRAC = 0.5            # a tree may take at most this share of the memory available when it starts
+
+
+def mem_available_mb():
+    """MemAvailable of the host in MB (None when /proc/meminfo cannot be read)."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def mem_cap_mb(gb):
+    """MB cap for a process tree started NOW: `gb`, at most half of the RAM and at most MEM_AVAIL_FRAC of the memory the host has
+    available at this moment (other work on the host shrinks it: a fixed 12 GB cap never fired while a global OOM kill at 10.8 GB
+    took the whole run). None when gb <= 0 (no cap)."""
+    gb = float(gb)
+    if gb <= 0:
+        return None
+    mb = gb * 1024.0
+    try:
+        mb = min(mb, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1048576.0 / 2)
+    except (ValueError, OSError):
+        pass
+    avail = mem_available_mb()
+    if avail is not None:
+        mb = min(mb, MEM_AVAIL_FRAC * avail)
+    return mb
+
+
+class IsolatedDied(RuntimeError):
+    """isolated(): the child ended without a result (killed, or os._exit inside fn)."""
+
+
+ENV_NO_ISOLATE = "FLUXPLACE_NO_ISOLATE"     # "1": isolated() is a plain call (set for the child itself: no child of a child)
+_ISO = (
+    "import importlib, os, pickle, sys, traceback\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "os.environ['" + ENV_NO_ISOLATE + "'] = '1'\n"
+    "with open(sys.argv[2], 'rb') as fh:\n"
+    "    m, q, a, k = pickle.load(fh)\n"
+    "try:\n"
+    "    msg = ('ok', getattr(importlib.import_module(m), q)(*a, **k))\n"
+    "except BaseException as e:\n"
+    "    tb = traceback.format_exc()\n"
+    "    try:\n"
+    "        pickle.loads(pickle.dumps(e))\n"
+    "        msg = ('err', e, tb)\n"
+    "    except Exception:\n"
+    "        msg = ('err', None, tb)\n"
+    "try:\n"
+    "    data = pickle.dumps(msg, 4)\n"
+    "except Exception:\n"
+    "    data = pickle.dumps(('err', None, 'isolated: the result does not pickle\\n' + traceback.format_exc()), 4)\n"
+    "with open(sys.argv[3] + '.part', 'wb') as fh:\n"
+    "    fh.write(data)\n"
+    "os.replace(sys.argv[3] + '.part', sys.argv[3])\n")
+
+
+def _iso_target(fn):
+    """(module, name) when a fresh interpreter finds this very function by import: a module-level function of fluxplace (or one
+    marked `_isolate = True`). A closure, a bound method or a test double patched over the name is not: it runs in-process."""
+    import importlib
+    m, q = getattr(fn, "__module__", None), getattr(fn, "__qualname__", "")
+    if not m or not q or "<" in q or "." in q or not (m.startswith("fluxplace.") or getattr(fn, "_isolate", False)):
+        return None
+    try:
+        if getattr(importlib.import_module(m), q, None) is not fn:
+            return None
+    except Exception:               # noqa: BLE001
+        return None
+    return m, q
+
+
+def isolated(fn, *args, mem_cap_mb=None, timeout=None, **kw):
+    """fn(*args, **kw) in a fresh interpreter -> its result (arguments and result are pickled; an exception is re-raised here, as
+    its own type when it pickles, else RuntimeError with the child's traceback; MemoryExceeded / TimeoutExpired as run()).
+    Why: pcbnew never frees a loaded board (~110 MB each for a 12 MB board file; deleting one decays the SWIG bindings), so a
+    long-lived process that reads boards grows without bound. Everything the call loads dies with the child; what it changes in
+    memory is NOT seen by the caller, so `fn` hands its work back as the result or on disk.
+    Not a fork: pcbnew's thread pool does not survive one (a forked LoadBoard waits on a future for ever once the parent has
+    used pcbnew).  A plain call when `fn` is not importable by name (_iso_target) or FLUXPLACE_NO_ISOLATE=1."""
+    target = None if os.environ.get(ENV_NO_ISOLATE) == "1" else _iso_target(fn)
+    if target is None:
+        return fn(*args, **kw)
+    import pickle
+    import tempfile
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory(prefix="fxiso-") as td:
+        a, r = os.path.join(td, "a.pkl"), os.path.join(td, "r.pkl")
+        with open(a, "wb") as fh:
+            pickle.dump((target[0], target[1], args, kw), fh, 4)
+        p = _run([sys.executable, "-c", _ISO, root, a, r], timeout=timeout, mem_cap_mb=mem_cap_mb)   # not a patched `run`
+        if not os.path.isfile(r):
+            raise IsolatedDied(f"{target[0]}.{target[1]}: isolated child exited {p.returncode} without a result")
+        with open(r, "rb") as fh:
+            msg = pickle.load(fh)
+    if msg[0] == "ok":
+        return msg[1]
+    if msg[1] is not None:
+        raise msg[1]
+    raise RuntimeError(msg[2])
 
 
 def _group_alive(pgid):
@@ -195,6 +305,9 @@ def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem
     finally:
         stop.set()
         forget(p)
+
+
+_run = run                      # isolated()'s launcher: a test double over `run` (fake rung children) does not replace it
 
 
 def reap_all(grace=None):
