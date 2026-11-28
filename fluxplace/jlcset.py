@@ -115,6 +115,22 @@ def board_parts(board):
     return out
 
 
+def _fill_mpns(board, parts):
+    """A footprint without an MPN field takes the project's ref->MPN map (sourcing.find_map): W16 kept every MPN in the map, so the
+    whole JLC set came out consigned."""
+    from . import sourcing as S
+    path = S.find_map(board)
+    if not path or not os.path.exists(path):
+        return
+    try:
+        mp = json.load(open(path))
+    except (OSError, ValueError):
+        return
+    for r, p in parts.items():
+        if not p["mpn"] and isinstance(mp.get(r), str):
+            p["mpn"] = mp[r]
+
+
 def previous_picks(prev_bom):
     """{MPN: Cxxxx} read from 'LCSC Cxxxx' notes of an earlier BOM csv (Refs/Designators, MPN, Notes columns)."""
     picks = {}
@@ -246,6 +262,7 @@ def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, r
     os.makedirs(jdir)
     try:
         parts = board_parts(board)
+        _fill_mpns(board, parts)
         picks = pick_lcsc(parts, cons, prev_bom, check, log)
         stem = os.path.splitext(os.path.basename(board))[0]
         names = write_gerber_zip(os.path.join(out, "gerbers"), os.path.join(out, "drill"), os.path.join(jdir, stem + "-gerbers.zip"))

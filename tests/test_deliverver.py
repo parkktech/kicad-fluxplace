@@ -166,6 +166,14 @@ def test_no_bom_builds_board_bom_with_dnp(tmp_path):
     assert DV.is_dnp(by[("R38",)]) and by[("U1",)]["MPN"] == "U-1"
     p = DV.write_bom(rows, str(tmp_path / "o.csv"))
     assert {r["Refs"][0] for r in DV.read_bom(p)} == {"C1", "R38", "U1"}
+    # W16: a mounting hole flagged exclude_from_bom on the board is no BOM line (deliver failed FAB_BOM_POS_MISMATCH on MH1-4)
+    b = tmp_path / "b.kicad_pcb"
+    b.write_text('(kicad_pcb\n (footprint "L:Hole" (layer "F.Cu") (at 0 0) (property "Reference" "MH1" (at 0 0 0)) '
+                 '(property "Value" "hole" (at 0 0 0)) (attr exclude_from_bom))\n)\n')
+    rows = DV.board_bom(str(b), fps + [dict(FPS[0], ref="MH1", value="hole")], {})
+    assert "MH1" not in {x for r in rows for x in r["Refs"]}
+    b.write_text(b.read_text().replace("(attr exclude_from_bom)", "(attr exclude_from_bom dnp)"))      # W16 H201: DNP + excluded keeps its DNP line
+    assert DV.bom_excluded(str(b)) == set()
 
 
 def test_verify_line_with_baseline_counts_new_and_inherited():

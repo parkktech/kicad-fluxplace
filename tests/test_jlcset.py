@@ -170,3 +170,14 @@ def test_jlc_lookup_runs_with_constraints_or_prev_bom_and_says_when_it_has_no_so
     assert callable(fab.jlc_lookup({"sourcing": {}}, None)) and callable(fab.jlc_lookup({}, "prev.csv"))
     logs.clear()
     assert fab.jlc_lookup({"x": 1}, None, logs.append, live=False) is None and "--no-api" in logs[0]
+
+
+def test_mpn_map_beside_the_board_fills_footprints_without_an_mpn_field(tmp_path):
+    board, _pos = _board(tmp_path)
+    (tmp_path / "mpn_map.json").write_text('{"MH1": "", "J1": "OTHER", "R9": "X"}')
+    txt = open(board).read().replace('(property "MPN" "RC1"', '(property "MPN" ""', 1)
+    open(board, "w").write(txt)
+    (tmp_path / "mpn_map.json").write_text('{"R1": "RC1-MAP", "J1": "OTHER"}')
+    parts = J.board_parts(board)
+    J._fill_mpns(board, parts)
+    assert parts["R1"]["mpn"] == "RC1-MAP" and parts["J1"]["mpn"] == "J-MPN"       # the footprint's own field wins

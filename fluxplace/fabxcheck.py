@@ -188,7 +188,7 @@ def check(board, pos=None, bom=None):
             return msgs + [f"cannot read BOM {bom}: {e}"]
         expected = {r for r, f in fps.items() if not f["dnp"] and not f["excl_bom"]}
         _cross(msgs, "BOM", refs, expected, fps, excluded={
-            r for r, f in fps.items() if f["excl_bom"]})
+            r for r, f in fps.items() if f["excl_bom"] and not f["dnp"]})      # a DNP part may carry its DO-NOT-POPULATE line
     return [f"{CODE}: {m}" for m in msgs]
 
 

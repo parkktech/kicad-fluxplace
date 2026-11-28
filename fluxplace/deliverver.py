@@ -79,11 +79,24 @@ def write_bom(rows, path):
     return path
 
 
+def bom_excluded(board):
+    """Refs the board flags exclude_from_bom and does not flag DNP (set(); empty when there is no board file). A DNP part keeps its
+    DO-NOT-POPULATE line even when it is excluded from the BOM: the assembler must be told not to fit it."""
+    if not board or not os.path.isfile(board):
+        return set()
+    from . import jlcset
+    return {r for r, q in jlcset.board_parts(board).items() if q["excl_bom"] and not q["dnp"]}
+
+
 def board_bom(board, fps, mpn_map=None):
-    """BOM rows from the board itself: footprint Value/MPN fields (mpn_map wins), grouped by value+footprint+MPN, DNP flagged."""
+    """BOM rows from the board itself: footprint Value/MPN fields (mpn_map wins), grouped by value+footprint+MPN, DNP flagged,
+    exclude_from_bom footprints left out."""
     mp = dict(mpn_map or {})
     groups = {}
+    skip = bom_excluded(board)                            # exclude_from_bom footprints (mounting holes, marks) are no BOM lines
     for p in fps:
+        if p["ref"] in skip or p.get("excl_bom"):
+            continue
         fp = (p.get("lib") or "").split(":")[-1]
         key = (p.get("value", ""), fp, mp.get(p["ref"]) or p.get("mpn", ""), bool(p.get("dnp")))
         groups.setdefault(key, []).append(p["ref"])
@@ -109,7 +122,7 @@ def is_dnp(row):
 
 
 def carry_bom(prev_path, new_path, out_path, label=None, prev_label=None,
-              footprints=None, log=print):
+              footprints=None, log=print, exclude=()):
     """Write the new BOM in the previous BOM's format.
 
     A new line whose MPN the previous BOM had keeps that line's Manufacturer and
@@ -161,7 +174,7 @@ def carry_bom(prev_path, new_path, out_path, label=None, prev_label=None,
             continue
         refs = r["Refs"]
         if is_dnp(r) and (not fps or any(x in fps for x in refs)):
-            keep = [x for x in refs if x not in in_bom and (not fps or x in fps)]
+            keep = [x for x in refs if x not in in_bom and (not fps or x in fps) and x not in exclude]
             if keep:
                 row = dict(r); row["Refs"] = keep
                 out.append(row)
@@ -171,7 +184,7 @@ def carry_bom(prev_path, new_path, out_path, label=None, prev_label=None,
         if not is_dnp(r) or fps:
             rep["removed"].append((" ".join(refs), r["MPN"]))
     for ref, p in sorted(fps.items(), key=lambda kv: _refkey(kv[0])):
-        if p["dnp"] and ref not in in_bom:
+        if p["dnp"] and ref not in in_bom and ref not in exclude:      # exclude: exclude_from_bom on the board, never a BOM line
             out.append({"Refs": [ref], "Qty": "1", "Value": "", "Footprint": p["lib"].split(":")[-1],
                         "MPN": "", "Manufacturer": "",
                         "Notes": "DO NOT POPULATE (board DNP; no line in the previous BOM)"})
@@ -513,7 +526,8 @@ def start(a, boms, board_facts, log=print):
     if prev_bom and own:
         out = os.path.join(ctx["tmp"], os.path.basename(own))
         ctx["rep"] = carry_bom(prev_bom, own, out, label=ctx["label"],
-                               prev_label=ctx["prev_label"], footprints=ctx["fps"], log=log)
+                               prev_label=ctx["prev_label"], footprints=ctx["fps"], log=log,
+                               exclude=bom_excluded(getattr(a, "board", None)))
         ctx["bom_rows"] = ctx["rep"]["rows"]
         boms[boms.index(own)] = out
     elif own:
