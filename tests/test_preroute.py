@@ -212,3 +212,19 @@ def test_pin_escape_skip_escaped_pad_with_own_track(tmp_path):
     left = {p for f in PR.pin_escape_blocked(B2, skip_escaped=True) for p in f["pins"]}
     assert f"{ref}.{num}" not in left and left == pins - {f"{ref}.{num}"}
     assert {p for f in PR.pin_escape_blocked(B2) for p in f["pins"]} >= pins        # default: unchanged grading
+
+
+def test_escaped_pin_group_and_via_in_pad():
+    from fluxplace import geom as GM
+    def pad(num, x, y, net="G"):
+        return {"num": num, "net": net, "x": x, "y": y, "ex": 0.2, "ey": 0.2, "layers": {"F.Cu"}}
+    a, b, c = pad("11", 0, 0), pad("11", 0.3, 0), pad("12", 5, 5)
+    part = {"pads": [a, b, c]}
+    B = {"segs": [{"net": "G", "layer": "F.Cu", "a": (0.3, 0), "b": (2, 0), "w": 0.15}], "vias": [{"net": "G", "x": 5.05, "y": 5.0}]}
+    segs = GM.Hash(2.0)
+    segs.add(0, (0.2, -0.1, 2.1, 0.1), "x")
+    assert not PR._escaped(B, segs, a) and PR._escaped(B, segs, b)
+    assert PR._escaped(B, segs, a, part)                    # the pin's other pad carries the track
+    assert PR._escaped(B, segs, c, part)                    # via in pad
+    B["vias"][0]["net"] = "X"
+    assert not PR._escaped(B, segs, c, part)

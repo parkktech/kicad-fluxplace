@@ -197,13 +197,17 @@ def _lane(p, part, L, w):
     return (p["x"] - w / 2, p["y"] - p["ey"] - L, p["x"] + w / 2, p["y"] - p["ey"])
 
 
-def _escaped(B, segs, p):
-    """k11: the pad already has own-net copper starting on it (a track end inside the pad on a pad layer): it escaped."""
-    box = (p["x"] - p["ex"], p["y"] - p["ey"], p["x"] + p["ex"], p["y"] + p["ey"])
-    for k in segs.hits(box, "x"):
-        s = B["segs"][k]
-        if s["net"] == p["net"] and s["layer"] in p["layers"] and any(
-                box[0] - 1e-3 <= e[0] <= box[2] + 1e-3 and box[1] - 1e-3 <= e[1] <= box[3] + 1e-3 for e in (s["a"], s["b"])):
+def _escaped(B, segs, p, part=None):
+    """k11: the pad already has own-net copper starting on it (a track end or a via inside the pad on a pad layer): it escaped.
+    `part`: a pin laid out as several pads (same number, same net) has escaped when any of its pads has."""
+    for q in ([x for x in part["pads"] if x["num"] == p["num"] and x["net"] == p["net"]] if part else [p]):
+        box = (q["x"] - q["ex"], q["y"] - q["ey"], q["x"] + q["ex"], q["y"] + q["ey"])
+        for k in segs.hits(box, "x"):
+            s = B["segs"][k]
+            if s["net"] == q["net"] and s["layer"] in q["layers"] and any(
+                    box[0] - 1e-3 <= e[0] <= box[2] + 1e-3 and box[1] - 1e-3 <= e[1] <= box[3] + 1e-3 for e in (s["a"], s["b"])):
+                return True
+        if any(v.get("net") == q["net"] and box[0] <= v["x"] <= box[2] and box[1] <= v["y"] <= box[3] for v in B.get("vias") or ()):
             return True
     return False
 
@@ -240,7 +244,7 @@ def pin_escape_blocked(B, only_nets=None, partners=None, skip_escaped=False):
                 continue
             if only_nets is not None and p["net"] not in only_nets:
                 continue
-            if skip_escaped and _escaped(B, segs, p):
+            if skip_escaped and _escaped(B, segs, p, part):
                 continue
             lane = _lane(p, part, L, w)
             why = None
@@ -708,7 +712,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     f += support_far(B, cons, spec)
     if anchors:
         f += AN.findings(B, cons, spec, cls)
-    f += pin_escape_blocked(B)
+    f += pin_escape_blocked(B, skip_escaped=True)        # a pad its own copper already leaves needs no escape lane (routed boards)
     f += pair_escape_blocked(B, cls, cons)
     f += pour_tie_blocked(B, cons)
     f += keepout_trapped(B)

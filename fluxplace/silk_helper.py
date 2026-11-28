@@ -292,6 +292,13 @@ def apply(path, dst, plan):
         for i in plan[key].get("items", []):
             if i < len(gl) and _to_fab(gl[i]):
                 n["hidden"] += 1
+    for key in sorted(k for k in plan if k.startswith("@gfxmove:")):          # an assembly mark over a pad / hole is nudged clear (stays on silk)
+        fp = b.FindFootprintByReference(key[len("@gfxmove:"):])
+        gl = list(fp.GraphicalItems()) if fp else []
+        for i, d in plan[key].get("items", {}).items():
+            if int(i) < len(gl):
+                gl[int(i)].Move(pcbnew.VECTOR2I(pcbnew.FromMM(d[0]), pcbnew.FromMM(d[1])))
+                n["moved"] = n.get("moved", 0) + 1
     for ref, p in sorted((k, v) for k, v in plan.items() if not k.startswith("@")):
         fp = b.FindFootprintByReference(ref)
         if fp is None:

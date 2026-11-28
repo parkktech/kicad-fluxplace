@@ -432,3 +432,16 @@ def test_silk_stage_keeps_title_block_fields_the_constraints_do_not_name(tmp_pat
 def test_titleblock_stale_maps_to_the_silk_title_gap():
     from fluxplace import gapmap as GM
     assert GM.lookup("SILK_TITLEBLOCK_STALE") == ("silk-title", "silk")
+
+
+def test_assembly_mark_over_a_neighbour_pad_is_nudged_clear_not_hidden(tmp_path):
+    """A pin-1 dot of U9 lying on R1's pad: the fit moves the dot the smallest step that clears every pad; it stays on silk."""
+    mark = '(fp_circle (center -1.6 0) (end -1.5 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))'
+    p = brd(tmp_path, part("U9", 20, 15, extra=mark) + part("R1", 17.6, 15))          # R1 pad 2 at x 18.2 +-0.4; the dot at 18.4
+    out = str(tmp_path / "o.kicad_pcb")
+    b, a, res = SK.fix_board(p, out)
+    f = [x for x in b if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]
+    assert f and f[0]["marks"] and res["nudged"] and "@gfx:U9" not in res["plan"]
+    d = list(res["plan"]["@gfxmove:U9"]["items"].values())[0]
+    assert 0 < (d[0] ** 2 + d[1] ** 2) ** 0.5 <= SK.MARK_SHIFT_MM + SK.MARK_STEP_MM
+    assert not [x for x in a if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]

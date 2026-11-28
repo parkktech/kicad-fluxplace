@@ -1667,7 +1667,8 @@ def check_spec_sync(facts, spec, size_tol_mm=2.0):
     # rule, not the broader mechanical exemption.
     brefs = {r for r, p in facts["parts"].items()
              if any((p.get("pads") or {}).values()) and not r.startswith("__")}
-    only_spec, only_board = sorted(srefs - brefs), sorted(brefs - srefs)
+    # a spec component without copper (a plugged-in module, a screw) is on the board as a pad-less footprint: present, not "only in spec"
+    only_spec, only_board = sorted(srefs - brefs - set(facts["parts"])), sorted(brefs - srefs)
     if only_spec or only_board:
         out.append(_f(FAIL, "SPEC_COMPONENT_MISMATCH",
                       f"components differ: only in spec {only_spec[:8]}, "

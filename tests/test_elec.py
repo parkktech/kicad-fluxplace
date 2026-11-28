@@ -184,3 +184,12 @@ def test_no_supply_fact_silences_supply_range_not_evaluated():
     assert not [x for x in f if "SUPPLY_RANGE" in x["msg"]]
     f = EL.check_spec(spec, {}, facts={})
     assert any("SUPPLY_RANGE not evaluated" in x["msg"] for x in f)
+
+
+def test_contact_current_uses_the_connector_branch_not_the_rail_total():
+    c = json.loads(json.dumps(CONS))                                  # rail 3 A, the socket's own branch 0.8 A: 2 x 0.5 A carries it
+    c["dcdrop"] = [{"net": "VM", "from": "U9", "to": ["J1"], "current_a": 0.8}, {"net": "VM", "from": "U9", "to": ["U7.2"], "current_a": 2.2}]
+    assert not _codes(EL.check_spec(_spec(), c, facts=FACTS), "CONTACT_CURRENT")
+    c["dcdrop"][0]["current_a"] = 1.4
+    f = _codes(EL.check_spec(_spec(), c, facts=FACTS), "CONTACT_CURRENT")
+    assert [x["level"] for x in f] == ["FAIL"] and "< 1.4 A its [[dcdrop]] branch current (rail total 3 A)" in f[0]["msg"]

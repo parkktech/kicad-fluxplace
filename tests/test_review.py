@@ -828,3 +828,13 @@ def test_model_outside_lib_not_graded_at_deliver_stage_which_bundles(tmp_path):
         "U1": {"footprint": "X", "models": [str(tmp_path / "other" / "o.step")], "mech": False}}}
     assert not [f for f in R.check_models(facts, bundled=True) if f["code"] == "MODEL_OUTSIDE_LIB"]
     assert [f["code"] for f in R.check_models(facts) if f["level"] == "FAIL"] == ["MODEL_OUTSIDE_LIB"]
+
+
+def test_spec_sync_padless_board_part_is_not_only_in_spec():
+    # a plugged-in module / screw: in the spec, on the board as a footprint without copper
+    f = facts()
+    f["parts"]["MOD1"] = part("M2CARD", "utv:Card", {})
+    spec = {"components": [{"ref": "J1A"}, {"ref": "J2A"}, {"ref": "MOD1"}]}
+    assert R.check_spec_sync(f, spec) == []
+    spec["components"].append({"ref": "MOD2"})
+    assert "MOD2" in R.check_spec_sync(f, spec)[0]["msg"] and "MOD1" not in R.check_spec_sync(f, spec)[0]["msg"]

@@ -673,7 +673,7 @@ def check(sc, cfg, side="both"):
             what = {"SILK_OFF_BOARD": "outside the board or too close to Edge.Cuts",
                     "SILK_OVER_PAD": "over pad " + ", ".join(sorted(who)[:3]),
                     "SILK_OVER_HOLE": "over hole " + ", ".join(sorted(who)[:3])}[code]
-            out.append(_fnd(code, f"{own or 'board'} silk graphics {what} [footprint artwork: the fit moves the offending shapes to the fab layer, never an assembly mark]", [own] + [w.split(".")[0] for w in who]
+            out.append(_fnd(code, f"{own or 'board'} silk graphics {what} [footprint artwork: the fit moves the offending shapes to the fab layer; an assembly mark is nudged clear, never hidden]", [own] + [w.split(".")[0] for w in who]
                             if code != "SILK_OFF_BOARD" else [own]))
             out[-1]["gfx"] = sorted(g for g in bad_gi.get((own, code), ()) if g is not None)
             out[-1]["marks"] = sorted(g for g in bad_mark.get((own, code), ()) if g is not None)       # assembly marks: never hidden, reported
@@ -1035,6 +1035,33 @@ def _candidates(t, spec, part, s, tk, va, cfg, stage, pref):
     return sorted(out.values(), key=lambda c: (c[0], c[2], c[1], c[3]))
 
 
+MARK_SHIFT_MM, MARK_STEP_MM = 1.0, 0.05      # an assembly mark may move this far from its drawn place, searched in these steps
+
+
+def _mark_shift(lay, g, cfg):
+    """Smallest [dx, dy] (mm) that takes the assembly mark `g` clear of every pad and hole and keeps it on the board, one step of
+    margin added when that is clear too; None when no place within MARK_SHIFT_MM is clear."""
+    def clear(dx, dy):
+        for poly in g["polys"]:
+            q = [[x + dx, y + dy] for x, y in poly]
+            bb = _aabb(q)
+            if any(_poly_poly(q, p["poly"]) for _, p in lay.pads[g["side"]].query(bb)) or \
+                    any(_poly_poly(q, h["poly"]) for _, h in lay.holes[g["side"]].query(bb)):
+                return False
+            if lay.rings and any(lay.off_board(rect(x, y, 0.001, 0.001), cfg["edge_clearance_mm"]) for x, y in q[::max(1, len(q) // 8)]):
+                return False
+        return True
+    for k in range(1, int(round(MARK_SHIFT_MM / MARK_STEP_MM)) + 1):
+        r = k * MARK_STEP_MM
+        for i in range(16):
+            ux, uy = math.cos(i * math.pi / 8), math.sin(i * math.pi / 8)
+            if clear(r * ux, r * uy):
+                r2 = r + MARK_STEP_MM
+                r = r2 if clear(r2 * ux, r2 * uy) else r
+                return [round(r * ux, 4), round(r * uy, 4)]
+    return None
+
+
 def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, title=True, py=None):
     """Re-place reference texts so the check passes. -> {"plan", "moved", "shrunk", "hidden", "failed", "kept"}.
     `only`: set of footprint refs; just offenders involving one of them are touched (write hooks)."""
@@ -1159,6 +1186,16 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
                 ent["items"] = sorted(set(ent["items"]) | set(f["gfx"]))
                 if key not in hidden:
                     hidden.append(key)
+    nudged = []
+    for f in findings:                                     # an assembly mark over a foreign pad / hole is never hidden: it is nudged clear
+        if f["code"] in ("SILK_OVER_PAD", "SILK_OVER_HOLE") and f.get("marks"):
+            own = f["msg"].split()[0]
+            for g in sc["gfx"]:
+                if g["owner"] == own and (only is None or own in set(only)) and g.get("gi") in f["marks"] and (side == "both" or g["side"] == side[0].upper()):
+                    d = _mark_shift(lay, g, cfg)
+                    if d:
+                        plan.setdefault("@gfxmove:" + own, {"items": {}})["items"][str(g["gi"])] = d
+                        nudged.append(f"{own}#{g['gi']}")
     tinfo, tfind = {}, []
     if own_title:                                        # AFTER the references: it sees their final places
         for sd in cfg["title"]["sides"]:
@@ -1170,7 +1207,7 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
             if fnd:
                 tfind.append(fnd)
     return {"plan": plan, "moved": sorted(r for r in plan if not r.startswith("@") and "hide" not in plan[r]),
-            "shrunk": sorted(shrunk), "hidden": sorted(hidden), "kept": sorted(kept), "offenders": len(bad),
+            "shrunk": sorted(shrunk), "hidden": sorted(hidden), "kept": sorted(kept), "offenders": len(bad), "nudged": sorted(set(nudged)),
             "title": tinfo, "findings": tfind}
 
 
