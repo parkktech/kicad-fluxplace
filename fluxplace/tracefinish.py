@@ -475,7 +475,7 @@ def _centred(d):
 
 def centre(board, out, d0, kicad_cli="kicad-cli", log=print):
     """Ends KiCad flags `track_not_centered_on_via` in the DRC report `d0` of `board`: snapiter's guarded fallbacks in order (end onto the
-    via centre, then joiners), each DRC-guarded by snapiter (a via whose fix creates a new key is left alone). `out` is written.
+    via centre, then joiners), each DRC-guarded by snapiter (a via whose fix creates a new key is left alone). `out` is written with its zones refilled.
     -> {"before": n, "after": n, "moves": n, "report": DRC report of out}."""
     from . import snapiter as SN
     shutil.copyfile(board, out)
@@ -493,6 +493,8 @@ def centre(board, out, d0, kicad_cli="kicad-cli", log=print):
             d = _drc(out, kicad_cli=kicad_cli)
             if not _centred(d):
                 break
+    from . import opengate as OG
+    OG.refill(out)       # the board handed on stores fills that match its copper (W16: vias moved here kept the old fills; fab plots stored fills)
     return {"before": n0, "after": _centred(d), "moves": moved, "report": d}
 
 

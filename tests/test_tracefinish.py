@@ -605,3 +605,14 @@ def test_clean_trials_use_fill_free_drc_and_stop_at_the_budget(tmp_path, monkeyp
     monkeypatch.setattr(TF, "T2_BUDGET_S", -1.0)
     res = TF.clean(src, str(tmp_path / "out2.kicad_pcb"), cats=("dangling",))
     assert not res["removed"].get("dangling")
+
+
+def test_centre_hands_on_a_board_with_refilled_zones(tmp_path, monkeypatch):
+    """W16: vias moved by the centre pass kept the stored (old) zone fills, and fab plots stored fills. The pass refills its output."""
+    from fluxplace import opengate as OG
+    src = tmp_path / "a.kicad_pcb"
+    src.write_text("(kicad_pcb)")
+    seen = []
+    monkeypatch.setattr(OG, "refill", lambda board, out=None: seen.append(board) or 0)
+    r = TF.centre(str(src), str(tmp_path / "o.kicad_pcb"), {"violations": []})
+    assert seen == [str(tmp_path / "o.kicad_pcb")] and r["moves"] == 0 and r["after"] == 0

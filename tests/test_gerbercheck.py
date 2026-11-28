@@ -296,3 +296,24 @@ def test_missing_copper_file_still_fails(tmp_path):
     res = GC.check_package(fab, cons=CONS, log=lambda m: None)
     assert ("GERBER_LAYER_MISSING", "B_Cu") in [(f["code"], f["layer"]) for f in res["findings"]
                                                if f["level"] == GC.FAIL], GC.format_report(res)
+
+
+def test_via_in_a_narrow_smd_pad_is_judged_on_the_via_ring(tmp_path):
+    """W16 U401: a 0.6/0.3 via centred in a 0.85 x 0.35 SMD pad has two concentric flashes; the ring is the via's 0.15, not (0.35 - 0.3) / 2."""
+    b = _board()
+    _via(b, 10, 10, 0.6, 0.3)
+    fp = pcbnew.FOOTPRINT(b)
+    fp.SetReference("U1")
+    pad = pcbnew.PAD(fp)
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    pad.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_RECT)
+    pad.SetSize(pcbnew.F_Cu, pcbnew.VECTOR2I(pcbnew.FromMM(0.85), pcbnew.FromMM(0.35)))
+    ls = pcbnew.LSET()
+    ls.AddLayer(pcbnew.F_Cu)
+    pad.SetLayerSet(ls)
+    pad.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(10), pcbnew.FromMM(10)))
+    fp.Add(pad)
+    b.Add(fp)
+    fab, _ = _export(tmp_path, b, "viainpad")
+    res = GC.check_package(fab, cons=CONS, log=lambda m: None)
+    assert "GERBER_ANNULAR" not in _codes(res), GC.format_report(res)

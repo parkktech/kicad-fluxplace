@@ -807,7 +807,11 @@ def check_package(fab_dir, board=None, cons=None, copper_layers=None, res_mm=RES
             pl = [f[3] for f in outer_flashes]
             for hx, hy, hd in holes:
                 near = np.flatnonzero(np.hypot(fx - hx, fy - hy) <= 0.02)   # same hole
-                for jj in near.tolist():
+                best = {}                                                   # per layer the largest flash on the hole: a via in an SMD pad
+                for jj in near.tolist():                                    # has two concentric flashes and the copper is their union
+                    if pl[jj] not in best or pd[jj] > pd[best[pl[jj]]]:
+                        best[pl[jj]] = jj
+                for jj in best.values():
                     ring = (pd[jj] - hd) / 2
                     feat = "via_annular_min" if hd <= VIA_MAX_DRILL_MM else "pth_annular_min"
                     hs = {h: bb[feat] for h, bb in (prof.get("_house") or {}).items() if feat in bb}

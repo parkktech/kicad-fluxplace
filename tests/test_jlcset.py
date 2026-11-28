@@ -28,6 +28,7 @@ def _board(tmp_path):
         dict(fp="SOT-23", layer="B.Cu", ref="Q2", val="MMBT", mpn="Q-MPN", attr="(attr smd)"),
         dict(fp="Lib:Hole", layer="F.Cu", ref="MH1", val="hole", mpn="", attr="(attr exclude_from_bom)"),
         dict(fp="Conn", layer="F.Cu", ref="J1", val="CONN", mpn="J-MPN", attr="(attr smd)"),
+        dict(fp="Card", layer="F.Cu", ref="MOD1", val="CARD", mpn="CARD-MPN", attr="(attr exclude_from_pos_files)"),
     ]
     p = tmp_path / "b.kicad_pcb"
     p.write_text("(kicad_pcb\n" + "".join(FP % d for d in parts) + ")\n")
@@ -95,6 +96,7 @@ def test_emit_bom_cpl_dnp_and_consigned(tmp_path):
     assert s["consigned"] == ["J1"] and s["thin"] == ["Q1", "Q2"] and s["cpl_missing"] == []
     txt = (jd / "CONSIGNED.txt").read_text()
     assert "J1\tJ-MPN" in txt and "Q1\tQ-MPN\tC81464" in txt
+    assert "MOD1" not in flat and "HAND-FITTED" in txt and "MOD1\tCARD-MPN" in txt      # a hand-fitted card is no JLC line and no CPL miss
     names = zipfile.ZipFile(jd / "b-gerbers.zip").namelist()
     assert sorted(names) == ["b-B_Cu.gbl", "b-Edge_Cuts.gm1", "b-F_Cu.gtl", "b-In1_Cu.g1", "b-NPTH.drl", "b-PTH.drl"]
 

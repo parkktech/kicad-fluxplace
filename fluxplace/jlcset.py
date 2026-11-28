@@ -110,7 +110,8 @@ def board_parts(board):
         if not ref or ref.startswith("#"):
             continue
         out[ref] = {"value": props.get("Value", ""), "fp": n[1].split(":")[-1], "mpn": props.get("MPN", ""),
-                    "dnp": "dnp" in attr, "excl_bom": "exclude_from_bom" in attr}
+                    "dnp": "dnp" in attr, "excl_bom": "exclude_from_bom" in attr,
+                    "excl_pos": "exclude_from_pos_files" in attr}
     return out
 
 
@@ -138,7 +139,7 @@ def pick_lcsc(parts, cons=None, prev_bom=None, check=None, log=print):
         return any(rx.search(ref) for rx in consign)
 
     mpns = sorted({p["mpn"] for r, p in parts.items() if p["mpn"] and p["mpn"] not in explicit and p["mpn"] not in prev
-                   and not (p["dnp"] or p["excl_bom"]) and not consigned(r)})
+                   and not (p["dnp"] or p["excl_bom"] or p.get("excl_pos")) and not consigned(r)})
     live = check([alias.get(m, m) for m in mpns], need) if check and mpns else {}
     out = {}
     for ref, p in parts.items():
@@ -167,7 +168,7 @@ def pick_lcsc(parts, cons=None, prev_bom=None, check=None, log=print):
 def _bom_groups(parts, picks):
     groups = {}
     for ref, p in parts.items():
-        if p["dnp"] or p["excl_bom"]:
+        if p["dnp"] or p["excl_bom"] or p.get("excl_pos"):     # excl_pos: hand-fitted after assembly (a plugged-in card, a screw), no placement
             continue
         key = (p["value"], p["fp"], picks[ref][0] or "")
         groups.setdefault(key, []).append(ref)
@@ -213,6 +214,11 @@ def write_bom_cpl(parts, picks, pos_csv, out_dir, rotations=None):
         f.write("CONSIGNED: no LCSC pick. Leave the LCSC Part # blank on JLCPCB's BOM page and mark them customer-supplied.\n")
         for r in consigned:
             f.write("%s\t%s\t%s\n" % (r, parts[r]["mpn"] or parts[r]["value"], picks[r][1]))
+        hand = sorted((r for r, p in parts.items() if p.get("excl_pos") and not p["dnp"] and not p["excl_bom"]), key=_nkey)
+        if hand:
+            f.write("\nHAND-FITTED: excluded from the position file, so not in the JLC BOM / CPL. Buy and fit after assembly.\n")
+            for r in hand:
+                f.write("%s\t%s\n" % (r, parts[r]["mpn"] or parts[r]["value"]))
         f.write("\nTHIN STOCK: LCSC code picked, stock under the build need. Check the quantity on JLCPCB's BOM page, or consign.\n")
         for r in thin:
             f.write("%s\t%s\t%s\t%s\n" % (r, parts[r]["mpn"] or parts[r]["value"], picks[r][0], picks[r][1]))
