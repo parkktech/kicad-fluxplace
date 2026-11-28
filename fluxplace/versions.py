@@ -10,7 +10,7 @@ NOW block, rewritten before and after every step.
   versions step "what starts now"           write NOW "Step in progress" (before a step), commit
   versions accept BOARD --note N [--next X] [--allow-worse]
                                             measure (DRC), refuse if opens/shorts/errors rose, set CURRENT, NOW, commit
-                                            exit 4: "no change" (same copper as CURRENT); nothing is written
+                                            exit 4: "no change" (same copper and stored zone fills as CURRENT); nothing is written
   versions reject BOARD --note N            record a tried-and-rejected board, commit
   versions new VERSION --from BOARD --reason R [--decisions a,b]
                                             new version folder (+ config links), start board, RESUME file, old one closed
@@ -101,7 +101,9 @@ def _xy(p):
 def copper_fingerprint(path):
     """sha1 of a board's copper (pcbnew, nm): tracks and arcs (class, net, layer, start, end, width, mid, locked),
     vias (net, pos, diameter, drill, locked; an unlock or lock step is a real change), footprints (ref, pos, rotation, layer), zones (net, layers, priority, keepout,
-    outline points rounded to 0.001 mm). Zone fill is not hashed: it varies run to run."""
+    outline points rounded to 0.001 mm) and each zone's stored fill per layer (island count, hole count, area rounded to
+    0.001 mm2): the stored fill is what the gerbers plot, so a refill that moves copper is a change; vertex order and
+    sub-um noise are not hashed."""
     import pcbnew
     b = pcbnew.LoadBoard(path)
     rows = []
@@ -123,6 +125,11 @@ def copper_fingerprint(path):
                      for c in (ol.Outline(i).CPoint(j) for j in range(ol.Outline(i).PointCount())))
         rows.append(("zone", z.GetNetname(), tuple(z.GetLayerSet().Seq()), z.GetAssignedPriority(),
                      bool(z.GetIsRuleArea()), pts))
+        for l in z.GetLayerSet().Seq():
+            fp = z.GetFilledPolysList(l)
+            n = fp.OutlineCount()
+            rows.append(("fill", z.GetNetname(), z.GetAssignedPriority(), pts, l, n,
+                         sum(fp.HoleCount(i) for i in range(n)), round(fp.Area() / 1e12, 3)))
     # board drawings on fabricated layers (copper, mask, paste, silk, edge): e.g. a mask opening added after routing is a
     # real change. Documentation layers (User.*, Cmts, Dwgs, Eco, Margin, Fab, CrtYd) are ignored.
     doc = {"Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User", "Margin", "F.Fab", "B.Fab", "F.CrtYd", "B.CrtYd"}
@@ -305,7 +312,7 @@ def cmd_accept(a):
     cur = e.get("current")
     if cur and os.path.exists(os.path.join(ROOT, cur)) and \
             copper_fingerprint(b) == copper_fingerprint(os.path.join(ROOT, cur)):
-        print("no change: %s has the same copper as CURRENT (%s)" % (rel(b), cur))
+        print("no change: %s has the same copper and zone fills as CURRENT (%s)" % (rel(b), cur))
         sys.exit(4)
     m = measure(b, os.path.join(ROOT, v, "start.kicad_pro"))
     islands = m.pop("islands", None)
@@ -487,7 +494,7 @@ def add_subparsers(pv):
     p = vs.add_parser("accept", parents=[common], help="measure, refuse if worse, set CURRENT, NOW, commit")
     p.add_argument("board"); p.add_argument("--note", required=True); p.add_argument("--next")
     p.add_argument("--allow-worse", action="store_true"); p.set_defaults(f=cmd_accept)
-    p.epilog = "exit 4: no change (the board has the same copper as CURRENT); nothing is recorded or moved"
+    p.epilog = "exit 4: no change (the board has the same copper and stored zone fills as CURRENT); nothing is recorded or moved"
     p = vs.add_parser("reject", parents=[common], help="record a rejected board")
     p.add_argument("board"); p.add_argument("--note", required=True); p.set_defaults(f=cmd_reject)
     p = vs.add_parser("new", parents=[common], help="new board version from a board file")

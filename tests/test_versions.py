@@ -340,6 +340,36 @@ def test_copper_fingerprint_follows_zone_outline(tmp_path):
     assert VS.copper_fingerprint(a) == VS.copper_fingerprint(make("zone-same.kicad_pcb", 4000000))
 
 
+def test_copper_fingerprint_follows_stored_zone_fill(tmp_path):
+    """A refill-only change (same tracks, same zone outline, different stored fill) is a change: gerbers plot the stored fill."""
+    pcbnew = pytest.importorskip("pcbnew")
+
+    def make(name, fill_x):
+        b = pcbnew.BOARD()
+        z = pcbnew.ZONE(b)
+        z.SetLayer(pcbnew.F_Cu)
+        o = pcbnew.SHAPE_POLY_SET()
+        o.NewOutline()
+        for x, y in [(0, 0), (9000000, 0), (9000000, 9000000), (0, 9000000)]:
+            o.Append(x, y)
+        z.SetOutline(o)
+        if fill_x:
+            f = pcbnew.SHAPE_POLY_SET()
+            f.NewOutline()
+            for x, y in [(0, 0), (fill_x, 0), (fill_x, 9000000), (0, 9000000)]:
+                f.Append(x, y)
+            z.SetFilledPolysList(pcbnew.F_Cu, f)
+            z.SetIsFilled(True)
+        b.Add(z)
+        p = str(tmp_path / name)
+        b.Save(p)
+        return p
+    a = VS.copper_fingerprint(make("fill-a.kicad_pcb", 9000000))
+    assert a == VS.copper_fingerprint(make("fill-same.kicad_pcb", 9000000))
+    assert a != VS.copper_fingerprint(make("fill-stale.kicad_pcb", 8000000))
+    assert a != VS.copper_fingerprint(make("fill-none.kicad_pcb", 0))
+
+
 def test_copper_fingerprint_follows_mask_drawing(tmp_path):
     pcbnew = pytest.importorskip("pcbnew")
     from fluxplace import versions as V
