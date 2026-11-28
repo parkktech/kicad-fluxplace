@@ -231,6 +231,71 @@ def _rung_release(summ, cons, board):
     return {n for n in nets if LP.level(n, cons, names) != LP.HARD}
 
 
+UNSEAL_MOVE_MAX_MM = 0.3                        # D71gn: close may move a FREE/SOFT fan-out / hop via this far ([close] unseal_move_mm)
+
+
+def _unseal_allow(summ, base, final, man, cons, m0, m1, protect=(), origins=None):
+    """fable-unseal: the protected items the `unseal` rung may change at the commit point, as boardwrite's `allow`
+    ({net: {"remove": [item hash], "add": []}}), and the refusal reasons {net: why}. A net gets an entry only when all hold:
+    its manifest entry is "locked" (never a complete pair: its whole copper is protected), it is no R5 net (`protect`: rf, pair
+    legs), its lock level is FREE or SOFT, every moved via ends at most [close] unseal_move_mm from where it stood on the close
+    input (`origins` {(net, x, y): first place} carries a via moved by an earlier attempt), the net has no more opens than before,
+    the via is at its new place unchanged (size, drill, layers, lock), and every protected item that is gone is that via or a
+    track of the net that ended on it (old place) or under it (new place). Every other item of the net stays protected."""
+    from . import boardwrite as BW, lockpolicy as LP, routediag as RD
+    moved = [r for r in (summ or {}).get("moved") or [] if r.get("net") in (man or {}).get("nets", {})]
+    if not moved:
+        return {}, {}
+    limit = float(((cons or {}).get("close") or {}).get("unseal_move_mm", UNSEAL_MOVE_MAX_MM))
+    rows0, rows1 = BW.net_rows(base), BW.net_rows(final)
+    names = sorted({p["net"] for p in RD.load(final)["pads"] if p["net"]})
+    o0, o1 = (m0 or {}).get("opens_by_net") or {}, (m1 or {}).get("opens_by_net") or {}
+    dist = lambda a, b: math.hypot(a[0] - b[0], a[1] - b[1])                                   # noqa: E731
+    allow, why = {}, {}
+    for n in sorted({r["net"] for r in moved}):
+        mv = [(tuple(r["from"]), tuple(r["to"])) for r in moved if r["net"] == n]
+        e, r0 = man["nets"][n], dict(rows0.get(n, []))
+        missing = Counter(e["items"]) - Counter(h for h, _r in rows1.get(n, []))
+        if not missing:
+            continue
+        vias = [next((r for r in r0.values() if r[0] == "via" and dist(r[1], f) < 0.003), None) for f, _t in mv]
+        far = [round(dist((origins or {}).get((n,) + f, f), t), 3) for f, t in mv]
+        if e.get("why") != "locked":
+            why[n] = "a complete pair"
+        elif n in set(protect or ()) or LP.level(n, cons, names) not in (LP.FREE, LP.SOFT):
+            why[n] = "lock level " + ("r5" if n in set(protect or ()) else str(LP.level(n, cons, names)))
+        elif max(far) > limit + 1e-6:
+            why[n] = f"via moved {max(far)} mm (limit {limit})"
+        elif o1.get(n, 0) > o0.get(n, 0):
+            why[n] = f"opens {o0.get(n, 0)}->{o1.get(n, 0)}"
+        elif any(v is None or not any(r[0] == "via" and r[2:] == v[2:] and dist(r[1], t) < 0.003 for _h, r in rows1.get(n, []))
+                 for v, (_f, t) in zip(vias, mv)):
+            why[n] = "moved via not found unchanged at its new place"
+        else:
+            def _mine(r):
+                if r is None:
+                    return False
+                if r[0] == "via":
+                    return any(r is v for v in vias)
+                return r[0] == "PCB_TRACK" and any(min(dist(p, f) for p in r[2]) < 0.003 or min(dist(p, t) for p in r[2]) < v[2] / 2
+                                                   for v, (f, t) in zip(vias, mv))
+            other = [h for h in missing if not _mine(r0.get(h))]
+            if other:
+                why[n] = f"{len(other)} other protected item(s) changed"
+            else:
+                allow[n] = {"remove": sorted(missing.elements()), "add": []}
+    return allow, why
+
+
+def _allow_sum(a, b):
+    """Two `allow` maps added (item lists are multisets)."""
+    out = {n: {k: list(v.get(k) or []) for k in ("remove", "add")} for n, v in (a or {}).items()}
+    for n, v in (b or {}).items():
+        for k in ("remove", "add"):
+            out.setdefault(n, {"remove": [], "add": []})[k] += list(v.get(k) or [])
+    return out
+
+
 def _skew_fails(g):
     """True when the pair-skew gap's measured skew is past its maximum (gap limit = the maximum); unknown numbers count as failing."""
     sk, lim = g.get("skew"), g.get("limit")
@@ -1617,8 +1682,23 @@ def _r_rfroute(base, out, gaps, ctx):
 
 
 def _r_snapiter(base, out, gaps, ctx):
-    from . import snapiter as SI
-    return _brief(SI.run(base, out, log=ctx["log"], via_follow=True))   # w80: a KRT via beside a locked stub end moves onto it
+    """Via-centre snap of the candidate; the ends it leaves (clearance-refused joints: W16 HPL_PRI_N, a KRT end 0.05 mm off its own
+    via) go to the route stage's fallbacks: via onto the end, then a joiner inside the via copper. Each is DRC-guarded and leaves
+    locked copper alone; nets protected whole (R5 set, complete pairs of the manifest) are skipped."""
+    from . import boardwrite as BW, snapiter as SI
+    res = SI.run(base, out, log=ctx["log"], via_follow=True)   # w80: a KRT via beside a locked stub end moves onto it
+    if res.get("centred_left") != 0:
+        if not os.path.exists(out):
+            _copy(base, out)
+            _sidecars(base, out)
+        protect = sorted(set(ctx.get("protect") or ()) | {n for n, e in BW.load_manifest(base)["nets"].items() if e.get("why") != "locked"})
+        for key, fn in (("via", SI.via_run), ("joiner", SI.joiner_run)):
+            res[key] = fn(out, out, log=ctx["log"], protect=protect)
+            if res[key].get("centred_left") is not None:
+                res["centred_left"] = res[key]["centred_left"]
+            if res["centred_left"] == 0:
+                break
+    return _brief(res)
 
 
 PACKET_BYTES = 4096
@@ -3329,7 +3409,8 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
         BW.seed(best, keep=man, locked=False)            # the work copy carries it, so a release is a logged edit of that file
     man0 = json.loads(json.dumps(man))                   # the input's manifest: the baseline the pipeline's commit point judges the final board against
     released = {}                                        # {net: reason} released by an accepted attempt (cumulative; handed to the commit point)
-    snaps = []                                           # [(label, path, frozenset(released))] after each accepted attempt, newest last
+    snaps = []                                           # [(label, path, frozenset(released), allowed)] after each accepted attempt, newest last
+    allowed, origins = {}, {}                            # D71gn: items an accepted unseal attempt moved (boardwrite `allow`, against man0); {(net, x, y): first place}
     relax = relax_nets(m["gaps"])
     start = _vitals(m)
     clock.switch("idle")
@@ -3374,7 +3455,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
     def attempt(r, kind, rung, targets, sub=False):
         """One try. Returns True when the candidate was accepted (m is then the new base). B6a: ends in exactly one outcome
         (closeexec.OUTCOMES); only a measured candidate has a verdict (guard_refused / accepted)."""
-        nonlocal m, n_att, level, n_packets, protect, relax, man
+        nonlocal m, n_att, level, n_packets, protect, relax, man, allowed
         clock.switch("queue")
         nets = _nets(targets)
         fp = versions.copper_fingerprint(best)
@@ -3521,11 +3602,13 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                         # least release: only the target pair nets this candidate re-laid (an untouched target pair is not released)
                         rel = (_release_nets(kind, targets, man) | _rung_release(summ, cons, final)) & set(BW.changed(final, man))
                         # the same verify the final commit point runs: against the INPUT manifest with every release so far
-                        v0 = BW.verify(best, final, release=set(released) | rel, manifest=man0)
+                        # D71gn: the unseal rung may move a FREE/SOFT via a little; only those items are let go, the nets stay protected
+                        al_now, al_no = _unseal_allow(summ, best, final, man, cons, m, cm, protect, origins) if rung == "unseal" else ({}, {})
+                        v0 = BW.verify(best, final, release=set(released) | rel, manifest=man0, allow=_allow_sum(allowed, al_now))
                         if not v0["ok"]:
-                            ok, why = False, ("input manifest: " + v0["why"])[:120]
+                            ok, why = False, ("input manifest: " + v0["why"] + "".join(f"; {n}: {w}" for n, w in sorted(al_no.items())))[:200]
                         else:
-                            v = BW.commit(best, final, best, release=rel, manifest=man, reason=f"{kind} {rung}",
+                            v = BW.commit(best, final, best, release=rel, manifest=man, reason=f"{kind} {rung}", allow=al_now,
                                           complete={n: man["nets"][n].get("why", "kept") for n in rel if n in man["nets"]
                                                     and man["nets"][n].get("why") != "locked"})   # re-sealed: a released pair stays protected
                             if not v["written"]:
@@ -3534,6 +3617,13 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                                 man = BW.load_manifest(best)
                                 for n in rel:
                                     released[n] = f"{kind} {rung} (attempt {n_att + 1})"
+                                if al_now:
+                                    allowed = _allow_sum(allowed, al_now)
+                                    for r_ in summ.get("moved") or []:
+                                        f_, t_ = tuple(r_["from"]), tuple(r_["to"])
+                                        origins[(r_["net"],) + t_] = origins.get((r_["net"],) + f_, f_)
+                                    log(f"close: unseal moved {len(summ.get('moved') or [])} via(s); item release (attempt {n_att + 1}): "
+                                        + ", ".join(f"{n} {len(a_['remove'])}" for n, a_ in sorted(al_now.items())))
                     elif ok:
                         _copy(final, best)
                     if ok:
@@ -3542,7 +3632,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                             os.makedirs(os.path.dirname(sp), exist_ok=True)
                             _copy(best, sp)
                             _sidecars(best, sp)
-                            snaps.append((f"attempt {n_att + 1} {kind} {rung}", sp, frozenset(released)))
+                            snaps.append((f"attempt {n_att + 1} {kind} {rung}", sp, frozenset(released), allowed))
                         m = cm
                         protect = _protect(best, cons)
                         relax = relax_nets(m["gaps"])
@@ -3783,22 +3873,22 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
     clock.switch("commit")
     broke = None
     if man0["nets"]:                                     # the final board must pass the commit point's verify; else the newest accepted state that does
-        vf = BW.verify(board, best, release=set(released), manifest=man0)
+        vf = BW.verify(board, best, release=set(released), manifest=man0, allow=allowed)
         if not vf["ok"]:
             log(f"close: final board fails protection ({vf['why'][:100]}); falling back to the newest accepted state that verifies")
             for i in range(len(snaps) - 1, -1, -1):
-                label, sp, rl = snaps[i]
-                if BW.verify(board, sp, release=set(rl), manifest=man0)["ok"]:
+                label, sp, rl, al_s = snaps[i]
+                if BW.verify(board, sp, release=set(rl), manifest=man0, allow=al_s)["ok"]:
                     broke = snaps[i + 1][0] if i + 1 < len(snaps) else f"an edit after {label}"
                     _copy(sp, best)
                     _sidecars(sp, best)
-                    released = {n: w for n, w in released.items() if n in rl}
+                    released, allowed = {n: w for n, w in released.items() if n in rl}, al_s
                     break
             else:
                 broke = snaps[0][0] if snaps else "input"
                 _copy(board, best)
                 _sidecars(board, best)
-                released = {}
+                released, allowed = {}, {}
             log(f"close: kept {len(released)} release(s); protection broken by {broke}")
             m = _remeasure(best, kicad_cli)
             _classify_into(m, cons, best)
@@ -3828,7 +3918,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
            "attempts": n_att, "left": left,
            "packets": _packet_rows(work, vis(m["gaps"]), ai_used, _ai_budget(cons)),       # PHASE3F B6
            "proposals": _proposal_rows(ctx_dir_ai(work)), "ignored": ignored,
-           "released": dict(released), "protection_broken_by": broke}
+           "released": dict(released), "authorized": allowed, "protection_broken_by": broke}
     _write_json(os.path.join(work, "stop.json"), res)
     if runs:
         ok = [t for t in tries if t["result"] in ("closed", "partial")]

@@ -1,5 +1,6 @@
 """Close vs the boardwrite manifest: a pair-skew rung's release reaches the pipeline's commit point, a pair inside its maximum is not tuned or
 released, and a final board that fails protection falls back to the newest accepted state that verifies (synthetic: measure/rungs stubbed)."""
+import json
 import os
 import shutil
 import sys
@@ -11,6 +12,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 pytest.importorskip("pcbnew")
 from fluxplace import boardwrite as BW, gaps as G, pipeline as PL
 from test_boardwrite import BASE, board, seg
+import planboards as PB
 
 SKEW = {"id": "pair-skew:D_P/D_N", "base": "pair:D_P/D_N", "kind": "pair-skew", "sev": 1, "class": "pair", "nets": ["D_P", "D_N"],
         "at": None, "layer": None, "skew": 2.5, "limit": 0.5}
@@ -107,7 +109,7 @@ def test_final_commit_falls_back_to_the_newest_verified_accepted_state(tmp_path,
         return _m([SKEW, OPEN] if state["n"] == 0 else [OPEN], 2 if state["n"] == 0 else 1)
     monkeypatch.setattr(G, "_remeasure", rm)
     real = BW.verify
-    monkeypatch.setattr(BW, "verify", lambda base, cand, release=(), manifest=None: (
+    monkeypatch.setattr(BW, "verify", lambda base, cand, release=(), manifest=None, allow=None: (
         {"ok": True, "why": "", "changed": [], "duplicates": 0, "uuid_collisions": 0} if "patch" in os.path.basename(cand) and state.update(n=1) is None
         else real(base, cand, release, manifest)))
     res = G.close(inp, str(tmp_path / "W"), cons={}, attempts=str(tmp_path / "a.jsonl"), log=lambda *a: None, max_rounds=3)
@@ -154,7 +156,7 @@ def test_final_commit_falls_back_to_the_tuned_state_when_a_later_connection_stat
         return {"status": "ran"}
     monkeypatch.setattr(G, "_call_rung", rung)
     real = BW.verify         # the per-accept verify passes for every patch candidate (as in the test above); only the final commit point judges C
-    monkeypatch.setattr(BW, "verify", lambda base, cand, release=(), manifest=None: (
+    monkeypatch.setattr(BW, "verify", lambda base, cand, release=(), manifest=None, allow=None: (
         {"ok": True, "why": "", "changed": [], "duplicates": 0, "uuid_collisions": 0} if "patch" in os.path.basename(cand)
         else real(base, cand, release, manifest)))
     res = G.close(inp, str(tmp_path / "W"), cons={}, attempts=str(tmp_path / "a.jsonl"), log=lambda *a: None, max_rounds=3)
@@ -167,3 +169,142 @@ def test_final_commit_falls_back_to_the_tuned_state_when_a_later_connection_stat
 
 def real_ok(inp, res):
     return BW.verify(inp, res["best"], release=set(res["released"]), manifest=BW.load_manifest(inp))["ok"]
+
+
+# ---------------------------------------------------------------- D71gn: the unseal rung's via moves at the commit point (fable-unseal)
+def via(net, at, locked=True):
+    uid = "%08x-0000-4000-8000-%012x" % (0xB0000000 + next(VU), next(VU))
+    return (f'(via (at {at[0]} {at[1]}) (size 0.46) (drill 0.2) (layers "F.Cu" "B.Cu"){" (locked yes)" if locked else ""}'
+            f' (net "{net}") (uuid "{uid}"))\n')
+
+
+VU = iter(range(10_000_000))
+# W16 HUB_RBIAS shape: a fan-out net (FAN: pad stub, via, B.Cu run, all locked; one more locked piece far away), a pair, an open net
+FAN = lambda: (seg("FAN", (20, 25), (25, 25), True) + via("FAN", (25, 25)) + seg("FAN", (25, 25), (30, 25), True, "B.Cu")      # noqa: E731
+               + seg("FAN", (30, 25), (30, 28), True, "B.Cu"))
+
+
+def _fan_board(tmp_path, name="in.kicad_pcb", extra=""):
+    b = PB.write(tmp_path, PB.fp("U1", 20, 20, [PB.pad("1", 0, 0, "D_P"), PB.pad("2", 0, 1, "D_N"), PB.pad("3", 0, 3, "SIG"),
+                                               PB.pad("4", 0, 5, "FAN")]) + BASE() + FAN() + extra, name=name)
+    return b
+
+
+def _slide(tmp_path, src, to, name="cand.kicad_pcb", frm=(25.0, 25.0)):
+    out = str(tmp_path / name)
+    G._move_via(src, out, frm[0], frm[1], to[0], to[1])
+    return out, {"status": "ran", "moved": [{"net": "FAN", "from": list(frm), "to": list(to)}], "laid": ["SIG"]}
+
+
+@pytest.fixture
+def free(monkeypatch):
+    from fluxplace import lockpolicy as LP
+    lv = {"FAN": LP.FREE}
+    monkeypatch.setattr(LP, "level", lambda n, cons, names=None: lv.get(n, LP.HARD))
+    return lv
+
+
+def test_unseal_allow_lets_go_only_the_moved_via_and_the_track_ends_on_it(tmp_path, free):
+    inp = _fan_board(tmp_path)
+    man = BW.seed(inp, why_by_net={"D_P": "pair D_P/D_N", "D_N": "pair D_P/D_N"})
+    cand, summ = _slide(tmp_path, inp, (24.8, 25.0))
+    assert "PROTECTED_CHANGED FAN" in BW.verify(inp, cand)["why"]                       # W16 resume-6 attempt 010
+    al, no = G._unseal_allow(summ, inp, cand, man, {}, {"opens_by_net": {}}, {"opens_by_net": {}})
+    assert not no and set(al) == {"FAN"} and len(al["FAN"]["remove"]) == 3              # the via and the two track ends on it
+    assert BW.verify(inp, cand, allow=al)["ok"]
+    # the same move plus another locked piece of the net changed: nothing is let go
+    txt = open(cand).read()
+    assert "(end 30 28)" in txt
+    worse = str(tmp_path / "worse.kicad_pcb")
+    open(worse, "w").write(txt.replace("(end 30 28)", "(end 30 29)"))
+    al2, no2 = G._unseal_allow(summ, inp, worse, man, {}, {}, {})
+    assert not al2 and "other protected item" in no2["FAN"] and not BW.verify(inp, worse, allow=al)["ok"]
+
+
+def test_unseal_allow_refuses_far_moves_hard_nets_pairs_and_new_opens(tmp_path, free):
+    from fluxplace import lockpolicy as LP
+    inp = _fan_board(tmp_path)
+    man = BW.seed(inp)
+    cand, summ = _slide(tmp_path, inp, (24.8, 25.0))
+    ok = lambda **kw: G._unseal_allow(summ, inp, cand, kw.pop("man", man), kw.pop("cons", {}), kw.pop("m0", {}), kw.pop("m1", {}), **kw)   # noqa: E731
+    assert ok()[0]
+    assert "opens 0->1" in ok(m1={"opens_by_net": {"FAN": 1}})[1]["FAN"]
+    assert "lock level r5" in ok(protect={"FAN"})[1]["FAN"]
+    assert "limit 0.3" in ok(origins={("FAN", 25.0, 25.0): (25.2, 25.0)})[1]["FAN"]     # 0.2 now, 0.4 from where it stood on the input
+    assert "limit 0.1" in ok(cons={"close": {"unseal_move_mm": 0.1}})[1]["FAN"]
+    pairman = {"nets": {"FAN": dict(man["nets"]["FAN"], why="pair FAN/FAN_N")}}
+    assert "pair" in ok(man=pairman)[1]["FAN"]
+    free["FAN"] = LP.HARD
+    assert "lock level hard" in ok()[1]["FAN"]
+    free["FAN"] = LP.FREE
+    far, summ_far = _slide(tmp_path, inp, (24.6, 25.0), "far.kicad_pcb")
+    assert "limit 0.3" in G._unseal_allow(summ_far, inp, far, man, {}, {}, {})[1]["FAN"]
+    assert G._unseal_allow(summ_far, inp, far, man, {"close": {"unseal_move_mm": 0.5}}, {}, {})[0]
+
+
+def test_close_accepts_an_unseal_move_and_the_commit_point_takes_its_item_release(tmp_path, monkeypatch, free):
+    inp = _fan_board(tmp_path)
+    BW.seed(inp, why_by_net={"D_P": "pair D_P/D_N", "D_N": "pair D_P/D_N"})
+    ran = []
+    monkeypatch.setattr(G, "_remeasure", lambda p, cli="kicad-cli": _m([] if ran else [OPEN], 0 if ran else 1))
+    monkeypatch.setattr(G, "_classify_into", lambda *a, **k: None)
+    monkeypatch.setattr(G, "_protect", lambda *a, **k: set())
+    monkeypatch.setattr(G, "_accept", lambda *a, **k: (True, ""))
+
+    def rung(name, base, out, gaps, ctx):
+        if name != "unseal":
+            return {}
+        ran.append(1)
+        G._move_via(base, out, 25.0, 25.0, 24.8, 25.0)
+        txt = open(out).read()
+        open(out, "w").write(txt[:txt.rindex(")")] + seg("SIG", (30, 23), (33, 23)) + ")\n")
+        return {"status": "ran", "moved": [{"net": "FAN", "from": [25.0, 25.0], "to": [24.8, 25.0]}], "laid": ["SIG"]}
+    monkeypatch.setattr(G, "_call_rung", rung)
+    lines = []
+    res = G.close(inp, str(tmp_path / "W"), cons={"x": 1}, attempts=str(tmp_path / "a.jsonl"), log=lines.append, max_rounds=2)
+    assert res["stop"] == "clean" and res["protection_broken_by"] is None and not res["released"], (res["stop"], lines, open(str(tmp_path / "W" / "refusals.jsonl")).read() if os.path.exists(str(tmp_path / "W" / "refusals.jsonl")) else "")
+    assert set(res["authorized"]) == {"FAN"} and len(res["authorized"]["FAN"]["remove"]) == 3
+    assert any("unseal moved 1 via(s); item release" in x for x in lines)
+    assert "(at 24.8 25)" in open(res["best"]).read()
+    r = PL._commit_point("close", inp, {"verdict": "pass", "board": res["best"], "released": [], "authorized": res["authorized"]})
+    assert r["verdict"] == "pass", r
+    assert PL._commit_point("close", inp, {"verdict": "pass", "board": res["best"], "released": []})["verdict"] == "fail"
+    # FAN stays protected at its new copper: a later edit of the moved via is PROTECTED_CHANGED again
+    later, _s = _slide(tmp_path, res["best"], (24.6, 25.0), "later.kicad_pcb", frm=(24.8, 25.0))
+    assert "PROTECTED_CHANGED FAN" in BW.verify(res["best"], later)["why"]
+
+
+def test_close_refuses_an_unseal_move_of_a_hard_net_with_the_reason(tmp_path, monkeypatch, free):
+    from fluxplace import lockpolicy as LP
+    free["FAN"] = LP.HARD
+    inp = _fan_board(tmp_path)
+    BW.seed(inp)
+    monkeypatch.setattr(G, "_remeasure", lambda p, cli="kicad-cli": _m([] if "unseal" in os.path.basename(p) else [OPEN], 0 if "unseal" in os.path.basename(p) else 1))
+    monkeypatch.setattr(G, "_classify_into", lambda *a, **k: None)
+    monkeypatch.setattr(G, "_protect", lambda *a, **k: set())
+    monkeypatch.setattr(G, "_accept", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(G, "_call_rung", lambda name, base, out, gaps, ctx: (
+        G._move_via(base, out, 25.0, 25.0, 24.8, 25.0) and {"status": "ran", "moved": [{"net": "FAN", "from": [25.0, 25.0], "to": [24.8, 25.0]}]})
+        if name == "unseal" else {})
+    res = G.close(inp, str(tmp_path / "W"), cons={"x": 1}, attempts=str(tmp_path / "a.jsonl"), log=lambda *a: None, max_rounds=1)
+    assert not res["authorized"] and res["stop"] != "clean"
+    rows = [json.loads(x) for x in open(str(tmp_path / "W" / "refusals.jsonl"))]
+    assert any("PROTECTED_CHANGED FAN" in (r.get("why") or "") and "lock level hard" in r["why"] for r in rows)
+    assert "(at 25 25)" in open(res["best"]).read()
+
+
+def test_close_snap_cleanup_hands_the_ends_the_snap_left_to_the_via_and_joiner_fallbacks(tmp_path, monkeypatch):
+    """W16 resume-6 attempt 011: KRT laid HPL_PRI_N with an end 0.05 mm off its own via; the snap refused the joint for clearance and
+    the candidate was refused R2. Locked-entry nets are not skipped (their unlocked copper may change), whole-protected nets are."""
+    from fluxplace import snapiter as SI
+    inp = _fan_board(tmp_path)
+    BW.seed(inp, why_by_net={"D_P": "pair D_P/D_N", "D_N": "pair D_P/D_N"})
+    out, calls = str(tmp_path / "o.kicad_pcb"), []
+    monkeypatch.setattr(SI, "run", lambda b, o, **kw: {"moved": 1, "centred_left": 2})
+    monkeypatch.setattr(SI, "via_run", lambda b, o, **kw: calls.append(("via", os.path.exists(o), kw["protect"])) or {"moved": 1, "centred_left": 1})
+    monkeypatch.setattr(SI, "joiner_run", lambda b, o, **kw: calls.append(("joiner", b == o, kw["protect"])) or {"moved": 1, "centred_left": 0})
+    r = G._r_snapiter(inp, out, [], {"log": lambda *a: None, "protect": {"RF1"}})
+    assert calls == [("via", True, ["D_N", "D_P", "RF1"]), ("joiner", True, ["D_N", "D_P", "RF1"])] and r["centred_left"] == 0
+    calls.clear()
+    monkeypatch.setattr(SI, "run", lambda b, o, **kw: {"moved": 1, "centred_left": 0})
+    assert G._r_snapiter(inp, out, [], {"log": lambda *a: None})["centred_left"] == 0 and not calls

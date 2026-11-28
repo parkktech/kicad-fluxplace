@@ -1067,7 +1067,7 @@ def st_close(c, n, board):
     if res.get("protection_broken_by"):
         line += f"; protection broken by {res['protection_broken_by']}: fell back to the last verified state"
     out = {"verdict": "pass" if res["stop"] == "clean" else "warn", "line": line, "board": res["best"],
-           "released": sorted(res.get("released") or {})}
+           "released": sorted(res.get("released") or {}), "authorized": res.get("authorized") or None}     # D71gn: items the unseal rung moved
     if res["stop"] not in ("clean", "packets"):
         out["unclosed"] = res["stop"]
     if res["stop"] == "packets":
@@ -1841,7 +1841,7 @@ def _commit_point(name, prev, res, cons=None):
             complete.setdefault(x, man["nets"][x].get("why", "kept"))
     try:
         v = BW.commit(prev, new, new, release=rel, complete=complete, reason=name, manifest=man,
-                      allow=res.get("authorized") if name == "trace-finish" else None)      # B8: trace-finish writes only the items it names      # the stage ran: items decide, not the sha
+                      allow=res.get("authorized") if name in ("trace-finish", "close") else None)      # B8: trace-finish writes only the items it names; close: the via items its unseal rung moved (D71gn)      # the stage ran: items decide, not the sha
     except Exception as e:                                              # noqa: BLE001 - an unchecked commit must not pass
         return dict(res, verdict="fail", board=prev, line=f"commit check crashed: {type(e).__name__}: {str(e)[:100]}",
                     next=[f"{name}: output not adopted"])
