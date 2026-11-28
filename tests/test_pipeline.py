@@ -631,3 +631,25 @@ def test_router_flag_reaches_the_gate_rungs_through_the_environment(tmp_path, mo
     a = _args(tmp_path, _board(tmp_path))
     assert PL.run(a) == 0 and seen["d"] == os.path.abspath(a.router_dir)
     assert "FLUXPLACE_ROUTER_DIR" not in os.environ                 # restored after the run
+
+
+def test_router_flag_reaches_the_rungs_on_a_resume_without_the_route_stage(tmp_path, monkeypatch):
+    """ledger 2026-11-28 (resume-6): `--from close` skipped the export (it sat under `"route" in stages`), so the close rungs ran the
+    newest install.  The flag is exported for every stage range; with no flag the route stage's recorded router is used."""
+    seen = {}
+    for k in ("FLUXPLACE_ROUTER_DIR", "FLUXPLACE_ROUTER_PY"):
+        monkeypatch.delenv(k, raising=False)
+    _stub_flow(monkeypatch, tmp_path, {})
+    monkeypatch.setitem(PL.FUNCS, "close", lambda c, n, b: seen.update(d=os.environ.get("FLUXPLACE_ROUTER_DIR"), p=os.environ.get("FLUXPLACE_ROUTER_PY"))
+                        or {"verdict": "pass", "board": b, "line": "stub"})
+    a = _args(tmp_path, _board(tmp_path), to_stage="close")
+    want = os.path.abspath(a.router_dir)
+    assert PL.run(a) == 0 and seen == {"d": want, "p": sys.executable}
+    assert PL.load_state(a.workdir)["stages"]["route"]["router"]["py"] == sys.executable
+    seen.clear()
+    assert PL.run(_args(tmp_path, None, from_stage="close", to_stage="close")) == 0 and seen == {"d": want, "p": sys.executable}
+    seen.clear()                                                    # no flag: the recorded router, never the newest install
+    assert PL.run(_args(tmp_path, None, from_stage="close", to_stage="close", router_dir=None, router_py=None)) == 0
+    assert seen == {"d": want, "p": sys.executable} and "FLUXPLACE_ROUTER_DIR" not in os.environ
+    with pytest.raises(SystemExit):                                 # an explicit router that does not exist is refused
+        PL.run(_args(tmp_path, None, from_stage="close", to_stage="close", router_dir=str(tmp_path / "nope")))

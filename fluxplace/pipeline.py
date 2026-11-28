@@ -2423,8 +2423,9 @@ def _run(a):
     if i0 > i1:
         raise SystemExit(f"pipeline: --from {first} is after --to {last}")
     router = None
-    if "route" in STAGES_[i0:i1 + 1]:
-        from . import routerloc as RL, routefr as FR, constraints as C_
+    routing = "route" in STAGES_[i0:i1 + 1]
+    if routing:
+        from . import routefr as FR, constraints as C_
         want = getattr(a, "router", None)
         if not want:
             try:
@@ -2440,17 +2441,24 @@ def _run(a):
             raise SystemExit(f"pipeline: {e}")
         if note:
             print("pipeline: " + note, flush=True)
-        try:
-            router = RL.resolve(getattr(a, "router_dir", None), getattr(a, "router_py", None))
-            a.router_dir, a.router_py = router["dir"], router["py"]
-            # the gate / close rungs resolve the router from the environment (routerloc.resolve()): without this a --router-dir run
-            # routed with the flagged router and repaired with the newest install (W16 route-11: route 0.24.1, gate rungs 0.23.9)
-            os.environ[RL.ENV_DIR], os.environ[RL.ENV_PY] = router["dir"], router["py"]
-        except RuntimeError as e:
-            if a.router_name != "freerouting":
-                raise SystemExit(f"pipeline: {e}")
+    # every run exports its router, not only one that contains the route stage: the gate / close rungs resolve it from the
+    # environment (routerloc.resolve()), and a `--from close` resume repaired with the newest install instead of the run's
+    # --router-dir (W16 route-11 resume: route 0.24.1, rungs 0.23.9).  No flag on a resume: the router the route stage recorded.
+    from . import routerloc as RL
+    rec = ((st or {}).get("stages", {}).get("route") or {}).get("router") or {}
+    try:
+        router = RL.resolve(getattr(a, "router_dir", None) or (None if routing else rec.get("dir")),
+                            getattr(a, "router_py", None) or (None if routing else rec.get("py")))
+        a.router_dir, a.router_py = router["dir"], router["py"]
+        os.environ[RL.ENV_DIR], os.environ[RL.ENV_PY] = router["dir"], router["py"]
+    except RuntimeError as e:
+        if routing and a.router_name != "freerouting":
+            raise SystemExit(f"pipeline: {e}")
+        if routing:
             print(f"pipeline: {e} -- Freerouting only: no hybrid finish, no escalation ladder", flush=True)
             a.router_dir = a.router_py = None
+        elif getattr(a, "router_dir", None) or getattr(a, "router_py", None):
+            raise SystemExit(f"pipeline: {e}")           # an explicit router that does not exist is never replaced silently
     if i0 == 0:
         if not a.board:
             raise SystemExit("pipeline: BOARD is required when starting at the first stage")
@@ -2642,7 +2650,7 @@ def _run(a):
             if res["gate"].get("allowed"):
                 st["stages"][name]["gate"]["allowed"] = res["gate"]["allowed"]        # rows inside the stage's [go] limit (stopgate.gate_allowed)
         if name == "route" and router:
-            st["stages"][name]["router"] = {k: router[k] for k in ("dir", "source", "version", "commit")}
+            st["stages"][name]["router"] = {k: router[k] for k in ("dir", "py", "source", "version", "commit")}
         if name == "route":
             st["stages"][name].setdefault("router", {})["name"] = getattr(a, "router_name", "krt")
             if res.get("fr"):
