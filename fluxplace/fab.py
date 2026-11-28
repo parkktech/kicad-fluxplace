@@ -88,6 +88,23 @@ def jlc_lookup(cons, prev_bom, log=print, live=True):
     return None
 
 
+def manifest_problems(fab_dir):
+    """Why a fab package may not be delivered: [text] from its MANIFEST (no manifest, DRC verdict not PASS, a failed stage)."""
+    man = os.path.join(fab_dir, "MANIFEST.txt")
+    if not os.path.isfile(man):
+        return ["no MANIFEST.txt in %s (not a `fluxplace fab` package)" % fab_dir]
+    out = []
+    for line in open(man, errors="replace"):
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k == "DRC verdict" and not v.startswith("PASS"):
+            out.append("DRC verdict " + v)
+        elif k == "stages":
+            out += ["stage " + x.strip() for x in v.split(",") if "=" in x and x.split("=", 1)[0].strip() not in ("drc", "gerbercheck")
+                    and x.split("=", 1)[1].strip().startswith(("FAIL", "ERROR", "False"))]     # drc: the verdict line; gerbercheck: its own gate ([fab] gerber_check)
+    return out
+
+
 def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None, cons=None, jlc_prev_bom=None):
     """Write the full fab package for `board` under `out/`. Returns a dict summary
     (drc verdict, files written). Never raises on a single stage failing — it records
@@ -185,7 +202,7 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
             from . import drcguard as DG
             _split = DG.open_split(d)
             ignored = [c.get("key") for c in d.get("ignored_checks", []) if c.get("key")]
-            verdict = "PASS" if (nviol == 0 and nunc == 0) else "REVIEW"
+            verdict = "PASS" if (nviol == 0 and nunc == 0) else "FAIL"      # DRC on the stored fills, the copper the Gerbers plot
             if ignored:
                 verdict += " (%d check(s) NOT evaluated)" % len(ignored)
                 scope_note = ("checks NOT evaluated (set to `ignore` in the project):\n"

@@ -121,3 +121,25 @@ def test_manifest_files_parses_file_lines_and_ignores_missing_manifest(tmp_path)
         "gerbers": ["F_Cu.gbr", "B_Cu.gbr"],
         "drill": ["board-PTH.drl"],
     }
+
+
+def test_manifest_problems_name_a_failed_drc_and_stage(tmp_path):
+    """W16: fab printed 'DRC REVIEW' and exited 0 with 9 DRC errors; deliver took the package. Both now read the MANIFEST verdict."""
+    from fluxplace import fab as F
+    assert "no MANIFEST.txt" in F.manifest_problems(str(tmp_path))[0]
+    (tmp_path / "MANIFEST.txt").write_text("fluxplace fab package\nDRC verdict  : FAIL  (9 violations, 0 unconnected)\n"
+                                           "stages       : gerbers=ok, gerbercheck=FAIL, jlcpcb=FAIL, drc=FAIL\n")
+    assert F.manifest_problems(str(tmp_path)) == ["DRC verdict FAIL  (9 violations, 0 unconnected)", "stage jlcpcb=FAIL"]
+    (tmp_path / "MANIFEST.txt").write_text("DRC verdict  : PASS (2 check(s) NOT evaluated)  (0 violations, 0 unconnected)\n"
+                                           "stages       : gerbers=ok, gerbercheck=WARN, jlcpcb=ok, drc=PASS (2 check(s) NOT evaluated)\n")
+    assert F.manifest_problems(str(tmp_path)) == []
+
+
+def test_deliver_refuses_a_fab_package_with_a_failed_drc(tmp_path, capsys):
+    import subprocess, sys as _s
+    (tmp_path / "fab").mkdir()
+    (tmp_path / "fab" / "MANIFEST.txt").write_text("DRC verdict  : FAIL  (9 violations, 0 unconnected)\nstages       : drc=FAIL\n")
+    cli = os.path.join(os.path.dirname(__file__), "..", "cli.py")
+    r = subprocess.run([_s.executable, cli, "deliver", "--fab-dir", str(tmp_path / "fab"), "--out", str(tmp_path / "d"), "--name", "x"],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "refused, the fab package is not clean: DRC verdict FAIL" in r.stdout and not (tmp_path / "d").exists()

@@ -885,9 +885,9 @@ GATE_MODES = ("fail", "warn", "off")
 
 
 def gerber_mode(cons):
-    """[fab] gerber_check: "fail" (FAIL-level GERBER_* blocks fab/deliver), "warn"
-    (default: print prominently, exit code unchanged) or "off"."""
-    v = str(((cons or {}).get("fab") or {}).get("gerber_check", "warn")).strip().lower()
+    """[fab] gerber_check: "fail" (default: a FAIL-level GERBER_* finding blocks fab/deliver), "warn"
+    (print prominently, exit code unchanged) or "off"."""
+    v = str(((cons or {}).get("fab") or {}).get("gerber_check", "fail")).strip().lower()
     if v not in GATE_MODES:
         raise ValueError(f"[fab] gerber_check = {v!r}: must be one of fail, warn, off")
     return v

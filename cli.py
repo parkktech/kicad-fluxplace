@@ -180,6 +180,10 @@ def cmd_deliver(a):
     """Split a fab package for its two audiences: a CAM-only zip for the
     fab's engineer, plus loose readable docs for whoever places the order."""
     from fluxplace import fab as F, fabdoc, questions as QS
+    bad = F.manifest_problems(a.fab_dir)
+    if bad:
+        print("deliver: refused, the fab package is not clean: " + "; ".join(bad) + "; nothing delivered")
+        raise SystemExit(1)
     QS.refuse_assumed(a.board, "deliver")
     findings = _review_gate(a, stage="deliver")
     _open_gate(a)
@@ -765,6 +769,10 @@ def cmd_fab(a):
         raise SystemExit(1)
     if res["gerber_blocking"]:
         print("fab: gerber check FAILED with [fab] gerber_check = fail; see gerbercheck.txt")
+        raise SystemExit(1)
+    bad = fab.manifest_problems(res["out"])
+    if bad:
+        print("fab: FAIL - the package is not deliverable: " + "; ".join(bad) + " (DRC runs on the stored zone fills, the copper the Gerbers plot)")
         raise SystemExit(1)
     if a.upload_out:
         fab.upload_package(a.board, a.upload_out, project_dir=a.project_dir)

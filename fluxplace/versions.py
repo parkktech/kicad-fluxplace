@@ -140,7 +140,7 @@ def copper_fingerprint(path):
 
 
 def measure(board, base_pro=None):
-    """Error-level DRC of a temp copy (zones refilled): unconnected, shorts, errors, ... (progress.measure).
+    """Error-level DRC of a temp copy on its stored zone fills (refill = second opinion): unconnected, shorts, errors, ... (progress.measure).
     base_pro: the version's project (start.kicad_pro). When the board's own .kicad_pro has different DRC rules (the router rewrites
     them) the board is measured under base_pro, so accept judges every board by the same rules."""
     own = os.path.splitext(os.path.abspath(board))[0] + ".kicad_pro"
@@ -157,7 +157,9 @@ def measure(board, base_pro=None):
 
 
 def fmt(m):
-    return "%d opens, %d shorts, %d errors" % (m["unconnected"], m["shorts"], m["errors"])
+    r = m.get("refilled") if m.get("stale_fills") else None
+    return "%d opens, %d shorts, %d errors" % (m["unconnected"], m["shorts"], m["errors"]) + (
+        " on the stored fills (STALE FILLS: %d opens, %d errors after a refill)" % (r["unconnected"], r["errors"]) if r else "")
 
 
 def resume_path(v):

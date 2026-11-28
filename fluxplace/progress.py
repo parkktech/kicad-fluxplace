@@ -76,17 +76,26 @@ def parse_metrics(items):
 
 
 def measure(board, timeout=900, cli=None):
-    """{unconnected, errors} from a DRC of a temp COPY of the board (the original is never refilled)."""
+    """{unconnected, errors, ...} from a DRC of a temp COPY of the board ON ITS STORED ZONE FILLS: the fills the fab plots are the
+    truth (W16: two vias moved, fills not refilled, 9 clearance errors a refilling DRC never saw). A second DRC with the zones
+    refilled is the second opinion: `refilled` = {unconnected, errors}, and `stale_fills` is True when the two differ."""
     cli = cli or os.environ.get("FLUXPLACE_KICAD_CLI") or shutil.which("kicad-cli") or "kicad-cli"
     from . import drcguard as DG
-    j = DG.drc_json(board, cli, timeout)
+    j = DG.drc_json(board, cli, timeout, refill=False)
     if not isinstance(j.get("violations"), list):
         raise RuntimeError("DRC report has no violations list")
     shorts = sum(1 for v in j["violations"] if v.get("type") == "shorting_items")
     split = DG.open_split(j)
-    return {"unconnected": len(j.get("unconnected_items") or []), "errors": len(j["violations"]), "shorts": shorts,
-            "track_opens": split["track_opens"], "zone_islands": sum(split["islands"].values()),
-            "islands": [[net, layer, n] for (net, layer), n in sorted(split["islands"].items())]}
+    out = {"unconnected": len(j.get("unconnected_items") or []), "errors": len(j["violations"]), "shorts": shorts,
+           "track_opens": split["track_opens"], "zone_islands": sum(split["islands"].values()),
+           "islands": [[net, layer, n] for (net, layer), n in sorted(split["islands"].items())]}
+    try:
+        j2 = DG.drc_json(board, cli, timeout)
+        out["refilled"] = {"unconnected": len(j2.get("unconnected_items") or []), "errors": len(j2.get("violations") or [])}
+        out["stale_fills"] = (out["refilled"]["unconnected"], out["refilled"]["errors"]) != (out["unconnected"], out["errors"])
+    except Exception:                                    # noqa: BLE001 - the second opinion never blocks the measure
+        pass
+    return out
 
 
 def checkpoint(board, workdir=None, note="", metrics=None, do_measure=False, measure_fn=None, allow_new_shorts=False):

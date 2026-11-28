@@ -10,9 +10,9 @@ def _lines():
     return out, out.append
 
 
-def test_default_mode_is_warn_and_invalid_mode_is_rejected():
-    assert GC.gerber_mode(None) == "warn"
-    assert GC.gerber_mode({"fab": {"gerber_check": "FAIL"}}) == "fail"
+def test_default_mode_is_fail_and_invalid_mode_is_rejected():
+    assert GC.gerber_mode(None) == "fail"
+    assert GC.gerber_mode({"fab": {"gerber_check": "WARN"}}) == "warn"
     with pytest.raises(ValueError):
         GC.gerber_mode({"fab": {"gerber_check": "strict"}})
 
@@ -27,7 +27,8 @@ def test_fail_mode_blocks_on_fail_finding(tmp_path):
 
 def test_warn_mode_prints_but_does_not_block(tmp_path):
     lines, log = _lines()
-    r = GC.run_stage(str(tmp_path), None, cons=None, log=log)
+    assert GC.gerber_mode(None) == "fail"                     # default: a gerber FAIL blocks fab and deliver
+    r = GC.run_stage(str(tmp_path), None, cons={"fab": {"gerber_check": "warn"}}, log=log)
     assert r["mode"] == "warn" and r["status"] == "FAIL" and r["blocking"] is False
     assert any("GERBER CHECK FAIL (gerber_check = warn)" in s for s in lines)
 

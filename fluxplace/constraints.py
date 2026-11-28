@@ -90,10 +90,10 @@ optional; anything not stated keeps the heuristic default. Schema:
     blind_vias = false      # default false: a blind/buried/micro via on the
     buried_vias = false     # board is a VIA_TYPE review FAIL unless the
     microvias = false       # matching flag here says the process supports it
-    gerber_check = "warn"   # "fail": a FAIL-level GERBER_* finding (or a check
-                            # error, GERBER_CHECK_ERROR) blocks fab and deliver
-                            # with exit 1. "warn" (default): findings print
-                            # prominently, exit code unchanged. "off": skip.
+    gerber_check = "fail"   # "fail" (default): a FAIL-level GERBER_* finding (or a
+                            # check error, GERBER_CHECK_ERROR) blocks fab and deliver
+                            # with exit 1. "warn": findings print prominently,
+                            # exit code unchanged. "off": skip.
     profile = "pcbway-standard"  # "<vendor>-<tier>" (fabcaps: fluxplace fab-profiles) —
                             # with the board's layer count it SELECTS the
                             # manufacturer's hard limits; unknown name = error.

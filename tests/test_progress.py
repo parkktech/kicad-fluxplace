@@ -184,3 +184,21 @@ def test_measure_counts_shorting_items(tmp_path):
     finally:
         sp.run = old
     assert m["unconnected"] == 1 and m["errors"] == 3 and m["shorts"] == 2 and m["track_opens"] == 1 and m["zone_islands"] == 0
+
+
+def test_measure_reads_the_stored_fills_and_flags_stale_fills(tmp_path):
+    """W16: the stored fills (what the fab plots) are the truth; the refilled DRC is the second opinion."""
+    import json as J
+    from fluxplace import procs as sp
+    b = _board(tmp_path)
+
+    def fake_cli(cmd, **kw):
+        rep = {"violations": [] if "--refill-zones" in cmd else [{"type": "clearance"}] * 9, "unconnected_items": []}
+        open(cmd[cmd.index("--output") + 1], "w").write(J.dumps(rep))
+        return type("R", (), {"returncode": 0})()
+    old, sp.run = sp.run, fake_cli
+    try:
+        m = PG.measure(b, cli="kicad-cli")
+    finally:
+        sp.run = old
+    assert m["errors"] == 9 and m["refilled"] == {"unconnected": 0, "errors": 0} and m["stale_fills"] is True
