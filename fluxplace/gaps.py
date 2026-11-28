@@ -775,6 +775,39 @@ def _r_region(base, out, gaps, ctx):
                             constraints=ctx["cons_path"], kicad_cli=ctx["kicad_cli"], log=ctx["log"]))
 
 
+def _rail_link(cur, out, net, ctx):
+    """fable-opens: each open connection of the routed rail `net` is laid alone (grid search + guarded lay) at a width of its own
+    D71da ladder (railbranch.conn_ladder of the open pad group with the most current, widest rung first), signal layers only.
+    KRT is not asked: given a routed many-pad rail it re-lays the whole net (W16 VBATT_PROT, one open capacitor branch: 35
+    widened pieces removed, 18 vias and 0.2 mm runs added, power-width mag 0 -> 61), and handroute.lay alone refuses any rail
+    piece under the trunk width that is longer than a pad neck. -> (board, [{pads, width}])."""
+    from . import critroute as CR, handroute as HR, railbranch as RB, routerules as RR
+    cp, cons, laid, k = ctx.get("cons_path"), ctx["cons"], [], 0
+    track = RR.rules(cons, cur, default=RR.DEFAULT_SIZE)["track"]
+    lays = signal_layers(cur)
+    while k < 8:
+        comps = (RB.plan(cur, cons, [net], track, len(copper_layers(cur))).get(net) or {}).get("comps") or []
+        M = HR._model(cur, cp)
+        recs = [r for r in HR.open_nets(cur, constraints=cp, M=M)["connections"] if r["net"] == net]
+        if not comps or len(recs) <= len([x for x in laid if x.get("failed")]):
+            break
+        rec = recs[len([x for x in laid if x.get("failed")])]
+        top = max(comps, key=lambda c: float("inf") if c["amps"] is None else c["amps"])
+        nxt, done = f"{out}.rail{k}.kicad_pcb", None
+        k += 1
+        for w, _proof in top["ladder"]:
+            for r in CR.search(HR, cur, net, None, cp, lays, None, w, rec, M, 2.0):
+                if r.get("found") and HR.lay(cur, net, r["path"], out=nxt, constraints=cp, width=w, power_need=w).get("accepted"):
+                    done = w
+                    break
+            if done:
+                break
+        if done:
+            cur = nxt
+        laid.append({"pads": top["pads"], "width": done} if done else {"pads": top["pads"], "failed": [w for w, _ in top["ladder"]]})
+    return cur, laid
+
+
 def _rail_widths(base, cons, layers, track_mm):
     """PHASE3F A4: {rail net: width mm} (power.route_widths, zone nets excluded as in the pipeline); {} when unreadable."""
     from . import power as PWR
@@ -930,14 +963,24 @@ def _r_krt(base, out, gaps, ctx):
     targets = [n for n in dict.fromkeys(_nets(gaps)) if n not in protect or n in fb][:KRT_MAX]   # other pair legs: never alone
     if not targets:
         return {"status": "no plain net"}
-    skip = protect | _zone_nets(base) | set(targets) | set(_rail_widths(base, ctx["cons"], signal_layers(base), 0.0))
+    rails = set(_rail_widths(base, ctx["cons"], signal_layers(base), 0.0))
+    skip = protect | _zone_nets(base) | set(targets) | rails
     res = {"status": "ran", "rc": 0, "failed": 0, "open": 0, "closed": 0, "ripped": 0, "calls": 0}
     cur, tmps, t0 = base, [], time.time()
+    for n in [n for n in targets if n in rails and _rows_count(base, n)]:      # a routed rail: its open branches one by one, never KRT
+        before = _krt_open(cur, cp)
+        nxt, rows = _rail_link(cur, out, n, ctx)
+        tmps += [f"{out}.rail{i}.kicad_pcb" for i in range(len(rows))]
+        res.setdefault("rail_links", {})[n] = rows
+        if nxt != cur and not _krt_open(nxt, cp) - before:
+            res["closed"] += sum(1 for x in rows if x.get("width"))
+            cur = nxt
+    targets = [n for n in targets if not (n in rails and _rows_count(base, n))]
     # w78: KRT has a fixed cost per call (obstacle map, ~170-250 s on W16): ONE call takes every target (pairs as [p, n]); only when
     # that closes nothing (or opens another net) does it fall back to one call per target
     def legs_of(n):                                       # [p, n] for a pair_fallback leg, else [n]
         return next((list(pr) for pr in ctx.get("pair_fallback") or [] if n in pr), [n])
-    units = [list(dict.fromkeys(l for n in targets for l in legs_of(n)))]
+    units = [list(dict.fromkeys(l for n in targets for l in legs_of(n)))] if targets else []
     if len(targets) > 1:
         units += [legs_of(n) for n in targets]
         units = [list(u) for u in dict.fromkeys(tuple(u) for u in units)]
@@ -1103,24 +1146,130 @@ UNSEAL_SEALED_NODES = 5000                      # k11: a search that expands few
 UNSEAL_VIAS = 4
 UNSEAL_NET_S = 300.0                            # k16: wall-clock cap per net (HPL_PRI_N took 33 min over 10 legal moves)
 UNSEAL_OPEN_FAILS = 2                           # k16: moves that unsealed the end but found no path: the pocket was not the problem, stop
+UNSEAL_SLIDES = (0.3, 0.2, 0.15)                # fable-opens: via slides (mm) along its own track, tried before the free moves
+UNSEAL_SLIDE_KEEP = 0.05                        # fable-opens: track left after a slide (a slide never passes the far end)
+UNSEAL_POCKET_MM = 1.5                          # fable-opens: window of the way-out test around a sealed end
+UNSEAL_POCKET_PITCH = 0.025
+UNSEAL_GRID_MM = 12.0                           # fable-opens: a longer connection is not grid-searched after a move (KRT lays it)
+UNSEAL_GRID_ROOM = 0.025                        # fable-opens: room each side for the 0.05 mm grid search (W16 HUB_RBIAS: a way out
+                                                # with no room at all passed the fine flood and no grid path went through it)
+UNSEAL_PAIRS = 6                                # fable-opens: two-via move sets tried per connection
+UNSEAL_KRT_ROOM = 0.05                          # fable-opens: room each side of the way out before KRT is asked (its grid step; W16
+                                                # HPL_PRI_N: KRT failed through 0.025 mm of room and routed through 0.05)
+UNSEAL_KRT = 2                                  # fable-opens: KRT calls per net on a board whose end a move unsealed (the grid search found no path)
+
+
+def _on_axis(pt, p, n, tol=0.002):
+    """`pt` lies on the line through `p` and `n` (mm; the axis of a via move)."""
+    L = math.hypot(n[0] - p[0], n[1] - p[1])
+    return L > 0 and abs((pt[0] - p[0]) * (n[1] - p[1]) - (pt[1] - p[1]) * (n[0] - p[0])) / L <= tol
 
 
 def _move_via(board, out, x, y, nx, ny):
-    """Move the via at (x, y) and every track end on it to (nx, ny); write `out`. -> items moved."""
+    """Move the via at (x, y) and every track end on it to (nx, ny); write `out`. -> items moved.
+    A slide along a track made of several pieces leaves a joint inside the via off its centre (track_not_centered_on_via):
+    a piece of the via's net that then lies inside the via is removed, and a piece that ends inside it on the move axis ends
+    on the centre (same line, so no angle changes)."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
     P, N, n = pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)), pcbnew.VECTOR2I(pcbnew.FromMM(nx), pcbnew.FromMM(ny)), 0
+    net, r = None, 0
     for t in b.GetTracks():
         if t.Type() == pcbnew.PCB_VIA_T and (t.GetPosition() - P).EuclideanNorm() < 2000:
             t.SetPosition(N)
+            net, r = t.GetNetCode(), max(r, t.GetWidth(pcbnew.F_Cu) // 2)
             n += 1
         elif t.Type() == pcbnew.PCB_TRACE_T:
             for get, put in ((t.GetStart, t.SetStart), (t.GetEnd, t.SetEnd)):
                 if (get() - P).EuclideanNorm() < 2000:
                     put(N)
                     n += 1
+    mm = lambda v: (pcbnew.ToMM(v.x), pcbnew.ToMM(v.y))
+    drop = []
+    for t in [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_TRACE_T and t.GetNetCode() == net]:
+        ds, de = (t.GetStart() - N).EuclideanNorm(), (t.GetEnd() - N).EuclideanNorm()
+        if ds < r and de < r:
+            drop.append(t.m_Uuid.AsString())             # all of it under the via: cut from the file text below (a pcbnew
+            continue                                     # Remove() decays the module for every later LoadBoard of the process)
+        for d, get, put in ((ds, t.GetStart, t.SetStart), (de, t.GetEnd, t.SetEnd)):
+            if 0 < d < r and _on_axis(mm(get()), (x, y), (nx, ny)):
+                put(N)
     b.Save(out)
+    if drop:
+        from . import boardwrite as BW
+        text = open(out, errors="surrogateescape").read()
+        for u in drop:
+            i = text.find(f'(uuid "{u}")')
+            st = text.rfind("(segment", 0, i) if i >= 0 else -1
+            if st >= 0 and BW._end(text, st) > i:
+                k = st
+                while k > 0 and text[k - 1] in " \t":
+                    k -= 1
+                text = text[:k] + text[BW._end(text, st):].lstrip("\n")
+        with open(out, "w", errors="surrogateescape") as fh:
+            fh.write(text)
     return n
+
+
+def via_slides(v, segs, steps=UNSEAL_SLIDES, keep=UNSEAL_SLIDE_KEEP):
+    """[(nx, ny)] places of via `v` slid along each track of its net that ends on it, towards that track's other end: each step
+    of `steps` (longest first), cut to the track length less `keep`; one place once."""
+    out = []
+    for s_ in segs:
+        if s_["net"] != v["net"]:
+            continue
+        for p, q in ((s_["a"], s_["b"]), (s_["b"], s_["a"])):
+            L = math.hypot(q[0] - p[0], q[1] - p[1])
+            if math.hypot(p[0] - v["x"], p[1] - v["y"]) > 0.002 or L <= keep:
+                continue
+            for st in steps:
+                st = min(st, L - keep)
+                xy = (round(v["x"] + (q[0] - p[0]) / L * st, 4), round(v["y"] + (q[1] - p[1]) / L * st, 4))
+                if st > 0.02 and xy not in out:
+                    out.append(xy)
+    return out
+
+
+def _escapes(M, net, pt, layer, lays, r=UNSEAL_POCKET_MM, pitch=UNSEAL_POCKET_PITCH, extra=0.0, moved=()):
+    """fable-opens: the copper of `net` at `pt` on `layer` has a way out: a flood over the free cells (track width + clearance, fine
+    pitch, own copper is free) of the r-mm window around it reaches the window edge or a cell where a via fits. The connection
+    search cannot tell on a long net: its grid coarsens with the window (W16 HPL_PRI_N, 64 mm: pitch 0.078, a 0.08 mm wide way
+    out of the pad stub read as sealed after every move)."""
+    import numpy as np
+    from . import handroute as HR
+    rule = M.net_rule(net)
+    w, lay = rule["width"], layer if layer in lays else lays[0]
+    parts = [(v, nx, ny, *_moved_parts(M, v)) for v, nx, ny in moved]     # moved: [(via, nx, ny)] judged on this model, unmoved
+    gone = {i for _v, _x, _y, own, trk in parts for i in own | {o.id for o, _q in trk}}
+    xs, ys, _pit, st, sv, sh = HR._free_fields(M, net, lays, (pt[0] - r, pt[1] - r, pt[0] + r, pt[1] + r), w, pitch,
+                                               skip=(lambda o: o.id in gone) if gone else None)
+    free = st[lay] >= w / 2 + extra - 1e-6           # extra: room on each side beyond the clearance (a way out a router can take)
+    X, Y = np.meshgrid(xs, ys)
+    clr, block = rule["clearance"], np.zeros(X.shape, bool)
+    for v, nx, ny, _own, trk in parts:               # the moved via and its tracks at their new place
+        d = np.hypot(X - nx, Y - ny)
+        free &= d >= v["d"] / 2 + clr + w / 2 + extra - 1e-6
+        block |= d < v["d"] / 2 + clr + rule["via_dia"] / 2
+        for o, q in trk:
+            L2 = (q[0] - nx) ** 2 + (q[1] - ny) ** 2 or 1e-12
+            t = np.clip(((X - nx) * (q[0] - nx) + (Y - ny) * (q[1] - ny)) / L2, 0, 1)
+            d = np.hypot(X - nx - t * (q[0] - nx), Y - ny - t * (q[1] - ny))
+            block |= d < o.g[3] + clr + rule["via_dia"] / 2          # a via site is through every layer
+            if lay in o.layers:
+                free &= d >= o.g[3] + clr + w / 2 + extra - 1e-6
+    reach = free & (np.hypot(X - pt[0], Y - pt[1]) <= max(2 * pitch, w))
+    if not reach.any():
+        return False
+    viaok = (sv >= rule["via_dia"] / 2 - 1e-6) & (sh >= rule["via_drill"] / 2 - 1e-6) & ~block
+    while True:
+        g = reach.copy()
+        g[1:, :] |= reach[:-1, :]; g[:-1, :] |= reach[1:, :]; g[:, 1:] |= reach[:, :-1]; g[:, :-1] |= reach[:, 1:]
+        g &= free
+        if (g & viaok).any() or g[0].any() or g[-1].any() or g[:, 0].any() or g[:, -1].any():
+            return True
+        if (g == reach).all():
+            return False
+        reach = g
 
 
 def _sealed(r):
@@ -1129,12 +1278,36 @@ def _sealed(r):
     return bool(m) and int(m.group(1)) < UNSEAL_SEALED_NODES
 
 
-def _via_probe(M, v, nx, ny):
-    """The via `v` (routediag row) is legal at (nx, ny): its own copper and hole at the old place are not obstacles."""
-    from . import handroute as HR, hrgeom as G
+def _moved_parts(M, v):
+    """What moves with via `v` (routediag row): (ids of its via / hole obstacles, [(track obstacle, its far end)] for every track of
+    its net that ends on it)."""
     own = {o.id for o in M.obs if o.kind in ("via", "hole") and o.net in (v["net"], "")
            and abs((o.bb[0] + o.bb[2]) / 2 - v["x"]) < 0.01 and abs((o.bb[1] + o.bb[3]) / 2 - v["y"]) < 0.01}
-    return HR.probe_prims(M, v["net"], G.parse_path(f"via {nx},{ny}", M.cu), via=(v["d"], v["drill"]), skip_ids=own)["ok"]
+    trk = [(o, q) for o in M.obs if o.kind == "track" and o.net == v["net"] and o.g[0] == "seg"
+           for p, q in ((o.g[1], o.g[2]), (o.g[2], o.g[1])) if math.hypot(p[0] - v["x"], p[1] - v["y"]) < 0.002]
+    return own, trk
+
+
+def _via_probe(M, v, nx, ny):
+    """The via `v` (routediag row) is legal at (nx, ny), and so is every track that ends on it with that end moved along (W16
+    HUB_RBIAS: the via was clear 0.3 mm to the left, its B.Cu track then ran 0.086 mm from a GND via and the close guard refused
+    the board). Its own copper and hole at the old place are not obstacles."""
+    from . import handroute as HR, hrgeom as G
+    own, trk = _moved_parts(M, v)
+    skip = own | {o.id for o, _q in trk}
+    r = HR.probe_prims(M, v["net"], G.parse_path(f"via {nx},{ny}", M.cu), via=(v["d"], v["drill"]), skip_ids=own)
+    # a track end on the move axis (the end on the old place, a joint of the track the via slides along) moves with the via
+    if not all(x.get("kind") == "track_not_centered_on_via" and _on_axis(x.get("at") or (1e9, 1e9), (v["x"], v["y"]), (nx, ny))
+               for x in r.get("violations") or []):
+        return False
+    for o, q in trk:
+        if math.hypot(q[0] - nx, q[1] - ny) <= v["d"] / 2:
+            continue                                    # under the via after the move (_move_via cuts it)
+        r = HR.probe_prims(M, v["net"], [("seg", next(iter(o.layers)), (nx, ny), tuple(q))], width=2 * o.g[3], via=(v["d"], v["drill"]),
+                           any_angle=True, skip_ids=skip)
+        if any(x.get("kind") != "track_not_centered_on_via" for x in r.get("violations") or []):
+            return False
+    return True
 
 
 def _r_unseal(base, out, gaps, ctx):
@@ -1148,37 +1321,56 @@ def _r_unseal(base, out, gaps, ctx):
     if not want:
         return {"status": "no plain net"}
     cur, res, tmps = base, {"status": "ran", "moved": [], "laid": []}, []
+    lays = signal_layers(base)              # fable-opens: never a plane layer (layers=None searched In1/In4 and found a path through GND)
 
-    def _unseal_moves(cands):
-        """(via, nx, ny) tries in order: nearest via first, then each step, away from the end and both sideways."""
+    def _unseal_moves(cands, segs):
+        """(via, nx, ny) tries in order: nearest via first; per via the slides along its own track (the track only gets
+        shorter: no new angle, no new copper; W16 HUB_RBIAS / HPL_PRI_N: a fan-out via one pitch from a pad stub), then each
+        step away from the end and both sideways."""
         for d, v, (ex, ey) in cands:
+            for nx, ny in via_slides(v, segs):
+                yield v, nx, ny
+            for step in sorted(UNSEAL_STEPS)[-2:][::-1]:    # fable-opens: then straight along the board axes, longest first (W16
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):     # HUB_RBIAS opens only with the crystal via 0.3 mm left)
+                    yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
             ux, uy = (v["x"] - ex) / (d or 1), (v["y"] - ey) / (d or 1)
             for step in UNSEAL_STEPS:
                 for dx, dy in ((ux, uy), (-uy, ux), (uy, -ux)):
                     yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
 
-    def _try_move(cur, net, rec, v, nx, ny):
-        """Move via `v` to (nx, ny) on a copy of `cur`, then search and lay `rec`; the laid board, or None."""
-        mv = f"{out}.unseal{len(tmps)}.kicad_pcb"
-        tmps.append(mv)
+    def _try_move(cur, net, rec, moves, pockets=(), room=0.0):
+        """Move the vias of `moves` [(via, nx, ny)] on a copy of `cur`, then search and lay `rec`; the laid board, or None."""
         res["tries"] = res.get("tries", 0) + 1
-        _sidecars(cur, mv)
-        _move_via(cur, mv, v["x"], v["y"], nx, ny)
+        mv = cur
+        for v, nx, ny in moves:
+            src, mv = mv, f"{out}.unseal{len(tmps)}.kicad_pcb"
+            tmps.append(mv)
+            _sidecars(cur, mv)
+            _move_via(src, mv, v["x"], v["y"], nx, ny)
         M2 = HR._model(mv, cp)
+        if not all(_escapes(M2, net, pt, lay_, lays, extra=room) for pt, lay_ in pockets):
+            return None                 # an end still has no way out: the next move
         key = {(round(rec[k]["x"], 2), round(rec[k]["y"], 2)) for k in ("a", "b")}
         rec2 = next((r for r in HR.open_nets(mv, constraints=cp, M=M2)["connections"] if r["net"] == net
                      and {(round(r[k]["x"], 2), round(r[k]["y"], 2)) for k in ("a", "b")} == key), None)
         if rec2 is None:
             return None
-        for r in CR.search(HR, mv, net, None, cp, None, None, None, rec2, M2, 2.0):
+        for r in CR.search(HR, mv, net, None, cp, lays, None, None, rec2, M2, 2.0) if rec.get("straight_mm", 0) <= UNSEAL_GRID_MM else ():
             if not r.get("found"):
                 if _sealed(r):          # still a closed pocket: the next move, not a wider search
                     return None
-                res["open_fails"] = res.get("open_fails", 0) + 1     # k16: unsealed, still no path
                 continue
             lay = f"{out}.unseal{len(tmps)}.kicad_pcb"
             tmps.append(lay)
             if HR.lay(mv, net, r["path"], out=lay, constraints=cp, lock=True).get("accepted"):
+                return lay
+        res["open_fails"] = res.get("open_fails", 0) + 1     # k16: unsealed, still no path
+        if res.get("krt", {}).get(net, 0) < UNSEAL_KRT:      # the end is out of its pocket: the router lays the rest (a 64 mm
+            res.setdefault("krt", {})[net] = res.get("krt", {}).get(net, 0) + 1     # connection is no grid-search job)
+            lay = f"{out}.unseal{len(tmps)}.kicad_pcb"
+            tmps.append(lay)
+            before = _krt_open(mv, cp)
+            if _relay_open(mv, lay, [net], ctx) == lay and net not in (after := _krt_open(lay, cp)) and not after - before:
                 return lay
         return None
 
@@ -1186,7 +1378,7 @@ def _r_unseal(base, out, gaps, ctx):
         for net in want:
             M = HR._model(cur, cp)
             for rec in [r for r in HR.open_nets(cur, constraints=cp, M=M)["connections"] if r["net"] == net]:
-                first = next(CR.search(HR, cur, net, None, cp, None, None, None, rec, M, 2.0))
+                first = next(CR.search(HR, cur, net, None, cp, lays, None, None, rec, M, 2.0))
                 if first.get("found") or not _sealed(first):
                     continue
                 B = RD.load(cur)
@@ -1196,17 +1388,26 @@ def _r_unseal(base, out, gaps, ctx):
                 cands = sorted(((math.hypot(v["x"] - ex, v["y"] - ey), v, (ex, ey)) for v in B["vias"] for ex, ey in ends
                                 if v["net"] != net and math.hypot(v["x"] - ex, v["y"] - ey) < UNSEAL_R_MM
                                 and LP.level(v["net"], cons, names) in (LP.FREE, LP.SOFT)), key=lambda t: t[0])[:UNSEAL_VIAS]
+                room = UNSEAL_KRT_ROOM if rec.get("straight_mm", 0) > UNSEAL_GRID_MM else UNSEAL_GRID_ROOM   # a long net goes to KRT
+                pockets = [(e, rec[k].get("layer")) for e, k in zip(ends, ("a", "b"))
+                           if not _escapes(M, net, e, rec[k].get("layer"), lays, extra=room)]
                 t_net, res["open_fails"] = time.monotonic(), 0
-                for v, nx, ny in _unseal_moves(cands):
+                legal = [m for m in dict.fromkeys((id(v), nx, ny) for v, nx, ny in _unseal_moves(cands, B["segs"]))]
+                byid = {id(v): v for _d, v, _e in cands}
+                legal = [(byid[i], nx, ny) for i, nx, ny in legal if _via_probe(M, byid[i], nx, ny)]
+                opens = lambda ms: all(_escapes(M, net, pt, lay_, lays, extra=room, moved=ms) for pt, lay_ in pockets)
+                combos = [[m] for m in legal if opens([m])]
+                if pockets:                              # no single move opens the pocket: two vias, one move each (W16 HUB_RBIAS:
+                    combos += [[a, b] for i, a in enumerate(legal) for b in legal[i + 1:]     # crystal via 0.15 left + supply via slid 0.2)
+                               if a[0] is not b[0] and not opens([a]) and not opens([b]) and opens([a, b])][:UNSEAL_PAIRS]
+                for ms in combos:
                     if time.monotonic() - t_net > ctx.get("unseal_net_s", UNSEAL_NET_S) or res["open_fails"] >= UNSEAL_OPEN_FAILS:
                         res.setdefault("stopped", []).append(net)
                         break
-                    if not _via_probe(M, v, nx, ny):
-                        continue
-                    lay = _try_move(cur, net, rec, v, nx, ny)
+                    lay = _try_move(cur, net, rec, ms, pockets, room)
                     if lay:
                         cur = lay
-                        res["moved"].append({"net": v["net"], "from": [v["x"], v["y"]], "to": [nx, ny]})
+                        res["moved"] += [{"net": v["net"], "from": [v["x"], v["y"]], "to": [nx, ny]} for v, nx, ny in ms]
                         res["laid"].append(net)
                         break
         if cur == base:
@@ -2755,9 +2956,9 @@ RUNGS = {"joingaps": _r_joingaps, "pourisland": _r_pourisland, "edgesliver": _r_
 # pour-tie, planetie, pair and RF rungs join in phase 3 (FLOW-REDESIGN 5)
 DISPATCH = {
     "short": ["drcfix"],
-    "open-gap": ["joingaps", "patch", "rfroute", "krt"],
+    "open-gap": ["joingaps", "patch", "rfroute", "krt", "unseal"],     # fable-opens: a pad stub sealed by a neighbour's fan-out via is an open-gap too (W16 HUB_RBIAS)
     "open-pour": ["edgesliver", "pourisland", "region", "ai"],     # PHASE3I B12: edge-band fill sliver = island removal
-    "open-free": ["patch", "rfroute", "krt", "prune", "handrepair", "relocate", "krt_region", "krt_locked", "unseal", "relay", "region", "patch_rip", "ai"],   # krt_locked: W39 locked free copper; relocate (L1, moves a part) after the L0 router
+    "open-free": ["patch", "rfroute", "krt", "unseal", "prune", "handrepair", "relocate", "krt_region", "krt_locked", "relay", "region", "patch_rip", "ai"],   # fable-opens: unseal right after krt (a sealed end is what KRT reports as boxed in; the test is cheap, the rungs after it took 40 min on W16)   # krt_locked: W39 locked free copper; relocate (L1, moves a part) after the L0 router
     "clearance": ["drcfix", "region"],
     "dangling": ["prune", "launder"],
     "via-offcentre": ["snapiter"],

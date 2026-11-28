@@ -100,7 +100,7 @@ def test_a_pair_counts_once_by_its_worst_state_and_copper_on_an_open_pair_is_not
 def test_open_gap_reaches_two_mm_and_pair_open_falls_back_to_krt_after_pairgroup():
     from fluxplace import joingaps
     assert joingaps.GAP_MAX == 2.0
-    assert GP.DISPATCH["open-gap"][-1] == "krt" and GP.DISPATCH["pair-open"][:2] == ["pairgroup", "krt"]
+    assert GP.DISPATCH["open-gap"][-2:] == ["krt", "unseal"] and GP.DISPATCH["pair-open"][:2] == ["pairgroup", "krt"]
     assert {"pair-open", "open-gap", "open-free"} <= set(GP.CLOSE_FIRST)
 
 

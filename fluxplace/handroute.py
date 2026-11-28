@@ -1249,12 +1249,14 @@ def _stitch_attempts(b, M, nets, via=None, tries=3):
 
 
 def lay(board, net, path, out=None, constraints=None, width=None, via=None, any_angle=False, partial=False, kicad_cli="kicad-cli", lock=False,
-        stitch=False):
+        stitch=False, power_need=None):
     from . import power as PW
     from . import constraints as CN
     from . import review as RV
     cons = CN.load(constraints) if isinstance(constraints, str) else (constraints or {})
     need = PW.track_width_mm(cons, net)            # PHASE3I B4: a [power] net is laid at its required width, never less
+    if need is not None and power_need is not None:    # fable-opens: the caller proved this connection's own width (railbranch.conn_ladder,
+        need = min(need, float(power_need))            # D71da: a 0 A capacitor branch of a 5 A rail is not the rail trunk)
     def mutate(b, M):
         prims = G.parse_path(path, M.cu)
         if net not in {o.net for o in M.obs if o.net}:

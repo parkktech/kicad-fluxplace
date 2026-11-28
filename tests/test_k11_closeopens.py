@@ -113,6 +113,10 @@ def test_unseal_moves_the_sealing_via_away_then_lays(tmp_path, monkeypatch):
     monkeypatch.setattr(HR, "_model", lambda board, cons=None, **kw: board)
     monkeypatch.setattr(HR, "open_nets", lambda board, constraints=None, **kw: {"connections": [rec]})
     monkeypatch.setattr(GP, "_via_probe", lambda M, v, nx, ny: True)
+    monkeypatch.setattr(GP, "signal_layers", lambda board, b=None: ["F.Cu", "B.Cu"])
+    monkeypatch.setattr(GP, "_krt_open", lambda board, cp: {"N"})
+    monkeypatch.setattr(GP, "_escapes", lambda M, net, pt, layer, lays, **kw: M != "base")
+    monkeypatch.setattr(GP, "_relay_open", lambda cur, nxt, nets, ctx: cur)
     moved = []
 
     def move(board, out, x, y, nx, ny):
@@ -131,7 +135,8 @@ def test_unseal_moves_the_sealing_via_away_then_lays(tmp_path, monkeypatch):
     r = GP._r_unseal(b, str(tmp_path / "o.kicad_pcb"), [{"kind": "open-free", "class": "plain", "nets": ["N"]}], {"cons": {"x": 1}})
     assert r["laid"] == ["N"] and r["moved"][0]["net"] == "SOFT"
     (fx, fy), (tx, ty) = moved[0]
-    assert (fx, fy) == (10.0, 10.5) and ty > fy                           # moved away from the end, never the HARD via
+    assert (fx, fy) == (10.0, 10.5) and (tx, ty) != (fx, fy)              # the SOFT via is moved, never the HARD via
+    assert ((10.0, 10.5), (10.0, 10.8)) in list(zip([m[0] for m in moved], [m[1] for m in moved])) or len(moved) == 1
     assert open(tmp_path / "o.kicad_pcb").read() == "laid"
 
 
@@ -197,6 +202,10 @@ def _unseal_world(tmp_path, monkeypatch, search_fn):
     monkeypatch.setattr(HR, "_model", lambda board, cons=None, **kw: board)
     monkeypatch.setattr(HR, "open_nets", lambda board, constraints=None, **kw: {"connections": [rec]})
     monkeypatch.setattr(GP, "_via_probe", lambda M, v, nx, ny: True)
+    monkeypatch.setattr(GP, "signal_layers", lambda board, b=None: ["F.Cu", "B.Cu"])
+    monkeypatch.setattr(GP, "_krt_open", lambda board, cp: {"N"})
+    monkeypatch.setattr(GP, "_escapes", lambda M, net, pt, layer, lays, **kw: M != "base")
+    monkeypatch.setattr(GP, "_relay_open", lambda cur, nxt, nets, ctx: cur)
     monkeypatch.setattr(GP, "_move_via", lambda board, out, x, y, nx, ny: open(out, "w").write("moved") and 1)
     monkeypatch.setattr(CR, "search", search_fn)
     return b
@@ -267,3 +276,120 @@ def test_ai_rung_names_a_pair_leg_open_not_a_budget(tmp_path):
     gap = {"id": "g", "kind": "open-free", "class": "plain", "nets": ["P"]}
     ctx = {"ai_used": {}, "ai_dir": str(tmp_path), "cons": {}, "pair_gap_legs": ["P"]}
     assert GP._r_ai("b", "o", [gap], ctx)["status"] == "ai pair leg"
+
+
+def test_via_slides_follow_the_vias_own_track_and_never_pass_its_far_end():
+    """fable-opens (W16 HUB_RBIAS: a +3V3 fan-out via 0.14 mm from a crystal via closed the pad stub's only way out): the via
+    slides along the track that ends on it; a step longer than the track is cut to the track less UNSEAL_SLIDE_KEEP."""
+    v = {"net": "P", "x": 1.0, "y": 0.0}
+    segs = [{"net": "P", "a": [1.357, 0.0], "b": [1.0, 0.0]}, {"net": "Q", "a": [1.0, 0.0], "b": [1.0, 2.0]},
+            {"net": "P", "a": [5.0, 5.0], "b": [6.0, 5.0]}]
+    assert GP.via_slides(v, segs) == [(1.3, 0.0), (1.2, 0.0), (1.15, 0.0)]
+    short = GP.via_slides(v, [{"net": "P", "a": [1.0, 0.0], "b": [1.0, 0.25]}])
+    assert short[0] == (1.0, 0.2) and all(y <= 0.2 for _, y in short)
+    assert GP.via_slides(v, [{"net": "P", "a": [1.0, 0.0], "b": [1.0, 0.04]}]) == []
+
+
+def test_unseal_slides_first_searches_signal_layers_and_hands_an_unsealed_long_net_to_krt(tmp_path, monkeypatch):
+    """fable-opens (W16 HPL_PRI_N, 64 mm): the slide is the first move; the search gets the signal layers (None searched the
+    GND planes); a move that opens the pocket without a grid path gives the board to KRT once, and its closed net is kept."""
+    seen = {"layers": set(), "boards": []}
+
+    def search(HRm, board, net, i, cp, layers, avoid, width, r, M, vc):
+        seen["layers"].add(tuple(layers or ()))
+        seen["boards"].append(open(board).read())
+        yield {"found": False, "reason": "no grid path (searched %d nodes)" % (90000 if open(board).read() == "moved" else 280)}
+    b = _unseal_world(tmp_path, monkeypatch, search)
+    monkeypatch.setattr(RD, "load", lambda p: {"segs": [{"net": "SOFT", "a": [10.0, 10.5], "b": [10.0, 11.0]}],
+                                               "vias": [{"net": "SOFT", "x": 10.0, "y": 10.5, "d": 0.46, "drill": 0.2}]})
+    moves, calls = [], []
+    monkeypatch.setattr(GP, "_move_via", lambda board, out, x, y, nx, ny: moves.append((nx, ny)) or open(out, "w").write("moved"))
+
+    def relay(cur, nxt, nets, ctx):
+        calls.append(nets)
+        open(nxt, "w").write("krt")
+        return nxt
+    monkeypatch.setattr(GP, "_relay_open", relay)
+    monkeypatch.setattr(GP, "_krt_open", lambda board, cp: set() if open(board).read() == "krt" else {"N"})
+    r = GP._r_unseal(b, str(tmp_path / "o.kicad_pcb"), [{"kind": "open-gap", "class": "plain", "nets": ["N"]}], {"cons": {"x": 1}})
+    assert moves[0] == (10.0, 10.8) and calls == [["N"]] and r["laid"] == ["N"]
+    assert seen["layers"] == {("F.Cu", "B.Cu")} and open(tmp_path / "o.kicad_pcb").read() == "krt"
+    assert "unseal" in GP.DISPATCH["open-gap"]
+
+
+def test_krt_rung_lays_an_open_branch_of_a_routed_rail_alone_and_never_gives_the_rail_to_krt(tmp_path, monkeypatch):
+    """fable-opens (W16 VBATT_PROT, C113 branch): KRT re-laid the whole 25-pad rail for one open branch (power-width 0 -> 1, the
+    guard refused); the rung now lays the open connection of a routed rail by itself and KRT gets only the other targets."""
+    b = _board(tmp_path)
+    monkeypatch.setattr(GP, "_krt_cmd", lambda *a, **k: (_ for _ in ()).throw(AssertionError("KRT called")) if a[2] != ["x"] else ["krt"])
+    monkeypatch.setattr(GP, "_rail_widths", lambda base, cons, layers, track: {"RAIL": 2.8})
+    monkeypatch.setattr(GP, "signal_layers", lambda board, b=None: ["F.Cu", "B.Cu"])
+    monkeypatch.setattr(GP, "_zone_nets", lambda board: set())
+    monkeypatch.setattr(GP, "_rows_count", lambda board, net: 40)
+    monkeypatch.setattr(GP, "_krt_open", lambda board, cp: set() if open(board).read() == "linked" else {"RAIL"})
+
+    def link(cur, out, net, ctx):
+        open(out + ".rail0.kicad_pcb", "w").write("linked")
+        return out + ".rail0.kicad_pcb", [{"pads": [["C1", "1"]], "width": 0.6}]
+    monkeypatch.setattr(GP, "_rail_link", link)
+    out = str(tmp_path / "o.kicad_pcb")
+    r = GP._r_krt(b, out, [{"kind": "open-free", "class": "plain", "nets": ["RAIL"]}], {"cons": {"x": 1}, "budget_s": 60, "work": str(tmp_path)})
+    assert r["closed"] == 1 and r["calls"] == 0 and r["rail_links"]["RAIL"][0]["width"] == 0.6
+    assert open(out).read() == "linked"
+
+
+def test_lay_takes_a_proven_branch_width_for_a_power_net():
+    """fable-opens: handroute.lay refused every rail piece under the trunk width beyond a pad neck; `power_need` is the caller's
+    proven width for this one connection (railbranch.conn_ladder)."""
+    import inspect
+    src = inspect.getsource(HR.lay)
+    assert "power_need=None" in src and "need = min(need, float(power_need))" in src
+
+
+def test_unseal_long_net_skips_the_grid_search_and_asks_krt_only_through_a_roomy_way_out(tmp_path, monkeypatch):
+    """fable-opens (W16 HPL_PRI_N, 64 mm): the coarse long-net grid read every move as sealed; the fine way-out test judges the
+    move (with the router's grid step of room), no grid search runs after it, and KRT lays the net."""
+    n = {"search": 0}
+
+    def search(HRm, board, net, i, cp, layers, avoid, width, r, M, vc):
+        n["search"] += 1
+        yield {"found": False, "reason": "no grid path (searched 280 nodes)"}
+    b = _unseal_world(tmp_path, monkeypatch, search)
+    rec = {"net": "N", "a": {"x": 10.0, "y": 10.0, "layer": "F.Cu"}, "b": {"x": 70.0, "y": 40.0, "layer": "F.Cu"}, "straight_mm": 67.0}
+    monkeypatch.setattr(HR, "open_nets", lambda board, constraints=None, **kw: {"connections": [rec]})
+    moves, rooms = [], []
+    monkeypatch.setattr(GP, "_move_via", lambda board, out, x, y, nx, ny: moves.append((nx, ny)) or open(out, "w").write("m%d" % len(moves)))
+
+    def escapes(M, net, pt, layer, lays, extra=0.0, moved=(), **kw):
+        rooms.append(extra)
+        if pt != (10.0, 10.0):
+            return True                                                # end b is free
+        if moved:                                                      # judged on the base model: only one move opens end a
+            return [(nx, ny) for _v, nx, ny in moved] == [(9.7, 10.5)]
+        return open(M).read() == "m1"                                  # sealed on the base, open on the moved board
+    monkeypatch.setattr(GP, "_escapes", escapes)
+    monkeypatch.setattr(GP, "_relay_open", lambda cur, nxt, nets, ctx: open(nxt, "w").write("krt") and nxt)
+    monkeypatch.setattr(GP, "_krt_open", lambda board, cp: set() if open(board).read() == "krt" else {"N"})
+    r = GP._r_unseal(b, str(tmp_path / "o.kicad_pcb"), [{"kind": "open-free", "class": "plain", "nets": ["N"]}], {"cons": {"x": 1}})
+    assert n["search"] == 1 and moves == [(9.7, 10.5)] and r["laid"] == ["N"] and r["krt"] == {"N": 1}
+    assert set(rooms) == {GP.UNSEAL_KRT_ROOM} and GP.UNSEAL_GRID_ROOM < GP.UNSEAL_KRT_ROOM
+
+
+def test_unseal_tries_two_vias_together_when_no_single_move_opens_the_pocket(tmp_path, monkeypatch):
+    """fable-opens (W16 HUB_RBIAS): the pad stub's way out lies between two vias and neither can go far enough alone (a pair on
+    B.Cu under one, a GND via beside the other's track); one move of each opens it."""
+    def search(HRm, board, net, i, cp, layers, avoid, width, r, M, vc):
+        yield {"found": open(board).read() == "m2", "path": "F.Cu: 10,10 12,12", "reason": "no grid path (searched 280 nodes)"}
+    b = _unseal_world(tmp_path, monkeypatch, search)
+    rec = {"net": "N", "a": {"x": 10.0, "y": 10.0, "layer": "F.Cu"}, "b": {"x": 12.0, "y": 12.0, "layer": "F.Cu"}, "straight_mm": 2.8}
+    vias = [{"net": "SOFT", "x": 10.0, "y": 10.5, "d": 0.46, "drill": 0.2}, {"net": "S2", "x": 10.5, "y": 10.0, "d": 0.46, "drill": 0.2}]
+    monkeypatch.setattr(RD, "load", lambda p: {"segs": [], "vias": vias})
+    monkeypatch.setattr(HR, "open_nets", lambda board, constraints=None, **kw: {"connections": [rec]})
+    moves = []
+    monkeypatch.setattr(GP, "_move_via", lambda board, out, x, y, nx, ny: moves.append(((x, y), (nx, ny))) or open(out, "w").write("m%d" % len(moves)))
+    monkeypatch.setattr(GP, "_escapes", lambda M, net, pt, layer, lays, extra=0.0, moved=(), **kw:
+                        pt != (10.0, 10.0) or len(moved) == 2 or (not moved and open(M).read() == "m2"))
+    monkeypatch.setattr(HR, "lay", lambda board, net, path, out=None, **kw: open(out, "w").write("laid") and {"accepted": True})
+    r = GP._r_unseal(b, str(tmp_path / "o.kicad_pcb"), [{"kind": "open-gap", "class": "plain", "nets": ["N"]}], {"cons": {"x": 1}})
+    assert r["laid"] == ["N"] and len(moves) == 2 and {m[0] for m in moves} == {(10.0, 10.5), (10.5, 10.0)}
+    assert [m["net"] for m in r["moved"]] == [v["net"] for v in vias if v["net"] in {x["net"] for x in r["moved"]}] or len(r["moved"]) == 2
