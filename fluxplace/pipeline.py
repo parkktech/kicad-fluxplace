@@ -1428,7 +1428,23 @@ def st_fanout(c, n, board):
         res["next"] = [l for l in text.splitlines() if l.startswith("FANOUT_PIN_BLOCKED")][:5]
     if warn:
         res["waived"] = [l for l in text.splitlines() if l.startswith("FANOUT_PIN_WAIVED")][:20]
+    if not bad and res["board"] == out:
+        _seal_guard(res, board, out, c.cons_path)
     return _residual_fail(res, c, d)
+
+
+def _seal_guard(res, prev, out, cons_path):
+    """ledger 2026-11-28: a fan-out via may not close the way out of the next pin's stub (sealguard): the via is shifted here; a
+    stub no shift opens is listed in the result.  Never fails the stage: a guard error is recorded and the board stands."""
+    from . import sealguard as SG
+    try:
+        sg = SG.guard(prev, out, cons_path)
+    except Exception as e:                              # noqa: BLE001
+        sg = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+    res["seal_guard"] = sg
+    txt = SG.line(sg)
+    if txt:
+        res["line"] = f"{res['line']}; {txt}"
 
 
 def st_pour_tie(c, n, board):

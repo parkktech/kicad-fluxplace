@@ -267,7 +267,7 @@ def apply(board, out, actions, cons_path, cons, attempts, log=None, crit=None):
 def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_w, attempts):
     """The guarded search + lay of every open connection of the nets in `order`, on the state `T` (cur, base, tried, kept, lines,
     n_try, open_now), which it updates. `board` is the stage input: scratch boards are named from it."""
-    from . import gaps, handroute as HR
+    from . import gaps, handroute as HR, sealguard
     cur, base, tried, kept, lines, n_try, open_now = T["cur"], T["base"], T["tried"], T["kept"], T["lines"], T["n_try"], T["open_now"]
     for net in order:
         a = acts.get("nets", {}).get(net, {})
@@ -304,6 +304,10 @@ def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_
                     res = HR.lay(cur, net, r["path"], out=tmp, constraints=cons_path, lock=True, width=width, stitch=True)
                     if not res.get("accepted"):             # a refused lay never writes `tmp`: it is still the empty mkstemp slot (W30: "Unexpected end of input")
                         raise _Refused(str(res.get("reason") or "lay refused")[:200])
+                    if "via" in r["path"]:                  # ledger 2026-11-28 (HUB_RBIAS): a hop via may not seal a neighbour pin's stub
+                        sg = sealguard.guard(cur, tmp, cons_path, M_prev=M)
+                        if sg["left"]:
+                            raise _Refused("via seals the stub of " + ", ".join(sorted({x["net"] for x in sg["left"]}))[:160])
                     m = gaps.measure(tmp)
                     ok = m["opens"] < base["opens"] and m["shorts"] <= base["shorts"]
                     result = "kept" if ok else "dropped"

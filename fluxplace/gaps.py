@@ -1311,6 +1311,22 @@ def _via_probe(M, v, nx, ny):
     return True
 
 
+def unseal_moves(cands, segs):
+    """(via, nx, ny) tries in order: nearest via first; per via the slides along its own track (the track only gets
+    shorter: no new angle, no new copper; W16 HUB_RBIAS / HPL_PRI_N: a fan-out via one pitch from a pad stub), then each
+    step away from the end and both sideways."""
+    for d, v, (ex, ey) in cands:
+        for nx, ny in via_slides(v, segs):
+            yield v, nx, ny
+        for step in sorted(UNSEAL_STEPS)[-2:][::-1]:    # fable-opens: then straight along the board axes, longest first (W16
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):     # HUB_RBIAS opens only with the crystal via 0.3 mm left)
+                yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
+        ux, uy = (v["x"] - ex) / (d or 1), (v["y"] - ey) / (d or 1)
+        for step in UNSEAL_STEPS:
+            for dx, dy in ((ux, uy), (-uy, ux), (uy, -ux)):
+                yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
+
+
 def _r_unseal(base, out, gaps, ctx):
     """k11 (D71fm sealed pads): an open whose end sits in a pocket closed by another net's via (the grid search expands only a few
     nodes) gets that via moved a little away from the end with its track ends (lock level FREE/SOFT; every moved segment and the
@@ -1323,21 +1339,6 @@ def _r_unseal(base, out, gaps, ctx):
         return {"status": "no plain net"}
     cur, res, tmps = base, {"status": "ran", "moved": [], "laid": []}, []
     lays = signal_layers(base)              # fable-opens: never a plane layer (layers=None searched In1/In4 and found a path through GND)
-
-    def _unseal_moves(cands, segs):
-        """(via, nx, ny) tries in order: nearest via first; per via the slides along its own track (the track only gets
-        shorter: no new angle, no new copper; W16 HUB_RBIAS / HPL_PRI_N: a fan-out via one pitch from a pad stub), then each
-        step away from the end and both sideways."""
-        for d, v, (ex, ey) in cands:
-            for nx, ny in via_slides(v, segs):
-                yield v, nx, ny
-            for step in sorted(UNSEAL_STEPS)[-2:][::-1]:    # fable-opens: then straight along the board axes, longest first (W16
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):     # HUB_RBIAS opens only with the crystal via 0.3 mm left)
-                    yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
-            ux, uy = (v["x"] - ex) / (d or 1), (v["y"] - ey) / (d or 1)
-            for step in UNSEAL_STEPS:
-                for dx, dy in ((ux, uy), (-uy, ux), (uy, -ux)):
-                    yield v, round(v["x"] + dx * step, 4), round(v["y"] + dy * step, 4)
 
     def _try_move(cur, net, rec, moves, pockets=(), room=0.0):
         """Move the vias of `moves` [(via, nx, ny)] on a copy of `cur`, then search and lay `rec`; the laid board, or None."""
@@ -1397,7 +1398,7 @@ def _r_unseal(base, out, gaps, ctx):
                 pockets = [(e, rec[k].get("layer")) for e, k in zip(ends, ("a", "b"))
                            if not _escapes(M, net, e, rec[k].get("layer"), lays, extra=room)]
                 t_net, res["open_fails"], res["krt_s"] = time.monotonic(), 0, 0.0
-                legal = [m for m in dict.fromkeys((id(v), nx, ny) for v, nx, ny in _unseal_moves(cands, B["segs"]))]
+                legal = [m for m in dict.fromkeys((id(v), nx, ny) for v, nx, ny in unseal_moves(cands, B["segs"]))]
                 byid = {id(v): v for _d, v, _e in cands}
                 legal = [(byid[i], nx, ny) for i, nx, ny in legal if _via_probe(M, byid[i], nx, ny)]
                 opens = lambda ms: all(_escapes(M, net, pt, lay_, lays, extra=room, moved=ms) for pt, lay_ in pockets)
