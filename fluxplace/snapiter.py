@@ -13,6 +13,7 @@ from . import hrgeom as HG
 
 CENTRED = "track_not_centered_on_via"
 GRID_MM = 2.0          # PHASE3F A6: spatial bucket of the clearance check (2 mm cells)
+AT_MM = 0.0005         # a track end this close to a via centre is on it; KiCad flags anything further (W16: an end 0.005 mm off was left as "centred")
 JOINT_MM = 0.005       # track ends this close to a snapped end move with it (the snapvias.snap_text rule)
 
 
@@ -366,7 +367,7 @@ def _via_to_end(src, dst, skip, only=None, locked_ok=False, protect=()):
             for w in (0, 1):
                 e = t.GetStart() if w == 0 else t.GetEnd()
                 d = math.hypot(mm(e.x - c.x), mm(e.y - c.y))
-                if d <= 0.005:
+                if d <= AT_MM:
                     at.append((t, w))
                 elif d <= r:
                     off.append((t, w, e))
@@ -382,8 +383,12 @@ def _via_to_end(src, dst, skip, only=None, locked_ok=False, protect=()):
             skipped.append(row + [f"{len(pts)} different end points"])
             continue
         target = pcbnew.VECTOR2I(off[0][2].x, off[0][2].y)
-        if any((p.IsOnLayer(pcbnew.F_Cu) or p.IsOnLayer(pcbnew.B_Cu)) and p.GetNetCode() == v.GetNetCode() and p.HitTest(c) for p in b.GetPads()):
-            skipped.append(row + ["via sits in a pad"])
+        # a via in a pad may move only while its whole copper stays on that pad (the pad joint is unchanged; the DRC guard judges the rest)
+        ring = [pcbnew.VECTOR2I(int(target.x + pcbnew.FromMM(r) * math.cos(k * math.pi / 4)), int(target.y + pcbnew.FromMM(r) * math.sin(k * math.pi / 4)))
+                for k in range(8)]
+        inpad = [p for p in b.GetPads() if (p.IsOnLayer(pcbnew.F_Cu) or p.IsOnLayer(pcbnew.B_Cu)) and p.GetNetCode() == v.GetNetCode() and p.HitTest(c)]
+        if any(not all(p.HitTest(q) for q in ring) for p in inpad):
+            skipped.append(row + ["via sits in a pad and would leave it"])
             continue
         v.SetPosition(target)
         for t, w in at:
@@ -423,7 +428,7 @@ def _ends_to_centre(src, dst, skip, only=None, locked_ok=False, protect=()):
             for w in (0, 1):
                 e = t.GetStart() if w == 0 else t.GetEnd()
                 d = math.hypot(mm(e.x - c.x), mm(e.y - c.y))
-                if 0.005 < d <= r:
+                if AT_MM < d <= r:
                     todo.append((t, w, e, d))
         if not todo:
             continue
@@ -532,7 +537,7 @@ def _joiners(src, dst, skip, only=None, locked_ok=False, protect=()):
                 e, o = (t.GetStart(), t.GetEnd()) if w == 0 else (t.GetEnd(), t.GetStart())
                 ex, ey, ox, oy = mm(e.x), mm(e.y), mm(o.x), mm(o.y)
                 d = math.hypot(ex - cx, ey - cy)
-                if d <= 0.005 or d > r:
+                if d <= AT_MM or d > r:
                     continue
                 if t.IsLocked() and not locked_ok:
                     skipped.append([v.GetNetname(), round(cx, 3), round(cy, 3), "locked"])

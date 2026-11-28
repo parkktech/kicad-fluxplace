@@ -425,3 +425,43 @@ def test_via_follow_moves_an_unlocked_via_onto_a_locked_track_end_and_never_edit
     assert _via_pos(dst) == [(10.0, 10.0)]
     moved, _ref = SI._snap(str(src), str(dst), set(), via_follow=True)
     assert moved == 1 and _via_pos(dst) == [(9.9, 10.05)] and _ends(dst) == [((5.0, 10.0), (9.9, 10.05))]
+
+
+def _via_xy(path):
+    import pcbnew
+    v = [x for x in pcbnew.LoadBoard(str(path)).GetTracks() if x.Type() == pcbnew.PCB_VIA_T][0]
+    return (round(pcbnew.ToMM(v.GetPosition().x), 4), round(pcbnew.ToMM(v.GetPosition().y), 4))
+
+
+def test_end_five_microns_off_is_off_centre_and_a_via_in_a_pad_moves_while_it_stays_on_the_pad(tmp_path):
+    """W16 VBATT_PROT: KiCad flags an end 0.005 mm off the centre (it was read as 'on it'); a via in a pad was never moved."""
+    import pcbnew
+    src = tmp_path / "a.kicad_pcb"
+    _mini_board(src, [("A", "B", (10, 10.005), (10, 15), 0.2, False)], [("A", (10, 10), 0.6)])
+    moved, skipped, _t = SI._via_to_end(str(src), str(tmp_path / "o.kicad_pcb"), set(), None)
+    assert moved == 1 and _via_xy(tmp_path / "o.kicad_pcb") == (10.0, 10.005)
+
+    def with_pad(dst, size):
+        _mini_board(dst, [("A", "B", (10.04, 10.01), (10, 15), 0.2, False)], [("A", (10, 10), 0.6)])
+        b = pcbnew.LoadBoard(str(dst))
+        fp = pcbnew.FOOTPRINT(b)
+        fp.SetReference("Q1")
+        pad = pcbnew.PAD(fp)
+        pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        pad.SetShape(pcbnew.F_Cu, pcbnew.PAD_SHAPE_RECT)
+        pad.SetSize(pcbnew.F_Cu, pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
+        ls = pcbnew.LSET()
+        ls.AddLayer(pcbnew.F_Cu)
+        pad.SetLayerSet(ls)
+        pad.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(10), pcbnew.FromMM(10)))
+        pad.SetNet(b.FindNet("A"))
+        fp.Add(pad)
+        b.Add(fp)
+        pcbnew.SaveBoard(str(dst), b)
+    big, small = tmp_path / "big.kicad_pcb", tmp_path / "small.kicad_pcb"
+    with_pad(big, 3.0)
+    moved, skipped, _t = SI._via_to_end(str(big), str(tmp_path / "ob.kicad_pcb"), set(), None)
+    assert moved == 1 and skipped == [] and _via_xy(tmp_path / "ob.kicad_pcb") == (10.04, 10.01)
+    with_pad(small, 0.62)                                   # the moved via would hang over the pad edge
+    moved, skipped, _t = SI._via_to_end(str(small), str(tmp_path / "os.kicad_pcb"), set(), None)
+    assert moved == 0 and "would leave it" in skipped[0][3]
