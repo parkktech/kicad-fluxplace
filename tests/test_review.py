@@ -873,3 +873,19 @@ def test_no_mpn_at_all_is_a_fail_and_the_constraints_can_name_the_map(tmp_path):
             S.resolve_map(None, {"project": {"mpn_map": "nope.json"}}, str(cons_path))
     finally:
         S.MAP_OVERRIDE = None
+
+
+# ---- review grading: PAIR_VIA_STUB by physics -------------------------------------
+def test_via_stub_graded_by_resonance():
+    from fluxplace import review as RV
+    vs = {"net": "USB_DP", "x": 1.0, "y": 2.0, "used": ["F.Cu", "In1.Cu"], "stub_mm": 0.62, "dead": False}
+    f = RV._via_stub_finding(vs, "USB_DP", 4.4, {})
+    assert f["level"] == RV.INFO and "0.62 mm" in f["msg"] and "GHz" in f["msg"]            # ~57 GHz >> 1.2 GHz
+    f = RV._via_stub_finding(dict(vs, net="PCIE_TX_P", stub_mm=0.62), "PCIE_TX_P", 4.4, {})
+    assert f["level"] == RV.INFO                                                              # 57 GHz > 20 GHz
+    f = RV._via_stub_finding(dict(vs, stub_mm=3.0), "PCIE_TX_P", None, {})
+    assert f["level"] == RV.WARN and "er 4.0 assumed" in f["msg"]                             # 3 mm -> 12.5 GHz < 20 GHz
+    f = RV._via_stub_finding(vs, "FOO_P", 4.4, {})
+    assert f["level"] == RV.WARN and "rate unknown" in f["msg"]
+    f = RV._via_stub_finding(vs, "FOO_P", 4.4, {"pairs": {"FOO_": {"bit_rate_mbps": 100000}}})
+    assert f["level"] == RV.WARN

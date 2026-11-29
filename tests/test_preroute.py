@@ -228,3 +228,15 @@ def test_escaped_pin_group_and_via_in_pad():
     assert PR._escaped(B, segs, c, part)                    # via in pad
     B["vias"][0]["net"] = "X"
     assert not PR._escaped(B, segs, c, part)
+
+
+def test_ratsnest_crossings_is_info_once_nothing_is_open(tmp_path):
+    b = (g.two("R1", 10, 10, "A", "A2") + g.two("R2", 50, 50, "A", "A3")
+         + g.two("R3", 50, 10, "B", "B2") + g.two("R4", 10, 50, "B", "B3"))
+    facts = lambda p: {"board_path": p, "parts": {}, "net_pads": {}}
+    lvl = lambda p: [x["level"] for x in R.check_preroute(facts(p), None, {}) if x["code"] == "RATSNEST_CROSSINGS"]
+    assert lvl(g.board(tmp_path, b)) == ["WARN"]                                   # unrouted: still a placement warning
+    sg = lambda pts, n: "".join(f'(segment (start {a[0]} {a[1]}) (end {c[0]} {c[1]}) (width 0.2) (layer "F.Cu") (net "{n}"))\n'
+                                for a, c in zip(pts, pts[1:]))
+    routed = b + sg([(9.5, 10), (9.5, 30), (49.5, 30), (49.5, 50)], "A") + sg([(49.5, 10), (30, 10), (30, 45), (9.5, 45), (9.5, 50)], "B")
+    assert lvl(g.board(tmp_path, routed, name="r.kicad_pcb")) == ["INFO"]

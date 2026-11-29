@@ -265,6 +265,13 @@ def via_stubs(B, nets, min_mm=0.05):
     return out
 
 
+def stub_resonance(stub_mm, er, rate_mbps):
+    """(f_res GHz, limit GHz): quarter-wave resonance of an open barrel stub, c / (4 L sqrt(er)), and the highest frequency of interest,
+    5 x Nyquist (= 2.5 x bit rate).  limit is None when the interface rate is unknown."""
+    f = 299.792458 / (4.0 * stub_mm * math.sqrt(er)) if stub_mm > 0 else float("inf")      # c in mm/ns -> GHz
+    return f, (2.5 * rate_mbps / 1000.0 if rate_mbps else None)
+
+
 def strip_dead_vias(text, B, nets):
     """board text without the leftover vias of `nets` (via_stubs `dead`: the pair never changes layer there) -> (text, [stub rows])."""
     from . import boardtext as BT

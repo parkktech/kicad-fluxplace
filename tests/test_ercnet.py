@@ -194,3 +194,23 @@ def test_decap_table_is_what_the_findings_are_graded_from():
     rows = E.decap_table(_rail_gnd(), pos)
     assert rows == [{"ic": "U1", "net": "+3V3", "pins": ["1"], "caps": ["C1"], "pin": "1", "cap": "C1", "dist": 9.0}]
     assert E.decap_table(_rail_gnd(), {})[0]["dist"] is None and E.decap_limit({"lint": {"decap_mm": 2}}) == 2.0
+
+# ---- PASSIVE_VALUE: a Value that is a part number is not a scalar passive ----------
+def _l(ref, value, mpn=None, pads=2):
+    c = {"ref": ref, "value": value, "lib": "x", "fp": "x"}
+    if mpn:
+        c["mpn"] = mpn
+    nets = {f"N{ref}{i}": [[ref, str(i)]] for i in range(1, pads + 1)}
+    return _spec([c], nets)
+
+
+def test_passive_value_not_flagged_for_mpn_value_or_multiwinding_part():
+    assert _codes(E.run(_l("L400", "ACT45B-510-2P", mpn="ACT45B-510-2P-TL003", pads=4)), "PASSIVE_VALUE") == []
+    assert _codes(E.run(_l("L2", "ACT45B-510-2P", mpn="ACT45B-510-2P-TL003")), "PASSIVE_VALUE") == []      # value is a prefix of the MPN
+    assert _codes(E.run(_l("L3", "garbage", pads=4)), "PASSIVE_VALUE") == []                              # 4 pads
+    assert _codes(E.run(_l("L4", "XYZ-12-AB")), "PASSIVE_VALUE") == []                                      # MPN-shaped
+
+
+def test_passive_value_still_flagged_for_two_pad_garbage():
+    assert len(_codes(E.run(_l("L5", "garbage")), "PASSIVE_VALUE")) == 1
+    assert len(_codes(E.run(_l("R9", "tbd", mpn="RC0603FR-07")), "PASSIVE_VALUE")) == 1

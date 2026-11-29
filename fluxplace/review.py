@@ -265,6 +265,31 @@ def _limit_challenge(r, unit, facts, cons):
                       r.get("target") or r["limit"], explicit, cons, log_dir, f"intra-pair skew of {r['p']}/{r['n']}")
 
 
+def _stackup_er(path):
+    """mean dielectric epsilon_r of the board's stackup, or None when it has none."""
+    try:
+        ers = [r["epsilon_r"] for r in parse_stackup_text(open(path, errors="replace").read()) if r["type"] != "copper"]
+    except OSError:
+        ers = []
+    return sum(ers) / len(ers) if ers else None
+
+
+def _via_stub_finding(vs, p, er, cons):
+    """PAIR_VIA_STUB graded by physics: WARN only when the stub's quarter-wave resonance is below 5 x Nyquist of the pair's interface
+    (unknown rate: WARN); INFO with the numbers otherwise."""
+    from . import netclass as NC, pairaudit as PA_, budget as BG
+    fam = BG.family_of((cons or {}).get("pairs"), p)
+    rate = ((cons or {}).get("pairs", {}).get(fam, {}) if fam else {}).get("bit_rate_mbps") or NC.PAIR_RATE_MBPS.get(NC.pair_kind(p))
+    er_note = "" if er else " (er 4.0 assumed: no stackup er)"
+    f_res, lim = PA_.stub_resonance(vs["stub_mm"], er or 4.0, rate)
+    tail = " (the pair never changes layer there: remove the via)" if vs["dead"] else ""
+    base = f"{vs['net']}: via at ({vs['x']:.3f}, {vs['y']:.3f}) used on {'/'.join(vs['used'])} only: {vs['stub_mm']:.2f} mm barrel stub"
+    if lim is None:
+        return _f(WARN, "PAIR_VIA_STUB", f"{base}; interface rate unknown, stub not graded{er_note}{tail}")
+    nums = f"; stub {vs['stub_mm']:.2f} mm resonates at {f_res:.1f} GHz, limit 5 x Nyquist = {lim:.2f} GHz ({rate:g} Mb/s){er_note}"
+    return _f(WARN if f_res < lim else INFO, "PAIR_VIA_STUB", base + nums + tail)
+
+
 def _pairs_from_audit(facts, cons):
     """PAIR_* findings from the routing audit (qualaudit / pairaudit) when the board file is readable, else None."""
     path = facts.get("board_path") or facts.get("board")
@@ -284,14 +309,14 @@ def _pairs_from_audit(facts, cons):
     gated = lambda m: pair_gated(cons, m)
     out = []
     from . import pairaudit as PA_
+    st_er = _stackup_er(path)
     for r in rows:
         if r["status"] == "unknown" and gated(r["p"]):      # D71cx: an unmeasured pair or a leg that misses KiCad's total cannot pass
             out.append(_f(FAIL, r.get("code") or "PAIR_UNMEASURED", f"{r['p']}/{r['n']}: {r['why']}"))     # also PAIR_DELAY_UNKNOWN: per pair, a FAIL
             continue
         if gated(r["p"]):                                  # a via whose barrel runs past the copper that uses it is an open stub
             for vs in r.get("via_stubs") or []:
-                out.append(_f(WARN, "PAIR_VIA_STUB", f"{vs['net']}: via at ({vs['x']:.3f}, {vs['y']:.3f}) used on {'/'.join(vs['used'])} only: "
-                                                   f"{vs['stub_mm']:.2f} mm barrel stub" + (" (the pair never changes layer there: remove the via)" if vs["dead"] else "")))
+                out.append(_via_stub_finding(vs, r["p"], st_er, cons))
         if r["status"] == "complete" and r.get("over_target") and gated(r["p"]):      # D71cv: over the target, inside the maximum: passes, said so
             out.append(_f(INFO, "PAIR_SKEW_OVER_TARGET", PA_.over_target_line(r["p"], r["n"], r["skew"], r["target"], r["limit"], r.get("unit", "mm"))))
         tap = max([x["mm"] for x in r.get("stubs") or []] + [0.0])
@@ -1956,14 +1981,20 @@ def check_preroute(facts, spec, cons):
         return [_f(WARN, "PREROUTE_UNAVAILABLE", f"pre-route checks could not run: {e}")]
     out = [dict(_f(x["level"], x["code"], x["msg"], refs=x["refs"]), **({"relevance": x["relevance"]} if x.get("relevance") else {}))
            for x in found]
+    codes = {f["code"] for f in out}
     try:                                                 # the coarse-route estimate predicts routing: on a routed board it is information
-        routed = PR.is_routed(RD.load(path)) if any(f["code"] == "CONGESTION" for f in out) else False
+        B = RD.load(path)
+        from . import routeconn as RC
+        info = set()
+        if "CONGESTION" in codes and PR.is_routed(B):
+            info.add("CONGESTION")
+        if "RATSNEST_CROSSINGS" in codes and not any(v > 0 for v in RC.open_by_net(path).values()):      # a placement metric: meaningless once nothing is open
+            info.add("RATSNEST_CROSSINGS")
     except Exception:                                    # noqa: BLE001
-        routed = False
-    if routed:
-        for f in out:
-            if f["code"] == "CONGESTION":
-                f["level"], f["msg"] = INFO, "(routed board: information) " + f["msg"]
+        info = set()
+    for f in out:
+        if f["code"] in info:
+            f["level"], f["msg"] = INFO, "(routed board: information) " + f["msg"]
     return out
 
 

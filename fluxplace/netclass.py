@@ -97,6 +97,9 @@ def pair_kind(net):
     return "other"
 
 
+PAIR_RATE_MBPS = {"usb2": 480.0, "usb3": 5000.0, "pcie": 8000.0, "eth": 1000.0}     # line rate of the interface class; `[pairs.F] bit_rate_mbps` overrides
+
+
 FAST_TOK = {"SCK", "SCLK", "MOSI", "MISO", "I2S", "BCLK", "LRCLK", "LRCK", "SDIO", "QSPI", "SPI", "ANT", "FEED",
             "ANTENNA", "RF"}
 

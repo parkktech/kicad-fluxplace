@@ -109,6 +109,20 @@ def _value_ok(ref, value):
     return bool(_L_VAL.fullmatch(tok))
 
 
+_MPN_LIKE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)+$")     # letters+digits joined by dashes, no unit
+
+
+def _scalar_passive(m, ref, c):
+    """False for a part whose Value is a part number, not a number + unit: Value equals (or starts) its MPN, more than two
+    pads (common-mode choke, array), or an MPN-shaped Value.  A 2-pad R/L/C with a garbage Value stays a scalar passive."""
+    val = (c.get("value") or "").strip()
+    mpn = (c.get("mpn") or "").strip().lower()
+    if mpn and val and (val.lower() == mpn or mpn.startswith(val.lower())):
+        return False
+    pads = {str(p) for r, p in sum(m.net_pins.values(), []) if r == ref} | set((c.get("pinmap") or {}))
+    return len(pads) <= 2 and not _MPN_LIKE.fullmatch(val)
+
+
 def _index(idx):
     if idx is not None:
         return idx
@@ -290,6 +304,8 @@ def _check_passives(m, cons, out):
             continue
         value = c.get("value", "")
         if not _value_ok(ref, value):
+            if not _scalar_passive(m, ref, c):
+                continue
             out.append(dict(severity="warning", code="PASSIVE_VALUE",
                             msg=f"{ref} value '{value}' does not parse to a number + unit",
                             refs=[ref]))
