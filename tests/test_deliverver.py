@@ -204,3 +204,10 @@ def test_board_dnp_on_a_carried_fitted_mpn_line_is_marked_dnp(tmp_path):
     rep, rows = _bom(tmp_path, new=new)
     by = {r["Refs"]: r for r in rows}
     assert by["C9"]["Notes"].startswith("DO NOT POPULATE") and "keeps this note" in by["C9"]["Notes"]
+
+
+def test_datasheets_found_in_project_docs_from_a_deep_run_folder(tmp_path):
+    # W16: board at W16/stageA/route-11/resume-13/fab-src (5 levels down) never reached <project>/docs/datasheets -> P6
+    deep = tmp_path / "W16" / "stageA" / "route-11" / "resume-13" / "fab-src"
+    deep.mkdir(parents=True)
+    assert str(tmp_path) in list(DV._ancestors(str(deep / "b.kicad_pcb")))

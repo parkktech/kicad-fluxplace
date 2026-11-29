@@ -698,10 +698,15 @@ def _listdir(d):
 
 
 def _ancestors(board):
+    """Every folder from the board's up to the root: a board deep in a run tree (W16/stageA/route-11/resume-13/fab-src) still
+    finds the project's docs/datasheets."""
     d = os.path.dirname(os.path.abspath(board))
-    for _ in range(4):
+    while True:
         yield d
-        d = os.path.dirname(d)
+        up = os.path.dirname(d)
+        if up == d:
+            return
+        d = up
 
 
 def _verify_line(findings, fab_dir, baseline=None):

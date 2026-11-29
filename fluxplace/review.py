@@ -260,7 +260,7 @@ def _limit_challenge(r, unit, facts, cons):
     except ValueError:
         explicit = False
     bp = facts.get("board_path") or facts.get("board")
-    log_dir = os.path.dirname(os.path.abspath(bp)) if isinstance(bp, str) and bp else None
+    log_dir = facts.get("log_dir") or (os.path.dirname(os.path.abspath(bp)) if isinstance(bp, str) and bp else None)   # log_dir: an input board's folder (a previous delivery) is never written
     return LM.regrade("pair_skew", NC.pair_kind(r["p"]), f"{r['p']}/{r['n']}", float(r["skew"]), float(r["limit"]), unit,
                       r.get("target") or r["limit"], explicit, cons, log_dir, f"intra-pair skew of {r['p']}/{r['n']}")
 
@@ -2442,7 +2442,7 @@ def ai_waive(out, facts, cons, ds_dir):
     if not DC.enabled(cons):
         return out
     bp = facts.get("board_path") or facts.get("board")
-    log_dir = os.path.dirname(os.path.abspath(bp)) if isinstance(bp, str) and bp else None
+    log_dir = facts.get("log_dir") or (os.path.dirname(os.path.abspath(bp)) if isinstance(bp, str) and bp else None)   # log_dir: an input board's folder (a previous delivery) is never written
     mpns = facts.get("mpn_map", {})
     left = int(((cons or {}).get("ai") or {}).get("waive_max", AI_WAIVE_MAX))
     res = []

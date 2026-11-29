@@ -196,7 +196,7 @@ def cmd_deliver(a):
     fc_rep = _deliver_fabconform(a)
     a._fc_rep = fc_rep
     _deliver_jlc(a)
-    a._review_prev = lambda board: _review_findings(a, board, "deliver")[0]     # P2: same spec/constraints/waivers/datasheets as the delivered board
+    a._review_prev = lambda board: _review_findings(a, board, "deliver", log_dir=os.path.join(a.out, "review", "prev-board-decisions"))[0]     # P2: same spec/constraints/waivers/datasheets as the delivered board
     docs = list(a.doc or [])
     if a.brief:
         docs.append(a.brief)
@@ -1683,7 +1683,7 @@ def _open_gate(a):
         OG.refuse(board, C.load(getattr(a, "constraints", None)), getattr(a, "waive", None))
 
 
-def _review_findings(a, board, stage):
+def _review_findings(a, board, stage, log_dir=None):
     """Run the design review on `board` with the args of `a`; returns (findings, facts)."""
     import json as _json
     from fluxplace import review as R
@@ -1692,6 +1692,8 @@ def _review_findings(a, board, stage):
     cons = C.load(getattr(a, "constraints", None))
     facts = R.facts_from_board(board, mpn_map=_S.resolve_map(getattr(a, "mpn_map", None), cons, getattr(a, "constraints", None)))
     facts.setdefault("board_path", board)
+    if log_dir:
+        facts["log_dir"] = log_dir
     spec = None
     spec_path = getattr(a, "spec", None)
     if spec_path:
