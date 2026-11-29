@@ -114,7 +114,7 @@ Runs on the spec netlist when `--spec` is given (else the board's), pin names fr
 
 | code | level | meaning |
 |---|---|---|
-| DECAP_MISSING | WARN | IC power pin on a rail with no capacitor rail-to-ground |
+| DECAP_MISSING | WARN | IC power pin on a rail with no capacitor rail-to-ground (not for a part whose datasheet fact says `no_supply`: protection array, passive network) |
 | DECAP_FAR | WARN | nearest such capacitor farther than `[lint] decap_mm` (default 5.0), pad to pad, placed board only |
 | I2C_PULLUP_MISSING | WARN | SDA/SCL-named net with no resistor to a rail |
 | PASSIVE_VALUE | WARN / INFO | R/C/L value does not parse to number + unit; INFO for a pull resistor outside `[erc] pull_min_ohm`..`pull_max_ohm` (1k..100k) |

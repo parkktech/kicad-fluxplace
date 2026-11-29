@@ -463,10 +463,11 @@ def check_timing(facts, cons):
     return TM.check(board, facts, cons, open_nets)
 
 
-def check_erc(facts, spec, cons):
+def check_erc(facts, spec, cons, ds_dir=None):
     """Schematic-level electrical checks (ercnet): decoupling per IC rail, I2C pull-ups,
-    passive values, nets with no driver. The spec's netlist when given, else the board's."""
-    from . import ercnet as EN
+    passive values, nets with no driver. The spec's netlist when given, else the board's.
+    ds_dir: the datasheet facts (a `no_supply` part wants no decoupling)."""
+    from . import ercnet as EN, elec as EL
     if spec and spec.get("nets"):
         src = spec
     else:
@@ -476,7 +477,7 @@ def check_erc(facts, spec, cons):
                 for net, rows in (facts.get("net_pads") or {}).items() for ref, num in rows]
         src = pads
     out = []
-    for f in EN.run(src, cons or {}, board_facts=facts):
+    for f in EN.run(src, cons or {}, board_facts=facts, elec=(EL.load_facts(ds_dir), facts.get("mpn_map"))):
         out.append(_f(WARN if f["severity"] == "warning" else INFO, f["code"], f["msg"], f["refs"]))
     return out
 
@@ -2373,7 +2374,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_match_groups(facts, cons)
     out += check_timing(facts, cons)
     out += check_blocks(facts, spec, cons)
-    out += check_erc(facts, spec, cons)
+    out += check_erc(facts, spec, cons, ds_dir)
     out += check_rf(facts, cons)
     out += check_parts(facts, spec, partdata, cons, idx=idx, ds_dir=ds_dir)
     out += check_spec_sync(facts, spec)

@@ -201,7 +201,11 @@ def pin_demand(B, cons=None, spec=None, own=None, facts=None, mpn_map=None):
       only a larger capacitor is there (bulk parked at the pin)        -> verdict "over-target-pass" (named, not failed)
       no capacitor of at least value / COVER_DECADE is there           -> verdict "fail" (the pin is bare)
     dist_mm = distance of the nearest of the IC's own parts to the pad; cover = {ref, uf, dist_mm} of the nearest larger
-    capacitor or None. Ownership and the `near` rule are not changed: this is a second reading of the same table."""
+    capacitor or None. Ownership and the `near` rule are not changed: this is a second reading of the same table.
+    Plus the review's own rule, before routing (ercnet.decap_table, limit `[lint] decap_mm`): every IC and rail whose worst supply
+    pin has no capacitor to ground within the limit and has no row above -> verdict "fail", parts = the IC's own capacitors on the
+    rail (none: the netlist gives it no capacitor), dist_mm / nearest = the nearest capacitor of the rail, whoever owns it.
+    pins = the supply pads the row was graded on (None: not known, every pad counted)."""
     from . import powerbudget as PB
     if own is None:
         own, _links = ownership(B, None, cons, spec)
@@ -237,14 +241,28 @@ def pin_demand(B, cons=None, spec=None, own=None, facts=None, mpn_map=None):
         pad = min(pins, key=lambda q: math.hypot(q["x"] - parts[ref]["pos"][0], q["y"] - parts[ref]["pos"][1]))["num"]
         out.append({"ic": ic, "pad": pad, "net": net, "parts": refs, "uf": uf, "dist_mm": round(dist, 2), "limit_mm": PB.BYPASS_MAX_MM,
                     "cover": {"ref": near[0][1], "uf": near[0][2], "dist_mm": near[0][0]} if near else None, "pin_kind": kind,
-                    "verdict": "over-target-pass" if near else "fail"})
+                    "pins": [str(q["num"]) for q in pins] if kind == "supply" else None, "verdict": "over-target-pass" if near else "fail"})
+    if (spec or {}).get("nets"):
+        from . import ercnet as EN
+        lim, have = EN.decap_limit(cons), {(r["ic"], r["net"]) for r in out}
+        pos = {(q["ref"], str(q["num"])): (q["x"], q["y"]) for ps in pads.values() for q in ps}
+        for r in EN.decap_table(spec, pos, elec=(facts, mpn_map)):
+            if r["dist"] is None or r["dist"] <= lim or (r["ic"], r["net"]) in have:
+                continue
+            mine = sorted(ref for ref, o in own.items() if (o["ic"], o["net"]) == (r["ic"], r["net"]) and cap_of(ref))
+            out.append({"ic": r["ic"], "pad": r["pin"], "net": r["net"], "parts": mine, "uf": min((cap_of(x) for x in mine), default=None),
+                        "dist_mm": round(r["dist"], 2), "limit_mm": lim, "cover": None, "pin_kind": "supply", "pins": r["pins"],
+                        "nearest": r["cap"], "verdict": "fail",
+                        "detail": f"nearest capacitor {r['cap']}; {len(r['pins'])} supply pin(s) on the rail, " + (
+                            f"{len(mine)} capacitor(s) of its own" if mine else "no capacitor of its own in the netlist")})
     return out
 
 
 def rehome(B, cl, cons=None, spec=None, demand=None):
     """Per-pin demand applied to the cluster table (P5): for every pin_demand row the IC's own bypass part nearest to the pin
     leaves the cluster that holds it (the `near` rule parked it at another IC's pin, or it is far) and joins its own IC's
-    cluster: served pad = the row's pad, how = "pin-demand", sure, limit from the one support table. Mutates `cl`.
+    cluster: served pad = the row's pad, how = "pin-demand", sure, limit from the one support table (at most the row's). A part
+    already home is re-served inside its cluster when it sits at a tie-off pad while the supply pin is bare. Mutates `cl`.
     -> {ref: {from, to, pad, dist}}. A part already in its own IC's cluster is not listed (nothing to do)."""
     from . import powerbudget as PB
     parts = B["parts"]
@@ -253,17 +271,34 @@ def rehome(B, cl, cons=None, spec=None, demand=None):
     by_ic = {c["ic"]: c for c in cl}
     out = {}
     for p in rows:
+        if not p["parts"]:
+            continue                                     # the netlist gives the IC no capacitor on the rail: nothing to deal
         pin = next(q for q in parts[p["ic"]]["pads"] if str(q["num"]) == str(p["pad"]) and q["net"] == p["net"])
         d = {}
         for r in p["parts"]:
             via = next(q for q in parts[r]["pads"] if q["net"] == p["net"])
             d[r] = math.hypot(via["x"] - pin["x"], via["y"] - pin["y"])
-        ref = min(sorted(d), key=lambda r: d[r])
+        near = sorted(d, key=lambda r: (d[r], r))
+        ref = near[0]
         src = where.get(ref)
-        if src is None or src["ic"] == p["ic"]:
+        if src is None:
             continue
+        if src["ic"] == p["ic"]:
+            # the part is home but the supply pin is bare: a part that serves this pin takes the pin's limit; else the nearest one parked
+            # at a pad that is no supply pin (a tie-off) serves it. Never a part the owner dealt or a datasheet distance holds at its pad
+            home = [x for r in near if where.get(r) is src for x in src["supports"] if x["ref"] == r and x["how"] != "explicit" and not x["edge"]]
+            at = next((x for x in home if str(x["pad"]) == str(pin["num"])), None)
+            if at is not None:
+                at["limit"] = min(at["limit"], p["limit_mm"])
+                at["target"] = min(at["target"], at["limit"])
+                continue
+            ref = next((x["ref"] for x in home if str(x["pad"]) not in (p.get("pins") or [str(x["pad"])])), None)
+            if ref is None:
+                continue
         s = next(x for x in src["supports"] if x["ref"] == ref)
         row = PB.support_row(B, cons, spec, ref, p["net"], None, ic=p["ic"], pad=pin["num"])
+        row["max"] = min(row["max"], p["limit_mm"])
+        row["target"] = min(row["target"], row["max"])
         dist = max(0.0, d[ref] - HALO_MM) if _pitch(parts[p["ic"]]) <= 0.5 else d[ref]
         src["supports"].remove(s)
         left = s["pad"]

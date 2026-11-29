@@ -585,3 +585,11 @@ def test_hard_keepout_without_limit_gone_is_not_measured_and_soft_gone_is_not_me
     h = {r["name"]: r for r in BG.honoured([ko, soft], [])}
     assert h["U1 area"]["status"] == "not_measured" and h["U1 area"]["gone"] is True
     assert h["C9 -> X"]["status"] == "not_measured" and h["C9 -> X"]["gone"] is True
+
+
+def test_a_review_graded_pin_row_keeps_its_own_detail(tmp_path):
+    plan = {"pin_demand": [{"ic": "U13", "pad": "8", "net": "+3V3", "parts": [], "uf": None, "dist_mm": 14.66, "limit_mm": 5.0, "cover": None,
+                            "verdict": "fail", "detail": "nearest capacitor C404; 2 supply pin(s) on the rail, no capacitor of its own in the netlist"}]}
+    r, = [r for r in BG.table(usb_board(tmp_path), USB, plan=plan) if r["metric"] == "pin-bypass"]
+    assert (r["name"], r["value"], r["max"], r["verdict"], r["hard"], r["refs"]) == ("U13.8 own bypass ()", 14.66, 5.0, "fail", False, ["U13"])
+    assert r["detail"].startswith("nearest capacitor C404")

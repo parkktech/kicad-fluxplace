@@ -176,3 +176,21 @@ def test_waive_drops_matching_finding():
     f = E.run(_rail_gnd(caps=()))
     assert E.waive(f, ["DECAP_MISSING:U1"]) == []
     assert len(E.waive(f, ["DECAP_MISSING:U9"])) == 1
+
+
+# ---- the placer reads the same rows; a part with no supply pin wants no capacitor (ledger 2026-11-28 decap)
+def test_decap_no_supply_fact_wants_no_capacitor():
+    spec = _rail_gnd(caps=())
+    spec["components"][0]["mpn"] = "TVS6"
+    assert len(_codes(E.run(spec), "DECAP_MISSING")) == 1
+    assert _codes(E.run(spec, elec=({"TVS6": {"no_supply": True}}, {})), "DECAP_MISSING") == []
+    del spec["components"][0]["mpn"]
+    assert _codes(E.run(spec, elec=({"TVS6": {"no_supply": True}}, {"U9": "TVS6"})), "DECAP_MISSING") != []    # another part's fact
+    assert _codes(E.run(spec, elec=({"TVS6": {"no_supply": True}}, {"U1": "TVS6"})), "DECAP_MISSING") == []    # MPN from the map
+
+
+def test_decap_table_is_what_the_findings_are_graded_from():
+    pos = {("U1", "1"): (0.0, 0.0), ("C1", "1"): (9.0, 0.0), ("C1", "2"): (9.0, 1.0)}
+    rows = E.decap_table(_rail_gnd(), pos)
+    assert rows == [{"ic": "U1", "net": "+3V3", "pins": ["1"], "caps": ["C1"], "pin": "1", "cap": "C1", "dist": 9.0}]
+    assert E.decap_table(_rail_gnd(), {})[0]["dist"] is None and E.decap_limit({"lint": {"decap_mm": 2}}) == 2.0

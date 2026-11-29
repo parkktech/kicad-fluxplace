@@ -1658,7 +1658,8 @@ def cmd_lint(a):
     # schematic-level checks: the spec's netlist (pin names, values) + placed pad positions when a board is given
     if not a.board and not (spec and spec.get("nets")):
         raise SystemExit("lint: spec has no nets; give --board (the placed pads) to lint")
-    erc = EN.run(spec if spec and spec.get("nets") else pads, cons, board_facts=facts)
+    from fluxplace import powerbudget as PB
+    erc = EN.run(spec if spec and spec.get("nets") else pads, cons, board_facts=facts, elec=PB.facts_for(cons, spec))
     findings += EN.waive(erc, a.waive)
     n = L.summarize(findings)
     if a.json:

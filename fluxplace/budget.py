@@ -461,7 +461,7 @@ def table(B, cons, spec=None, stack=None, plan=None, fixed=()):
                        None if cv else p["limit_mm"], "per-pin demand: the IC's own bypass within the support limit (clusters.pin_demand)", "INF",
                        not cv, refs=list(p["parts"]) + [p["ic"]], nets=[p["net"]],
                        detail=(f"only a larger capacitor at the pin: {cv['ref']} {cv['uf']:g} uF at {cv['dist_mm']:g} mm" if cv
-                               else "no capacitor at the pin"), derived="default support limit"))
+                               else p.get("detail") or "no capacitor at the pin"), derived="default support limit"))
     from . import clusters as CL
     cl = CL.build(B, cons, spec)[0]
     home, esc = homes(B, cons, spec, cl=cl), escape_rows(B, cons)

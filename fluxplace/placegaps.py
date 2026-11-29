@@ -179,18 +179,20 @@ def _excess(r):
 
 @detector(*(k for k in ORDER if k.startswith("row-")))
 def detect_rows(ctx):
-    """A gap per hard row not met: budget rows (verdict fail) and intent rows (met False). Other-kind rows keep their own kind."""
+    """A gap per hard row not met: budget rows (verdict fail) and intent rows (met False); a soft gap per bare supply pin (pin-bypass
+    row, derived limit). Other-kind rows keep their own kind."""
     out, sep_b, sep_i = [], {}, {}                         # separation rows by name: budget table / intent check (one gap per named row)
     far = {f["ref"] for f in ctx.need("_far", lambda: far_supports(ctx)) or []}
     for r in ctx.rows() or []:
-        if r.get("hard") and r.get("verdict") == "fail":
+        if (r.get("hard") or r.get("metric") == "pin-bypass") and r.get("verdict") == "fail":
             if r.get("kind") == "support" and r.get("metric") == "distance" and (r.get("refs") or [None])[0] in far:
                 continue                                        # graded as a support-far gap (which carries this row)
-            soft = r.get("kind") == "rail" and _excess(r) <= rail_tolerance(ctx.get("cons"))      # inside the model's error: soft, never outranks a hard row
+            # soft, never outranks a hard row: a rail inside the model's error; a bare supply pin (its limit is derived, the review warns on it)
+            soft = not r.get("hard") or (r.get("kind") == "rail" and _excess(r) <= rail_tolerance(ctx.get("cons")))
             out.append(gap(row_kind(r), f"{r['name']}|{r.get('metric')}", "plain", _excess(r), r.get("refs") or (), r.get("nets") or (),
                            row=None if soft else f"{r['kind']}:{r['name']}",
                            detail=f"{r.get('metric')} {r.get('value')} limit {r.get('max') if r.get('max') is not None else r.get('target')}"
-                                  + (" (soft: within the rail model error)" if soft else "")))
+                                  + ((" (soft: within the rail model error)" if r.get("hard") else " (soft: derived limit)") if soft else "")))
             if soft:
                 out[-1]["soft"] = True
             if r.get("kind") == "separation":
@@ -1980,11 +1982,12 @@ def _r_re_deal(g, ctx):
     own = {s["ref"]: s for c in ctx.clusters() or [] for s in c["supports"]}
     dist = lambda r: min(math.hypot(q["x"] - pin["x"], q["y"] - pin["y"]) for q in B["parts"][r]["pads"] if q["net"] == net)
     out, seen = [], set()
-    for ref in sorted([r for r in parts if r in mov and r in own], key=lambda r: (dist(r), r))[:2]:
+    free = lambda r: own[r]["how"] != "explicit" and not own[r].get("edge")      # as clusters.rehome: never the owner's or a datasheet seat
+    for ref in sorted([r for r in parts if r in mov and r in own and free(r)], key=lambda r: (dist(r), r))[:2]:
         s = dict(own[ref], ic=ic, pad=pin["num"], how="pin-demand", sure=True, rank=9, dist=dist(ref))
         try:
             lim = PB.support_row(B, cons, spec, ref, net, None, ic=ic, pad=pin["num"])
-            s.update(limit=lim["max"], target=lim["target"])
+            s.update(limit=min(lim["max"], dem["limit_mm"]), target=min(lim["target"], dem["limit_mm"]))
         except Exception:                                   # noqa: BLE001 - the part keeps the limit it had
             pass
         B2 = copy.deepcopy(B)

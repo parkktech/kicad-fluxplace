@@ -109,6 +109,15 @@ def test_rows_detector_hard_fail_only_and_support_rows_fold_into_support_far():
     assert PG.score_terms(r["gaps"])["hard_rows"] == 4 and PG.score_terms(r["gaps"])["decap_far"] == 1
 
 
+def test_a_bare_supply_pin_row_is_a_soft_gap_although_its_limit_is_derived():
+    rows = [{"kind": "support", "name": "U1.8 own bypass ()", "metric": "pin-bypass", "hard": False, "verdict": "fail", "value": 14.7, "max": 5.0, "refs": ["U1"]},
+            {"kind": "support", "name": "U2.1 own bypass (C2)", "metric": "pin-bypass", "hard": False, "verdict": "over-target-pass", "value": 9, "max": None}]
+    r = PG.detect(ctx(rows=rows, _far=[], B=fake_B(), _intent=[]), ["row-pin-bypass"])
+    g, = r["gaps"]
+    assert (g["id"], g["soft"], g["row"]) == ("row-pin-bypass:U1.8 own bypass ()|pin-bypass", True, None) and "soft: derived limit" in g["detail"]
+    assert PG.score_terms(r["gaps"])["hard_rows"] == 0                      # a warning of the review, never a hard row
+
+
 def test_support_starved_by_free_area(monkeypatch):
     B = fake_B()
     far = [{"ref": "C1", "ic": "U1", "pad": "1", "dist": 20.0, "limit": 4.0, "kind": "decap"}]

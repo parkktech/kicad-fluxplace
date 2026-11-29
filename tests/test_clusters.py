@@ -454,3 +454,72 @@ def test_every_default_support_branch_is_marked_derived(tmp_path):
     lims = {s["ref"]: s["limit"] for s in _sup(B, PB.CONS).values()}
     assert all(l["derived"] != "" and l["klass"] == "INF" for l in lims.values())
     assert {l["derived"] for l in lims.values()} == {"default", "default, unverified", "netclass budget"}
+
+
+# ---- the review's decoupling rule is a placement row before routing (ledger 2026-11-28 decap)
+def _graded(tmp_path, caps, name="gr.kicad_pcb", third=False):
+    """U101: pad 1 = VCC and pad 4 = EN on +3V3; U412: pad 1 = VCC on VAUX (its only IC); third: U201, pad 1 = VCC on +3V3.
+    -> (B, spec with the netlist)."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "fixtures"))
+    import powerboard as PB
+    b = g.ic("U101", 10, 10, ["+3V3", "GND", "A1", "+3V3", "A2", "GND"], pitch=1.0)
+    b += g.ic("U412", 60, 10, ["VAUX", "GND", "B1", "B2", "B3", "B4"], pitch=1.0)
+    if third:
+        b += g.ic("U201", 30, 40, ["+3V3", "GND", "D1", "D2", "D3", "D4"], pitch=1.0)
+    for ref, x, y, net, v in caps:
+        b += PB.cap(ref, x, y, net, "GND", v)
+    B = RD.load(g.board(tmp_path, b, name=name, outline=(0, 0, 80, 60)))
+    nets = {}
+    for q in B["pads"]:
+        if q["net"]:
+            nets.setdefault(q["net"], []).append([q["ref"], str(q["num"])])
+    comps = [{"ref": "U101", "value": "XA", "pinmap": {"VCC": "1", "EN": "4"}}, {"ref": "U412", "value": "XB", "pinmap": {"VCC": "1"}},
+             {"ref": "U201", "value": "XC", "pinmap": {"VCC": "1"}}][:3 if third else 2]
+    return B, {"components": comps + [{"ref": c[0], "value": c[4]} for c in caps], "nets": nets}
+
+
+def _review_far(B, spec):
+    from fluxplace import ercnet as EN
+    facts = {"parts": {r: {"pad_abs": {str(q["num"]): (q["x"], q["y"]) for q in p["pads"]}} for r, p in B["parts"].items()}}
+    return sorted(f["refs"][0] for f in EN.run(spec, {}, board_facts=facts) if f["code"] == "DECAP_FAR")
+
+
+def test_pin_demand_lists_every_supply_pin_the_review_would_warn_on(tmp_path):
+    # C412: the only capacitor of VAUX, bulk value, 9 mm from U412's supply pin (the part table: bulk, 15 mm, ok)
+    # C7: flat numbering on +3V3, 2 mm from U101's EN pad and 6 mm from its VCC pad (the part table: near EN, ok)
+    B, spec = _graded(tmp_path, [("C412", 49, 9.5, "VAUX", "10uF"), ("C7", 14, 11, "+3V3", "100nF")])
+    cons = {"power": {"VAUX": {"max_current_ma": 500}}}
+    cl, _ = CL.build(B, cons, spec)
+    assert not CL.far_parts(cl)                                             # the part table alone sees nothing
+    assert _review_far(B, spec) == ["U101", "U412"]
+    rows = {r["ic"]: r for r in CL.pin_demand(B, cons, spec)}               # no bypass-sized part of a planned rail: only the review's rule speaks
+    assert sorted(rows) == ["U101", "U412"]
+    a, b = rows["U101"], rows["U412"]
+    assert (a["pad"], a["net"], a["pins"], a["nearest"], a["limit_mm"], a["verdict"]) == ("1", "+3V3", ["1"], "C7", 5.0, "fail")
+    assert (b["pad"], b["parts"], b["uf"], b["nearest"], b["verdict"]) == ("1", ["C412"], 10.0, "C412", "fail")
+    assert CL.pin_demand(B, {"lint": {"decap_mm": 12}}, spec) == []         # the review's own limit, from the same key
+    assert CL.pin_demand(B, {}, spec, facts={"M": {"no_supply": True}}, mpn_map={"U412": "M"})[0]["ic"] == "U101" and \
+        len(CL.pin_demand(B, {}, spec, facts={"M": {"no_supply": True}}, mpn_map={"U412": "M"})) == 1
+
+
+def test_an_ic_the_netlist_gives_no_capacitor_is_named_and_not_dealt(tmp_path):
+    # C201 is U201's by its block and sits at U201; U101 has no capacitor of its own on the shared rail
+    B, spec = _graded(tmp_path, [("C412", 58, 9.5, "VAUX", "100nF"), ("C201", 26, 39.5, "+3V3", "100nF")], third=True)
+    r, = CL.pin_demand(B, {}, spec)
+    assert (r["ic"], r["pad"], r["parts"], r["uf"], r["nearest"]) == ("U101", "1", [], None, "C201")
+    assert "no capacitor of its own in the netlist" in r["detail"]
+    assert CL.rehome(B, CL.build(B, {}, spec)[0], {}, spec) == {}            # nothing to deal
+
+
+def test_rehome_serves_the_supply_pin_from_a_tie_off_and_gives_a_sole_bulk_part_the_pin_limit(tmp_path):
+    B, spec = _graded(tmp_path, [("C412", 49, 9.5, "VAUX", "10uF"), ("C101", 14, 11, "+3V3", "100nF")])
+    cons = {"power": {"VAUX": {"max_current_ma": 500}}}                      # planned: a 10 uF part is bulk (15 mm)
+    cl, _ = CL.build(B, cons, spec)
+    at = lambda ref: next(s for c in cl for s in c["supports"] if s["ref"] == ref)
+    assert (at("C412")["role"], at("C412")["limit"]) == ("bulk", 15.0) and at("C101")["pad"] == "4"
+    moved = CL.rehome(B, cl, cons, spec)
+    assert list(moved) == ["C101"] and (moved["C101"]["from"], moved["C101"]["to"], moved["C101"]["pad"], moved["C101"]["left"]) == ("U101", "U101", "1", "4")
+    assert (at("C101")["pad"], at("C101")["how"], at("C101")["limit"]) == ("1", "pin-demand", 5.0)
+    assert at("C412")["limit"] == 5.0 and at("C412")["pad"] == "1"
+    assert {r["ref"] for r in CL.unseated(cl)} == {"C101", "C412"}           # both are now far parts the seater works on

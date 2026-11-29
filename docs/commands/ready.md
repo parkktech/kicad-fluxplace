@@ -109,6 +109,10 @@ Per-pin demand (`clusters.pin_demand`, rows of kind `support` with metric `pin-b
 planned rail and has no capacitor within a decade of that value inside the 5 mm support limit of its pads. `fail` (hard) when
 nothing of at least a tenth of the value is there; `over-target-pass` when only a larger capacitor is. The part table and the
 `near` rule are unchanged; the rows are information at `ready`.
+The same table also carries the review's rule before routing (`ercnet.decap_table`, the rows DECAP_FAR is graded from): every IC
+and rail whose worst supply pin has no capacitor to ground within `[lint] decap_mm`. These rows are soft (`row-pin-bypass` gaps
+worked by `re-deal` inside the soft budget); `modules` serves the bare supply pin from a part parked at a tie-off pad and holds a
+sole bulk part to the pin limit. A row with no part of its own (`own bypass ()`) is a netlist item: no placement can serve it.
 
 ## The `power plan` line (powerbudget.py, D71dc / D71dd)
 

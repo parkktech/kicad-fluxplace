@@ -214,6 +214,10 @@ def test_re_deal_seats_the_owned_bypass_at_the_bare_pin(tmp_path, monkeypatch):
     cands = PG.RUNGS["re-deal"](g_, c)
     assert cands and list(cands[0]["moves"]) == ["C9"] and far(applied(B, cands[0]["moves"])) < far(B)
     assert far(applied(B, cands[0]["moves"])) <= 3.0 + 1.0
+    c["_cl"][0]["supports"][0]["edge"] = True            # held at its pad by a datasheet distance: not dealt to another pin
+    assert PG.RUNGS["re-deal"](g_, c) == []
+    c["_cl"][0]["supports"][0].update(edge=False, how="explicit")      # the owner dealt it
+    assert PG.RUNGS["re-deal"](g_, c) == []
 
 
 def test_a_cin_side_repair_that_does_not_serve_a_pair_is_refused_even_if_the_score_falls():
