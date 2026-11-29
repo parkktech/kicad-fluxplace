@@ -1029,6 +1029,17 @@ def _freerouting(c, d, board, B, cls, todo, R, conn, post_round, extra, spath, c
 from .freshproc import in_fresh_process  # noqa: E402,F401 - re-exported (st_close, tests)
 
 
+def _close_unclosed(res):
+    """The stop a close result has to answer for, or None: a close that ended flat / stalled with only rows a later stage owns (dangling
+    and off-centre copper: trace-finish; silk items: silk) did its work (D71gr); with no row list the stop stands."""
+    if res.get("stop") in ("clean", "packets"):
+        return None
+    from . import gaps as GP
+    if "left" in res and res["left"] and not GP.close_owned_rows(res["left"]):
+        return None
+    return res.get("stop")
+
+
 def st_close(c, n, board):
     """Gap loop (gaps.py): classify, dispatch, guard; W/best.kicad_pcb, W/gaps.json, W/stop.json.  Runs in a fresh process (see
     in_fresh_process); a crash keeps its traceback in the stage log."""
@@ -1068,8 +1079,11 @@ def st_close(c, n, board):
         line += f"; protection broken by {res['protection_broken_by']}: fell back to the last verified state"
     out = {"verdict": "pass" if res["stop"] == "clean" else "warn", "line": line, "board": res["best"],
            "released": sorted(res.get("released") or {}), "authorized": res.get("authorized") or None}     # D71gn: items the unseal rung moved
-    if res["stop"] not in ("clean", "packets"):
-        out["unclosed"] = res["stop"]
+    un = _close_unclosed(res)
+    if un:
+        out["unclosed"] = un
+    elif res["stop"] not in ("clean", "packets"):
+        out["line"] += f"; {len(res.get('left') or [])} row(s) left to trace-finish / silk"
     if res["stop"] == "packets":
         from . import gaps as GP
         pk = [p.get("packet") for p in res.get("packets") or [] if p.get("packet")]

@@ -353,6 +353,16 @@ def deferred_left(left, later_stages):
     return None
 
 
+# Rows the close stage leaves to a later stage: trace-finish prunes dangling copper and centres tracks on vias, silk owns every silk item.
+CLOSE_LATER = {"dangling": "trace-finish", "via-offcentre": "trace-finish", "silk-fit": "silk", "silk-title": "silk"}
+
+
+def close_owned_rows(left):
+    """The rows of `left` the close stage itself has to answer for (opens, shorts, clearance, anything without a later owner)."""
+    return [g for g in left or () if g.get("kind") not in CLOSE_LATER
+            and not (g.get("kind") == "other" and str(g.get("id", "")).startswith('other:["silk_'))]
+
+
 def split_preexisting(left, base_left, tol=0.01):
     """Re-net / incremental runs: (new, pre) rows of `left`. A row is pre-existing when the input board had a gap with the same id
     and the same-or-smaller magnitude (`mag`, power gaps); a row that is absent from the input or larger is new."""
