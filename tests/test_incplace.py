@@ -137,7 +137,10 @@ def test_pipeline_floorplan_to_review(tmp_path):
     pos = lambda b: {f.GetReference(): (f.GetPosition().x, f.GetPosition().y, round(f.GetOrientationDegrees(), 3)) for f in b.GetFootprints()}
     p0, p1 = pos(b0), pos(b1)
     assert all(p1[r] == p0[r] for r in ("R1", "R2", "J1"))
-    assert set(BW.net_items(p)["B"]) <= set(BW.net_items(final)["B"])                          # the shipped track is still there, same geometry
+    geo = lambda b: {(t.GetLayerName(), tuple(sorted([(t.GetStart().x, t.GetStart().y), (t.GetEnd().x, t.GetEnd().y)])), t.GetWidth(), t.IsLocked())
+                     for t in b.GetTracks() if t.GetNetname() == "B" and t.GetClass() != "PCB_VIA"}
+    assert {g[:3] for g in geo(b0)} <= {g[:3] for g in geo(b1)}                                # the shipped track is still there, same geometry
+    assert all(g[3] for g in geo(b1) if g[:3] in {x[:3] for x in geo(b0)})                     # and locked: R5 joined its net (join lock)
 
 
 def _packed(tmp, cons):
