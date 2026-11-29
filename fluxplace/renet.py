@@ -101,7 +101,8 @@ def _scan(B, near=(), open_pads=False):
     unserved = set()
     if open_pads:
         served = {id(p) for t, ps in touch_pads.items() for p in ps if p["net"] == net[t]}
-        unserved = {id(p) for p in pads if p["net"] and id(p) not in served}
+        zoned = {z["net"] for z in B.get("zones") or () if z.get("net") and not z.get("keepout")}     # a poured net's pad needs no track: its zone serves it
+        unserved = {id(p) for p in pads if p["net"] and id(p) not in served and p["net"] not in zoned}
     close = _near_pads(B, pads, trk, near, unserved) if (near or unserved) else {}
     seeds |= close.keys()
     if not seeds:

@@ -208,3 +208,13 @@ def test_open_pads_scan_finds_a_swap_already_in_the_input(tmp_path):
     rep = RN.apply(b, out, None, (), True)
     assert rep["pads"] == ["R3.1"] and rep["removed"] == {"G": 1}
     assert "(at 9.5 9.45)" in open(out).read()
+
+
+def test_open_pads_leaves_a_pad_its_zone_serves(tmp_path):
+    """A pad on a poured net has no track of its own (the zone fill connects it): with open_pads it was called unserved and the shipped
+    copper beside it was stripped (can1046: 8 VBATT_PROT items at a buck's GND pad, far from the change).  A net with a zone is served."""
+    zone = '(zone (net "N") (net_name "N") (layer "F.Cu") (hatch edge 0.5) (polygon (pts (xy 20 15) (xy 30 15) (xy 30 25) (xy 20 25))))\n'
+    body = two("R1", 10, 10, "A", "G") + two("R3", 25, 20, "N", "M") + _via(24.5, 19.45, "G") + seg((9.5, 10), (9.5, 14), "A")
+    b = G.write(tmp_path, body + zone, name="z.kicad_pcb")
+    (tmp_path / "z.kicad_pro").write_text("{}")
+    assert RN.apply(b, str(tmp_path / "o" / "z.kicad_pcb"), None, (), True) is None
