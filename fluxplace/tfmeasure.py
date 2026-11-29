@@ -298,7 +298,7 @@ def c15_sites(B):
 
 def m1_sites(B, min_deg):
     from . import acidtrap as AT
-    segs = [{"net": s["net"], "layer": s["layer"], "x1": s["a"][0], "y1": s["a"][1], "x2": s["b"][0], "y2": s["b"][1]}
+    segs = [{"net": s["net"], "layer": s["layer"], "x1": s["a"][0], "y1": s["a"][1], "x2": s["b"][0], "y2": s["b"][1], "w": s["w"]}
             for s in B["segs"]]
     return [_site({"net": j["net"], "layer": j["layer"], "x": j["x"], "y": j["y"]}, "open", deg=j["deg"])
             for j in AT.acute_junctions(segs, min_deg=min_deg)]

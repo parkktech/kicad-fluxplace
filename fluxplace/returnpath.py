@@ -347,7 +347,9 @@ def return_missing(P, vias, x, y, net, need, via_lim):
     return missing, nets_all
 
 
-def _return_vias(B, P, ctrl, via_lim):
+def missing_return_vias(B, P, ctrl, via_lim):
+    """[(via, touched layers, missing [(layer, nets, nearest mm | None)], nets of every needed reference)] of the layer-change vias of
+    the nets `ctrl` that have no return via within via_lim on a reference plane (what RETURN_VIA_MISSING reports)."""
     out = []
     segs_of = defaultdict(list)
     for s in B["segs"]:
@@ -368,10 +370,16 @@ def _return_vias(B, P, ctrl, via_lim):
         if not need:
             continue
         missing, nets_all = return_missing(P, B["vias"], v["x"], v["y"], v["net"], need, via_lim)
+        if missing:
+            out.append((v, touched, missing, nets_all))
+    return out
+
+
+def _return_vias(B, P, ctrl, via_lim):
+    out = []
+    for v, touched, missing, nets_all in missing_return_vias(B, P, ctrl, via_lim):
         missing = [f"{r} ({'/'.join(sorted(rn)) or '-'}; {f'nearest {d:.2f} mm' if d is not None else 'none on that net'})"
                    for r, rn, d in missing]
-        if not missing:
-            continue
         diff = (" — the reference planes are different nets" if len(nets_all) > 1 else "")
         out.append(_f(WARN, "RETURN_VIA_MISSING",
                       f"{v['net']} via at x={v['x']:.2f} y={v['y']:.2f} changes {'/'.join(sorted(touched))}: "

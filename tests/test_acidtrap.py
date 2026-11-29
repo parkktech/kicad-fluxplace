@@ -192,3 +192,13 @@ def test_fix_junctions_removes_a_folded_overlap_in_a_fresh_process(tmp_path):
     b = pn.LoadBoard(p)                           # the file reloads cleanly after the overlap pass
     assert len([t for t in b.GetTracks() if t.GetClass() == "PCB_TRACK"]) == 1
     assert AT.acute_junctions(BF.facts_from_file(p)["track_segs"]) == []
+
+
+def test_overlap_removal_never_takes_the_wider_track(tmp_path):
+    import pcbnew as pn
+    for far, kept_len in ((14, 2), (20, 1)):     # a wide 4 mm stub inside a narrow run: both stay; the same run at two widths: the wide one stays
+        b = _folded_pair(str(tmp_path / "w.kicad_pcb"), far)
+        [t for t in b.GetTracks() if abs(pn.ToMM(t.GetLength()) - (far - 10)) < 1e-3][-1].SetWidth(pn.FromMM(0.4))
+        AT.trim_overlaps(b, log=lambda m: None)
+        left = [t for t in b.GetTracks() if t.GetClass() == "PCB_TRACK"]
+        assert len(left) == kept_len and max(pn.ToMM(t.GetWidth()) for t in left) == pytest.approx(0.4)

@@ -30,51 +30,132 @@ def _seg_d(px, py, a, b):
     return math.hypot(px - (a[0] + t * dx), py - (a[1] + t * dy))
 
 
+def _loose(B, pads, sdead, vdead):
+    """One pass over the copper left when `sdead` / `vdead` are gone: ({segment index: [loose end key 'a' / 'b']}, {via indices})."""
+    segs, vias = B["segs"], B["vias"]
+    zone_nets = {z["net"] for z in B["zones"] if z["net"] and not z["keepout"]}
+    by_s, by_v = {}, {}
+    for i, s in enumerate(segs):
+        if i not in sdead:
+            by_s.setdefault(s["net"], []).append(i)
+    for i, v in enumerate(vias):
+        if i not in vdead:
+            by_v.setdefault(v["net"], []).append(i)
+
+    def anchored(net, x, y, w, skip_seg=None, skip_via=None):
+        tol = w / 2 + 0.02
+        if any(_pad_hit(p, x, y, tol) for p in pads.get(net, ())):
+            return True
+        if any(math.hypot(x - vias[j]["x"], y - vias[j]["y"]) <= vias[j]["d"] / 2 + 0.02
+               for j in by_v.get(net, ()) if j != skip_via):
+            return True
+        return any(_seg_d(x, y, segs[j]["a"], segs[j]["b"]) <= segs[j]["w"] / 2 + 0.02
+                   for j in by_s.get(net, ()) if j != skip_seg)
+
+    new_s, new_v = {}, set()
+    for net, idx in by_s.items():
+        for i in idx:
+            s = segs[i]
+            ends = [k for k in ("a", "b") if not anchored(net, *s[k], s["w"], skip_seg=i)]
+            if ends:
+                new_s[i] = ends
+    for net, idx in by_v.items():
+        if net in zone_nets:                 # a via of a poured net is anchored by the pour
+            continue
+        for i in idx:
+            v = vias[i]
+            if not anchored(net, v["x"], v["y"], v["d"], skip_via=i):
+                new_v.add(i)
+    return new_s, new_v
+
+
 def stale_items(B):
     """(segment indices, via indices) whose ends no longer land on a pad, via or other
     track of their own net. Removing one can strand its neighbour, so this runs to a
     fixpoint (what a --strip-stale would leave is itself clean)."""
     pads = NC.net_pads(B)
-    segs, vias = B["segs"], B["vias"]
     sdead, vdead = set(), set()
-    zone_nets = {z["net"] for z in B["zones"] if z["net"] and not z["keepout"]}
     while True:
-        by_s, by_v = {}, {}
-        for i, s in enumerate(segs):
-            if i not in sdead:
-                by_s.setdefault(s["net"], []).append(i)
-        for i, v in enumerate(vias):
-            if i not in vdead:
-                by_v.setdefault(v["net"], []).append(i)
-        new_s, new_v = set(), set()
-
-        def anchored(net, x, y, w, skip_seg=None, skip_via=None):
-            tol = w / 2 + 0.02
-            if any(_pad_hit(p, x, y, tol) for p in pads.get(net, ())):
-                return True
-            if any(math.hypot(x - vias[j]["x"], y - vias[j]["y"]) <= vias[j]["d"] / 2 + 0.02
-                   for j in by_v.get(net, ()) if j != skip_via):
-                return True
-            return any(_seg_d(x, y, segs[j]["a"], segs[j]["b"]) <= segs[j]["w"] / 2 + 0.02
-                       for j in by_s.get(net, ()) if j != skip_seg)
-
-        for net, idx in by_s.items():
-            for i in idx:
-                s = segs[i]
-                if not (anchored(net, *s["a"], s["w"], skip_seg=i) and anchored(net, *s["b"], s["w"], skip_seg=i)):
-                    new_s.add(i)
-        for net, idx in by_v.items():
-            for i in idx:
-                v = vias[i]
-                # a via of a poured net is anchored by the pour
-                if net in zone_nets:
-                    continue
-                if not anchored(net, v["x"], v["y"], v["d"], skip_via=i):
-                    new_v.add(i)
+        new_s, new_v = _loose(B, pads, sdead, vdead)
         if not new_s and not new_v:
             return sorted(sdead), sorted(vdead)
-        sdead |= new_s
+        sdead |= set(new_s)
         vdead |= new_v
+
+
+def _seg_touch(a, b, c, d):
+    """Closest approach of segment a-b to segment c-d: (distance, parameter 0..1 on a-b, point on c-d)."""
+    den = (b[0] - a[0]) * (d[1] - c[1]) - (b[1] - a[1]) * (d[0] - c[0])
+    if abs(den) > 1e-12:
+        t = ((c[0] - a[0]) * (d[1] - c[1]) - (c[1] - a[1]) * (d[0] - c[0])) / den
+        u = ((c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])) / den
+        if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+            return 0.0, t, (c[0] + u * (d[0] - c[0]), c[1] + u * (d[1] - c[1]))
+    best = None
+    for t, p in ((0.0, a), (1.0, b)):
+        q = _foot(p, c, d)[1]
+        dd = math.hypot(p[0] - q[0], p[1] - q[1])
+        best = min(best or (dd, t, q), (dd, t, q))
+    for q in (c, d):
+        t, p = _foot(q, a, b)
+        dd = math.hypot(p[0] - q[0], p[1] - q[1])
+        best = min(best, (dd, t, q))
+    return best
+
+
+def _foot(p, a, b):
+    """(parameter 0..1, point) of the point of segment a-b nearest to p."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    L = dx * dx + dy * dy
+    t = 0.0 if L == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L))
+    return t, (a[0] + t * dx, a[1] + t * dy)
+
+
+def heal_stale(B):
+    """The repair of STALE_COPPER: (segment indices to delete, {segment index: (a, b)} new ends, via indices to delete).
+    A loose track end is cut back to the last own-net copper its track still touches (via: its centre; pad: the track point over it;
+    track: its centre line, or fully inside it when it is the wider one), so a dead tail goes and an off-centre joint lands on centre; a track that touches
+    nothing past its other end is deleted, and what that strands follows (the stale_items fixpoint). Arcs are only ever deleted."""
+    pads = NC.net_pads(B)
+    W = dict(B, segs=[dict(s) for s in B["segs"]])
+    segs, vias = W["segs"], W["vias"]
+    drop, moved, vdead = set(), {}, set()
+    for _ in range(4 * len(segs) + 4):
+        loose, new_v = _loose(W, pads, drop, vdead)
+        if not loose and not new_v:
+            break
+        vdead |= new_v
+        for i, ends in loose.items():
+            s = segs[i]
+            k = ends[0]
+            A, E = s["b" if k == "a" else "a"], s[k]
+            best = None                                  # (parameter from A, anchor point): the touching copper farthest from A
+            if s.get("mid") is None:
+                for p in pads.get(s["net"], ()):
+                    t, q = _foot((p["x"], p["y"]), A, E)
+                    if s["layer"] in p["layers"] and _pad_hit(p, q[0], q[1], 0.0):
+                        best = max(best or (t, q), (t, q))
+                for j, v in enumerate(vias):
+                    if v["net"] == s["net"] and j not in vdead:
+                        t, q = _foot((v["x"], v["y"]), A, E)
+                        if math.hypot(q[0] - v["x"], q[1] - v["y"]) < v["d"] / 2 + s["w"] / 2 - 1e-3:
+                            best = max(best or (t, (v["x"], v["y"])), (t, (v["x"], v["y"])))
+                for j, o in enumerate(segs):
+                    if j != i and j not in drop and o["net"] == s["net"] and o["layer"] == s["layer"]:
+                        d, t, q = _seg_touch(A, E, o["a"], o["b"])
+                        if d < (o["w"] + s["w"]) / 2 - 1e-3:
+                            keep = min(d, max(0.0, (o["w"] - s["w"]) / 2))          # inside a wider track: fully embedded is enough
+                            if keep > 1e-9:
+                                px, py = A[0] + t * (E[0] - A[0]), A[1] + t * (E[1] - A[1])
+                                q = (q[0] + (px - q[0]) / d * keep, q[1] + (py - q[1]) / d * keep)
+                            best = max(best or (t, q), (t, q))
+            if best is None or best[0] * math.hypot(E[0] - A[0], E[1] - A[1]) < 1e-3 or math.hypot(best[1][0] - E[0], best[1][1] - E[1]) < 1e-4:
+                drop.add(i)
+                moved.pop(i, None)
+            else:
+                s[k] = (round(best[1][0], 4), round(best[1][1], 4))
+                moved[i] = (s["a"], s["b"])
+    return drop, moved, vdead
 
 
 def stale_copper(B):

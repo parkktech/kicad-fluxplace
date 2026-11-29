@@ -141,3 +141,17 @@ def test_pipeline_route_stage_blocks_on_collision(tmp_path):
     st = PL.load_state(a.workdir)
     assert st["stages"]["route"]["verdict"] == "blocked" and "collision gate" in st["stages"]["route"]["line"]
     assert os.path.exists(os.path.join(a.workdir, "7-route", "collisions.json"))
+
+
+def test_pour_piece_abutting_an_anchored_piece_of_its_net_is_not_an_island(tmp_path):
+    # KiCad cuts the lower-priority pour at the outline of a same-net strip zone: the strip's piece holds no pad / via / track itself
+    zone = ('(zone (net "GND") (layer "F.Cu") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 90 0) (xy 90 70) (xy 0 70)))'
+            ' (filled_polygon (layer "F.Cu") (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20))))\n'
+            '(zone (net "GND") (layer "F.Cu") (hatch edge 0.5) (polygon (pts (xy 20 12) (xy 30 12) (xy 30 14) (xy 20 14)))'
+            ' (filled_polygon (layer "F.Cu") (pts (xy 20 12) (xy 30 12) (xy 30 14) (xy 20 14)))'
+            ' (filled_polygon (layer "F.Cu") (pts (xy 30 12) (xy 34 12) (xy 34 14) (xy 30 14)))'
+            ' (filled_polygon (layer "F.Cu") (pts (xy 60 60) (xy 70 60) (xy 70 65) (xy 60 65))))\n')
+    c = FP("C1", 15, 15, [P("1", 0, 0, "GND"), P("2", 1, 0, "X")])
+    B, _ = _load(tmp_path, c + zone)
+    isl = [x for x in LGL.collisions(B) if "pour_island" in x["kinds"]]
+    assert len(isl) == 1 and " x1 (" in isl[0]["msg"] and "(65.0, 62.5)" in isl[0]["msg"]          # the chain 10..34 is one area; the far piece is not

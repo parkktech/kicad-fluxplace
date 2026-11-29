@@ -2822,7 +2822,7 @@ def _facts_swig(board_path, mpn_map=None, plane_track_max_mm=200.0):
             "len": round(pcbnew.ToMM(t.GetLength()), 4),
         })
         if cls == "PCB_TRACK":
-            track_segs.append({"net": n, "layer": lname, "kind": "track",
+            track_segs.append({"net": n, "layer": lname, "kind": "track", "w": w,
                                "x1": round(pcbnew.ToMM(s.x), 4), "y1": round(pcbnew.ToMM(s.y), 4),
                                "x2": round(pcbnew.ToMM(e.x), 4), "y2": round(pcbnew.ToMM(e.y), 4)})
         if cls != "PCB_TRACK":

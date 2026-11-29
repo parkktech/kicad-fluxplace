@@ -453,6 +453,14 @@ def _bbox(pts, r=0.0):
     return (min(p[0] for p in pts) - r, min(p[1] for p in pts) - r, max(p[0] for p in pts) + r, max(p[1] for p in pts) + r)
 
 
+def _fills_touch(pts, fb, other, ob, tol=0.01):
+    """Two fill pieces (polygon, bbox) of one net and layer share copper: an edge of `other` within tol of `pts`."""
+    if fb[0] - tol > ob[2] or ob[0] - tol > fb[2] or fb[1] - tol > ob[3] or ob[1] - tol > fb[3]:
+        return False
+    box = (fb[0] - tol, fb[1] - tol, fb[2] + tol, fb[3] + tol)
+    return any(GM.overlap(_bbox([c, d]), box) and GM.core_gap([c, d], pts) < tol for c, d in zip(other, other[1:] + other[:1]))
+
+
 def poured_pad(B, q):
     """A filled pour of the pad's own net, on a layer the pad is on, touches the pad: the pad is connected through the pour
     (a track-forbidding rule area does not trap it when the area also allows pours; the caller checks that)."""
@@ -571,7 +579,9 @@ def collisions(B, cons=None, relevance=None):
             continue                                       # rule areas: handled above on true shapes
         hit((ref, "@" + name), "keepout", f"{ref} in keep-out {name}")
 
-    # 5. pour islands: a filled piece touching no pad / via / track end of its net (needs filled zones in the file).
+    # 5. pour islands: a filled piece touching no pad / via / track end of its net, directly or through the same-net fill pieces it
+    # abuts on its layer (KiCad cuts a pour at the outline of a higher-priority zone of the same net: the two pieces are one copper
+    # area) (needs filled zones in the file).
     # Candidates come from spatial hashes built once per board (not a scan of every pad/via/segment per piece).
     pours = [z for z in B["zones"] if not z["keepout"] and z["net"] and z.get("fills")]
     if pours:
@@ -584,6 +594,7 @@ def collisions(B, cons=None, relevance=None):
             via_h.add(i, (v["x"] - r, v["y"] - r, v["x"] + r, v["y"] + r), "x")
         for i, sg in enumerate(B["segs"]):
             seg_h.add(i, _bbox([sg["a"], sg["b"]], sg["w"] / 2), "x")
+    tied, loose = {}, []
     for z in pours:
         for layer, pts in z["fills"]:
             if len(pts) < 3:
@@ -605,9 +616,17 @@ def collisions(B, cons=None, relevance=None):
                 ok = any(B["segs"][i]["net"] == z["net"] and B["segs"][i]["layer"] == layer and
                          _poly_hits_shape(pts, ([B["segs"][i]["a"], B["segs"][i]["b"]], B["segs"][i]["w"] / 2), 0.01)
                          for i in seg_h.hits(fb, "x"))
-            if not ok:
-                hit((f"{z['net']}@{layer}",), "pour_island",
-                    f"{z['net']} fill piece on {layer} near ({(fb[0] + fb[2]) / 2:.1f}, {(fb[1] + fb[3]) / 2:.1f})")
+            (tied.setdefault((z["net"], layer), []) if ok else loose).append((z["net"], layer, pts, fb))
+    while True:
+        joined = [it for it in loose if any(_fills_touch(it[2], it[3], o[2], o[3]) for o in tied.get(it[:2], ()))]
+        if not joined:
+            break
+        for it in joined:
+            loose.remove(it)
+            tied[it[:2]].append(it)
+    for net, layer, _pts, fb in loose:
+        hit((f"{net}@{layer}",), "pour_island",
+            f"{net} fill piece on {layer} near ({(fb[0] + fb[2]) / 2:.1f}, {(fb[1] + fb[3]) / 2:.1f})")
 
     out = []
     # a pour island is a WARN unless the constraints say `[review] pour_island = "fail"` (project severity ignored);

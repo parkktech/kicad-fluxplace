@@ -4,6 +4,9 @@ T2 (B8): the stage ends with a guarded clean pass (`clean`): zero-length segment
 segments / vias are removed category by category, each kept only when the DRC key multiset (opens per net) does not get worse;
 the ends KiCad flags "track not centred on via" are then moved onto the via centre (`centre`, snapiter fallbacks, same guard).
 
+T3: the guarded repairs of finishfix (stale copper, acid traps, return vias) on the T2 board; a HARD row they make worse hands
+the T2 board on instead.
+
 T1a: F0 base record (HARD rows that have a measure now), the corner / bend / junction measures of tfmeasure, the score,
 events, and finish.json. F8 is measured afresh when T2 changed copper, else F8 = F0 again. Disabled ([finish] enabled not
 true): the stage is a no-op and writes nothing.
@@ -277,6 +280,19 @@ def authorize(base, cand, clean_rows=()):
     return allow
 
 
+def authorize_diff(base, cand, allow):
+    """`allow` plus every item that differs between `base` and `cand`: the write set of the T3 repairs (finishfix), each of which was
+    kept by its own guard. -> allow."""
+    from . import boardwrite as BW
+    A, C = BW.net_rows(base), BW.net_rows(cand)
+    for net in sorted(set(A) | set(C)):
+        ca, cc = (collections.Counter(h for h, _r in X.get(net, [])) for X in (A, C))
+        for kind, hs in (("remove", ca - cc), ("add", cc - ca)):
+            if hs:
+                allow.setdefault(net, {"remove": [], "add": []})[kind] += list(hs.elements())
+    return allow
+
+
 def _clean_worker(src, dst, cats, dangling=()):
     """Fresh-process worker of `clean`: remove the items of the categories `cats` from `src`, save as `dst`.
     -> {category: count, "nets": [net names of the removed items]}. `dangling`: the item uuids KiCad's DRC reports as track_dangling /
@@ -340,10 +356,11 @@ def _clean_worker(src, dst, cats, dangling=()):
     return got
 
 
-def _guard_ok(d0, d1):
-    """True when the DRC report d1 is not worse than d0: no key (opens counted per net) that d0 does not have at least as often."""
+def _guard_ok(d0, d1, ignore=()):
+    """True when the DRC report d1 is not worse than d0: no key (opens counted per net) that d0 does not have at least as often.
+    `ignore`: violation types left out of the comparison."""
     from . import drcguard as DG
-    return not DG.new_keys(DG.keys_per_net(d0), DG.keys_per_net(d1))
+    return not [k for k in DG.new_keys(DG.keys_per_net(d0), DG.keys_per_net(d1)) if k[0] not in ignore]
 
 
 DANGLING_TYPES = ("track_dangling", "via_dangling")
@@ -413,7 +430,9 @@ def clean(board, out, kicad_cli="kicad-cli", cats=CLEAN_CATS):
                 r["nets"] += r2["nets"]
                 r["rows"] += r2["rows"]
                 d_new = _drc(trial, kicad_cli=kicad_cli, refill=False)
-        ok = _guard_ok(d_cur, d_new)
+        # a removed duplicate / zero-length / stacked item can only UNMASK a dangling end its twin hid (W16: 54 duplicates refused
+        # for one such +5V stub); the dangling pass that follows removes it, and the refilled guard at the end still counts it
+        ok = _guard_ok(d_cur, d_new, ignore=() if cat == "dangling" else DANGLING_TYPES)
         if ok:
             res["removed"][cat] = res["removed"].get(cat, 0) + n
             res["nets"] = sorted(set(res["nets"]) | set(r["nets"]))
@@ -532,10 +551,16 @@ def stage(c, n, board):
     clean_rec = _beating("T2 clean", lambda: clean(board, cleaned, kicad_cli))
     d_clean = clean_rec.pop("report", None) or {}
     centre_rec = _beating("T2 centre", lambda: centre(cleaned, out, d_clean, kicad_cli))
-    centre_rec.pop("report", None)
+    d_out = centre_rec.pop("report", None) or None
     authorized = authorize(board, out, clean_rec.pop("rows", []))
     _rm(cleaned)
-    changed = bool(clean_rec["removed"]) or bool(centre_rec["moves"])
+    from . import finishfix as FX
+    t2 = os.path.join(d, "t2.kicad_pcb")                # the board before the repairs: their write set, and the way back
+    shutil.copyfile(out, t2)
+    events.emit("progress", STAGE, phase="T3 repair", note="stale copper, acid traps, return vias")
+    fix_rec = _beating("T3 repair", lambda: FX.run(out, d_out, cons, getattr(c, "spec", None), getattr(c, "cons_path", None),
+                                                    sorted(n for n, k in cls.items() if k in ("RF", "HSF", "HSS")), kicad_cli))
+    changed = bool(clean_rec["removed"]) or bool(centre_rec["moves"]) or fix_rec["changed"]
     if changed:
         B8 = routediag.load(out, project=None)
         rec8 = f0(out, B8, cons, getattr(c, "spec", None), cls, kicad_cli, phase="F8")     # new copper: measured afresh
@@ -544,8 +569,19 @@ def stage(c, n, board):
     rows8, _ = practice_rows(rec8, cls, rules)
     sc8 = TM.class_scores(rows8, rules)
     worse = _worse(rec0, rec8)
+    if worse and fix_rec["changed"]:                    # a repair made a HARD row worse: the T2 board is handed on instead
+        shutil.copyfile(t2, out)
+        fix_rec = dict(fix_rec, changed=False, reverted=worse)
+        rec8 = f0(out, routediag.load(out, project=None), cons, getattr(c, "spec", None), cls, kicad_cli, phase="F8")
+        rows8, _ = practice_rows(rec8, cls, rules)
+        sc8 = TM.class_scores(rows8, rules)
+        worse = _worse(rec0, rec8)
+    if fix_rec["changed"]:
+        authorize_diff(t2, out, authorized)
+    os.remove(t2)
     _emit_criteria("F8", rec8, rows8, sc8, worse)
-    fj = {"stage": STAGE, "passes": {"F0": "done", "T2": "done", "F8": "done"}, "clean": clean_rec, "centre": centre_rec,
+    fj = {"stage": STAGE, "passes": {"F0": "done", "T2": "done", "T3": "done", "F8": "done"}, "clean": clean_rec, "centre": centre_rec,
+          "repair": fix_rec,
           "not_built": ["F1", "F2", "F3", "F4", "F5", "F6", "F7"],
           "legality": rec8["hard"], "score": rows8, "not_measured_rules": nm, "facts": rec8["facts"],
           "degenerate": rec8["facts"]["degenerate"], "worse_hard": worse,
@@ -559,5 +595,8 @@ def stage(c, n, board):
     line = (f"trace-finish: {verdict} (F0 base: opens {rec0['opens']}, DRC violations {rec0['violations']}; "
             f"not_measured rules {len(nm)})" + (f" ILLEGAL: {','.join(worse)}" if worse else "")
             + f"; T2 removed {sum(clean_rec['removed'].values())} {clean_rec['removed']}, off-centre {centre_rec['before']} -> {centre_rec['after']}"
+            + (f"; T3 reverted ({','.join(fix_rec['reverted'])} worse)" if fix_rec.get("reverted") else
+               f"; T3 stale -{fix_rec['stale']['removed']} ~{fix_rec['stale']['moved']}, acid traps fixed {fix_rec['acid']['fixed']}, "
+               f"return vias +{fix_rec['return_vias']['placed']} of {fix_rec['return_vias']['missing']} ({len(fix_rec['return_vias']['no_site'])} no legal site)")
             + f" score board {sc0.get('board')} -> {sc8.get('board')}")
     return {"verdict": verdict, "line": line, "board": out, "authorized": authorized}
