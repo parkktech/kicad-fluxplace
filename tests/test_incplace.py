@@ -229,3 +229,21 @@ def test_class_clearance_does_not_depend_on_pcbnew_having_saved_the_project(tmp_
     json.dump(j, open(pro, "w"))
     assert RR._pro_class_clearance(p) == 0.15
     assert RR._pro_class_clearance(str(tmp_path / "none.kicad_pcb")) == 0.0
+
+
+def test_support_part_is_seated_after_and_beside_its_new_ic(tmp_path):
+    """A new IC and its decoupling cap both off the board: the cap has only rail nets (no pull), so it was ranked first and seated before
+    the IC, anywhere.  `[power.<net>] support = { C9 = "U9.1" }` names its pin: the cap is seated after the IC, at that pad."""
+    rails = "".join(g.two(f"R{10 + i}", 4, 4 + 3 * i, "VCC", "GND", locked=True) for i in range(9))
+    old = rails + g.fp("J1", 44, 20, [g.pad("1", 0, 0, "A", 0.8, 0.8), g.pad("2", 2, 0, "C", 0.8, 0.8)], locked=True)
+    new = (g.fp("U9", 70, 10, [g.pad("1", -1, -1, "VCC", 0.6, 0.6), g.pad("2", 1, -1, "A", 0.6, 0.6), g.pad("3", 1, 1, "C", 0.6, 0.6), g.pad("4", -1, 1, "GND", 0.6, 0.6)])
+           + g.two("C9", 70, 20, "VCC", "GND"))
+    p = H.write_board(tmp_path, old + '(segment (start 4 4) (end 4 7) (width 0.2) (layer "F.Cu") (net "VCC"))\n' + new, outline=(0, 0, 50, 30))
+    cp = tmp_path / "cons.toml"
+    cp.write_text('[placement]\nsides = "front"\nfixed = ["J1","R10","R11","R12","R13","R14","R15","R16","R17","R18"]\n[power."VCC"]\nsupport = { C9 = "U9.1" }\n')
+    out = str(tmp_path / "out.kicad_pcb")
+    IP.place(str(p), out, C.load(str(cp)))
+    B = RD.load(out)
+    u1 = next(q for q in B["parts"]["U9"]["pads"] if q["num"] == "1")
+    assert math.dist(B["parts"]["U9"]["pos"], B["parts"]["J1"]["pos"]) < 12
+    assert min(math.dist((q["x"], q["y"]), (u1["x"], u1["y"])) for q in B["parts"]["C9"]["pads"]) < 3.0

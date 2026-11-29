@@ -152,6 +152,17 @@ class _World:
 
 
 # ------------------------------------------------------------------ what a part wants to be near
+def _support_pins(cons):
+    """{support part: (ic ref, pad number)} from the `[power.<net>] support = { C1 = "U1.3" }` rows: the pin a decoupling / bulk part serves."""
+    out = {}
+    for row in ((cons or {}).get("power") or {}).values():
+        for r, pin in ((row.get("support") if isinstance(row, dict) else None) or {}).items():
+            ic, _, num = str(pin).partition(".")
+            if ic and num:
+                out[r] = (ic, num)
+    return out
+
+
 def _pull_points(B, cons, ref, world):
     """-> (net targets [(net, [pad points])], near partners [(weight, [points], max_mm)]) from the seated parts."""
     def seated(r):
@@ -170,6 +181,11 @@ def _pull_points(B, cons, ref, world):
     size = Counter(q["net"] for q in B["pads"])
     tg = [(n, pts) for n, pts in sorted(by_net.items()) if size[n] <= BIG_NET]
     near = []
+    sp = _support_pins(cons).get(ref)                    # a support part goes to the pin it serves (rail nets alone carry no pull)
+    if sp and seated(sp[0]):
+        pts = [(q["x"], q["y"]) for q in pads_of(sp[0]) if q["num"] == sp[1]]
+        if pts:
+            near.append((20.0, pts, 0.0))
     try:
         from . import intent as IT
         for n in IT.items(B, cons)["near"]:
@@ -209,14 +225,16 @@ def _anchor(B, tg, near):
     return (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
 
 
-def _order(B, free):
-    """Parts with the most pulls toward seated copper first; parts tied only to other new parts after their partners."""
+def _order(B, free, cons=None):
+    """Parts with the most pulls toward seated copper first; parts tied only to other new parts after their partners; a support part whose
+    IC is new too after every part that is not one (its IC must be seated before it has a pin to go to)."""
     seated = {r for r in B["parts"] if r not in free}
+    sup = _support_pins(cons)
     rank = {}
     for r in free:
         nets = {q["net"] for q in B["parts"][r]["pads"] if q["net"]}
         rank[r] = -sum(1 for q in B["pads"] if q["net"] in nets and q["ref"] in seated and q["ref"] != r)
-    return sorted(free, key=lambda r: (rank[r], r))
+    return sorted(free, key=lambda r: (r in sup and sup[r][0] in free, rank[r], r))
 
 
 def _seat_on(world, B, cons, ref, part, closed=None, radius=40.0):
@@ -280,7 +298,7 @@ def place(board_in, board_out, cons):
                        + "; fix the rows or the board, nothing was written")
     world = _World(B, d["free"])
     moves, back = {}, []
-    for ref in _order(B, d["free"]):
+    for ref in _order(B, d["free"], cons):
         world.blockers.clear()
         pose, pads, court, part, flipped = _seat(world, B, cons, ref)
         world.placed[ref] = (pads, court, part["side"], part["tht"])
