@@ -292,3 +292,19 @@ def test_support_part_stays_out_of_its_ic_escape_room(tmp_path):
         y0, y1 = (q["y"] - q["ey"], q["y"] + q["ey"]) if along_x else sorted((q["y"] + s * q["ey"], q["y"] + s * (q["ey"] + IP.ESCAPE_MM)))
         for c in B["parts"]["C9"]["pads"]:
             assert not (c["x"] - c["ex"] < x1 and x0 < c["x"] + c["ex"] and c["y"] - c["ey"] < y1 and y0 < c["y"] + c["ey"]), (q["num"], c["num"])
+
+
+def test_shipped_copper_of_the_nets_new_parts_join_is_locked(tmp_path):
+    """The new parts' nets enter the route scope whole; a rail among them (hundreds of shipped items) was then re-laid by the rail steps far
+    from the change (can1046 run5: a +3V3 branch 35 mm away moved In2.Cu -> B.Cu).  The shipped copper of a joined net is locked at the
+    incremental entry: the rail and repair steps only rip unlocked copper, and the manifest keeps locked items (they may grow)."""
+    from fluxplace import pipeline as PL
+    p, _cp = routed(tmp_path)
+    st = {}
+    out = PL._lock_joined(str(tmp_path / "W"), str(p), st, {"R5"})          # R5 joins net B (routed) and the new net N1
+    assert out != str(p) and st["joined"] == {"nets": ["B"], "locked": 1}
+    seg = re.search(r'\(segment.*?\(net "B"\)\s*\)', open(out).read(), re.S).group(0)
+    assert "(locked yes)" in seg
+    st2 = {}
+    assert PL._lock_joined(str(tmp_path / "W2"), str(p), st2, {"R3"}) == str(p) or st2.get("joined", {}).get("nets") == ["C"]
+    assert PL._lock_joined(str(tmp_path / "W3"), out, {}, {"R5"}) == out                                   # already locked: nothing to do

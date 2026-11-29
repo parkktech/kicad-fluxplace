@@ -2244,6 +2244,39 @@ def _specsync_entry(c, work, board, st):
     return 0
 
 
+def _lock_joined(work, board, st, placed):
+    """Incremental entry: the shipped track/via copper of the nets the new parts (`placed`) join is locked into `0-join/` (boardtext.lock_nets).
+    Those nets enter the route scope whole, and a rail among them was re-laid by the rail steps far from the change; locked copper is what
+    those steps and the manifest keep (it may grow, not move or vanish).  -> the board to go on with (the input when nothing was locked)."""
+    from . import boardtext as BT_, boardwrite as BW_, routediag as RD_
+    try:
+        B = RD_.load(board)
+        nets = {q["net"] for q in B["pads"] if q["ref"] in placed and q["net"]}
+        join = sorted(nets & ({s["net"] for s in B["segs"]} | {v["net"] for v in B["vias"]}))
+        if not join:
+            return board
+        with open(board, errors="surrogateescape") as fh:
+            text, n = BT_.lock_nets(fh.read(), set(join))
+    except Exception as e:                                                # noqa: BLE001 - a board that cannot be read is the stages' business
+        print(f"pipeline: join lock skipped ({type(e).__name__}: {str(e)[:80]})", flush=True)
+        return board
+    if not n:
+        return board
+    out = os.path.join(work, "0-join", "board.kicad_pcb")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", errors="surrogateescape") as fh:
+        fh.write(text)
+    _sidecar(board, out)
+    v = BW_.commit(board, out, out, reason="join lock", log=print)
+    if not v["written"]:
+        print(f"pipeline: join lock refused: {v['why']}", flush=True)
+        return board
+    st["joined"] = {"nets": join, "locked": n}
+    print(f"pipeline: incremental: {n} shipped item(s) of {len(join)} net(s) the new parts join are locked "
+          f"({', '.join(join[:6])}{' ...' if len(join) > 6 else ''}): they may grow, not move ({out})", flush=True)
+    return out
+
+
 def _renet_entry(c, work, board, st, near=(), open_pads=False):
     """Route-entry check: copper that touches a pad of another net (a re-net after routing) is stripped with its dangling strands into
     `0-renet/`, the affected nets (and the partner leg of a stripped pair leg) lose their protection and are routed like any open net.  No mismatch: the board is returned untouched."""
@@ -2644,7 +2677,9 @@ def _run(a):
             from . import routediag as RD_, opengate as OG_, renet as RN_
             placed = set(res.get("placed") or ())
             _scope_add(c, {q["net"] for q in RD_.load(board)["pads"] if q["ref"] in placed and q["net"]})     # the new parts' nets are the route's scope
-            board = _renet_entry(c, work, board, st, placed | RN_.changed_refs(prev, board), open_pads=True)     # an in-place footprint swap: pads against the shipped copper, mismatches stripped (renet), zones refilled
+            near_refs = placed | RN_.changed_refs(prev, board)
+            board = _lock_joined(work, board, st, placed)
+            board = _renet_entry(c, work, board, st, near_refs, open_pads=True)     # an in-place footprint swap: pads against the shipped copper, mismatches stripped (renet), zones refilled
             if not st.get("renet"):                            # nothing stripped (the strip refills): an in-place swap still leaves the zones unfilled around its new pads and holes
                 try:
                     OG_.refill(board)
