@@ -898,6 +898,19 @@ def lib_symbol_for(mpn, value, idx):
     return (best[1], best[2]) if best else None
 
 
+def mpn_map_missing(facts, spec):
+    """W16: review, fab and deliver passed "0 FAIL" on run-folder copies of a board whose MPNs live in the project map: no map was
+    found, so the distributor, stock, temperature and package checks ran on nothing. A board with parts and no MPN at all, whose
+    spec names MPNs, is a FAIL that says how to give the map. -> [finding]."""
+    if facts.get("mpn_map"):
+        return []
+    n = sum(1 for c in (spec or {}).get("components", []) if c.get("mpn"))
+    if not n:
+        return []
+    return [_f(FAIL, "MPN_MAP_MISSING", f"no MPN for any part of this board (the spec names {n}): the distributor, stock, temperature and "
+               "package checks did not run. Pass --mpn-map, or set [project] mpn_map = \"<path>\" in the constraints")]
+
+
 def _package_cited(ref, mpn, pkg, fp, sp):
     """A distributor package string that cannot be classified is settled from the datasheet, cited in the spec component:
     `landpattern` with a `source` page (check_landpattern holds the footprint against it), or

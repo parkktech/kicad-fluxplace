@@ -1688,13 +1688,14 @@ def _review_findings(a, board, stage):
     import json as _json
     from fluxplace import review as R
     from fluxplace import constraints as C
-    facts = R.facts_from_board(board, mpn_map=getattr(a, "mpn_map", None))
+    from fluxplace import sourcing as _S
+    cons = C.load(getattr(a, "constraints", None))
+    facts = R.facts_from_board(board, mpn_map=_S.resolve_map(getattr(a, "mpn_map", None), cons, getattr(a, "constraints", None)))
     facts.setdefault("board_path", board)
     spec = None
     spec_path = getattr(a, "spec", None)
     if spec_path:
         spec = _json.load(open(spec_path))
-    cons = C.load(getattr(a, "constraints", None))
     partdata = {}
     if (cons.get("sourcing") or {}).get("china"):
         try:
@@ -1720,6 +1721,7 @@ def _review_findings(a, board, stage):
                       os.path.normpath(cand[0]))
     findings = R.run(facts, spec=spec, cons=cons, partdata=partdata, idx=idx,
                      waivers=waivers, ds_dir=ds_dir, stage=stage)
+    findings = R.mpn_map_missing(facts, spec) + findings          # never waivable: a review without part data is no review
     return findings, facts
 
 

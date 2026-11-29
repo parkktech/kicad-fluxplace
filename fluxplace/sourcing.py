@@ -326,11 +326,31 @@ def _registry_tokens(board_path):
     return list(dict.fromkeys(n for n in names if isinstance(n, str) and n))
 
 
+MAP_OVERRIDE = None        # the map this run was told to use (--mpn-map, or [project] mpn_map in the constraints): wins over discovery
+
+
+def resolve_map(explicit, cons, cons_path):
+    """The run's ref->MPN map: `--mpn-map`, else `[project] mpn_map` (relative to the constraints file). Sets MAP_OVERRIDE so every
+    reader (review facts, the delivery BOM, the JLC set) uses the same file for any copy of the board. -> path or None."""
+    global MAP_OVERRIDE
+    path = explicit
+    if not path:
+        rel = ((cons or {}).get("project") or {}).get("mpn_map")
+        if rel:
+            path = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(cons_path or ".")), rel))
+            if not os.path.exists(path):
+                raise SystemExit(f"[project] mpn_map = {rel!r}: {path} does not exist")
+    MAP_OVERRIDE = path or None
+    return MAP_OVERRIDE
+
+
 def find_map(board_path):
     """Locate an mpn_map.json for this board without being told.
 
     Looks beside the board, then in sibling tool/doc dirs — the common KiCad
     project shapes (hardware/<proj>/board.kicad_pcb + hardware/tools/)."""
+    if MAP_OVERRIDE and os.path.exists(MAP_OVERRIDE):
+        return MAP_OVERRIDE
     d = os.path.dirname(os.path.abspath(board_path))
     roots = _registry_roots(board_path)
     reg_bases = (d, os.path.join(d, "..", "tools"), os.path.join(d, ".."), os.path.join(d, "..", "..", "tools"),

@@ -852,3 +852,24 @@ def test_unclassified_distributor_package_is_settled_by_a_datasheet_cite():
     mod = R._package_cited("MOD1", "M", "Module", "Vendor_M2_3052_Card", {"package_cite": {"value": "M.2 Key-B card 30 x 52 mm", "source": "m.pdf#p17"}})
     assert [x["code"] for x in mod] == ["PACKAGE_CITED"]
     assert R._package_cited("L3", "LQW", "-", "L_0402_1005Metric", {"package_cite": {"value": "0402"}})[0]["code"] == "PACKAGE_UNCHECKED"
+
+
+def test_no_mpn_at_all_is_a_fail_and_the_constraints_can_name_the_map(tmp_path):
+    from fluxplace import sourcing as S
+    spec = {"components": [{"ref": "U1", "mpn": "ABC"}, {"ref": "R1"}]}
+    f = R.mpn_map_missing({"mpn_map": {}}, spec)
+    assert [x["code"] for x in f] == ["MPN_MAP_MISSING"] and f[0]["level"] == "FAIL"
+    assert R.mpn_map_missing({"mpn_map": {"U1": "ABC"}}, spec) == [] and R.mpn_map_missing({"mpn_map": {}}, {"components": [{"ref": "R1"}]}) == []
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "mpn_map-v9.json").write_text('{"U1": "ABC"}')
+    cons_path = tmp_path / "in" / "c.toml"
+    cons_path.parent.mkdir()
+    try:
+        got = S.resolve_map(None, {"project": {"mpn_map": "../tools/mpn_map-v9.json"}}, str(cons_path))
+        assert got == str(tmp_path / "tools" / "mpn_map-v9.json")
+        assert S.find_map(str(tmp_path / "elsewhere" / "board.kicad_pcb")) == got       # any copy of the board reads the same map
+        assert S.resolve_map("/x/explicit.json", {"project": {"mpn_map": "../tools/mpn_map-v9.json"}}, str(cons_path)) == "/x/explicit.json"
+        with pytest.raises(SystemExit):
+            S.resolve_map(None, {"project": {"mpn_map": "nope.json"}}, str(cons_path))
+    finally:
+        S.MAP_OVERRIDE = None
