@@ -628,7 +628,8 @@ def rail_flows(ctx, cons, net, r, rows):
             a_, _h = _pad_amps(pad, npins, drows, src, tot, volts)
         gp.append({"ref": pad[0], "x": pad[5][0], "y": pad[5][1], "layers": pad[6] or None, "box": pad[7], "role": role, "amps": a_})
     outer = {"F.Cu", "B.Cu"}
-    segs = [dict(g, t_mm=0.035 * float(r.get("oz_outer" if g["layer"] in outer else "oz_inner") or 1.0)) for g in rows]
+    keep = [i for i, g in enumerate(rows) if not _twin(g, rows)]         # the same copper laid twice is no parallel path
+    segs = [dict(rows[i], t_mm=0.035 * float(r.get("oz_outer" if rows[i]["layer"] in outer else "oz_inner") or 1.0)) for i in keep]
     vias = [(x, y, rad) for x, y, rad in ctx["copper"].get(net, ([], []))[1]]
     zones = []
     b = ctx["b"]
@@ -643,6 +644,10 @@ def rail_flows(ctx, cons, net, r, rows):
             oz = float(r.get("oz_outer" if lname in outer else "oz_inner") or 1.0)
             zones.append({"layer": lname, "t_mm": 0.035 * oz, "contains": _fill_contains(fill), "island": _fill_island(fill)})
     res = PF.solve(segs, vias, gp, zones, cap=tot or None)
+    flow = [None] * len(rows)                           # per row of `rows`; a twin has no figure of its own
+    for i, f in zip(keep, res["flow"]):
+        flow[i] = f
+    res["flow"] = flow
     res["src"] = sorted(srcs)
     cache[net] = res
     return res
@@ -706,17 +711,30 @@ def run_current(ctx, cons, net, r, run, segs):
     return amps, "+".join(sorted(how)), []
 
 
-def _overlaid(s, rows):
-    """True when another same-net track on the layer is wider and lies over `s` (both ends on its copper): a wider piece laid
-    over a locked narrow one (power.widen, W37) supersedes it, so the narrow one is not counted twice."""
+def _on(a, b, reach):
+    """both ends of row `a` lie within `reach` mm of the centre line of row `b`."""
+    return all(_seg_dist(x, y, b["x1"], b["y1"], b["x2"], b["y2"]) <= reach for x, y in ((a["x1"], a["y1"]), (a["x2"], a["y2"])))
+
+
+def _twin(s, rows):
+    """True when `s` is the same copper laid twice: another same-net track on the layer, as wide, has both ends of `s` on its centre
+    line. Coincident duplicates are one conductor, never two in parallel; of two exact twins the first row is the one kept."""
     if "x1" not in s:
         return False
-    for o in rows:
-        if o is s or "x1" not in o or o["layer"] != s["layer"] or o["width"] <= s["width"] + 1e-6:
-            continue
-        if all(_seg_dist(x, y, o["x1"], o["y1"], o["x2"], o["y2"]) <= o["width"] / 2 + 0.02 for x, y in ((s["x1"], s["y1"]), (s["x2"], s["y2"]))):
+    for j, o in enumerate(rows):
+        if (o is not s and "x1" in o and o["layer"] == s["layer"] and abs(o["width"] - s["width"]) <= 1e-6 and _on(s, o, NECK_JOIN_MM)
+                and (not _on(o, s, NECK_JOIN_MM) or all(r is not s for r in rows[:j]))):
             return True
     return False
+
+
+def _overlaid(s, rows):
+    """True when another same-net track on the layer is wider and lies over `s` (both ends on its copper): a wider piece laid
+    over a locked narrow one (power.widen, W37) supersedes it, so the narrow one is not counted twice. So does its `_twin`."""
+    if "x1" not in s:
+        return False
+    return _twin(s, rows) or any(o is not s and "x1" in o and o["layer"] == s["layer"] and o["width"] > s["width"] + 1e-6
+                                 and _on(s, o, o["width"] / 2 + 0.02) for o in rows)
 
 
 def check(facts, cons, dc=None, board=None, detail=None):
@@ -1155,17 +1173,14 @@ def _run_targets(board, cons):
 
 
 def _covered_by_twin(b, t, width_mm):
-    """W68: another track of `t`'s net and layer with the same two ends (either order, to 0.1 um) and a width >= width_mm is on `b`."""
+    """W68: another track of `t`'s net and layer with the same two ends (either order, within NECK_JOIN_MM: a twin laid from the pad
+    centre rounded differently is the same copper) and a width >= width_mm is on `b`."""
+    def same(o):
+        ends = [(o.GetStart(), o.GetEnd()), (o.GetEnd(), o.GetStart())]
+        return any(all(math.hypot(p.x - q.x, p.y - q.y) <= NECK_JOIN_MM * 1e6 for p, q in zip(e, (t.GetStart(), t.GetEnd()))) for e in ends)
     import pcbnew
-
-    def pt(v):
-        return round(pcbnew.ToMM(v.x), 4), round(pcbnew.ToMM(v.y), 4)
-
-    def ends(o):
-        return {pt(o.GetStart()), pt(o.GetEnd())}
-    mine = ends(t)
     return any(o is not t and o.GetClass() == "PCB_TRACK" and o.GetNetCode() == t.GetNetCode() and o.GetLayer() == t.GetLayer()
-               and pcbnew.ToMM(o.GetWidth()) >= width_mm - 1e-6 and ends(o) == mine for o in b.GetTracks())
+               and pcbnew.ToMM(o.GetWidth()) >= width_mm - 1e-6 and same(o) for o in b.GetTracks())
 
 
 def _widen_ok(HR, M, net, lay, lo, hi, W, cur, uid):

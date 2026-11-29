@@ -4,7 +4,7 @@ T2 (B8): the stage ends with a guarded clean pass (`clean`): zero-length segment
 segments / vias are removed category by category, each kept only when the DRC key multiset (opens per net) does not get worse;
 the ends KiCad flags "track not centred on via" are then moved onto the via centre (`centre`, snapiter fallbacks, same guard).
 
-T3: the guarded repairs of finishfix (stale copper, acid traps, return vias) on the T2 board; a HARD row they make worse hands
+T3: the guarded repairs of finishfix (stale copper, power width, acid traps, return vias) on the T2 board; a HARD row they make worse hands
 the T2 board on instead.
 
 T1a: F0 base record (HARD rows that have a measure now), the corner / bend / junction measures of tfmeasure, the score,
@@ -563,7 +563,7 @@ def stage(c, n, board):
     from . import finishfix as FX
     t2 = os.path.join(d, "t2.kicad_pcb")                # the board before the repairs: their write set, and the way back
     shutil.copyfile(out, t2)
-    events.emit("progress", STAGE, phase="T3 repair", note="stale copper, acid traps, return vias")
+    events.emit("progress", STAGE, phase="T3 repair", note="stale copper, power width, acid traps, return vias")
     fix_rec = _beating("T3 repair", lambda: FX.run(out, d_out, cons, getattr(c, "spec", None), getattr(c, "cons_path", None),
                                                     sorted(n for n, k in cls.items() if k in ("RF", "HSF", "HSS")), kicad_cli))
     changed = bool(clean_rec["removed"]) or bool(centre_rec["moves"]) or fix_rec["changed"]
@@ -602,7 +602,7 @@ def stage(c, n, board):
             f"not_measured rules {len(nm)})" + (f" ILLEGAL: {','.join(worse)}" if worse else "")
             + f"; T2 removed {sum(clean_rec['removed'].values())} {clean_rec['removed']}, off-centre {centre_rec['before']} -> {centre_rec['after']}"
             + (f"; T3 reverted ({','.join(fix_rec['reverted'])} worse)" if fix_rec.get("reverted") else
-               f"; T3 stale -{fix_rec['stale']['removed']} ~{fix_rec['stale']['moved']}, acid traps fixed {fix_rec['acid']['fixed']}, "
+               f"; T3 stale -{fix_rec['stale']['removed']} ~{fix_rec['stale']['moved']}, power width {len(fix_rec['power']['nets'])} rail(s) widened, acid traps fixed {fix_rec['acid']['fixed']}, "
                f"return vias +{fix_rec['return_vias']['placed']} of {fix_rec['return_vias']['missing']} ({len(fix_rec['return_vias']['no_site'])} no legal site)")
             + f" score board {sc0.get('board')} -> {sc8.get('board')}")
     return {"verdict": verdict, "line": line, "board": out, "authorized": authorized}

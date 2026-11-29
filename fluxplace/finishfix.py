@@ -4,6 +4,9 @@
 stale        STALE_COPPER: placechecks.heal_stale (dead copper deleted, loose ends cut back onto the copper they touch).
 acid         ACID_TRAP: acidtrap.fix_junctions (folded overlaps trimmed, bare acute junctions chamfered); never on a
              length-controlled net.
+power        POWER_WIDTH / POWER_WIDTH_TARGET / POWER_NECKDOWN_OK: power.widen on every rail that still has a run narrower than
+             its solved current needs (failing, inside the hard limit, or a proven neck; e.g. one T2 just uncovered by removing its
+             duplicate): each run to that width where the probe accepts it; kept only when the rail's shortfall fell.
 return_vias  RETURN_VIA_MISSING: a via of the reference plane's net beside each layer-change via that has none within
              [review] return_via_mm, at a site the hand-route probe finds legal and where the plane's fill is; a via with no such
              site is reported ("no legal site") and stays a WARN.
@@ -74,24 +77,28 @@ class _Guard:
 
     def attempt(self, ed):
         """-> (kept, uuids of the vias added, DRC report of the trial)."""
-        from . import boardwrite as BW
         from .freshproc import in_fresh_process
         trial = self.cur + ".fix-trial.kicad_pcb"
         try:
             added = in_fresh_process("fluxplace.finishfix", "_apply", self.cur, trial, ed)
             if added is None:
                 return False, [], {}
-            TF._pro_copy(self.cur, trial)
-            d = TF._drc(trial, kicad_cli=self.kicad_cli)
-            ok = not DG.new_keys(DG.keys_per_net(self.report), DG.keys_per_net(d))
-            if ok and self.cons is not None:
-                ok = BW.contract_check(self.cur, trial, self.cons, self.spec)["ok"]
-            if ok:
-                os.replace(trial, self.cur)
-                self._d, self.changed = d, True
-            return ok, added, d
+            return self.keep(trial), added, self._trial
         finally:
             TF._rm(trial)
+
+    def keep(self, trial):
+        """the trial board replaces the accepted one when no DRC key is new and no net contract is broken -> kept."""
+        from . import boardwrite as BW
+        TF._pro_copy(self.cur, trial)
+        d = self._trial = TF._drc(trial, kicad_cli=self.kicad_cli)
+        ok = not DG.new_keys(DG.keys_per_net(self.report), DG.keys_per_net(d))
+        if ok and self.cons is not None:
+            ok = BW.contract_check(self.cur, trial, self.cons, self.spec)["ok"]
+        if ok:
+            os.replace(trial, self.cur)
+            self._d, self.changed = d, True
+        return ok
 
 
 def stale(g, log=print):
@@ -153,6 +160,47 @@ def _sites(x, y, r0, r1):
             a = 2 * math.pi * k / RING_SITES
             yield round(x + r * math.cos(a), 4), round(y + r * math.sin(a), 4)
         r += RING_STEP
+
+
+def _power_short(board, cons):
+    """Fresh-process worker -> {net: shortfall}: power.check's own figure (equivalent narrow mm) summed over the rail's runs that are
+    narrower than their solved current needs; rails with none are left out."""
+    from . import boardfile, power as PW
+    det = {}
+    PW.check(boardfile.facts_from_file(board), cons, PW.dcdrop_status(board, cons), board=board, detail=det)
+    v = {n: round(sum(d["run"].get("short_mm", 0.0) for d in runs if not d["cleared"]), 3) for n, runs in det.items()}
+    return {n: x for n, x in v.items() if x > 0}
+
+
+def _power_widen(src, dst, cons, net):
+    """Fresh-process worker: power.widen of rail `net` -> [its shortfall on `dst` (None: nothing widened, no `dst`), mm widened]."""
+    from . import power as PW
+    w = PW.widen(src, cons, dst, nets={net})
+    return [_power_short(dst, cons).get(net, 0.0) if os.path.exists(dst) else None, w["widened_mm"]]
+
+
+def power(g, log=print):
+    """-> {"nets": {net: [shortfall before, after]}, "widened_mm", "refused": [nets]}: rail by rail, same guard."""
+    from .freshproc import in_fresh_process
+    res = {"nets": {}, "widened_mm": 0.0, "refused": []}
+    if g.cons is None:
+        return res
+    trial = g.cur + ".fix-trial.kicad_pcb"
+    for net, v0 in sorted(in_fresh_process("fluxplace.finishfix", "_power_short", g.cur, g.cons).items()):
+        try:
+            v1, mm = in_fresh_process("fluxplace.finishfix", "_power_widen", g.cur, trial, g.cons, net)
+            if v1 is not None and v1 < v0 - 1e-9 and g.keep(trial):
+                res["nets"][net] = [v0, v1]
+                res["widened_mm"] += mm
+            else:
+                res["refused"].append(net)
+        finally:
+            TF._rm(trial)
+            TF._rm(os.path.splitext(trial)[0] + ".kicad_dru")
+    if res["nets"] or res["refused"]:
+        log(f"    power width: {', '.join(f'{n} {a:g} -> {b:g}' for n, (a, b) in res['nets'].items()) or 'nothing widened'}"
+            + (f", refused on {', '.join(res['refused'])}" if res["refused"] else ""))
+    return res
 
 
 def return_vias(g, cons_path, log=print):
@@ -226,9 +274,9 @@ def return_vias(g, cons_path, log=print):
 
 
 def run(board, report, cons, spec, cons_path, skip_nets, kicad_cli="kicad-cli", log=print):
-    """Repair `board` in place (its DRC report `report`). -> {"stale", "acid", "return_vias", "changed"}."""
+    """Repair `board` in place (its DRC report `report`). -> {"stale", "power", "acid", "return_vias", "changed"}."""
     g = _Guard(board, report, cons, spec, kicad_cli)
-    res = {"stale": stale(g, log), "acid": acid(g, skip_nets, log), "return_vias": return_vias(g, cons_path, log)}
+    res = {"stale": stale(g, log), "power": power(g, log), "acid": acid(g, skip_nets, log), "return_vias": return_vias(g, cons_path, log)}
     res["changed"] = g.changed
     if g.changed:
         from . import opengate as OG

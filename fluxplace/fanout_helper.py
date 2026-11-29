@@ -541,14 +541,33 @@ class Fan:
         self.pins.sort(key=lambda q: (q.ref, str_num(q.num)))
 
     def already(self, fp, p, net):
-        """a pad that already has a breakout lane (breakout.py: locked track whose uuid starts with the breakout marker, same net) ending
-        in it is escaped: the planned template was laid before the generic escape."""
+        """a pad that already has its escape is escaped: a breakout lane (breakout.py: locked track whose uuid carries the breakout
+        marker, same net) ending in it - the planned template was laid before the generic escape - or locked same-net copper from it
+        to a via of the net (a reserved escape claimed before the solve, escres.claim_text: a "share" stub to that via would lay the
+        claimed stub a second time)."""
         if not hasattr(self, "_bo"):
             self._bo = {}
+            key = lambda t, pt: (t.GetNetCode(), t.GetLayer(), round(pt.x, -3), round(pt.y, -3))     # noqa: E731 - 1 um
+            ends = {}
             for t in self.b.GetTracks():
+                if t.GetClass() != "PCB_TRACK":
+                    continue
                 u = t.m_Uuid.AsString()          # PHASE3I F9: the marker is the uuid tail (legacy boards: the head)
-                if t.GetClass() == "PCB_TRACK" and (u.endswith(BREAKOUT_UUID) or u.startswith(BREAKOUT_UUID)):
+                if u.endswith(BREAKOUT_UUID) or u.startswith(BREAKOUT_UUID):
                     self._bo.setdefault(t.GetNetname(), []).append(t.GetStart())
+                elif t.IsLocked():
+                    for a, z in ((t.GetStart(), t.GetEnd()), (t.GetEnd(), t.GetStart())):
+                        ends.setdefault(key(t, a), []).append((t, z))
+            lids = {k[1] for k in ends}
+            todo = [(v.GetNetCode(), lid, round(v.GetPosition().x, -3), round(v.GetPosition().y, -3)) for v in self.b.GetTracks()
+                    if v.GetClass() == "PCB_VIA" for lid in lids if v.IsOnLayer(lid)]
+            seen = set(todo)
+            while todo:                          # the locked lanes back from each via, bend by bend
+                for t, z in ends.get(todo.pop(), ()):
+                    self._bo.setdefault(t.GetNetname(), []).append(z)
+                    if key(t, z) not in seen:
+                        seen.add(key(t, z))
+                        todo.append(key(t, z))
         return any(p.HitTest(pt) for pt in self._bo.get(net, ()))
 
     # -- candidate generation -------------------------------------------
