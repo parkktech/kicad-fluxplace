@@ -70,6 +70,21 @@ def test_landpattern_ocr_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(PD, "ocr_text", lambda pdf, pages: None)
     c = _lp_run(tmp_path, ["drawing"])
     assert ("LANDPATTERN_PAGE_UNREADABLE", "WARN") in c
+    # the OCR read numbers but not the pitch: that proves nothing about a text-less drawing (WARN, never FAIL)
+    monkeypatch.setattr(PD, "ocr_text", lambda pdf, pages: "2.30 +005\n1.00 2.00 3.00 5.00 6.00")
+    c = _lp_run(tmp_path, ["drawing"])
+    assert ("LANDPATTERN_PAGE_UNREADABLE", "WARN") in c and not any(x[1] == "FAIL" for x in c)
+    # pads dimensioned by outer and inner span (5.45 and 2.55 printed, pad 1.45 and pitch 4.0 are not): derived
+    monkeypatch.setattr(PD, "ocr_text", lambda pdf, pages: "5.45 +005\n2.55 +0.03\n0.38 0.50 0.36 0.60")
+    c = _lp_run(tmp_path, ["drawing"])
+    assert ("LANDPATTERN_PITCH_DERIVED", "INFO") in c and not any(x[1] in ("FAIL", "WARN") for x in c)
+
+
+def test_derived_pitch_from_outer_and_inner_span():
+    t = "2.50 +005 2.50 +0.03 1.50 1.34 +005 0.38 0.50 0.36 0.60 0.12"
+    assert R._derived_pitch(t, 1.92, [0.58, 1.58]) == "(2.5 + 1.34) / 2 (outer and inner span of the 0.58 pads)"
+    assert R._derived_pitch(t, 1.92, [0.50, 1.58]) is None            # the spans do not differ by twice a cited pad dimension
+    assert R._derived_pitch(t.replace("1.34", "1.30"), 1.92, [0.58, 1.58]) is None      # inner span not printed
 
 
 def test_ocr_text_none_without_tesseract(monkeypatch, tmp_path):

@@ -1143,16 +1143,24 @@ def _num_in_text(text, value_mm):
 def _derived_pitch(text, pitch, pad):
     """Pitch not printed itself but pad width + gap (printed) sum to it:
     -> "1.45 + 2.55" or None. One of the two numbers must be a cited pad
-    dimension and both must be printed on the page."""
+    dimension and both must be printed on the page. Or the pads are dimensioned
+    by their outer and inner span (both printed): the spans differ by twice a
+    cited pad dimension and their mean is the pitch -> "(2.5 + 1.34) / 2 ..."."""
     if not pad:
         return None
     nums = sorted({round(t, 3) for t, _ in _text_numbers(text)})
-    for w in sorted({round(float(x), 3) for x in pad}):
-        if not any(abs(w - n) < 0.006 for n in nums):
+    on_page = lambda v: any(abs(v - n) < 0.006 for n in nums)      # noqa: E731
+    pads = sorted({round(float(x), 3) for x in pad})
+    for w in pads:
+        if not on_page(w):
             continue
         for g in nums:
             if g > 0 and abs(w + g - pitch) < 0.006:
                 return "%g + %g" % (w, g)
+    for w in pads:
+        outer, inner = pitch + w, pitch - w
+        if inner > 0 and on_page(outer) and on_page(inner):
+            return "(%g + %g) / 2 (outer and inner span of the %g pads)" % (round(outer, 3), round(inner, 3), w)
     return None
 
 
@@ -1265,9 +1273,11 @@ def check_landpattern(facts, spec, ds_dir, project_libs=(), strict=True):
                               f"{ref}: pitch {pitch} mm is not printed on {src}; derived (ocr): {how}",
                               refs=[ref]))
                 continue
-            readable = True
         if not readable:
-            why = "" if ocr else " (ocr unavailable: tesseract not installed or failed)"
+            # an OCR read that does not find the number proves nothing (misread digits, a dimension it skipped): only a page
+            # with a text layer that lacks the number is a FAIL
+            why = (" (ocr read the page and did not find it)" if ocr and pitch is not None else
+                   "" if ocr else " (ocr unavailable: tesseract not installed or failed)")
             out.append(_f(WARN, "LANDPATTERN_PAGE_UNREADABLE",
                           f"{ref}: {src} is a text-less drawing — the cited pitch "
                           f"{lp.get('pitch')} mm was read by eye; verify it once more "
