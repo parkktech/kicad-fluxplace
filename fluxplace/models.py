@@ -751,6 +751,9 @@ def easyeda_model(lcsc_code, out_dir, log=print):
         return None
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    have = sorted(out_dir.rglob("*.step")) or sorted(out_dir.rglob("*.stp"))
+    if have:                       # an earlier run left the body here: the exporter refuses to overwrite it (exit 1)
+        return have[0]
     stem = out_dir / "easyeda"
     try:
         rc = _procs.run(

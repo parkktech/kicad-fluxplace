@@ -204,3 +204,17 @@ def test_fetch_missing_no_mpn_is_unresolved(tmp_path):
                           log=lambda m: None)
     assert rep["attached"] == []
     assert rep["unresolved"] == [("U1", "no MPN mapping")]
+
+
+def test_easyeda_model_reuses_a_body_already_in_the_scratch_dir(tmp_path, monkeypatch):
+    """A second parts-model run over the same scratch dir (first run without --register): easyeda2kicad exits 1 with
+    "3D model files already exist, skipping", which read as NO FETCHABLE MODEL.  The body already there is the answer."""
+    import types
+    from fluxplace import models as M
+    monkeypatch.setitem(sys.modules, "easyeda2kicad", types.ModuleType("easyeda2kicad"))
+    d = tmp_path / "C1"
+    (d / "easyeda.3dshapes").mkdir(parents=True)
+    body = d / "easyeda.3dshapes" / "X.step"
+    body.write_text("ISO-10303-21;")
+    monkeypatch.setattr(M._procs, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stderr="[WARNING] 3D model files already exist, skipping", stdout=""))
+    assert M.easyeda_model("C1", d, log=lambda m: None) == body
