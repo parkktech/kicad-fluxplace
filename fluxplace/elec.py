@@ -33,6 +33,27 @@ Constraint keys read (all optional; a check without its inputs reports "not eval
 SUPPLY_RANGE from a dossier fact (model-read, page-verified) is a WARN until a parts-fact confirms it.
 SUPPLY_RANGE_UNKNOWN (WARN): an IC (U*/Y*) with a pin on a declared [power] rail and no vin_min/vin_max fact; add one with parts-fact.
 Codes: SUPPLY_RANGE SUPPLY_RANGE_UNKNOWN SOURCE_OVERLOAD CONTACT_CURRENT FUSE_SIZING PIN_STRAP CAP_VOLTAGE_MARGIN (FAIL/WARN), ELEC_NOT_EVALUATED (INFO).
+
+Port and isolation knowledge (docs/KNOWLEDGE.md; both grade FAIL only on a cited datasheet fact):
+  PORT_DC_TOLERANCE  every net on a `[ports] connectors` connector (foreign equipment plugs in there) is held at `dc_min_v`; each part on it,
+                     behind a ferrite / inductor, or one resistor away must stand that voltage without conducting. FAIL: a TVS / ESD
+                     array above its `vrwm_v` (or at / over `vbr_min_v`), a zener at / over `vz_v`, an IC pin over `abs_max_in_v`
+                     (directly or at the computed divider voltage), a capacitor under its rating, a unidirectional clamp
+                     (`bidirectional` false) on an AC net. WARN: the fact is missing (named), a unidirectional clamp on a port whose
+                     `low_v` nobody stated, an IC over its limit behind a series resistor with no leg to ground. INFO: one row per net
+                     with every margin. Ground and declared [power] rails are skipped (SUPPLY_RANGE / CAP_VOLTAGE_MARGIN own them).
+  ISOLATION_FIT      a bus transceiver (a `cm_range_v` fact, or CANH/CANL pin names) against `[env] ground_offset_v`: not `isolated`
+                     and the offset over its receiver common-mode range = FAIL; `isolated` with `[env] same_ground = true` and the
+                     offset x `[elec] iso_margin` (2) inside the range = INFO "isolation may be unnecessary".
+  facts   vrwm_v vbr_min_v vz_v (V), bidirectional isolated (bool), abs_max_in_v (V, number or {pin: V, "all": V}), cm_range_v (+-V of the receiver)
+  [ports] connectors = ["J1", "J2*"]   refs (globs) of the connectors that leave the product; none listed = not evaluated (INFO)
+          dc_min_v = 12                DC every port pin must stand; default from `[env] transient`: auto-12v -> 12, auto-24v -> 24, else not evaluated
+          low_v = 0                    lowest voltage a port pin sees vs board ground (negative: it swings below ground); unset = unknown
+          ac_nets = ["^LINE_"]         regexes of nets that carry AC (audio pairs by name are AC already: netclass.pair_kind)
+          [ports.J2] dc_min_v low_v    per-connector override
+  [env]   ground_offset_v = 2          worst ground difference to the far bus nodes, steady or transient (same battery and chassis in a
+                                       vehicle: about 2 V; separate supplies, long runs, motor drives: tens of volts); unset = not evaluated
+          same_ground = true           the product and every bus node share one supply and one ground reference
 Nothing here names a board, a reference or an MPN.
 """
 import json
@@ -40,8 +61,10 @@ import math
 import os
 import re
 
-CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED")
-FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout")
+CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED",
+         "PORT_DC_TOLERANCE", "ISOLATION_FIT")
+FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout",
+             "vrwm_v", "vbr_min_v", "vz_v", "bidirectional", "abs_max_in_v", "cm_range_v", "isolated")
 _GND = re.compile(r"^(GND\w*|AGND|DGND|PGND|VSS\w*|EARTH|0V)$", re.I)
 _POWER = re.compile(r"^(\+?\d+V\d*\w*|V(CC|DD|BAT|BATT|IN|BUS)\w*)$", re.I)
 _VRATE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?![\w])", re.I)
@@ -445,6 +468,193 @@ def check_cap_margin(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                               f"{rv / hi:.2f}x, want >= {margin:g}x", refs=[c["ref"]]))
     return out
 
+# ------------------------------------------------------------------ ports: what foreign equipment may put on a pin
+_PORT_DC = {"auto-12v": 12.0, "auto-24v": 24.0}     # INF: nominal system voltage of the declared `[env] transient` class
+_BUS_PINS = re.compile(r"^CAN_?[HL]\d*$", re.I)
+
+
+def _port_cfg(cons, ref):
+    """(dc_min_v, low_v) of a port connector: [ports.REF] > [ports] > the [env] transient class (dc only)."""
+    ports = (cons or {}).get("ports") or {}
+    own = ports.get(ref) if isinstance(ports.get(ref), dict) else {}
+    dc = own.get("dc_min_v", ports.get("dc_min_v", _PORT_DC.get(str(((cons or {}).get("env") or {}).get("transient", "")).lower())))
+    low = own.get("low_v", ports.get("low_v"))
+    return (float(dc) if dc is not None else None, float(low) if low is not None else None)
+
+
+def _two_pin(c, by_ref, prefix):
+    """The part's two nets when it is a two-pin part of that reference class, else None."""
+    nets = by_ref.get(c["ref"], {})
+    return list(nets) if re.match(prefix, c["ref"]) and sum(len(p) for p in nets.values()) == 2 and len(nets) == 2 else None
+
+
+def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
+    import fnmatch
+    from .lint import _ohms
+    from .netclass import pair_kind
+    code = "PORT_DC_TOLERANCE"
+    ports = (cons or {}).get("ports") or {}
+    comps = {c["ref"]: c for c in spec.get("components", [])}
+    conns = sorted(r for r in comps if any(fnmatch.fnmatchcase(r, g) for g in ports.get("connectors") or ()))
+    if not conns:
+        noeval.setdefault(code, {}).setdefault("no `[ports] connectors` (the connectors that leave the product)", []).append("constraints")
+        return []
+    ac_rx = [re.compile(x) for x in ports.get("ac_nets") or ()]
+    out, seen = [], set()
+
+    def other(ref, net):
+        return next(n for n in by_ref[ref] if n != net)
+
+    def ohms(ref):
+        return _ohms(str(comps[ref].get("value", "")))
+
+    for j in conns:
+        v, low = _port_cfg(cons, j)
+        if v is None:
+            noeval.setdefault(code, {}).setdefault("no `[ports] dc_min_v` and no `[env] transient` class to take it from", []).append(j)
+            continue
+        for net in sorted(by_ref.get(j, {})):
+            if _is_gnd(net) or _rail(cons, net) or (net, v, low) in seen:
+                continue
+            seen.add((net, v, low))
+            ac = pair_kind(net) == "audio" or any(r.search(net) for r in ac_rx)
+            ok, refs = [], set()
+
+            def bad(level, ref, text):
+                out.append(_f(level, code, f"{ref} on {net} ({j}, {v:g} V DC): {text}", refs=[ref, j]))
+
+            def part(ref, pin, vn, proven, how):
+                """Grade one pin of one part at vn volts (proven: vn is arithmetic on stated values, not an upper bound)."""
+                c = comps.get(ref) or {"ref": ref}
+                fx = facts.get(_mpn(c, mpn_map)) or {}
+                src = fx.get("_src") or {}
+                at = f"{vn:.3g} V{how}"
+                if re.match(r"^C\d", ref):
+                    rv, rsrc = _cap_rating(c, facts, mpn_map)
+                    if rv is None:
+                        bad("WARN", ref, f"capacitor {c.get('value', '')} has no voltage rating (fact `v_rated` missing); it sees {at}")
+                    elif rv < vn:
+                        bad("FAIL", ref, f"capacitor {c.get('value', '')} rated {rv:g} V ({rsrc}) sees {at}")
+                    else:
+                        ok.append(f"{ref} {rv:g} V cap at {at}")
+                elif re.match(r"^(D|TVS)\d", ref):
+                    if not any(_is_gnd(x) or _rail(cons, x) for x in by_ref.get(ref, ())):
+                        return                                            # a series diode: not a path to ground or a rail
+                    wv, bv, zv = fx.get("vrwm_v"), fx.get("vbr_min_v"), fx.get("vz_v")
+                    if wv is None and zv is None:
+                        bad("WARN", ref, f"{c.get('value', '')} has no fact `vrwm_v` (TVS / ESD array) or `vz_v` (zener, clamp): cannot tell "
+                                         f"whether it conducts at {at}")
+                        return
+                    if zv is not None and vn >= float(zv):
+                        bad("FAIL", ref, f"{c.get('value', '')} conducts: zener voltage {float(zv):g} V ({src.get('vz_v')}) at {at}")
+                    elif bv is not None and vn >= float(bv):
+                        bad("FAIL", ref, f"{c.get('value', '')} conducts and heats: breakdown from {float(bv):g} V ({src.get('vbr_min_v')}), "
+                                         f"working voltage {_fmt(wv)} V, at {at}")
+                    elif wv is not None and vn > float(wv):
+                        bad("FAIL", ref, f"{c.get('value', '')} is over its working voltage VRWM {float(wv):g} V ({src.get('vrwm_v')}) at {at}")
+                    else:
+                        lim = float(wv if wv is not None else zv)
+                        ok.append(f"{ref} {'VRWM' if wv is not None else 'Vz'} {lim:g} V ({lim / vn:.1f}x)")
+                    bi = fx.get("bidirectional")
+                    if bi is False and (ac or (low is not None and low < 0)):
+                        bad("FAIL", ref, f"{c.get('value', '')} is unidirectional ({src.get('bidirectional')}) on "
+                                         f"{'an AC net' if ac else f'a port that reaches {low:g} V'}: it forward-conducts on every negative swing; "
+                                         f"use a bidirectional part")
+                    elif bi is False and low is None:
+                        bad("WARN", ref, f"{c.get('value', '')} is unidirectional ({src.get('bidirectional')}): it conducts if the pin goes below "
+                                         f"ground; state `[ports] low_v` (0 = never below ground)")
+                    elif bi is None and (ac or low is None or low < 0):
+                        bad("WARN", ref, f"{c.get('value', '')} has no fact `bidirectional`: a unidirectional clamp conducts below ground")
+                elif re.match(r"^(U|IC|Q)\d", ref):
+                    am = fx.get("abs_max_in_v")
+                    if isinstance(am, dict):
+                        am = next((x for k, x in am.items() if k in _names(c, pin)), am.get("all"))
+                    if am is None:
+                        bad("WARN", ref, f"pin {pin} sees {at}; {c.get('value', '')} has no fact `abs_max_in_v` (absolute maximum voltage on that pin)")
+                    elif vn > float(am):
+                        bad("FAIL" if proven else "WARN", ref, f"pin {pin} sees {at}, absolute maximum {float(am):g} V ({src.get('abs_max_in_v')})"
+                            + ("" if proven else "; only a series resistor limits it (no leg to ground): check the pin's clamp current"))
+                    else:
+                        ok.append(f"{ref}.{pin} abs max {float(am):g} V at {at} ({float(am) / vn:.1f}x)")
+                else:
+                    return
+                refs.add(ref)
+
+            level0 = [net]
+            for n0 in level0:                                             # the port net, and what sits behind a ferrite / inductor
+                for ref, _pin in nets.get(n0, ()):
+                    c = comps.get(ref)
+                    if c and _two_pin(c, by_ref, r"^(L|FB)\d") and other(ref, n0) not in level0 and len(level0) < 4:
+                        level0.append(other(ref, n0))
+            done = set()
+            for n0 in level0:
+                for ref, pin in nets.get(n0, ()):
+                    c = comps.get(ref)
+                    if ref in conns or not c or c.get("dnp") or (ref, pin) in done:
+                        continue
+                    done.add((ref, pin))
+                    if not _two_pin(c, by_ref, r"^R\d"):
+                        part(ref, pin, v, True, "")
+                        continue
+                    m, rs = other(ref, n0), ohms(ref)
+                    if _is_gnd(m) or _rail(cons, m):
+                        if rs:
+                            ok.append(f"{ref} {c.get('value', '')} to {m}: {v / rs * 1e3:.3g} mA")
+                        continue
+                    if m in level0 or any(r2 in conns for r2, _ in nets.get(m, ())):
+                        continue
+                    legs = [ohms(r2) for r2, _ in nets.get(m, ()) if r2 != ref and r2 in comps and not comps[r2].get("dnp")
+                            and _two_pin(comps[r2], by_ref, r"^R\d") and _is_gnd(other(r2, m))]
+                    if rs and legs and all(legs):
+                        rb = 1.0 / sum(1.0 / x for x in legs)
+                        vm, proven = v * rb / (rs + rb), True
+                        how = f" on {m} (divider {c.get('value', '')} / {rb:.4g} ohm, {v / (rs + rb) * 1e3:.3g} mA)"
+                    else:
+                        vm, proven, how = v, False, f" on {m} (through {ref} {c.get('value', '')})"
+                    for r2, p2 in nets.get(m, ()):
+                        c2 = comps.get(r2)
+                        if c2 and r2 != ref and not c2.get("dnp") and (r2, p2) not in done and not _two_pin(c2, by_ref, r"^R\d"):
+                            done.add((r2, p2))
+                            part(r2, p2, vm, proven, how)
+            if ok:
+                out.append(_f("INFO", code, f"{net} ({j}) at {v:g} V DC: " + "; ".join(ok), refs=sorted(refs | {j})))
+    return out
+
+
+def check_isolation(spec, cons, facts, mpn_map, nets, by_ref, noeval):
+    code = "ISOLATION_FIT"
+    env = (cons or {}).get("env") or {}
+    off = env.get("ground_offset_v")
+    margin = float(((cons or {}).get("elec") or {}).get("iso_margin", 2.0))
+    out = []
+    for c in spec.get("components", []):
+        fx = facts.get(_mpn(c, mpn_map)) or {}
+        cm = fx.get("cm_range_v")
+        if cm is None and not any(_BUS_PINS.match(str(k)) for k in (c.get("pinmap") or {})):
+            continue
+        ref, src = c["ref"], fx.get("_src") or {}
+        if cm is None or fx.get("isolated") is None:
+            miss = " and ".join(f"`{k}`" for k in ("cm_range_v", "isolated") if fx.get(k) is None)
+            out.append(_f("WARN", code, f"{ref} {c.get('value', '')} is a bus transceiver with no fact {miss} (receiver common-mode range, "
+                                        f"galvanic isolation): cannot tell whether it fits the ground offset to the other bus nodes", refs=[ref]))
+            continue
+        if off is None:
+            noeval.setdefault(code, {}).setdefault("no `[env] ground_offset_v` (worst ground difference to the far bus nodes)", []).append(ref)
+            continue
+        off, cm = abs(float(off)), abs(float(cm))
+        what = f"{ref} {c.get('value', '')}: ground offset {off:g} V ([env] ground_offset_v), receiver common-mode range +-{cm:g} V ({src.get('cm_range_v')})"
+        if fx["isolated"]:
+            if env.get("same_ground") is True and off * margin <= cm:
+                out.append(_f("INFO", code, f"{what}; the part is isolated and [env] same_ground is set: isolation may be unnecessary (cost, parts, "
+                                            f"isolated supply). A non-isolated transceiver with this range covers the offset {cm / off if off else float('inf'):.1f}x. "
+                                            f"Isolate when grounds can differ by more than the common-mode range: separate supplies, long runs, "
+                                            f"motor drives, HV systems, loss of ground (TI SLLA486A)", refs=[ref]))
+        elif off > cm:
+            out.append(_f("FAIL", code, f"{what}; the part is not isolated: needs isolation or a wider common-mode transceiver (TI SLLA486A)", refs=[ref]))
+        else:
+            out.append(_f("INFO", code, f"{what}; not isolated, margin {cm / off if off else float('inf'):.1f}x", refs=[ref]))
+    return out
+
 
 def check_spec(spec, cons, ds_dir=None, mpn_map=None, facts=None):
     """All checks on the spec netlist -> findings (level, code, msg, refs). Needs no board."""
@@ -454,7 +664,7 @@ def check_spec(spec, cons, ds_dir=None, mpn_map=None, facts=None):
     nets, by_ref = _index(spec)
     noeval = {}
     out = []
-    for fn in (check_supply_range, check_source_overload, check_contact_current, check_fuse, check_pin_strap, check_cap_margin):
+    for fn in (check_supply_range, check_source_overload, check_contact_current, check_fuse, check_pin_strap, check_cap_margin, check_port_dc, check_isolation):
         out += fn(spec, cons or {}, facts, mpn_map or {}, nets, by_ref, noeval)
     for code, why in sorted(noeval.items()):
         for reason, items in sorted(why.items()):
