@@ -407,6 +407,14 @@ def role_of(part, ref, net, info, cons):
     return "sense"
 
 
+def asks_no_bulk(spec, ic, facts, mpn_map):
+    """True when the datasheet facts of `ic` carry `no_bulk` (cited: the part asks for a pin bypass only, no bulk storage of its own):
+    rail bulk is then never graded against this IC.  No facts, or no such fact: False (nothing is known, the default grading stands)."""
+    from . import elec as EL
+    comp = next((c for c in (spec or {}).get("components", []) or [] if isinstance(c, dict) and c.get("ref") == ic), {"ref": ic})
+    return bool(((facts or {}).get(EL._mpn(comp, mpn_map)) or {}).get("no_bulk"))
+
+
 def _fact_mm(fx, key, names):
     v = (fx or {}).get(key)
     if isinstance(v, dict):

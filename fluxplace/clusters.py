@@ -558,6 +558,8 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             elif planned_bulk:
                 how = "bulk"                       # a planned rail's bulk part is graded against its owner's pin
         row = PB.support_row(B, cons, spec, ref, o["net"], info, ic=ic_, pad=pad_, facts=facts, mpn_map=mpn_map)
+        if row["role"] == "bulk" and how != "explicit" and PB.asks_no_bulk(spec, ic_, facts, mpn_map):
+            sure, how = False, "bulk"              # the IC's datasheet asks for no bulk: rail storage near or far is not its part (not graded)
         by[ic_].append({
             "ref": ref, "net": o["net"], "pad": pad_, "via": o["via"], "how": how,
             "sure": sure,

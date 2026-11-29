@@ -147,9 +147,12 @@ def budget_overrides(B, cls):
 
 
 def support_far(B, cons, spec):
-    """FAIL over the support limit (max), INFO over the target (powerbudget.support_row: role, limit and its source in the message)."""
+    """FAIL over a sourced support limit (max), WARN over an unverified default limit, INFO over the target (powerbudget.support_row: role,
+    limit and its source in the message)."""
     cl, _ = CL.build(B, cons, spec)
-    far = [_f(FAIL, "SUPPORT_PART_FAR",
+    # FAIL only at a sourced limit: a default the table itself calls unverified (bulk distance) is a WARN (realistic-limits rule)
+    lvl = lambda s: WARN if "unverified" in str(s.get("source", "")) and s.get("klass") != "REQ" else FAIL      # noqa: E731
+    far = [_f(lvl(s), "SUPPORT_PART_FAR",
               f"{s['ref']} is {s['dist']:.1f} mm from {ic} pin {s['pad']} "
               f"({s['net']}, {s['cls']}, {s['role']}; limit {s['limit']:g} mm: {s['source']})",
               refs=[s["ref"], ic], value=round(s["dist"], 2), limit=s["limit"])
