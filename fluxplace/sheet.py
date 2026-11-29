@@ -45,6 +45,12 @@ TB_W_MM, TB_H_MM = 108.0, 32.0
 EPS = 1e-6
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def page_dims(paper, portrait=False, user=None):
     """(w, h) mm of a paper name; `user` = (w, h) for the User size."""
     w, h = user if paper == "User" and user else PAPERS[paper]
@@ -346,7 +352,7 @@ def fit_file(path, out=None, paper="auto", log=print, dry_run=False, refill=Fals
     if rep["moved"]:
         if refill:
             pcbnew.ZONE_FILLER(board).Fill(board.Zones())
-        pcbnew.SaveBoard(out or path, board)
+        _save_board(pcbnew, board, out or path)
         from . import boardwrite as _BW
         _BW.run_post_write(out or path, [f.GetReference() for f in board.GetFootprints()])
     elif out and out != path:

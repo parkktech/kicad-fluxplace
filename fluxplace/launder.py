@@ -50,6 +50,12 @@ _PHASES = (
 )
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _drc(board_path, kicad_cli):
     out = board_path + ".launder_drc.json"
     _procs.run([kicad_cli, "pcb", "drc", "--format", "json",
@@ -307,7 +313,7 @@ def _worker(board_in, board_out, picks_json):
             b.Remove(o)
             gone += 1
     refill_zones(b)
-    pcbnew.SaveBoard(board_out, b)
+    _save_board(pcbnew, b, board_out)
     print("REMOVED", gone)
 
 
@@ -436,5 +442,5 @@ def prune_board(board_in, board_out, protect=()):
         b.Remove(t)
     if dead:
         refill_zones(b)
-        pcbnew.SaveBoard(board_out, b)
+        _save_board(pcbnew, b, board_out)
     return {"removed": len(dead), "nets": nets}

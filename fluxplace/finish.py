@@ -15,6 +15,12 @@ import subprocess
 __all__ = ["route_nets", "jar_version", "freerouting_cmd"]
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _find_jar(jar=None):
     if jar and os.path.exists(jar):
         return jar
@@ -131,7 +137,7 @@ def route_nets(board_path, out_path, nets, planes=("In1.Cu", "In4.Cu"), jar=None
             s.SetNet(ni)
             board.Add(s)
             nt += 1
-    pcbnew.SaveBoard(out_path, board)
+    _save_board(pcbnew, board, out_path)
     for f in (dsn, ses):
         try:
             os.unlink(f)

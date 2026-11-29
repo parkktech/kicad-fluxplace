@@ -15,6 +15,12 @@ ERR = 15000                                   # nm, polygon approximation error
 MARK = "@@SILK@@"
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _p(v):
     return [round(mm(v.x), 4), round(mm(v.y), 4)]
 
@@ -342,7 +348,7 @@ def apply(path, dst, plan):
         r.SetTextAngleDegrees(p["angle"])
         r.SetPosition(pcbnew.VECTOR2I(int(round(p["x"] * 1e6)), int(round(p["y"] * 1e6))))
         n["moved"] += 1
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return n
 
 

@@ -33,6 +33,12 @@ _NET = re.compile(r"\[([^\]]*)\]")
 HS_STUB_MM = 2.0
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def measure(board, kicad_cli="kicad-cli"):
     """The plain drcguard.measure result (callers set m["gaps"] themselves)."""
     return drcguard.measure(board, kicad_cli)
@@ -2906,7 +2912,7 @@ def _rip_window(src, dst, box, nets):
         if hit:
             b.Delete(t)
             n += 1
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     _sidecars(src, dst)
     return n
 

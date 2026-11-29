@@ -42,6 +42,12 @@ UA = {"User-Agent": "fluxplace-parts/1.0 (3D model fetch; plain client)"}
 
 
 # ---------------------------------------------------------------- credentials
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def credentials():
     """-> dict with any of DIGIKEY_CLIENT_ID/SECRET, MOUSER_API_KEY found."""
     keys = ("DIGIKEY_CLIENT_ID", "DIGIKEY_CLIENT_SECRET", "MOUSER_API_KEY",
@@ -383,7 +389,7 @@ def _measure_inproc(model_path, rotation=(0.0, 0.0, 0.0),
             board.Add(fp)
             fp.SetPosition(pcbnew.VECTOR2I(0, 0))
             bp = os.path.join(td, f"probe{int(with_model)}.kicad_pcb")
-            pcbnew.SaveBoard(bp, board)
+            _save_board(pcbnew, board, bp)
             return bp
 
         # calibration: bare board pixel width == PROBE_MM

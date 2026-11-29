@@ -9,6 +9,12 @@ import time
 from . import drcguard as DG
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _vias(b):
     return [t for t in b.GetTracks() if t.GetClass() == "PCB_VIA"]
 
@@ -73,7 +79,7 @@ def via_min(board, out, constraints=None, kicad_cli="kicad-cli", report=None, lo
     try:
         if cand:
             attempt(cand)
-        pcbnew.SaveBoard(out, b)
+        _save_board(pcbnew, b, out)
         if os.path.exists(side) and os.path.abspath(side) != os.path.abspath(os.path.splitext(out)[0] + ".kicad_pro"):
             shutil.copy(side, os.path.splitext(out)[0] + ".kicad_pro")
     finally:

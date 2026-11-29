@@ -36,6 +36,12 @@ from fluxplace import gerbercheck as GC
 DEFAULT_ACID_DEG = 60.0
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def acute_junctions(segs, min_deg=DEFAULT_ACID_DEG, decimals=3):
     """segs: dicts with net, layer, x1, y1, x2, y2 (mm) and optional kind ('track').
     Returns dicts net, layer, x, y, deg, a, b, ea, eb: a/b index segs, ea/eb are
@@ -354,5 +360,5 @@ if __name__ == "__main__":                 # python -m fluxplace.acidtrap --trim
     _b = pcbnew.LoadBoard(src)
     _n = trim_overlaps(_b, log=lambda m: print(m), skip=set(json.loads(_skip)))
     if _n:
-        pcbnew.SaveBoard(dst, _b)
+        _save_board(pcbnew, _b, dst)
     print(_MARK + str(_n))

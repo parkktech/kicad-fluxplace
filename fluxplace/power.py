@@ -39,6 +39,12 @@ CLEARANCE_TABLE = ((15, 0.05, 0.1, 0.13), (30, 0.05, 0.1, 0.13), (50, 0.1, 0.6, 
 CLEARANCE_SOURCE = "IPC-2221B table 6-1 (B1/B2/A5), transcribed from memory - unverified against the standard"
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def ipc2221_width_mm(current_a, rise_c=DEFAULT_RISE_C, oz=1.0, internal=False):
     """Conductor width (mm). A[mil^2] = (I / (k dT^0.44))^(1/0.725); w = A / (1.378 mil/oz * oz)."""
     if not current_a or current_a <= 0:
@@ -911,7 +917,7 @@ def _strip_rail_zones(src, dst, nets):
     old = [z for z in b.Zones() if (z.GetZoneName() or "") in names]
     for z in old:
         b.Delete(z)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return len(old)
 
 
@@ -1402,7 +1408,7 @@ def _widen_once(board, cons, out, nets=None, protect=()):
     except Exception as e:                                # noqa: BLE001 - the findings are a report, never a reason to lose the widening
         rec["unreached_error"] = f"{type(e).__name__}: {str(e)[:100]}"
     if changed:
-        pcbnew.SaveBoard(out, b)
+        _save_board(pcbnew, b, out)
         GP._sidecars(board, out)
     return rec
 
@@ -1509,7 +1515,7 @@ def displace(board, cons, out, nets=None, frac=1.0, keep=()):
             rec["ripped"][n] = rec["ripped"].get(n, 0) + 1
             b.Delete(t)
     if rec["ripped"]:
-        pcbnew.SaveBoard(out, b)
+        _save_board(pcbnew, b, out)
         GP._sidecars(board, out)
     return rec
 
@@ -1594,7 +1600,7 @@ def _vias_guarded(cur, nxt, board, net, at, dia, drill, ref_m, DG):
         v.SetDrill(drill)
         v.SetNetCode(nc)
         bb.Add(v)
-    pcbnew.SaveBoard(nxt, bb)
+    _save_board(pcbnew, bb, nxt)
     GP._sidecars(board, nxt)
     m = _guard_measure(DG.measure(nxt), DG)
     worse = [g for g in GUARD_KEYS if m[g] > ref_m[g]]

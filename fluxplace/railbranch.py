@@ -14,6 +14,12 @@ import os
 HOLD = "~hold"
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def branch_nets(cons, plane_nets=()):
     """[power] nets with a current figure that are not plane nets (taps) or declared signals: the nets whose connections
     this step owns and the plain step skips."""
@@ -151,7 +157,7 @@ def _set_nets(src, dst, renames):
                     ni = made[nm] = pcbnew.NETINFO_ITEM(b, nm)
                     b.Add(ni)
                 p.SetNet(ni)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
 
 
 def hold(src, dst, held):
@@ -316,7 +322,7 @@ def strip_keys(src, dst, drop):
             any(math.hypot(x - px, y - py) <= rad for px, py in pads.get(n, []))
         if not touched:
             b.Delete(t)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return len(gone)
 
 
@@ -380,7 +386,7 @@ def drop_dangling(board, net, tol_mm=0.05, keep=frozenset(), dry=False):
     if dry:
         return dead
     if n_total:
-        pcbnew.SaveBoard(board, b)
+        _save_board(pcbnew, b, board)
     return n_total
 
 

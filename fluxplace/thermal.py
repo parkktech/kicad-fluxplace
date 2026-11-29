@@ -26,6 +26,12 @@ from . import routediag as RD
 CUT_MM, GROW_MM, SLIVER_MM = 1.0, 0.25, 0.5
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def spec(name, cfg, pre=True):
     """Validated, unit-checked block -> dict (raises ValueError with the block name). `via` is required only for the
     pre stage (PHASE3F A7: a post / recut-only block may omit it)."""
@@ -375,7 +381,7 @@ def strip_covered(board, cons, out):
             b.Delete(d)  # Delete, not Remove: a Remove() of a discarded item breaks pcbnew.LoadBoard for the process
             res["stripped"] += 1
     if res["stripped"]:
-        PN.SaveBoard(out, b)
+        _save_board(PN, b, out)
         src_pro = os.path.splitext(board)[0] + ".kicad_pro"
         if os.path.exists(src_pro):
             shutil.copy(src_pro, os.path.splitext(out)[0] + ".kicad_pro")
@@ -427,7 +433,7 @@ def recut(board, cons, out):
         res["log"].append(f"polygon at {at} on {'B' if layer == PN.B_Cu else 'F'}: net {net}; carved around "
                           f"{n['via']} via(s), {n['pad']} pad(s), {n['track']} track(s), {n['zone']} zone fill(s)")
     if res["blocks"] or res["inferred"]:
-        PN.SaveBoard(out, b)
+        _save_board(PN, b, out)
         src_pro = os.path.splitext(board)[0] + ".kicad_pro"
         if os.path.exists(src_pro):
             shutil.copy(src_pro, os.path.splitext(out)[0] + ".kicad_pro")
@@ -454,7 +460,7 @@ def run(board, cons, out, stage="pre"):
     pours = [z for z in b.Zones() if not z.GetIsRuleArea()]   # rule areas have no fill; the filler crashes on them
     if pours:                                # (and on an empty list), so only real pours are refilled
         PN.ZONE_FILLER(b).Fill(pours)
-    PN.SaveBoard(out, b)
+    _save_board(PN, b, out)
     src_pro = os.path.splitext(board)[0] + ".kicad_pro"
     if os.path.exists(src_pro):
         shutil.copy(src_pro, os.path.splitext(out)[0] + ".kicad_pro")

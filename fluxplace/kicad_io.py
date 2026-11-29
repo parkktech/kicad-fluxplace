@@ -6,6 +6,12 @@ import os
 import pcbnew
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _mm(nm):
     return nm / 1e6
 
@@ -152,7 +158,7 @@ def apply_orientations(board, angles, skip_locked=True):
 
 
 def save(board, path=None):
-    pcbnew.SaveBoard(path or board.GetFileName(), board)
+    _save_board(pcbnew, board, path or board.GetFileName())
 
 
 def repair_pad_overlaps(board, clearance_mm=0.1, max_shrink=0.45):
@@ -273,7 +279,7 @@ def add_return_vias(path, pair_nets, max_mm=8.0, via_mm=0.6, drill_mm=0.3):
             if placed:
                 break
     if added:
-        pcbnew.SaveBoard(path, b)
+        _save_board(pcbnew, b, path)
     return added
 
 
@@ -289,7 +295,7 @@ def lock_net_copper(path, netnames):
         if t.GetNetname() in names:
             t.SetLocked(True)
             n += 1
-    pcbnew.SaveBoard(path, b)
+    _save_board(pcbnew, b, path)
     return n
 
 

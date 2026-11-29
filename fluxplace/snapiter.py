@@ -17,6 +17,12 @@ AT_MM = 0.0005         # a track end this close to a via centre is on it; KiCad 
 JOINT_MM = 0.005       # track ends this close to a snapped end move with it (the snapvias.snap_text rule)
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _report(board, cli="kicad-cli"):
     from . import drcguard as DG
     out = DG.report_slot(board)
@@ -263,7 +269,7 @@ def _snap(src, dst, skip, locked_ok=False, via_follow=False):
         stay = [u for u in grp if id(u) not in mv]
         for u in (movers if stay else movers[1:]):
             b.Remove(u)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return moved, refused
 
 
@@ -396,7 +402,7 @@ def _via_to_end(src, dst, skip, only=None, locked_ok=False, protect=()):
         for t, *_ in off + at:
             touched[t.m_Uuid.AsString()] = vid
         moved += 1
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return [moved, skipped, touched]
 
 
@@ -444,7 +450,7 @@ def _ends_to_centre(src, dst, skip, only=None, locked_ok=False, protect=()):
         done += 1
     for t in gone:
         b.Remove(t)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return [done, skipped, touched, moves]
 
 
@@ -566,7 +572,7 @@ def _joiners(src, dst, skip, only=None, locked_ok=False, protect=()):
                 touched[j.m_Uuid.AsString()] = vid
                 touched[t.m_Uuid.AsString()] = vid
                 added += 1
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     return [added, skipped, touched]
 
 

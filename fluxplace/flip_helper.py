@@ -11,6 +11,12 @@ import pcbnew
 mm = pcbnew.ToMM
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def facts(fp):
     pads = {}
     for p in fp.Pads():
@@ -37,7 +43,7 @@ def main():
             continue
         fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
         out[r] = facts(fp)
-    pcbnew.SaveBoard(dst, b)
+    _save_board(pcbnew, b, dst)
     sys.stdout.write("\n@@FLIP@@" + json.dumps(out))
 
 

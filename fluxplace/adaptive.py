@@ -29,6 +29,12 @@ from . import escape as E
 from . import routestatus as RS
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def drc_unrouted(board, kicad_cli="kicad-cli"):
     """Run kicad-cli DRC; return (report, set_of_unrouted_netnames)."""
     from . import drcguard as DG
@@ -251,7 +257,7 @@ def freerouting_finish(jar, passes=6, timeout=1800):
         except Exception as e:
             log(f"    finisher: SES import failed ({e}) — skipped")
             return src
-        pcbnew.SaveBoard(outb, b)
+        _save_board(pcbnew, b, outb)
         return outb
     return fn
 

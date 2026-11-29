@@ -21,6 +21,12 @@ from . import planes as PL
 TOL = pcbnew.FromMM(0.02)
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _copper_lids(obj_layers):
     return [l for l in obj_layers if pcbnew.IsCopperLayer(l)]
 
@@ -602,7 +608,7 @@ def run(board_in, board_out, workdir, nets=None, cons=None):
         return rec
     pm = pour_map(board)
     if not pm:                                   # no pour on this board: nothing to tie (and no zone filler run)
-        pcbnew.SaveBoard(board_out, board)
+        _save_board(pcbnew, board, board_out)
         with open(os.path.join(workdir, "pourtie.json"), "w") as fh:
             json.dump(rec, fh, indent=1)
         return rec
@@ -680,7 +686,7 @@ def run(board_in, board_out, workdir, nets=None, cons=None):
             if o["extendable"]:                       # report only: the zone is not grown
                 o["extendable"], o["why"] = True, "clear; extend_to_pads = false, not grown"
     PL.refill(board)
-    pcbnew.SaveBoard(board_out, board)
+    _save_board(pcbnew, board, board_out)
     with open(os.path.join(workdir, "pourtie.json"), "w") as fh:
         json.dump(rec, fh, indent=1)
     return rec
@@ -810,7 +816,7 @@ def repair(board_in, board_out, tie_dir, workdir):
     rec = json.load(open(os.path.join(tie_dir, "pourtie.json")))
     board = pcbnew.LoadBoard(board_in)
     out = repair_in_memory(board, rec)
-    pcbnew.SaveBoard(board_out, board)
+    _save_board(pcbnew, board, board_out)
     out["board"] = board_out
     with open(os.path.join(workdir, "pour_repair.json"), "w") as fh:
         json.dump(out, fh, indent=1)

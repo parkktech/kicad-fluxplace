@@ -7,6 +7,12 @@ import time
 from . import handroute as H, planes as PL, pourtie as PTF, routerules as RR
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _start(records, net, at):
     if at is not None:
         return tuple(at)
@@ -536,7 +542,7 @@ def _prune(board, nets):
         t.SetEnd(at) if used[0] else t.SetStart(at)
         n += 1
     if n:
-        pcbnew.SaveBoard(board, b)
+        _save_board(pcbnew, b, board)
     return n
 
 

@@ -18,6 +18,12 @@ KEEP = "keep"
 MAX_CANDS = 8
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def groups(cons):
     """-> [(name, ref, [pads], {pad: function})]; a group whose pins span several parts or are malformed is skipped."""
     out = []
@@ -170,5 +176,5 @@ def apply_board(board, out, mv):
         done.append(pn.GetNetname())
     if done:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        pcbnew.SaveBoard(out, b)
+        _save_board(pcbnew, b, out)
     return done

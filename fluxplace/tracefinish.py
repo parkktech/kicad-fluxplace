@@ -27,6 +27,12 @@ HEARTBEAT_S = 2.0
 H_MIN_WIDTH = 0.10          # H2 fab floor (PCBWay / JLCPCB); spec section 1
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def load_rules():
     with open(RULES_PATH, encoding="utf-8") as f:
         return json.load(f)["rules"]
@@ -352,7 +358,7 @@ def _clean_worker(src, dst, cats, dangling=()):
     for t in gone.values():
         b.Remove(t)
     if gone:
-        pcbnew.SaveBoard(dst, b)
+        _save_board(pcbnew, b, dst)
     return got
 
 

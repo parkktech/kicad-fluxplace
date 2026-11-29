@@ -28,6 +28,12 @@ __all__ = ["parse_area", "parse_selection", "scope_from_args", "fingerprint", "c
 _NR = 4  # rounding for canonical keys (0.1 um)
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def parse_area(text):
     """'X1,Y1,X2,Y2' (mm) -> (x0, y0, x1, y1) normalised."""
     try:
@@ -426,7 +432,7 @@ def run(board_path, out_path, scope, *, planes=("In1.Cu", "In4.Cu"), jar=None, p
             out.Add(s)
             nt += 1
             mm += ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
-    pcbnew.SaveBoard(out_path, out)
+    _save_board(pcbnew, out, out_path)
     if tamper:                       # test seam: corrupt the output before the proof runs
         tamper(out_path)
 

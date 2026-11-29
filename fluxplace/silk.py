@@ -252,11 +252,6 @@ def apply_plan(board, out, plan, py=None):
         os.unlink(pf)
     if MARK not in r.stdout:
         raise RuntimeError("silk apply failed: " + (r.stderr.strip().splitlines() or ["no output"])[-1][:200])
-    if os.path.abspath(board) != os.path.abspath(out):       # SaveBoard writes a DEFAULT .kicad_pro: keep the project's
-        import shutil
-        sp = os.path.splitext(board)[0] + ".kicad_pro"
-        if os.path.exists(sp):
-            shutil.copy(sp, os.path.splitext(out)[0] + ".kicad_pro")
     return json.loads(r.stdout.split(MARK, 1)[1])
 
 

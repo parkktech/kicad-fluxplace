@@ -22,6 +22,12 @@ import pcbnew
 MM = pcbnew.ToMM
 
 
+try:
+    from .projfile import save_board as _save_board
+except ImportError:                                   # run as a script (helper process)
+    from projfile import save_board as _save_board
+
+
 def _load(path):
     b = pcbnew.LoadBoard(path)
     if b is None:
@@ -94,7 +100,7 @@ def cmd_strip(a):
         b.Remove(z)
         hold.append(z)
         removed += 1
-    pcbnew.SaveBoard(a["out"], b)
+    _save_board(pcbnew, b, a["out"])
     return {"zones_removed": removed, "zones_kept": kept, "zones_trimmed": trimmed, **cls}
 
 
@@ -137,7 +143,7 @@ def cmd_unlink(a):
             continue
         b.Remove(t)
         removed.append(row)
-    pcbnew.SaveBoard(a["out"], b)
+    _save_board(pcbnew, b, a["out"])
     return {"removed": removed, "locked": locked, "uuids_hit": hit}
 
 
@@ -157,7 +163,7 @@ def cmd_import(a):
     zones = len(b.Zones())
     if zones:
         pcbnew.ZONE_FILLER(b).Fill(b.Zones())
-    pcbnew.SaveBoard(a["out"], b)
+    _save_board(pcbnew, b, a["out"])
     return {"tracks_before": before, "tracks_added": nt, "vias_added": nv, "unknown_nets": nskip,
             "skipped_items": info["skipped_items"], "duplicates": info["duplicates"], "zones": zones}
 
@@ -215,9 +221,9 @@ def cmd_widen(a):
             rec["blocked_by"] = f"{why[0]} {why[1]}" if why else "?"
             failed.append(rec)
     if fixed:
-        pcbnew.SaveBoard(a["out"], b)
+        _save_board(pcbnew, b, a["out"])
     elif a["out"] != a["board"]:
-        pcbnew.SaveBoard(a["out"], b)
+        _save_board(pcbnew, b, a["out"])
     return {"subfloor": len(low), "locked": len(locked), "fixed": len(fixed), "failed": failed,
             "widths": sorted({r["from"] for r in fixed + failed})}
 
