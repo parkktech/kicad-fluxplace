@@ -44,6 +44,7 @@ def _sourcing_preflight(a, stage="placement"):
                                need=getattr(a, "sourcing_need", 10),
                                refresh=getattr(a, "sourcing_refresh", False),
                                both=getattr(a, "sourcing_both", False),
+                               spec=getattr(a, "spec", None),
                                log=lambda m: print(m, flush=True))
     except Exception as e:                      # never let sourcing block work
         print(f"    sourcing pre-flight skipped: {e}", flush=True)
@@ -72,7 +73,7 @@ def cmd_sourcing(a):
     report, counts = S.check(by_mpn, need=a.sourcing_need,
                              cache_dir=os.path.dirname(path),
                              refresh=a.sourcing_refresh, both=a.sourcing_both,
-                             qty=qty)
+                             qty=qty, skip=S.not_bought(getattr(a, "spec", None), a.board))
     totals = None
     if qty is not None:
         totals = S.quantity_table(report, qty)

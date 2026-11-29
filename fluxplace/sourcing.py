@@ -441,6 +441,29 @@ def cache_save(name, cache_dir, cache, indent=None):
     write_json(shared, _newest(_read_json(shared), cache), indent)
 
 
+NOT_BOUGHT_DNP = "not bought (DNP)"
+NOT_BOUGHT_HAND = "hand-fitted, not a turnkey line"
+
+
+def not_bought(spec=None, board=None):
+    """{ref: why} for the parts no assembler buys. A ref->MPN map carries no such fact, so it comes from the spec (`dnp`; a dict or
+    a path) and the board's footprint attributes (dnp; exclude_from_pos_files / exclude_from_bom = fitted by hand after assembly)."""
+    out = {}
+    if board and os.path.isfile(board):
+        from . import jlcset
+        for ref, p in jlcset.board_parts(board).items():
+            if p["dnp"]:
+                out[ref] = NOT_BOUGHT_DNP
+            elif p["excl_pos"] or p["excl_bom"]:
+                out[ref] = NOT_BOUGHT_HAND
+    if isinstance(spec, str):
+        spec = _read_json(spec)
+    for c in (spec or {}).get("components", []):
+        if c.get("dnp"):
+            out[c.get("ref")] = NOT_BOUGHT_DNP
+    return out
+
+
 def transient(e):
     """An error that says nothing about the part: this process skipped the host, or the distributor throttled (429)."""
     return isinstance(e, HostSkipped) or (isinstance(e, urllib.error.HTTPError) and e.code == 429)
@@ -457,9 +480,11 @@ def check(*a, **k):
 
 
 def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
-           both=False, qty=None):
+           both=False, qty=None, skip=None):
     """-> (report, counts). Never raises on a per-part API error: an outage
     must not block a layout, it just leaves that part ungraded.
+
+    skip = not_bought(...): those refs are not counted; an MPN with no other ref is not looked up and is listed INFO with the reason.
 
     qty=None: legacy mode, every MPN must show `need` units in stock.
     qty=N:    quantity mode. Each MPN must show per-board-count x N units,
@@ -475,10 +500,17 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
     tok, report, counts = None, {}, {}
     skipped = set()
     t_start, budget, done = time.time(), float(_redact_setting("lookup_budget_s")), 0
+    skip = skip or {}
     for mpn in sorted(by_mpn):
+        refs = [r for r in by_mpn[mpn] if r not in skip]
+        if not refs:
+            counts["INFO"] = counts.get("INFO", 0) + 1
+            report[mpn] = {"refs": by_mpn[mpn], "verdict": "INFO", "why": skip[by_mpn[mpn][0]], "stock": 0, "digikey": None,
+                           "mouser": None, "mouser_skipped": False, "required": 0, "per_board": 0, "quantity": qty}
+            continue
         hit = cache.get(mpn)
         errs = []
-        req = len(by_mpn[mpn]) * qty if qty else need
+        req = len(refs) * qty if qty else need
         if qty:
             both = True
         if hit and hit.get("_neg") and time.time() - hit.get("_t", 0) < NEG_TTL:
@@ -528,10 +560,10 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
                 cache[mpn] = {"_t": time.time(), "_neg": True, "errs": errs, "dk": dk, "mo": mo}     # short-lived: see NEG_TTL
         verdict, stock = grade(dk, mo, req, errors=errs)
         counts[verdict] = counts.get(verdict, 0) + 1
-        report[mpn] = {"refs": by_mpn[mpn], "verdict": verdict,
+        report[mpn] = {"refs": refs, "verdict": verdict,
                        "stock": stock, "digikey": dk, "mouser": mo,
                        "mouser_skipped": mpn in skipped,
-                       "required": req, "per_board": len(by_mpn[mpn]),
+                       "required": req, "per_board": len(refs),
                        "quantity": qty}
     cache_save(CACHE_NAME, cache_dir, cache)
     if qty:
@@ -575,6 +607,8 @@ def totals(report):
            "mouser": {"lines": 0, "ext": 0.0, "unpriced": 0, "short": 0},
            "best": {"lines": 0, "ext": 0.0, "unpriced": 0}}
     for r in report.values():
+        if r["verdict"] == "INFO":          # not bought: no line in any total
+            continue
         for name in ("digikey", "mouser"):
             pr = r["prices"][name]
             if pr["ext"] is None:
@@ -667,6 +701,9 @@ def summary(report, counts, need, log=print, show_ok=False):
                          key=lambda kv: (kv[1]["verdict"] == "OK", kv[0])):
         if r["verdict"] == "OK" and not show_ok:
             continue
+        if r["verdict"] == "INFO":
+            log(f"    INFO  {mpn:26s} {r['why']}   [{' '.join(r['refs'])}]")
+            continue
         dk, mo = r["digikey"], r["mouser"]
         lead = (mo[3] if mo and len(mo) > 3 and mo[3] else "")
         variant = ""
@@ -690,7 +727,7 @@ def summary(report, counts, need, log=print, show_ok=False):
 
 
 def preflight(board_path, mpn_map=None, need=10, strict=False, refresh=False,
-              log=print, both=False):
+              log=print, both=False, spec=None):
     """Run before placement. Returns the blocker list (empty when clean).
 
     With strict=True the caller should abort: placing a part nobody sells
@@ -705,7 +742,7 @@ def preflight(board_path, mpn_map=None, need=10, strict=False, refresh=False,
         f"{os.path.basename(path)}")
     report, counts = check(by_mpn, need=need,
                            cache_dir=os.path.dirname(path), refresh=refresh,
-                           log=log, both=both)
+                           log=log, both=both, skip=not_bought(spec, board_path))
     if not report:
         return []
     return summary(report, counts, need, log=log)
