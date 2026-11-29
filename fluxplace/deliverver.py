@@ -163,6 +163,8 @@ def carry_bom(prev_path, new_path, out_path, label=None, prev_label=None,
         row = dict(n)
         row["Manufacturer"] = n["Manufacturer"] or old["Manufacturer"]
         row["Notes"] = old["Notes"] or n["Notes"]
+        if is_dnp(n) and not is_dnp(row):     # board DNP wins over carried notes of a fitted line (same MPN)
+            row["Notes"] = "DO NOT POPULATE (board DNP)" + ("; " + old["Notes"] if old["Notes"] else "")
         if sorted(old["Refs"]) != sorted(n["Refs"]):
             rep["changed"].append((" ".join(n["Refs"]), "refs were " + " ".join(old["Refs"]), n["MPN"]))
         else:

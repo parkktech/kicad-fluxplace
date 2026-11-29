@@ -196,3 +196,11 @@ def test_datasheets_reads_mpns_from_board_and_spec_without_a_map(tmp_path):
     mp = tmp_path / "m.json"
     mp.write_text(json.dumps({"_x": "no", "U3": "MAP-3"}))
     assert PD.collect_mpns(str(mp), None, None) == ["MAP-3"]
+
+
+def test_board_dnp_on_a_carried_fitted_mpn_line_is_marked_dnp(tmp_path):
+    # W16 C509: DNP on the board (own line), same MPN as a fitted line of the previous BOM -> P4/P6 NOT-READY
+    new = 'Refs,Qty,Value,Footprint,MPN,Manufacturer,Notes\nC9,1,10uF,C_0805,AAA1,,DO NOT POPULATE\n'
+    rep, rows = _bom(tmp_path, new=new)
+    by = {r["Refs"]: r for r in rows}
+    assert by["C9"]["Notes"].startswith("DO NOT POPULATE") and "keeps this note" in by["C9"]["Notes"]
