@@ -838,3 +838,17 @@ def test_spec_sync_padless_board_part_is_not_only_in_spec():
     assert R.check_spec_sync(f, spec) == []
     spec["components"].append({"ref": "MOD2"})
     assert "MOD2" in R.check_spec_sync(f, spec)[0]["msg"] and "MOD1" not in R.check_spec_sync(f, spec)[0]["msg"]
+
+
+def test_unclassified_distributor_package_is_settled_by_a_datasheet_cite():
+    """W16: 15 PACKAGE_UNCHECKED kept the review INCOMPLETE; the message asked for a datasheet cite that nothing read."""
+    f = R._package_cited("L3", "LQW", "-", "L_0402_1005Metric", {})
+    assert [x["code"] for x in f] == ["PACKAGE_UNCHECKED"]
+    assert R._package_cited("L1", "X", "-", "Wurth_6060", {"landpattern": {"source": "x.pdf#p1"}}) == []
+    ok = R._package_cited("L3", "LQW", "-", "L_0402_1005Metric", {"package_cite": {"value": "0402 (1005 Metric)", "source": "l.pdf#p7"}})
+    assert [x["code"] for x in ok] == ["PACKAGE_CITED"] and "l.pdf#p7" in ok[0]["msg"]
+    bad = R._package_cited("L3", "LQW", "-", "L_0402_1005Metric", {"package_cite": {"value": "0603 (1608 Metric)", "source": "l.pdf#p7"}})
+    assert [x["level"] for x in bad] == ["FAIL"]
+    mod = R._package_cited("MOD1", "M", "Module", "Vendor_M2_3052_Card", {"package_cite": {"value": "M.2 Key-B card 30 x 52 mm", "source": "m.pdf#p17"}})
+    assert [x["code"] for x in mod] == ["PACKAGE_CITED"]
+    assert R._package_cited("L3", "LQW", "-", "L_0402_1005Metric", {"package_cite": {"value": "0402"}})[0]["code"] == "PACKAGE_UNCHECKED"

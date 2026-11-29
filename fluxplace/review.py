@@ -898,6 +898,30 @@ def lib_symbol_for(mpn, value, idx):
     return (best[1], best[2]) if best else None
 
 
+def _package_cited(ref, mpn, pkg, fp, sp):
+    """A distributor package string that cannot be classified is settled from the datasheet, cited in the spec component:
+    `landpattern` with a `source` page (check_landpattern holds the footprint against it), or
+    `package_cite = {value, source}`: the value is classified like a distributor string (a different family or pin count FAILs);
+    a value with no table family (a module, a card) stands as cited. Neither -> PACKAGE_UNCHECKED."""
+    if (sp.get("landpattern") or {}).get("source"):
+        return []
+    cite = sp.get("package_cite") or {}
+    if cite.get("value") and cite.get("source"):
+        verdict, detail = packages_agree(str(cite["value"]), fp)
+        if verdict == "family":
+            return [_f(FAIL, "FOOTPRINT_PACKAGE_MISMATCH", f"{ref} {mpn}: datasheet package '{cite['value']}' ({cite['source']}) "
+                       f"but footprint '{fp}' ({detail})", refs=[ref])]
+        if verdict == "pins":
+            return [_f(FAIL, "PIN_COUNT_MISMATCH", f"{ref} {mpn}: datasheet package '{cite['value']}' ({cite['source']}) vs footprint "
+                       f"'{fp}' disagree on pin count ({detail})", refs=[ref])]
+        return [_f(INFO, "PACKAGE_CITED", f"{ref} {mpn}: package '{cite['value']}' cited from {cite['source']} for footprint '{fp}' "
+                   f"(distributor: '{pkg}')", refs=[ref])]
+    miss = ("the distributor lists no package" if pkg.strip() in ("-", "")
+            else "the package family is not in the package table, and no body size matches")
+    return [_f(INFO, "PACKAGE_UNCHECKED", f"{ref} {mpn}: cannot classify '{pkg}' vs '{fp}': {miss} (settle it in the spec component: "
+               "`landpattern` with a `source` page, or `package_cite = {value, source}` from the datasheet)", refs=[ref])]
+
+
 def check_parts(facts, spec, partdata, cons, idx=None, ds_dir=None):
     """Footprint vs distributor package, pin count vs pads, pinmap vs the
     official symbol, operating temperature vs the environment."""
@@ -939,12 +963,7 @@ def check_parts(facts, spec, partdata, cons, idx=None, ds_dir=None):
                                   f"'{fp.split(':')[-1]}' disagree on pin count "
                                   f"({detail})", refs=[ref]))
                 elif verdict == "unknown":
-                    miss = ("the distributor lists no package" if pkg.strip() in ("-", "")
-                            else "the package family is not in the package table, and no body size matches")
-                    out.append(_f(INFO, "PACKAGE_UNCHECKED",
-                                  f"{ref} {mpn}: cannot classify '{pkg}' vs "
-                                  f"'{fp.split(':')[-1]}': {miss} (cite the package in the part's datasheet facts to settle it)",
-                                  refs=[ref]))
+                    out += _package_cited(ref, mpn, pkg, fp.split(":")[-1], sp or {})
             npins = data.get("pins") or _pins_from_pkg(pkg)
             npads = p.get("connectable_pads")
             total = p.get("pads_total", npads)
