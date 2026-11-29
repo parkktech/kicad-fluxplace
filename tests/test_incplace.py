@@ -247,3 +247,21 @@ def test_support_part_is_seated_after_and_beside_its_new_ic(tmp_path):
     u1 = next(q for q in B["parts"]["U9"]["pads"] if q["num"] == "1")
     assert math.dist(B["parts"]["U9"]["pos"], B["parts"]["J1"]["pos"]) < 12
     assert min(math.dist((q["x"], q["y"]), (u1["x"], u1["y"])) for q in B["parts"]["C9"]["pads"]) < 3.0
+
+
+def test_ic_is_not_seated_where_its_signal_pads_cannot_escape(tmp_path):
+    """A new IC whose nearest legal seat has shipped tracks 0.5 mm outside both pad rows: every pad is clear, so the seat was legal, and the
+    router then had no way out of the pads (can1046: 3 of 5 pins of a VSON row sealed by a locked track).  A multi-pin part needs
+    ESCAPE_MM of free copper outside each signal pad."""
+    wall = "".join(f'(segment (start 24 {y}) (end 36 {y}) (width 0.2) (layer "F.Cu") (net "W"))\n' for y in (13.1, 16.9))
+    old = (g.fp("J1", 30, 4, [g.pad("1", -1.5, 0, "A", 0.6, 0.6), g.pad("2", -0.5, 0, "B", 0.6, 0.6), g.pad("3", 0.5, 0, "C", 0.6, 0.6), g.pad("4", 1.5, 0, "D", 0.6, 0.6)], locked=True)
+           + g.fp("J2", 30, 26, [g.pad("1", -1.5, 0, "E", 0.6, 0.6), g.pad("2", -0.5, 0, "F", 0.6, 0.6), g.pad("3", 0.5, 0, "G", 0.6, 0.6), g.pad("4", 1.5, 0, "H", 0.6, 0.6)], locked=True)
+           + g.two("R1", 5, 5, "W", "W2", locked=True))
+    pads = [g.pad(str(i + 1), -1.5 + i, -1, n, 0.4, 0.6) for i, n in enumerate("ABCD")] + [g.pad(str(i + 5), -1.5 + i, 1, n, 0.4, 0.6) for i, n in enumerate("EFGH")]
+    p = H.write_board(tmp_path, old + wall + g.fp("U9", 80, 10, pads), outline=(0, 0, 60, 30))
+    cp = tmp_path / "cons.toml"
+    cp.write_text('[placement]\nsides = "front"\nfixed = ["J1","J2","R1"]\n')
+    out = str(tmp_path / "out.kicad_pcb")
+    IP.place(str(p), out, C.load(str(cp)))
+    x, y = RD.load(out)["parts"]["U9"]["pos"]
+    assert not (23 < x < 37 and 13.5 < y < 16.5), (x, y)       # not in the slot between the two walls

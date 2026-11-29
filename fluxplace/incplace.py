@@ -27,6 +27,8 @@ STEP = 0.25
 BIG_NET = 8               # nets with more pads (planes, rails) carry no placement pull
 EDGE_MARGIN = 0.3
 COURT_GAP = 0.1
+ESCAPE_MM = 1.2            # free copper a multi-pin part needs outside each signal pad (two track rows or a via)
+ESCAPE_PINS = 5           # parts with fewer pads (two-terminal parts, small transistors) are reached from any side
 SKIP_STAGES = ("modules", "fanout", "pour-tie", "placetour", "lookahead", "pairs", "tune", "critroute")
 
 
@@ -88,6 +90,30 @@ class _World:
         self.keep = [z for z in B["zones"] if z["keepout"] and (z["no_footprints"] or z["no_pads"] or z["no_tracks"]) and len(z["pts"]) >= 3]
         self.placed = {}                               # ref -> (pads, court, side, tht) of the new parts seated so far
         self.blockers = {}                             # ref -> times a locked part's courtyard rejected a candidate
+        n = Counter(q["net"] for q in B["pads"] if q["net"])
+        zoned = {z["net"] for z in B["zones"] if z.get("net") and not z["keepout"]}
+        self.signal = {k for k, v in n.items() if v <= BIG_NET and k not in zoned}      # nets that leave a pad as a track (rails and pours do not)
+
+    def can_escape(self, pads, side):
+        """every signal pad of a multi-pin part has ESCAPE_MM of copper-free room on its outer side (away from the part centre, along the
+        pad's long axis, else the dominant axis): a seat whose pads are clear but walled in by shipped tracks is legal and unroutable."""
+        if len(pads) < ESCAPE_PINS:
+            return True
+        cx, cy = sum(q["x"] for q in pads) / len(pads), sum(q["y"] for q in pads) / len(pads)
+        probes = []
+        for q in pads:
+            if q["net"] not in self.signal:
+                continue
+            dx, dy = q["x"] - cx, q["y"] - cy
+            h = ESCAPE_MM / 2
+            along_x = q["ex"] > 1.2 * q["ey"] or (not q["ey"] > 1.2 * q["ex"] and abs(dx) >= abs(dy))      # a long pad leaves along its length
+            if along_x:
+                s = 1 if dx >= 0 else -1
+                probes.append(dict(q, x=q["x"] + s * (q["ex"] + h), ex=h))
+            else:
+                s = 1 if dy >= 0 else -1
+                probes.append(dict(q, y=q["y"] + s * (q["ey"] + h), ey=h))
+        return self.clear_of_copper(probes, side)
 
     def others(self, ref):
         for r, p in self.B["parts"].items():
@@ -148,7 +174,7 @@ class _World:
                 for o in opads:
                     if self.layers_of(q, side) & self.layers_of(o, os_) and GM.rect_gap(_rect(q), _rect(o)) < self.clr:
                         return False
-        return self.clear_of_copper(pads, side) and self.clear_of_keepout(court, pads, side)
+        return self.clear_of_copper(pads, side) and self.clear_of_keepout(court, pads, side) and self.can_escape(pads, side)
 
 
 # ------------------------------------------------------------------ what a part wants to be near
