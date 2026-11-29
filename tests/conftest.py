@@ -31,6 +31,14 @@ def _shared_cache_isolated(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _knowledge_isolated(monkeypatch, tmp_path):
+    """knowledge.py reads and writes (inbox) a tmp docs dir in tests, never the repo's docs/; a test adds its own sources."""
+    monkeypatch.setenv("FLUXPLACE_KNOWLEDGE_DIR", str(tmp_path / "_knowledge"))
+    monkeypatch.delenv("FLUXPLACE_KNOWLEDGE", raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _pair_rows_cache_reset():
     """gaps._PAIR_ROWS is keyed by copper content: a test that mocks a failing measure must not see a row cached by another test."""
     from fluxplace import gaps

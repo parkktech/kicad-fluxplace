@@ -113,7 +113,7 @@ Files:
   connection: ends, straight length, rules), `window` (tracks, vias, via sites near the connection), `corridors`
   (`direct` layers, `max_track_mm` per layer), `png` (paths: `<sid>.conn.png` = connection view, `<sid>.pocket.png` = 4 mm
   pad pocket with less free room), `sealed_by`, `krt` (KRT failures on the net), `tried` (earlier attempts on the gap),
-  `feedback` (the last action's result, see below), `pair` (pair gaps only: legs, family, per-layer `width`/`gap`, skew limit), `actions` (the kinds).
+  `feedback` (the last action's result, see below), `pair` (pair gaps only: legs, family, per-layer `width`/`gap`, skew limit), `knowledge` (up to 3 lessons from the knowledge base, `[id] file:line: text`; read them before choosing; see ARCHITECTURE.md), `actions` (the kinds).
 - `<sid>.action.json`: written by the agent: `{"actions": [...], "why": "...", "tokens": n}`, at most 8 actions.
 - `<sid>.feedback.json` (<= 1200 bytes): `actions` = `[{do, ok, why, probe?}]` per applied action (`probe` = first 3
   violations of a refused `path`: kind, net, margin, at), `commit`, `commit_why`, and `refused` (close's reason when the

@@ -35,6 +35,7 @@ import fnmatch
 import tempfile
 
 from fluxplace import drcguard as DG
+from fluxplace import knowledge as KB
 from fluxplace import progress as PG
 
 REG_DEFAULT = os.path.join("docs", "resume", "boards.json")
@@ -342,6 +343,8 @@ def cmd_accept(a):
         kw["next"] = a.next
     set_now(v, **kw)
     commit("board %s: accept %s (%s): %s" % (v, os.path.basename(b), fmt(m), a.note), cfg)
+    if prev and any(m[k] < prev[k] for k in ("shorts", "unconnected", "errors")):      # an accepted step that improved the board: a candidate lesson
+        KB.learn("accept", a.note, "%s -> %s" % (fmt(prev), fmt(m)), "%s %s" % (v, rel(b)))
     print("accepted %s: %s (was %s)" % (rel(b), fmt(m), fmt(prev) if prev else "-"))
 
 
@@ -354,6 +357,7 @@ def cmd_reject(a):
     save(r)
     set_now(v, step="none (last rejected: %s: %s)" % (os.path.basename(a.board), a.note))
     commit("board %s: reject %s: %s" % (v, os.path.basename(a.board), a.note), config(r))
+    KB.learn("reject", a.note, "board rejected", "%s %s" % (v, rel(a.board)))
     print("rejected " + rel(a.board))
 
 

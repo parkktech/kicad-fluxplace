@@ -16,7 +16,7 @@ import time
 from collections import Counter
 
 from . import audit, calllog, closeexec as CX, refusal, constraints as C, critroute, drcfull, drcguard, joingaps, krtchain, versions
-from . import decider as DC, events as EV
+from . import decider as DC, events as EV, knowledge as KB
 
 KIND_OF_TYPE = {"shorting_items": "short", "solder_mask_bridge": "short",
                 "clearance": "clearance", "hole_clearance": "clearance", "hole_to_hole": "clearance",
@@ -2726,6 +2726,9 @@ def _r_ai(base, out, gaps, ctx):
         _consume(act)                                           # PHASE3H A6: charged only after _apply_ai returned
         if status == "applied" and a.get("executed"):           # PHASE3H A9: an applied answer that ran an action
             used[key] = used.get(key, 0) + 1
+            if commit:
+                KB.learn("ai-repair", f"{gap.get('kind')} gap ({gap.get('class') or 'plain'}) closed by {', '.join(str(x.get('do')) for x in a['actions'])}: {a.get('why', '')}",
+                         f"session commit accepted; gap {gap['id']}", os.path.join(ai_dir, sid), ctx.get("cons"))
         return {"status": status, "commit": commit, "why": why, "tokens": a["tokens"], "gap_id": gap["id"]}
     n, answered = 0, 0
     decide = DC.enabled(ctx.get("cons")) and not ctx.get("_ai_decided")
@@ -2734,6 +2737,10 @@ def _r_ai(base, out, gaps, ctx):
         if gap["kind"] == "pair-asym" and pk.get("conn") is None:      # PHASE3H B10: a proposal row, no packet
             _write_topology(ai_dir, sid, gap["id"])
             continue
+        _kids, klines = KB.for_prompt(KB.query_of(gap.get("kind"), gap.get("class"), nets=gap.get("nets") or [gap.get("net")], stage="close"),
+                                      ctx.get("cons"))
+        if klines and len(json.dumps(dict(pk, knowledge=klines)).encode()) <= PACKET_BYTES:      # lessons for the agent / model; dropped when the packet is full
+            pk["knowledge"] = klines
         with open(os.path.join(ai_dir, sid + ".packet.json"), "w") as fh:
             fh.write(json.dumps(pk))
         n += 1

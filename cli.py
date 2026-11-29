@@ -1759,6 +1759,8 @@ def _review_gate(a, stage="review", hard=True):
         print(f"baseline: {base} sha {base_info['sha256']}", flush=True)
     print(f"REVIEW ({stage}) — {board}")
     n = R.summarize(findings, log=lambda m: print(m, flush=True))
+    for l in R.knowledge_lines(findings, C.load(getattr(a, "constraints", None)), facts):
+        print(l, flush=True)
     if getattr(a, "json", None) and stage == "review":
         with open(a.json, "w") as fh:
             _json.dump({"baseline": base_info, "findings": findings} if base_info else findings, fh, indent=1)
@@ -2799,6 +2801,10 @@ def cmd_doctor(a):
         print(_json.dumps(res, indent=2))
     else:
         print(deps.report(res, show_ok=not a.problems_only))
+        from fluxplace import knowledge as _KB
+        for r in ([] if getattr(a, "quiet", False) else deps.missing(res)):      # what earlier runs learned about each missing requirement
+            for l in _KB.lines(_KB.relevant(_KB.query_of(r["key"], r["label"], stage="doctor"), k=3)):
+                print("  knowledge %s: %s" % (r["key"], l))
         from fluxplace import review as _R
         be = _R.board_backend()
         print("\nboard backend: %s — %s" % (be, (

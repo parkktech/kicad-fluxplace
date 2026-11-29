@@ -2525,7 +2525,7 @@ def ai_waive(out, facts, cons, ds_dir):
     """w94: with `[ai] decide`, each FAIL (never a footprint defect) goes to the decider as waive/fix.  A waiver is applied only
     when the decision cites a datasheet line it was given (-> INFO AI_WAIVED with the reason and the cite); uncited, the
     FAIL stays and says so, so fab still refuses the board.  Every decision is in the decision log beside the board."""
-    from . import decider as DC, fpcheck as FC
+    from . import decider as DC, fpcheck as FC, knowledge as KB
     if not DC.enabled(cons):
         return out
     bp = facts.get("board_path") or facts.get("board")
@@ -2544,11 +2544,13 @@ def ai_waive(out, facts, cons, ds_dir):
         ev = [f"finding {f['code']}: {f['msg']}"] + [f"{ref} MPN {mpns.get(ref) or 'none'}" for ref in refs[:2]] + src
         d = DC.ask(f"waive:{f['code']}:{','.join(refs[:3]) or f['msg'][:40]}", "waiver", f"{f['code']}: {f['msg']}",
                    {"waive": "accept the finding as a deliberate exception (needs a cited datasheet line)", "fix": "the FAIL stands until fixed"},
-                   "fix", "a datasheet line showing the finding does not apply or is within the part's rating", ev, cons, log_dir)
+                   "fix", "a datasheet line showing the finding does not apply or is within the part's rating", ev, cons, log_dir,
+                   query=KB.query_of(f["msg"], code=f["code"], refs=refs, mpns=[mpns[r] for r in refs if mpns.get(r)], stage="review"), learn=False)
         cites = [r.split(": ", 1)[0] for r in src]
         if d["choice"] == "waive" and DC.cited(d, cites):
             hit = [c for c in cites if c in " ".join(d["evidence"])]
             res.append(_f(INFO, "AI_WAIVED", f"{f['code']} {f['msg'][:160]} - waived by the AI decider: {d['rationale'][:200]} ({', '.join(hit)})", refs=refs))
+            KB.learn("ai-waiver", f"{f['code']} waived: {d['rationale']}", f"{', '.join(hit)}; {f['msg'][:160]}", f"{d['id']} in {log_dir or '-'}", cons)
         elif d["choice"] == "waive":
             res.append(dict(f, msg=f["msg"] + " (AI waiver refused: no cited datasheet line)"))
         else:
@@ -2571,6 +2573,23 @@ def incomplete(findings):
         if f["code"] in INCOMPLETE_CODES:
             by.setdefault(f["code"], []).append(f["msg"])
     return [(c, len(m), m[0]) for c, m in sorted(by.items())]
+
+
+def knowledge_lines(findings, cons=None, facts=None, per_code=3):
+    """Up to `per_code` knowledge lines (knowledge.py) under each new FAIL code: what earlier runs learned about it.
+    -> ["  knowledge CODE: [id] file:line ..."]; [] with [ai] knowledge_k = 0.  (--quiet prints the verdict line only.)"""
+    from . import knowledge as KB
+    if str(((cons or {}).get("ai") or {}).get("knowledge_k", "")) == "0":
+        return []
+    mpns, out, by = (facts or {}).get("mpn_map") or {}, [], {}
+    for f in findings:
+        if f["level"] == FAIL and f.get("baseline") != "inherited":
+            by.setdefault(f["code"], []).append(f)
+    for code, fs in sorted(by.items()):
+        refs = sorted({r for f in fs for r in f.get("refs", [])})[:8]
+        q = KB.query_of(fs[0]["msg"], code=code, refs=refs, mpns=[mpns[r] for r in refs if isinstance(mpns.get(r), str)], stage="review")
+        out += [f"  knowledge {code}: {l}" for l in KB.lines(KB.relevant(q, k=per_code, cons=cons))]
+    return out
 
 
 def summarize(findings, log=print):

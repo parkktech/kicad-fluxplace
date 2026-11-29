@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import time
 
+from . import knowledge as KB
+
 RULE = "fewest FAILs without growing the outline or adding layers"
 DEFAULT_CMD = ["claude", "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config"]   # no tools: evidence is inline
 MODELS = ["haiku", "sonnet"]
@@ -45,7 +47,7 @@ def qhash(q, evidence, rule_):
     return hashlib.sha1(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
-def prompt(q, evidence, rule_):
+def prompt(q, evidence, rule_, knowledge=()):
     L = ["You decide one PCB design-flow question so the flow needs no person.",
          f"Rule to optimise: {rule_}.",
          "Pick exactly one option. Base it on the evidence; cite the lines you used.",
@@ -56,6 +58,8 @@ def prompt(q, evidence, rule_):
     if ev:
         L.append("Evidence:")
         L += [f"- {e}" for e in ev]
+    if knowledge:
+        L.append(KB.block(knowledge))
     L.append('Answer with ONLY a JSON object: {"choice": "<option>", "rationale": "<= 2 sentences", "evidence": ["<cited line>", ...]}')
     return "\n".join(L)
 
@@ -154,16 +158,20 @@ def _write(d, row):
         pass
 
 
-def decide(q, evidence=(), cons=None, log_dir=None):
-    """-> {id, hash, choice, by ("ai" | "cache" | "default"), reasoned, rationale, evidence, model}.  Never raises."""
+def decide(q, evidence=(), cons=None, log_dir=None, query=None, learn=True):
+    """-> {id, hash, choice, by ("ai" | "cache" | "default"), reasoned, rationale, evidence, model, knowledge}.  Never raises.
+    knowledge: the ids of the knowledge entries (knowledge.py) the prompt showed, chosen by `query` (default: the codes, refs
+    and MPNs found in the question and its evidence).  They are advice in the prompt, not part of the question hash.
+    learn: a reasoned choice off the default becomes a candidate row in the knowledge inbox."""
     rule_ = rule(cons)
     h = qhash(q, evidence, rule_)
     options = [o["choice"] for o in q["options"]]
     hit = next((r for r in reversed(_log_rows(log_dir)) if r.get("hash") == h and r.get("reasoned")), None) if log_dir else None
     if hit and hit["choice"] in options:
-        row = dict(hit, by="cache", cached=True)
+        row = dict(hit, by="cache", cached=True, knowledge=hit.get("knowledge", []))
     else:
-        text, got, why = prompt(q, evidence, rule_), None, ""
+        kids, klines = KB.for_prompt(query or KB.query_of(q.get("id"), q.get("topic"), q.get("found"), *(evidence or ())), cons)
+        text, got, why = prompt(q, evidence, rule_, klines), None, ""
         for m in _models(cons):
             out, why = call_model(text, cons, m)
             if out is None:
@@ -176,10 +184,13 @@ def decide(q, evidence=(), cons=None, log_dir=None):
             if p["evidence"]:
                 break
         if got:
-            row = dict(got, by="ai", reasoned=True, cached=False)
+            row = dict(got, by="ai", reasoned=True, cached=False, knowledge=kids)
+            if learn and got["choice"] != q.get("default"):
+                KB.learn("decision", f"{q.get('topic') or q['id']}: chose {got['choice']} over the default {q.get('default')} - {got['rationale']}",
+                         "; ".join(got["evidence"]), f"{q['id']} in {log_dir or '-'}", cons)
         else:
             row = {"choice": q["default"], "by": "default", "reasoned": False, "evidence": [], "cached": False, "model": None,
-                   "rationale": "default, not reasoned: " + why}
+                   "rationale": "default, not reasoned: " + why, "knowledge": []}
     row.update(id=q["id"], hash=h, options=options, at=time.strftime("%Y-%m-%dT%H:%M:%S"))
     if log_dir:
         _write(log_dir, row)
@@ -238,7 +249,9 @@ def act(packet, cons=None, log_dir=None, key=""):
     answers an action envelope {"actions": [...], "why"}.  -> the envelope, or None (no model / nothing usable: the packet
     stays on disk for an agent, as before).  The envelope is not trusted: close validates and guards it like any answer.
     Logged as id `ai:<key>` in the decision log; cached by packet hash."""
-    body = json.dumps(packet, sort_keys=True, default=str)
+    klines = list(packet.get("knowledge") or [])                  # gaps._r_ai put them in the packet (advice: not part of the hash)
+    kids = [l[1:l.index("]")] for l in klines if l.startswith("[") and "]" in l]
+    body = json.dumps({k: v for k, v in packet.items() if k != "knowledge"}, sort_keys=True, default=str)
     h = hashlib.sha1((body + rule(cons)).encode()).hexdigest()[:16]
     hit = next((r for r in reversed(_log_rows(log_dir)) if r.get("hash") == h and r.get("envelope") and not _gave_up(r["envelope"])), None) if log_dir else None
     if hit:
@@ -253,6 +266,7 @@ def act(packet, cons=None, log_dir=None, key=""):
                    "one JSON object per line (kind seg|via|pad, net, layer(s), coordinates in mm, width, locked, id): grep it by net "
                    "or by coordinate prefix to see beyond the packet window (long runs, what seals a pocket); the packet's png files "
                    "are pictures of the window.\n" if geo else "")
+                + (KB.block(klines) + "\n" if klines else "")
                 + "Answer with ONLY the JSON action envelope.\nPacket:\n" + body[:12000])
         env, model, cached = None, None, False
         for m in _models(cons):
@@ -276,15 +290,16 @@ def act(packet, cons=None, log_dir=None, key=""):
         _write(log_dir, {"id": "ai:" + str(key), "hash": h, "choice": ",".join(str(a.get("do")) for a in env["actions"])[:80],
                          "by": "cache" if cached else "ai", "reasoned": True, "cached": cached, "model": model,
                          "rationale": str(env.get("why"))[:400], "evidence": ["packet " + str(key)], "envelope": env,
+                         "knowledge": hit.get("knowledge", []) if hit else kids,
                          "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
     return env
 
 
-def ask(qid, topic, found, options, default, settle, evidence=(), cons=None, log_dir=None):
+def ask(qid, topic, found, options, default, settle, evidence=(), cons=None, log_dir=None, query=None, learn=True):
     """decide() for a call site that is not a questions.Session: `options` {choice: consequence}.  -> the decision row."""
     q = {"id": qid, "topic": topic, "found": found, "default": default, "settle": settle,
          "options": [{"choice": k, "consequence": v} for k, v in options.items()]}
-    return decide(q, evidence, cons, log_dir)
+    return decide(q, evidence, cons, log_dir, query, learn)
 
 
 def cited(row, sources):

@@ -15,7 +15,7 @@ import json
 import os
 import time
 
-from . import decider as DC
+from . import decider as DC, knowledge as KB
 
 SEED = os.path.join(os.path.dirname(__file__), "data", "limits.json")
 
@@ -110,12 +110,13 @@ def research(rule, iface, measured, target, unit, cons=None, log_dir=None, ctx="
     cfg = (cons or {}).get("limits") or {}
     model = str(cfg.get("model") or "sonnet")
     t0 = time.time()
-    out, why = DC.call_model(_prompt(rule, iface, measured, target, unit, ctx), cons, model, tools="WebSearch,WebFetch",
-                             timeout=cfg.get("timeout_s", 300), budget_usd=cfg.get("budget_usd", 1.0))
+    kids, klines = KB.for_prompt(KB.query_of(rule, iface, ctx, code=rule.upper(), stage="review"), cons)
+    out, why = DC.call_model(_prompt(rule, iface, measured, target, unit, ctx) + ("\n" + KB.block(klines) if klines else ""), cons, model,
+                             tools="WebSearch,WebFetch", timeout=cfg.get("timeout_s", 300), budget_usd=cfg.get("budget_usd", 1.0))
     d = DC._first_obj(out, lambda d: "hard" in d) if out else None
     secs, cost = round(time.time() - t0, 1), DC.LAST.get("cost_usd")
     if not d:
-        _log(log_dir, f"limit-research:{k}", "no-answer", f"research failed: {why or 'no JSON'} ({secs}s)", [], model, False)
+        _log(log_dir, f"limit-research:{k}", "no-answer", f"research failed: {why or 'no JSON'} ({secs}s)", [], model, False, knowledge=kids)
         return None
     srcs = [{"url": str(s.get("url", ""))[:300], "page": str(s.get("page", ""))[:60], "quote": str(s.get("quote", ""))[:300]}
             for s in d.get("sources") or [] if isinstance(s, dict) and str(s.get("url", "")).startswith("http") and s.get("quote")]
@@ -139,7 +140,7 @@ def research(rule, iface, measured, target, unit, cons=None, log_dir=None, ctx="
          "unverified": unv, "research": {"model": model, "seconds": secs, "cost_usd": cost}}
     _save({k: e})
     _log(log_dir, f"limit-research:{k}", "hard=%s" % hard, e["function"] or "no sourced hard limit", [cite(e)] if srcs else [], model,
-         hard is not None, seconds=secs, cost_usd=cost)
+         hard is not None, seconds=secs, cost_usd=cost, knowledge=kids)
     return e
 
 
@@ -167,6 +168,8 @@ def regrade(rule, iface, subject, measured, project_max, unit, target, explicit,
         return "FAIL", f"{subject}: {measured:.2f} {unit} > sourced hard limit {hard:g} {unit} [{c}]"
     _log(log_dir, rid, "FAIL->WARN",
          f"{measured:g} {unit} within sourced hard {hard:g} (project target {max(tgt, project_max):g}); {e.get('function', '')}", [c])
+    KB.learn("limit-regrade", f"{rule} {iface}: a value over the target {project_max:g} {unit} and inside the sourced hard limit {hard:g} {unit} is a WARN, not a FAIL",
+             f"{c} ({e['basis']}, {e['confidence']})", f"{rid} in {log_dir or '-'}", cons)
     return "WARN", (f"{subject}: {measured:.2f} {unit} over target {project_max:g} but inside the sourced hard limit {hard:g} {unit} "
                     f"[{c}; {e['basis']}, {e['confidence']}; re-graded FAIL->WARN by the limits registry]")
 

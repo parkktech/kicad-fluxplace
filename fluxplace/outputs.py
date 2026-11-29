@@ -208,6 +208,9 @@ def _fmt_item(it):
     return _clip(re.sub(r"\s{2,}", " ", f"  {head} {body}"))
 
 
+KNOW_PREFIX = "  knowledge "
+
+
 def compact_text(cmd, raw, rc, top=DEFAULT_TOP, paths=()):
     """The compact report for ``raw`` (pure function; tests call this)."""
     parsed = parse(raw)
@@ -257,6 +260,8 @@ def compact_text(cmd, raw, rc, top=DEFAULT_TOP, paths=()):
             out += [_clip(l, 200) for l in lines[1:keep_h]]
             out.append(f"  ... {len(lines) - keep_h - keep_t} line(s) omitted")
             out += [_clip(l, 200) for l in lines[-keep_t:]]
+    if items:                                   # knowledge.py lines under the FAIL codes survive the compaction
+        out += [_clip(l, 200) for l in raw.splitlines() if l.startswith(KNOW_PREFIX)][:9]
     if paths:
         out.append("full report: " + "  ".join(paths) + "   (--full: everything; --top N)")
     txt = "\n".join(out)

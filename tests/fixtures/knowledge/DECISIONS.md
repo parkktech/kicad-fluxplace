@@ -1,0 +1,11 @@
+# Decision log
+
+Every new decision gets a dated entry with rationale.
+
+## 2026-08-10 - baseline
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| D55 | **D7/D8 stay SP0504BAHTG (5.5 V standoff, SOT-23-5 / SOT-753, DK 23,169).** Searched DigiKey + Mouser for a >=12 V, 4-channel array in the same land: **there isn't one.** The only 12 V multi-channel parts in an adjacent package are Nexperia's SOT-457 (SC-74, 6-pin) family — `PESD12VS4UD` is **End of Life, 0 stock at both distributors**, and `PESD12VS5UD` (5-channel) has Mouser 1,029 / DigiKey 325. Both need a FOOTPRINT change, i.e. copper, i.e. Rev C — and designing a rev around a family whose 4-channel member just went EOL is how you inherit the next sourcing problem | The 5.5 V standoff is only exposed on installs that feed the box from a radio's raw **BTL speaker output**, whe |
+| D71da | **Power neck-downs are allowed only when proven for the load and the drop budget (2026-11-23, owner).** A narrow run of a power net (a connected chain of segments narrower than the rail's computed width, measured from KiCad geometry: width, length, layer, copper weight from the stackup) is exempt from POWER_WIDTH only if all three hold: (1) it is short: run length <= 2 mm, judged per connected run, not summed per net and layer; (2) heat: the extra temperature rise of the constriction at the rail's max current, from a 1-D conduction model with both ends held by the full-width copper (dT = I^2 rho L^2 / (8 k A^2), copper rho and k at 20 C, A = width x stackup thickness), is <= the ra |
+| D71hf | 2026-11-29 | **Owner: "we need readily available parts".** Rule: every line PCBWay buys (turnkey by MPN) and every hand-fitted part the owner buys must be in stock at DigiKey or Mouser at `[bom] quantity_target` (100) at the time of a delivery; a LEAD/NONE line is fixed (drop-in swap, or a footprint change through the board flow), not waived. Existing PART_NO_STOCK waivers (D71ei: J200, U404/U405, U400/U401) are to be retired as each line is fixed. Status 2026-11-29 (need 100, live): 145/151 OK; U404/U405 ISOW1044 -> ADM3055E in progress (fable-adm3055; DK $18.64 vs ISOW1044 list $10.04, unavailable until 2027-04); J200 Attend 123A-30B00 and MOD200 RM520N-GL -> fable-avail; U400/U4 |

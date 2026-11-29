@@ -17,7 +17,7 @@ import os
 import re
 import tempfile
 
-from . import decider as DC, parts as P
+from . import decider as DC, knowledge as KN, parts as P
 from . import modelpaths as MP
 
 NEEDS = ("mpn", "mfr", "stock", "datasheet", "pinmap", "package", "model")
@@ -418,7 +418,8 @@ def apply(spec_path, mpn_map_path, proposals, cons, facts, ds, lookup, stocker, 
                        {"apply": f"apply {prop.get('mpn')} to {label}: every distributor / stock / part / model check still runs",
                         "hold": "the proposal waits; the spec keeps its part"}, "hold",
                        "the datasheets of both parts: pinout, ratings, package", [str(w) for w in why] + [f"proposal: {json.dumps(prop, default=str)[:300]}"],
-                       cons, os.path.dirname(os.path.abspath(spec_path)))
+                       cons, os.path.dirname(os.path.abspath(spec_path)),
+                       query=KN.query_of("part substitution drop-in", *why, refs=prop.get("refs") or [prop.get("ref")], mpns=[prop.get("mpn")], stage="sourcing"))
             if d["choice"] == "apply" and d["reasoned"] and d["evidence"]:
                 verdict, why, patch = validate(spec, cons, facts, mm, ds, prop, lookup, stocker, model_ok, ds_ok, dropin, ai_ok=True)
                 if patch:
