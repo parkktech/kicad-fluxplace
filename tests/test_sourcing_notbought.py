@@ -1,5 +1,6 @@
 """Map-only sourcing must not grade parts nobody buys: a DNP part (spec `dnp` or footprint attr) and a part fitted by hand after
-assembly (exclude_from_pos_files / exclude_from_bom) are INFO lines, never LEAD/NONE/RISK. Synthetic fixtures, cache hits only."""
+assembly (exclude_from_pos_files / exclude_from_bom) are never LEAD/NONE/RISK lines. DNP: INFO, no lookup. Hand-fitted: the owner buys it, so it is looked up; INFO with the stock, WARN when
+short. Synthetic fixtures, cache hits only."""
 import json
 import os
 import sys
@@ -35,10 +36,20 @@ class TestNotBought(_CacheCase):
         rep, counts = S.check(self.by, cache_dir=self.dir, log=lines.append,
                               skip=dict(S.not_bought(board=self.board), R2=S.NOT_BOUGHT_DNP))
         self.assertEqual((rep["OSC-SYN"]["verdict"], rep["OSC-SYN"]["why"]), ("INFO", S.NOT_BOUGHT_DNP))
-        self.assertEqual((rep["CARD-SYN"]["verdict"], rep["CARD-SYN"]["why"]), ("INFO", S.NOT_BOUGHT_HAND))
+        self.assertEqual((rep["CARD-SYN"]["verdict"], rep["CARD-SYN"]["why"]), ("WARN", S.HAND_AT_RISK))
         self.assertEqual((rep["R-SYN"]["refs"], rep["R-SYN"]["per_board"], rep["R-SYN"]["verdict"]), (["R1"], 1, "OK"))
         self.assertEqual(S.summary(rep, counts, 10, log=lines.append), [])
-        self.assertTrue(any("INFO" in ln and "hand-fitted" in ln and "MOD9" in ln for ln in lines))
+        self.assertTrue(any("WARN" in ln and "DK 0" in ln and S.HAND_AT_RISK in ln and "MOD9" in ln for ln in lines))
+
+    def test_hand_fitted_in_stock_is_info_with_the_numbers(self):
+        self.write_cache({"CARD-SYN": (_dk(300), _dk(40))})
+        lines = []
+        rep, counts = S.check({"CARD-SYN": ["MOD9"]}, cache_dir=self.dir, both=True, log=lines.append,
+                              skip=S.not_bought(board=self.board))
+        self.assertEqual((rep["CARD-SYN"]["verdict"], rep["CARD-SYN"]["why"], rep["CARD-SYN"]["stock"]),
+                         ("INFO", S.NOT_BOUGHT_HAND, 340))
+        self.assertEqual(S.summary(rep, counts, 10, log=lines.append, show_ok=True), [])
+        self.assertTrue(any("INFO" in ln and "DK 300" in ln and "MO 40" in ln and S.NOT_BOUGHT_HAND in ln for ln in lines))
 
     def test_without_the_facts_the_same_lines_are_graded(self):
         rep, _ = S.check(self.by, cache_dir=self.dir, log=lambda *_: None)

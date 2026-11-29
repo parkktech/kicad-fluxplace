@@ -442,7 +442,8 @@ def cache_save(name, cache_dir, cache, indent=None):
 
 
 NOT_BOUGHT_DNP = "not bought (DNP)"
-NOT_BOUGHT_HAND = "hand-fitted, not a turnkey line"
+NOT_BOUGHT_HAND = "hand-fitted, owner buys"
+HAND_AT_RISK = "hand-fitted, owner supply at risk"
 
 
 def not_bought(spec=None, board=None):
@@ -484,7 +485,8 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
     """-> (report, counts). Never raises on a per-part API error: an outage
     must not block a layout, it just leaves that part ungraded.
 
-    skip = not_bought(...): those refs are not counted; an MPN with no other ref is not looked up and is listed INFO with the reason.
+    skip = not_bought(...): those refs are not counted. An MPN with no other ref is no turnkey line: a DNP part is not looked up
+    (INFO); a hand-fitted part is still looked up, because the owner buys it: INFO with the stock, WARN when the stock is short.
 
     qty=None: legacy mode, every MPN must show `need` units in stock.
     qty=N:    quantity mode. Each MPN must show per-board-count x N units,
@@ -503,9 +505,12 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
     skip = skip or {}
     for mpn in sorted(by_mpn):
         refs = [r for r in by_mpn[mpn] if r not in skip]
-        if not refs:
+        hand = not refs and all(skip[r] == NOT_BOUGHT_HAND for r in by_mpn[mpn])
+        if hand:
+            refs = by_mpn[mpn]
+        elif not refs:
             counts["INFO"] = counts.get("INFO", 0) + 1
-            report[mpn] = {"refs": by_mpn[mpn], "verdict": "INFO", "why": skip[by_mpn[mpn][0]], "stock": 0, "digikey": None,
+            report[mpn] = {"refs": by_mpn[mpn], "verdict": "INFO", "why": NOT_BOUGHT_DNP, "stock": 0, "digikey": None,
                            "mouser": None, "mouser_skipped": False, "required": 0, "per_board": 0, "quantity": qty}
             continue
         hit = cache.get(mpn)
@@ -559,12 +564,16 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
             elif not tr:           # a skipped host / a 429 says nothing about the part: not cached; any other failure is, with the good half
                 cache[mpn] = {"_t": time.time(), "_neg": True, "errs": errs, "dk": dk, "mo": mo}     # short-lived: see NEG_TTL
         verdict, stock = grade(dk, mo, req, errors=errs)
+        if hand and verdict != "ERR":
+            verdict = "INFO" if verdict == "OK" else "WARN"
         counts[verdict] = counts.get(verdict, 0) + 1
         report[mpn] = {"refs": refs, "verdict": verdict,
                        "stock": stock, "digikey": dk, "mouser": mo,
                        "mouser_skipped": mpn in skipped,
                        "required": req, "per_board": len(refs),
                        "quantity": qty}
+        if hand:
+            report[mpn]["why"] = HAND_AT_RISK if verdict == "WARN" else NOT_BOUGHT_HAND
     cache_save(CACHE_NAME, cache_dir, cache)
     if qty:
         price_lines(report, qty)
@@ -607,7 +616,7 @@ def totals(report):
            "mouser": {"lines": 0, "ext": 0.0, "unpriced": 0, "short": 0},
            "best": {"lines": 0, "ext": 0.0, "unpriced": 0}}
     for r in report.values():
-        if r["verdict"] == "INFO":          # not bought: no line in any total
+        if r.get("why"):                    # not a turnkey line: in no total
             continue
         for name in ("digikey", "mouser"):
             pr = r["prices"][name]
@@ -701,7 +710,7 @@ def summary(report, counts, need, log=print, show_ok=False):
                          key=lambda kv: (kv[1]["verdict"] == "OK", kv[0])):
         if r["verdict"] == "OK" and not show_ok:
             continue
-        if r["verdict"] == "INFO":
+        if r.get("why") == NOT_BOUGHT_DNP:
             log(f"    INFO  {mpn:26s} {r['why']}   [{' '.join(r['refs'])}]")
             continue
         dk, mo = r["digikey"], r["mouser"]
@@ -717,6 +726,7 @@ def summary(report, counts, need, log=print, show_ok=False):
             f"{('DK %d' % dk[0]) if dk else 'DK -':>9s} "
             f"{mo_txt:>9s}"
             f"{('  lead ' + lead) if lead else ''}{variant}"
+            f"{('  ' + r['why']) if r.get('why') else ''}"
             f"   [{' '.join(r['refs'])}]")
     tally = "  ".join(f"{k}={v}" for k, v in sorted(counts.items()))
     log(f"    sourcing: {len(report)} MPNs  {tally}  (need >= {need})")
