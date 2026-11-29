@@ -17,6 +17,8 @@ Fact keys
                          powerbudget.supports: a datasheet figure replaces the derived and default limits; REQ, never printed as a default)
   contact_a          A   per-contact current rating of a connector or socket
   v_rated            V   voltage rating of a capacitor / device where the value text has none
+  pin_io             {}  {pin name or number: {"pull": "up"|"down", "drive": "push_pull"|"open_drain"}}: an internal pull resistor on the pin,
+                         or the stated output stage; read by lint.control_pins (a net an internal pull defines needs no resistor)
   pin_rules          []  [{"pin": "ILIM", "rule": "needs_resistor"|"must_float", "allow_net_of": "IN", "level": "WARN",
                            "note": "..."}]  a configuration pin that must not sit directly on a rail / ground
 
@@ -39,7 +41,7 @@ import os
 import re
 
 CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED")
-FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "decap_mm", "bulk_mm", "layout")
+FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout")
 _GND = re.compile(r"^(GND\w*|AGND|DGND|PGND|VSS\w*|EARTH|0V)$", re.I)
 _POWER = re.compile(r"^(\+?\d+V\d*\w*|V(CC|DD|BAT|BATT|IN|BUS)\w*)$", re.I)
 _VRATE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?![\w])", re.I)

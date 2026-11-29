@@ -1212,7 +1212,8 @@ def check_landpattern(facts, spec, ds_dir, project_libs=(), strict=True):
     1.78], "rows": 8.99, "pins": 24} — the numbers are measured on the
     footprint (FAIL on any 0.03 mm disagreement) and, where the page has
     text, the pitch must be printed on it (WARN when the page is a
-    text-less drawing: verify it by eye, and say so).
+    text-less drawing: verify it by eye, and say so; INFO once
+    `landpattern.vision` records that reading, partdocs.vision_read).
     Footprints whose name is in a project .pretty ([docs] project_libs, a
     list of directories) with no `landpattern` are a FAIL under strict
     docs; KiCad-library footprints are not asked — their land patterns
@@ -1298,7 +1299,10 @@ def check_landpattern(facts, spec, ds_dir, project_libs=(), strict=True):
                               f"{ref}: pitch {pitch} mm is not printed on {src}; derived (ocr): {how}",
                               refs=[ref]))
                 continue
-        if not readable:
+        seen = None if readable else PD.vision_read(lp.get("vision"), ds_dir, path)
+        if seen:
+            out.append(_f(INFO, "LANDPATTERN_PAGE_VISION", f"{ref}: land pattern on a text-less drawing, {seen}", refs=[ref]))
+        elif not readable:
             # an OCR read that does not find the number proves nothing (misread digits, a dimension it skipped): only a page
             # with a text layer that lacks the number is a FAIL
             why = (" (ocr read the page and did not find it)" if ocr and pitch is not None else
@@ -2040,15 +2044,21 @@ def check_elec(spec, cons, ds_dir, mpn_map=None):
     return [_f(x["level"], x["code"], x["msg"], refs=x["refs"]) for x in EL.check_spec(spec, cons, ds_dir, mpn_map)]
 
 
-def check_control_pins(spec, cons):
-    """CONTROL_PIN_* / OPEN_DRAIN_NO_PULLUP / INPUT_UNDRIVEN (WARN; defaults INFO): lint.control_pins on the spec
-    netlist, relevance electrical. Off with `[review] control_pins = false`."""
+def check_control_pins(spec, cons, ds_dir=None, mpn_map=None):
+    """CONTROL_PIN_* / OPEN_DRAIN_NO_PULLUP / INPUT_UNDRIVEN (WARN; defaults and datasheet-settled nets INFO): lint.control_pins
+    on the spec netlist with the parts' `pin_io` datasheet facts, relevance electrical. Off with `[review] control_pins = false`."""
     if not spec or not spec.get("nets") or ((cons or {}).get("review") or {}).get("control_pins", True) is False:
         return []
-    from . import lint as L
+    from . import lint as L, elec as EL
     lv = {"error": FAIL, "warning": WARN, "info": INFO}
+    facts = EL.load_facts(ds_dir) if ds_dir else {}
+    pin_facts = {}
+    for c in spec.get("components", []):
+        fx = facts.get(c.get("mpn") or (mpn_map or {}).get(c["ref"])) or {}
+        if fx.get("pin_io"):
+            pin_facts[c["ref"]] = {"value": fx["pin_io"], "source": fx["_src"]["pin_io"]}
     return [dict(_f(lv[x["severity"]], x["code"].upper().replace("-", "_"), x["msg"], refs=x["refs"]), relevance=["electrical"])
-            for x in L.control_pins(spec, cons)]
+            for x in L.control_pins(spec, cons, pin_facts=pin_facts)]
 
 
 def check_open(facts, cons):
@@ -2471,7 +2481,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_part_entry(facts, spec, cons, partdata, ds_dir)
     out += check_keepouts(facts, cons)
     out += check_preroute(facts, spec, cons)
-    out += check_control_pins(spec, cons)
+    out += check_control_pins(spec, cons, ds_dir, facts.get("mpn_map"))
     out += check_elec(spec, cons, ds_dir, facts.get("mpn_map"))
     out += check_open(facts, cons)
     out += check_locks(facts, cons)

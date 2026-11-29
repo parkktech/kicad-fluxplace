@@ -113,3 +113,33 @@ def test_pinmap_ocr_and_alias(tmp_path, monkeypatch):
     monkeypatch.setattr(PD, "ocr_text", lambda p, pg: "pin 1 VBUS pin 2 SCL pin 3 SDA and more text here ok")
     ok, found, missing, d = PD.evidence({"VBUS": "1", "SCL": "2", "SDA": "3"}, pdf, [1])
     assert ok and "ocr" in d
+
+
+@pytest.mark.skipif(not HAVE, reason="pdftotext not installed")
+def test_vision_read_of_a_textless_page_is_evidence(tmp_path, monkeypatch):
+    """A drawing-only page read from its rendered image and recorded (page, image, what was read, date, PDF sha) is INFO; a
+    record whose image is missing or whose PDF changed since is not evidence."""
+    monkeypatch.setattr(PD, "ocr_text", lambda pdf, pages: None)
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    _pdf(str(ds / "L.pdf"), ["drawing"])
+    (ds / "p1.png").write_bytes(b"png")
+    vis = {"page": "L.pdf#p1", "image": "p1.png", "read": {"pitch": 4.0}, "date": "2026-11-29", "sha256": PD._sha(str(ds / "L.pdf"))}
+    lp = {"source": "L.pdf#p1", "pitch": 4.0, "pad": [1.45, 1.8]}
+    comp = {"ref": "L1", "mpn": "LX", "value": "LX", "fp": "Drawn", "landpattern": lp,
+            "pinmap": {"A": "1", "B": "2", "C": "3"}, "pinmap_source": "L.pdf#p1"}
+    spec = {"components": [comp], "nets": {"N1": [["L1", "A"]], "N2": [["L1", "B"]], "N3": [["L1", "C"]]}}
+
+    def run():
+        c = {(f["code"], f["level"]) for f in R.check_landpattern(_facts(4.0), spec, str(ds))}
+        return c | {(x[1], x[0]) for x in PD.spec_check(spec, str(ds), log=lambda *a: None)}
+    c = run()
+    assert ("LANDPATTERN_PAGE_UNREADABLE", "WARN") in c and ("PINMAP_EVIDENCE_UNREADABLE", "WARN") in c
+    lp["vision"] = comp["pinmap_vision"] = vis
+    c = run()
+    assert ("LANDPATTERN_PAGE_VISION", "INFO") in c and ("PINMAP_EVIDENCE_VISION", "INFO") in c
+    assert not any(x[0].endswith("UNREADABLE") for x in c)
+    for bad in (dict(vis, sha256="0" * 64), dict(vis, image="gone.png"), dict(vis, page="Other.pdf#p1"), dict(vis, read={})):
+        lp["vision"] = comp["pinmap_vision"] = bad
+        c = run()
+        assert ("LANDPATTERN_PAGE_UNREADABLE", "WARN") in c and ("PINMAP_EVIDENCE_UNREADABLE", "WARN") in c

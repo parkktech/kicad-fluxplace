@@ -342,6 +342,22 @@ def parse_source(src):
     return m.group(1), pages
 
 
+def vision_read(rec, ds_dir, pdf_path):
+    """A text-less page read from its rendered image, recorded in the project data next to the cite (spec `landpattern.vision`,
+    `pinmap_vision`): {"page": "X.pdf#p3", "image": "vision/X-p3.png" (the rendered page, relative to the datasheets dir),
+    "read": {what was read}, "date": "2026-11-29", "by": reader, "sha256": of the PDF}.
+    -> one line saying so when the record is complete, names a page of `pdf_path`, the image is on disk and the PDF is the
+    one that was read; else None (the page stays unverified)."""
+    if not isinstance(rec, dict) or not all(rec.get(k) for k in ("page", "image", "read", "date", "sha256")):
+        return None
+    f, pages = parse_source(rec["page"])
+    if not f or not pages or os.path.basename(f) != os.path.basename(pdf_path or ""):
+        return None
+    if not os.path.isfile(os.path.join(ds_dir or "", rec["image"])) or not os.path.isfile(pdf_path) or _sha(pdf_path) != rec["sha256"]:
+        return None
+    return f"{rec['page']} read from the rendered page {rec['image']} ({rec.get('by') or 'vision'}, {rec['date']})"
+
+
 def _norm(x):
     """Compare pin names the way a reader does: case, slashes, dots and
     underscores are typography ('I/O1' == 'IO1', 'N.C.' == 'NC')."""
@@ -659,7 +675,10 @@ def spec_check(spec, ds_dir, mpn_map=None, strict=True, log=print):
                             + "; ".join(f"pad {pd}: spec {n}, {why}" for n, pd, why in bad[:6])))
             ok, found, missing, detail = evidence(pinmap, sfile, pages,
                                                   pin_alias=c.get("pin_alias"), ds_dir=ds_dir)
-            if ok is None:
+            seen = vision_read(c.get("pinmap_vision"), ds_dir, sfile) if ok is None else None
+            if seen:
+                out.append(("INFO", "PINMAP_EVIDENCE_VISION", ref, f"{ref} {mpn}: pinmap on a text-less page, {seen}"))
+            elif ok is None:
                 out.append(("WARN", "PINMAP_EVIDENCE_UNREADABLE", ref,
                             f"{ref} {mpn}: {detail}"))
             elif not ok:

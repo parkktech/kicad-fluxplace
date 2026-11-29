@@ -84,3 +84,19 @@ def test_schematic_pin_types(tmp_path):
     assert t == {"U9": {"4": ("SENSE", "input"), "2": ("FLAG", "open_collector")}}
     s = spec({"F": [["U9", "2"], ["U2", "P00"]]}, extra=[{"ref": "U9", "value": "IC", "lib": "x", "fp": "SOIC"}])
     assert codes(L.control_pins(s, sch_types=t)) == ["open-drain-no-pullup"]
+
+
+def test_datasheet_pin_io_facts_settle_a_net_without_a_resistor():
+    # open-drain flag into an input with an internal pull-up; an INT pin the datasheet says is push-pull; a reset with an internal pull
+    s = spec({"PG": [["U1", "PGOOD"], ["U2", "P02"]]})
+    assert codes(L.control_pins(s)) == ["open-drain-no-pullup"] and L.control_pins(s)[0]["severity"] == "warning"
+    f = L.control_pins(s, pin_facts={"U2": {"value": {"P02": {"pull": "up"}}, "source": "IOEXP.pdf#p12"}})
+    assert [(x["code"], x["severity"]) for x in f] == [("open-drain-no-pullup", "info")] and "IOEXP.pdf#p12" in f[0]["msg"]
+    f = L.control_pins(s, pin_facts={"U1": {"value": {"2": {"drive": "push_pull"}}, "source": "REG.pdf#p9"}})   # by pin number
+    assert [(x["code"], x["severity"]) for x in f] == [("open-drain-no-pullup", "info")] and "push-pull output (REG.pdf#p9)" in f[0]["msg"]
+    s = spec({"GPIO_EN": [["U1", "RESET_N"], ["U2", "P00"]]})
+    assert codes(L.control_pins(s)) == ["control-pin-floating"]
+    f = L.control_pins(s, pin_facts={"U1": {"value": {"RESET_N": {"pull": "up"}}, "source": "REG.pdf#p7"}})
+    assert [(x["code"], x["severity"]) for x in f] == [("control-pin-default", "info")] and "default HIGH" in f[0]["msg"]
+    s["components"][0]["dnp"] = True                                   # a pull inside an unfitted part defines nothing
+    assert not any("internal" in x["msg"] for x in L.control_pins(s, pin_facts={"U1": {"value": {"RESET_N": {"pull": "up"}}, "source": "p"}}))

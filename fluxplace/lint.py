@@ -283,8 +283,10 @@ def sch_pin_types(sch_path):
     return out
 
 
-def control_pins(spec, cons=None, sch_types=None, waivers=None):
-    """Control-pin default-level lint over the spec netlist (see module doc). -> [finding] (lint format)."""
+def control_pins(spec, cons=None, sch_types=None, waivers=None, pin_facts=None):
+    """Control-pin default-level lint over the spec netlist (see module doc). -> [finding] (lint format).
+    pin_facts {ref: {"value": {pin name or number: {"pull": "up"|"down", "drive": "push_pull"|"open_drain"}}, "source": cite}} is the
+    datasheet fact `pin_io` (elec.py): an internal pull defines the net, a stated drive replaces the guess from the pin name."""
     cons = cons or {}
     lc = (cons.get("lint") or {})
     pat = dict(CONTROL_PINS)
@@ -328,6 +330,12 @@ def control_pins(spec, cons=None, sch_types=None, waivers=None):
             name = name if name != num or not sn or sn == "~" else sn
         return name, typ
 
+    def pin_io(r, pin):
+        fx = (pin_facts or {}).get(r) or {}
+        v = fx.get("value") or {}
+        io = v.get(info(r, pin)[0]) or v.get(str((comps.get(r, {}).get("pinmap") or {}).get(pin, pin))) or {}
+        return io, fx.get("source")
+
     def tokens(name):
         return [t for t in re.split(r"[/|]", name) if t]
 
@@ -338,7 +346,10 @@ def control_pins(spec, cons=None, sch_types=None, waivers=None):
             return "dnp", name
         if _is_resistor(c, len(set(pins_of.get(r, ())))):
             return "resistor", name
-        if typ in _OD_TYPES or any(rx["open_drain"].match(t) for t in tokens(name)):
+        drive = pin_io(r, pin)[0].get("drive")
+        if drive == "push_pull":
+            return "strong", name
+        if drive == "open_drain" or typ in _OD_TYPES or any(rx["open_drain"].match(t) for t in tokens(name)):
             return "open_drain", name
         if typ in _IN_TYPES and any(rx["control"].match(t) for t in tokens(name)):
             return "control", name
@@ -414,6 +425,13 @@ def control_pins(spec, cons=None, sch_types=None, waivers=None):
         down = [x for x in pulls if level_of(x[1]) == "low"]
         ptxt = "; ".join(f"pull-{'up' if level_of(f) == 'high' else 'down'} {r} {comps[r].get('value', '')} to {f}{v}"
                          for r, f, v in pulls)
+        live = [(r, str(p)) + pin_io(r, str(p)) for r, p in pl if not comps.get(r, {}).get("dnp")]
+        internal = [(r, info(r, p)[0], io["pull"], src) for r, p, io, src in live if io.get("pull") in ("up", "down")]
+        itxt = "; ".join(f"internal pull-{lv} of {r}.{nm} ({src})" for r, nm, lv, src in internal)
+        iup = any(lv == "up" for _r, _n, lv, _s in internal)
+        for r, p, io, src in live:
+            if io.get("drive") == "push_pull" and any(rx["open_drain"].match(t) for t in tokens(info(r, p)[0])):
+                add("info", "open-drain-no-pullup", f"{n}: {r}.{info(r, p)[0]} is a push-pull output ({src}), no pull-up needed", [r])
         if ctrls:
             names = ", ".join(f"{r}.{nm}" for r, nm in ctrls)
             al = any(rx["active_low"].search(nm) for _r, nm in ctrls) or bool(rx["active_low"].search(_basename(n)))
@@ -432,6 +450,9 @@ def control_pins(spec, cons=None, sch_types=None, waivers=None):
                     add("warning", "control-pin-intent",
                         f"{names} on {n}: default {lvl.upper()} from {ptxt}, but [lint.default_level] declares {want.upper()}",
                         [r for r, _ in ctrls] + prefs)
+            elif internal:
+                add("info", "control-pin-default", f"{names} on {n}: no pull resistor; {itxt} -> default "
+                    f"{'HIGH' if iup else 'LOW'}; drivers: {drv_txt}", [r for r, _ in ctrls] + [x[0] for x in internal])
             elif dnp_pulls:
                 add("warning", "control-pin-dnp",
                     f"{names} on {n}: the only pull ({', '.join(r for r, _ in dnp_pulls)}) is DNP; drivers: {drv_txt}",
@@ -452,11 +473,14 @@ def control_pins(spec, cons=None, sch_types=None, waivers=None):
                     f"{' (active-low)' if al else ''} - add a pull to the safe level", [r for r, _ in ctrls] + [d[0] for d in drivers])
             else:
                 add("warning", "input-undriven", f"{names} on {n}: no driver and no pull", [r for r, _ in ctrls])
-        if ods and not up and not (n in intent and intent[n] in ("external-high", "external")):
+        if ods and not up and iup:
+            add("info", "open-drain-no-pullup", f"{n}: open-drain {', '.join(f'{r}.{nm}' for r, nm in ods)} has no pull-up resistor; "
+                f"{itxt}", [r for r, _ in ods] + [x[0] for x in internal])
+        elif ods and not up and not (n in intent and intent[n] in ("external-high", "external")):
             add("warning", "open-drain-no-pullup",
                 f"{n}: open-drain {', '.join(f'{r}.{nm}' for r, nm in ods)} with no pull-up on the board"
                 f"{' (pull-down only: ' + ptxt + ')' if down else ''}", [r for r, _ in ods])
-        if inputs and not ctrls and not drivers and not pulls:
+        if inputs and not ctrls and not drivers and not pulls and not internal:
             add("warning", "input-undriven", f"{', '.join(f'{r}.{nm}' for r, nm in inputs)} on {n}: no driver and no pull",
                 [r for r, _ in inputs])
     if waivers:
