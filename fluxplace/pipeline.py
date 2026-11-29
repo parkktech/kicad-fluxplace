@@ -1605,7 +1605,7 @@ def _input_baseline(c, kinds, d):
     if k not in cache:
         from . import gaps as GP
         try:
-            cache[k] = GP.gate_measure(sc["input"], d + "-input", c.cons_path, c.cons, kinds=kinds)["left"]
+            cache[k] = GP.baseline_outside_scope(GP.gate_measure(sc["input"], d + "-input", c.cons_path, c.cons, kinds=kinds)["left"], sc.get("nets"))
         except (Exception, SystemExit):                     # noqa: BLE001
             return None
     return cache[k]

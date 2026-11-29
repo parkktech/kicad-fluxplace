@@ -364,6 +364,13 @@ def split_preexisting(left, base_left, tol=0.01):
     return new, pre
 
 
+def baseline_outside_scope(base_left, scope_nets):
+    """Baseline rows of an incremental / re-net run without the open rows of the run's own nets: a new or moved part's nets are open on the
+    input board by construction, and closing them is the run's job (as pre-existing rows they were reported and never worked)."""
+    own = set(scope_nets or ())
+    return [g for g in base_left or () if not (str(g.get("kind", "")).startswith("open") and own & set(g.get("nets") or ()))]
+
+
 def gate_kinds(cons, stage):
     """Kinds gating `stage` ([] = no gate). cons [flow.gates] = {stage: [kind, ...]} overrides the defaults."""
     over = ((cons or {}).get("flow") or {}).get("gates") or {}
