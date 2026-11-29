@@ -90,15 +90,15 @@ class _World:
         self.keep = [z for z in B["zones"] if z["keepout"] and (z["no_footprints"] or z["no_pads"] or z["no_tracks"]) and len(z["pts"]) >= 3]
         self.placed = {}                               # ref -> (pads, court, side, tht) of the new parts seated so far
         self.blockers = {}                             # ref -> times a locked part's courtyard rejected a candidate
+        self.reserved = {}                             # ref -> escape probes of a new part already seated
         n = Counter(q["net"] for q in B["pads"] if q["net"])
         zoned = {z["net"] for z in B["zones"] if z.get("net") and not z["keepout"]}
         self.signal = {k for k, v in n.items() if v <= BIG_NET and k not in zoned}      # nets that leave a pad as a track (rails and pours do not)
 
-    def can_escape(self, pads, side):
-        """every signal pad of a multi-pin part has ESCAPE_MM of copper-free room on its outer side (away from the part centre, along the
-        pad's long axis, else the dominant axis): a seat whose pads are clear but walled in by shipped tracks is legal and unroutable."""
+    def escape_probes(self, pads):
+        """the copper-free boxes (pad-shaped dicts) outside the signal pads of a multi-pin part; [] for a small part."""
         if len(pads) < ESCAPE_PINS:
-            return True
+            return []
         cx, cy = sum(q["x"] for q in pads) / len(pads), sum(q["y"] for q in pads) / len(pads)
         probes = []
         for q in pads:
@@ -113,7 +113,12 @@ class _World:
             else:
                 s = 1 if dy >= 0 else -1
                 probes.append(dict(q, y=q["y"] + s * (q["ey"] + h), ey=h))
-        return self.clear_of_copper(probes, side)
+        return probes
+
+    def can_escape(self, pads, side):
+        """every signal pad of a multi-pin part has ESCAPE_MM of copper-free room on its outer side (away from the part centre, along the
+        pad's long axis, else the dominant axis): a seat whose pads are clear but walled in by shipped tracks is legal and unroutable."""
+        return self.clear_of_copper(self.escape_probes(pads), side)
 
     def others(self, ref):
         for r, p in self.B["parts"].items():
@@ -173,6 +178,11 @@ class _World:
             for q in pads:
                 for o in opads:
                     if self.layers_of(q, side) & self.layers_of(o, os_) and GM.rect_gap(_rect(q), _rect(o)) < self.clr:
+                        return False
+        for r, (opads, _c, os_, _t) in self.placed.items():       # the escape room of a new part seated before stays free of later pads
+            if r != ref:
+                for e in self.reserved.setdefault(r, self.escape_probes(opads)):
+                    if any(self.layers_of(q, side) & self.layers_of(e, os_) and GM.rect_gap(_rect(q), _rect(e)) < self.clr for q in pads):
                         return False
         return self.clear_of_copper(pads, side) and self.clear_of_keepout(court, pads, side) and self.can_escape(pads, side)
 

@@ -265,3 +265,30 @@ def test_ic_is_not_seated_where_its_signal_pads_cannot_escape(tmp_path):
     IP.place(str(p), out, C.load(str(cp)))
     x, y = RD.load(out)["parts"]["U9"]["pos"]
     assert not (23 < x < 37 and 13.5 < y < 16.5), (x, y)       # not in the slot between the two walls
+
+
+def test_support_part_stays_out_of_its_ic_escape_room(tmp_path):
+    """The cap of a new IC is seated at its supply pin but not in front of the neighbouring signal pads: their escape room is what the
+    router needs (can1046 run4: C404 beside the VIO pin sealed the next pad, the one net the run could not close)."""
+    rails = "".join(g.two(f"R{10 + i}", 4, 4 + 3 * i, "VCC", "GND", locked=True) for i in range(9))
+    old = rails + g.fp("J1", 44, 20, [g.pad("1", 0, 0, "S2", 0.8, 0.8), g.pad("2", 2, 0, "S3", 0.8, 0.8)], locked=True)
+    nets = ["S1", "VCC", "S2", "S3", "S4", "GND", "S5", "S6"]
+    pads = [g.pad(str(i + 1), -0.975 + 0.65 * i, -1.4 if i < 4 else 1.4, n, 0.3, 0.6) for i, n in enumerate(nets[:4])]
+    pads += [g.pad(str(i + 5), -0.975 + 0.65 * i, 1.4, n, 0.3, 0.6) for i, n in enumerate(nets[4:])]
+    seg = '(segment (start 4 4) (end 4 7) (width 0.2) (layer "F.Cu") (net "VCC"))\n'
+    p = H.write_board(tmp_path, old + seg + g.fp("U9", 70, 10, pads) + g.two("C9", 70, 20, "VCC", "GND"), outline=(0, 0, 50, 30))
+    cp = tmp_path / "cons.toml"
+    cp.write_text('[placement]\nsides = "front"\nfixed = ["J1","R10","R11","R12","R13","R14","R15","R16","R17","R18"]\n[power."VCC"]\nsupport = { C9 = "U9.2" }\n')
+    out = str(tmp_path / "out.kicad_pcb")
+    IP.place(str(p), out, C.load(str(cp)))
+    B = RD.load(out)
+    cx, cy = B["parts"]["U9"]["pos"]
+    for q in B["parts"]["U9"]["pads"]:
+        if not q["net"].startswith("S"):
+            continue
+        along_x = q["ex"] > q["ey"]
+        s = 1 if ((q["x"] - cx) if along_x else (q["y"] - cy)) >= 0 else -1
+        x0, x1 = sorted((q["x"] + s * q["ex"], q["x"] + s * (q["ex"] + IP.ESCAPE_MM))) if along_x else (q["x"] - q["ex"], q["x"] + q["ex"])
+        y0, y1 = (q["y"] - q["ey"], q["y"] + q["ey"]) if along_x else sorted((q["y"] + s * q["ey"], q["y"] + s * (q["ey"] + IP.ESCAPE_MM)))
+        for c in B["parts"]["C9"]["pads"]:
+            assert not (c["x"] - c["ex"] < x1 and x0 < c["x"] + c["ex"] and c["y"] - c["ey"] < y1 and y0 < c["y"] + c["ey"]), (q["num"], c["num"])
