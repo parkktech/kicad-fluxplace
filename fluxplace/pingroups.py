@@ -22,7 +22,8 @@ Generic checks on the board's pad nets (codes; FAIL unless noted):
   PINGRP_POLARITY        WARN (FAIL with `[pin_groups] polarity = "strict"`): a linked P/N pair arrives swapped
   PINGRP_UNSOURCED       WARN: groups without pinmap_source
   PINGRP_PIN_UNRESOLVED  WARN: a role names a pad the board part does not have
-  PINGRP_NONE_DECLARED   WARN: the pinmap names look multi-channel (same stem repeated) and no groups/channels are declared
+  PINGRP_NONE_DECLARED   WARN: the pinmap names look multi-channel (same stem repeated) and no groups/channels are declared;
+                         INFO when the names follow a channel pattern (derive_groups: 'derived (pin-name pattern)')
 
 `channels` (magnetics) keep their own profile: `check` runs magnetics.check for them with the MAG_* codes unchanged, and
 `from_channels` converts them to generic groups (the generic engine finds the same pads).  Nothing here is board- or part-specific."""
@@ -79,6 +80,45 @@ def _stem_counts(pinmap):
     return {s: n for s, n in stems.items() if len(n) >= 3 and re.search(r"[A-Za-z]", s) and not skip.search(s)}
 
 
+def _channel_stems(pinmap):
+    """Repeating channel stems of a pinmap {name: pad} -> {stem: {index: [names]}} (an 'A#/B#' name counts when both halves carry
+    the same index); None when a flagged stem has no parsable single index (the datasheet must declare it)."""
+    flagged, out = _stem_counts(pinmap), {}
+    for name in (pinmap or {}):
+        s = re.sub(r"\d+", "#", str(name))
+        if s not in flagged:
+            continue
+        idx = {tuple(re.findall(r"\d+", a)) for a in str(name).split("/")}
+        if len(idx) != 1 or len(next(iter(idx))) != 1:
+            return None
+        out.setdefault(s, {}).setdefault(int(next(iter(idx))[0]), []).append(name)
+    return out
+
+
+def derive_groups(pinmap):
+    """Functional groups read off the pin names alone: one group per channel index (stems that repeat over the same indices share
+    it) and one per name repeated with a numeric suffix (GND, GND_8 / NC_6, NC_7 ...).  Roles are the pad names.  [] when the
+    names have no clear pattern.  Derived groups carry no pairs or links, so they never make a board check fail."""
+    pm = pinmap or {}
+    fam = _channel_stems(pm)
+    if fam is None:
+        return []
+    groups, fams = [], {}
+    for stem, by in fam.items():
+        fams.setdefault(tuple(sorted(by)), []).append(stem)
+    for idxs, stems in sorted(fams.items()):
+        for i in idxs:
+            names = sorted(n for st in stems for n in fam[st][i])
+            groups.append({"name": f"{'/'.join(sorted(stems)).replace('#', '')}{i}", "roles": {n: pm[n] for n in names}, "derived": True})
+    rep = {}
+    for n in pm:
+        rep.setdefault(re.sub(r"_\d+$", "", str(n)), []).append(n)
+    for base, names in sorted(rep.items()):
+        if len(names) >= 2 and not any(n in g["roles"] for g in groups for n in names):
+            groups.append({"name": base, "roles": {n: pm[n] for n in sorted(names)}, "derived": True})
+    return groups
+
+
 def check(parts, net_pads, spec, cons=None, generic_channels=False):
     """parts {ref: {"pads": {num: net}, ...}}, net_pads {net: [(ref, pad)]}, spec -> findings.  `generic_channels`: run the generic
     engine on magnetics channels too (instead of the magnetics profile)."""
@@ -99,6 +139,11 @@ def check(parts, net_pads, spec, cons=None, generic_channels=False):
             if not comp.get("channels") and len(comp.get("pinmap") or {}) >= 6 and not MG._CONN_REF.match(ref or "") \
                     and _stem_counts(comp.get("pinmap")):
                 st = _stem_counts(comp["pinmap"])
+                dg = derive_groups(comp["pinmap"])
+                if dg:
+                    out.append(_f(INFO, "PINGRP_NONE_DECLARED", f"{ref} ({comp.get('value')}): {len(dg)} group(s) derived (pin-name pattern: "
+                                  f"{', '.join(sorted(st)[:4])}); declare pin_groups from the datasheet to add pairs/links", refs=[ref]))
+                    continue
                 out.append(_f(WARN, "PINGRP_NONE_DECLARED",
                               f"{ref} ({comp.get('value')}): pin names repeat per channel ({', '.join(sorted(st)[:4])}) and no pin_groups "
                               f"are declared: read the datasheet and declare the channels/pairs", refs=[ref]))

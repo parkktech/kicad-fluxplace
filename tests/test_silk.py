@@ -149,6 +149,33 @@ def test_boxed_in_ref_is_hidden_and_reported(tmp_path):
     assert 'property "Reference" "R1"' in open(out).read()                               # ... still on the board
 
 
+def test_hidden_polar_ref_comes_back_but_plain_ref_stays_hidden(tmp_path):
+    p = brd(tmp_path, part("D1", 10, 15, ref_layer="F.Fab") + part("R1", 30, 15, ref_layer="F.Fab"))
+    out = str(tmp_path / "o.kicad_pcb")
+    before, a, res = SK.fix_board(p, out)
+    assert [f["refs"][0] for f in before if f["code"] == "SILK_REF_HIDDEN" and f["level"] == "WARN"] == ["D1"]
+    assert res["moved"] == ["D1"]
+    assert [f["refs"][0] for f in a if f["code"] == "SILK_REF_HIDDEN"] == ["R1"]
+
+
+def test_polar_ref_without_a_spot_keeps_the_warn_with_its_reason(tmp_path):
+    p = brd(tmp_path, _boxed().replace('"R1"', '"D1"', 1).replace('(layer "F.SilkS")', '(layer "F.Fab")', 1))
+    out = str(tmp_path / "o.kicad_pcb")
+    _, a, res = SK.fix_board(p, out, cons={"silk": {"max_ref_distance_mm": 2.0}})
+    f = [x for x in a if x["code"] == "SILK_REF_HIDDEN" and x["refs"] == ["D1"]]
+    assert res["nospot"] == ["D1"] and f and f[0]["level"] == "WARN" and "no legal spot" in f[0]["msg"]
+
+
+def test_thin_footprint_text_gets_the_minimum_stroke(tmp_path):
+    extra = '(fp_text user "1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.1))))'
+    p = brd(tmp_path, part("J1", 20, 15, ref_at=(0, 3), extra=extra))
+    _, _, before = SK.run_check(p)
+    assert SK.counts(before)["SILK_TOO_SMALL"] == 1
+    out = str(tmp_path / "o.kicad_pcb")
+    _, a, _ = SK.fix_board(p, out)
+    assert SK.counts(a).get("SILK_TOO_SMALL", 0) == 0 and not SK.fails(a)
+
+
 def test_b_side_mirroring(tmp_path):
     p = brd(tmp_path, part("R1", 20, 0.8, side="B", ref_at=(0, -2)))
     out = str(tmp_path / "o.kicad_pcb")

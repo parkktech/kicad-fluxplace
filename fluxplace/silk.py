@@ -52,6 +52,7 @@ _LED = re.compile(r"^(LED|D)\d", re.I)
 _POLAR = re.compile(r"^(D|LED|CP|BT|BAT|Q)\d", re.I)
 _POLAR_FP = re.compile(r"polari[sz]ed|(^|_)CP_|tantalum|elec|_pol", re.I)
 _IC = re.compile(r"^(U|IC)\d", re.I)
+WARN_REF_CLASSES = {"connector", "testpoint", "switch", "led", "polar"}      # a hidden reference of these is a WARN, and the fit brings it back
 
 
 def settings(cons=None):
@@ -685,9 +686,9 @@ def check(sc, cfg, side="both"):
             continue
         cls = part_class(ref, part)
         if ref not in ref_on_silk:
-            lvl = WARN if cls & {"connector", "testpoint", "switch", "led", "polar"} else INFO
+            lvl = WARN if cls & WARN_REF_CLASSES else INFO
             f = _fnd("SILK_REF_HIDDEN", f"{ref} reference is not on the silkscreen"
-                     + (f" ({'/'.join(sorted(cls & {'connector', 'testpoint', 'switch', 'led', 'polar'}))} part)" if lvl == WARN else ""), [ref])
+                     + (f" ({'/'.join(sorted(cls & WARN_REF_CLASSES))} part)" if lvl == WARN else ""), [ref])
             f["level"] = lvl
             out.append(f)
         if cls & {"polar", "ic"} and part["silk_gfx"] == 0 and part["n_pads"] >= 2 and not cls & {"testpoint"}:
@@ -1082,6 +1083,10 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
                 if only is not None and not ({t["owner"]} | set(f["refs"])) & set(only):
                     continue
                 bad.setdefault(i, set()).add(f["code"])
+    small = [f["tid"] for f in findings if f["code"] == "SILK_TOO_SMALL" and f.get("tid") is not None
+             and texts[f["tid"]]["kind"] in ("fptext", "value") and f["tid"] not in bad
+             and (side == "both" or texts[f["tid"]]["side"] == side[0].upper())
+             and (only is None or texts[f["tid"]]["owner"] in set(only))]
     fields = {}                                            # B8: a value / free text that is hard-offending is no reference: hidden (moved to Fab)
     for f in findings:
         if f["code"] in HARD and f.get("tid") is not None and texts[f["tid"]]["kind"] in ("value", "fptext") \
@@ -1139,16 +1144,18 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
                     return best
         return None
 
-    def commit(t, best):
+    def commit(t, best, key=None):
         _, cx, cy, va, q, s, tk, spec = best
         ang = _stored_angle(va, t["side"])
         px, py = spec.pos_for((cx, cy), s, ang)
         k = s / t["h"]
-        plan[t["owner"]] = {"x": round(px, 4), "y": round(py, 4), "angle": ang, "h": round(s, 4),
-                            "w": round(t["w"] * k, 4), "t": tk}
+        plan[key or t["owner"]] = {"x": round(px, 4), "y": round(py, 4), "angle": ang, "h": round(s, 4),
+                                   "w": round(t["w"] * k, 4), "t": tk}
         nt = dict(t)
         nt["quad"] = q
         lay.add_text(nt, q)
+        if key:
+            return
         refs_va[t["owner"]] = va
         if s < t["h"] - 1e-6:
             shrunk.add(t["owner"])
@@ -1177,6 +1184,37 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
     for key in fields.values():
         plan[key] = {"hide": True}
         hidden.append(key)
+    nospot = []
+    for ref in sorted(sc["parts"]):                        # a hidden reference of a part that needs one comes back when a legal spot exists now
+        part = sc["parts"][ref]
+        rt = part.get("ref_text")
+        if not rt or ref in plan or (only is not None and ref not in set(only)) or (side != "both" and part["side"] != side[0].upper()):
+            continue
+        if not part_class(ref, part) & WARN_REF_CLASSES:
+            continue
+        t = dict(rt, id=10 ** 6 + len(texts) + len(plan))
+        best = place(t)
+        if best:
+            commit(t, best)
+        else:
+            nospot.append(ref)
+    for i in small:                                        # a footprint text under the minimum: stroke / size first, a new place when it then collides
+        t = texts[i]
+        if t["id"] in fields:
+            continue
+        nh, tk = max(t["h"], cfg["min_height_mm"]), max(t["t"], cfg["min_stroke_mm"])
+        key = f"@fptext:{t['owner']}|{t['text']}"
+        grow = (tk - t["t"]) / 2 + max(0.0, nh / t["h"] - 1.0) * max(t["w"], t["h"]) * 1.5 + FIT_MARGIN
+        res, _ = lay.probe(inflate(t["quad"], grow), t["side"], t["owner"], "fptext", self_id=t["id"], margin=FIT_MARGIN)
+        if not res:
+            plan[key] = {"h": round(nh, 4), "w": round(t["w"] * nh / t["h"], 4), "t": tk}
+            continue
+        lay.remove_text(t)
+        best = place(dict(t, kind="ref", h=nh, t=tk, w=t["w"] * nh / t["h"]))
+        if best:
+            commit(t, best, key)
+        else:
+            lay.add_text(t)
     for f in findings:                                     # B8: footprint artwork over a pad / off the board: the offending shapes go to Fab
         if f["code"] in HARD and f.get("gfx") and f["refs"] and (only is None or f["refs"][0] in set(only)):
             own = f["msg"].split()[0]
@@ -1208,7 +1246,7 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
                 tfind.append(fnd)
     return {"plan": plan, "moved": sorted(r for r in plan if not r.startswith("@") and "hide" not in plan[r]),
             "shrunk": sorted(shrunk), "hidden": sorted(hidden), "kept": sorted(kept), "offenders": len(bad), "nudged": sorted(set(nudged)),
-            "title": tinfo, "findings": tfind}
+            "title": tinfo, "findings": tfind, "nospot": nospot}
 
 
 def _touches(a, b):
@@ -1257,6 +1295,9 @@ def apply_guarded(board, out, sc, cfg, before, res, side="both", py=None):
                 if o in res.get(k, []):
                     res[k].remove(o)
     res["reverted"] = reverted
+    for f in after:
+        if f["code"] == "SILK_REF_HIDDEN" and f["level"] == WARN and f["refs"][0] in res.get("nospot", ()):
+            f["msg"] += f" - no legal spot (tried sizes down to {cfg['min_height_mm']:g} mm within {cfg['max_ref_distance_mm']:g} mm of the part)"
     return after + res.get("findings", []), reverted
 
 

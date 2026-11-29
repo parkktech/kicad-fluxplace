@@ -143,6 +143,8 @@ def scene(path):
                              ("B" if fp.Reference().GetLayer() == pcbnew.B_SilkS else "-"),
                 "pad_bbox": None if pbb is None else [round(mm(c), 4) for c in pbb],
                 "silk_gfx": 0, "silk_marks": 0}
+        if not (fp.Reference().IsVisible() and fp.Reference().GetLayer() in silk) and fp.Reference().GetText().strip():
+            part["ref_text"] = _text(fp.Reference(), "ref", ref, fside)       # a hidden reference: the fit may bring it back
         out["parts"][ref] = part
         if court:
             out["courts"].append({"owner": ref, "side": fside, "polys": court})
@@ -286,6 +288,24 @@ def apply(path, dst, plan):
         for f in (fp.GetFields() if fp else []):
             if not f.IsReference() and f.GetText() == text and _to_fab(f):
                 n["hidden"] += 1
+    for key in sorted(k for k in plan if k.startswith("@fptext:")):         # a too-small footprint text (pin-1 label): stroke / size / place
+        ref, _, text = key[len("@fptext:"):].partition("|")
+        fp = b.FindFootprintByReference(ref)
+        p = plan[key]
+        its = [f for f in (fp.GetFields() if fp else []) if not f.IsReference()]
+        its += [pcbnew.Cast_to_PCB_TEXT(g) for g in (fp.GraphicalItems() if fp else []) if g.GetClass() == "PCB_TEXT"]
+        for t in its:
+            if t.GetText() != text or t.GetLayer() not in (pcbnew.F_SilkS, pcbnew.B_SilkS):
+                continue
+            t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(p["w"]), pcbnew.FromMM(p["h"])))
+            t.SetTextThickness(pcbnew.FromMM(p["t"]))
+            if "x" in p:
+                t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_CENTER)
+                t.SetVertJustify(pcbnew.GR_TEXT_V_ALIGN_CENTER)
+                t.SetTextAngleDegrees(p["angle"])
+                t.SetPosition(pcbnew.VECTOR2I(int(round(p["x"] * 1e6)), int(round(p["y"] * 1e6))))
+            n["moved"] += 1
+            break
     for key in sorted(k for k in plan if k.startswith("@gfx:")):              # footprint artwork over a pad / off the board goes to the fab layer
         fp = b.FindFootprintByReference(key[len("@gfx:"):])
         gl = list(fp.GraphicalItems()) if fp else []

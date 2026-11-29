@@ -65,10 +65,23 @@ def test_esd_array_pair_stays_a_pair_and_gnd_stays_gnd():
     assert "PINGRP_TIED_SHORT" in codes(f)
 
 
-def test_undeclared_multichannel_part_is_flagged():
+def test_channel_pattern_is_derived_and_graded_info():
     spec = {"components": [{"ref": "U9", "value": "mux", "pinmap": {"A1": "1", "A2": "2", "A3": "3", "A4": "4", "Y": "5", "S": "6"}}]}
     f = PG.check({"U9": {"pads": {}, "footprint": "x"}}, {}, spec)
-    assert codes(f) == ["PINGRP_NONE_DECLARED"]
+    assert codes(f) == ["PINGRP_NONE_DECLARED"] and codes(f, "INFO") == ["PINGRP_NONE_DECLARED"] and "derived (pin-name pattern" in f[0]["msg"]
+    assert [g["name"] for g in PG.derive_groups(spec["components"][0]["pinmap"])] == ["A1", "A2", "A3", "A4"]
+
+
+def test_derived_groups_merge_stems_and_repeated_names():
+    pm = {"IO1": "1", "IO2": "2", "IO3": "3", "GND": "4", "GND_8": "8", "AIN0/G0": "5", "AIN1/G1": "6", "AIN2/G2": "7"}
+    g = {x["name"]: x["roles"] for x in PG.derive_groups(pm)}
+    assert g["IO1"] == {"IO1": "1"} and g["AIN/G0"] == {"AIN0/G0": "5"} and g["GND"] == {"GND": "4", "GND_8": "8"}
+
+
+def test_unparsable_channel_names_keep_the_warn():
+    spec = {"components": [{"ref": "U9", "value": "x", "pinmap": {"X1_2": "1", "X2_2": "2", "X3_2": "3", "Y": "4", "Z": "5", "W": "6"}}]}
+    f = PG.check({"U9": {"pads": {}, "footprint": "x"}}, {}, spec)
+    assert codes(f, "WARN") == ["PINGRP_NONE_DECLARED"]
 
 
 # ---- substitution diff: the T3 case (Wurth 749020111A -> Pulse HX5084NL, same land pattern)
