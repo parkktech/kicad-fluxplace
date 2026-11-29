@@ -2250,6 +2250,34 @@ _CHIP_SIZES = ["01005", "0201", "0402", "0603", "0805", "1206", "1210",
 _CHIP_RE = re.compile(r"_(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)_\d{4}Metric")
 
 
+SOURCING_CODES = ("SOURCING_NOT_AVAILABLE", "SOURCING_WAIVED", "PART_NRND", "BOM_COST", "BOM_COST_OVER_TARGET")
+
+
+def check_sourcing(facts, cons, spec, cache_path=None, stock=None):
+    """`[sourcing] require_stock` / `[bom] cost_target_usd`: the parts gate's availability, lifecycle and cost findings (parts.run),
+    graded on the distributors' stock at refs x [bom] quantity_target.  Silent unless one of the keys is set (it asks the distributors,
+    from the cache when fresh).  `stock` injects the lookup (tests)."""
+    from . import parts as P
+    if not spec or not (((cons or {}).get("sourcing") or {}).get("require_stock") or ((cons or {}).get("bom") or {}).get("cost_target_usd")):
+        return []
+    mm = facts.get("mpn_map") or {}
+    if stock is None:
+        refs = {}
+        for c in spec.get("components", []):
+            m = c.get("mpn") or mm.get(c.get("ref"))
+            if m and not c.get("dnp"):
+                refs.setdefault(m, []).append(c["ref"])
+        alts = {a: r for m, al in P.settings(cons)["alternates"].items() for a in al for r in [refs.get(m)] if r}
+        stock = P.fetch_stock(set(refs) | set(alts), need=P.settings(cons)["need"], cache_dir=os.path.dirname(cache_path) if cache_path else None,
+                              refs={**alts, **refs}, qty=P.build_quantity(cons))
+        for a in set(alts) - set(refs):
+            (stock or {}).get(a, {})["alt"] = True
+    if stock is None:
+        return [_f(WARN, "SOURCING_UNCHECKED", "require_stock / cost_target_usd set but the distributors could not be asked (offline or no credentials)")]
+    res = P.run(spec, cons, facts=facts, mpn_map=mm, data={}, stock=stock)
+    return [_f(f["level"], f["code"], f["msg"], refs=f["refs"]) for f in res["findings"] if f["code"] in SOURCING_CODES or f["code"] == "PART_NO_STOCK"]
+
+
 def check_bom(facts, cons, spec=None):
     """[bom] — part-count budgets. Silent unless the constraints have a `[bom]`
     table and the review was given --spec. Returns only the budget findings
@@ -2464,6 +2492,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_rf(facts, cons)
     out += check_parts(facts, spec, partdata, cons, idx=idx, ds_dir=ds_dir)
     out += check_spec_sync(facts, spec)
+    out += check_sourcing(facts, cons, spec, cache_path=facts.get("mpn_map_path"))
     out += check_china(facts, cons, cache_path=(os.path.join(os.path.dirname(
         facts.get("mpn_map_path") or "."), ".lcsc_cache.json") if facts.get("mpn_map_path") else None))
     out += check_pads(facts)

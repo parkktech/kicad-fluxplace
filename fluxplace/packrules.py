@@ -120,8 +120,21 @@ def _csv_refs(path):
     return {r for row in rows for k in ("Refs", "Designators", "Ref") for r in DV.split_refs(row.get(k))}
 
 
+def value_mpn_problems(board, bom_rows):
+    """One part number per line: a footprint Value that reads like an MPN must be the BOM's MPN for that ref (the centroid and the
+    JLCPCB Comment column print the Value)."""
+    from . import jlcset, parts as P
+    mpn_of = {r: row["MPN"] for row in bom_rows if row.get("MPN") for r in row["Refs"]}
+    out = []
+    for ref, p in sorted(jlcset.board_parts(board).items(), key=lambda kv: DV._refkey(kv[0])):
+        tok = P.mpn_in_value(p["value"]) if ref in mpn_of else None
+        if tok and P._value_conflict(tok, mpn_of[ref]):
+            out.append("%s Value %s != BOM MPN %s: centroid/JLC Comment would name the old part" % (ref, tok, mpn_of[ref]))
+    return out
+
+
 def p4(ctx, W):
-    out, probs = ctx["out"], []
+    out, probs = ctx["out"], value_mpn_problems(ctx["board"], ctx["bom_rows"])
     no_pw = ctx.get("no_pcbway")
     if not no_pw:
         boms = sorted(glob.glob(os.path.join(out, "2-BOM-*.csv")))

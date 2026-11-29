@@ -49,8 +49,8 @@ CACHE_NAME = ".sourcing_cache.json"
 NEG_TTL = 3600                              # a failed lookup is remembered this long (s): an outage costs one try per hour, not one per part per run
 PARTDATA_CACHE = ".partdata_cache.json"   # written by partdata.py (same dir)
 CACHE_TTL = 24 * 3600          # stock moves daily, not minutely
-BAD = ("obsolete", "discontinued", "end of life", "eol", "nrnd",
-       "not recommended", "last time buy")
+BAD = ("obsolete", "discontinued", "end of life", "eol", "last time buy")     # RISK: the part is going away
+NRND = ("nrnd", "not recommended")      # still made and sold, the maker steers new designs to a successor: graded on stock, flagged
 BLOCKERS = ("NONE", "RISK")
 
 
@@ -274,13 +274,18 @@ def _mouser_once(term, mpn, creds, retries=3):
     return None
 
 
+def lifecycle(dk, mo):
+    """'EOL' (obsolete / discontinued / last-time-buy), 'NRND', or '' from the two distributors' status text."""
+    status = " ".join(str(x[1]) for x in (dk, mo) if x).lower()
+    return "EOL" if any(b in status for b in BAD) else "NRND" if any(b in status for b in NRND) else ""
+
+
 def grade(dk, mo, need, errors=()):
     """errors = distributors whose lookup FAILED (as opposed to answered
     'not carried'). A failed lookup is missing evidence, never evidence of
     absence — grading it as NONE would abort a layout over an API hiccup."""
     stock = (dk[0] if dk else 0) + (mo[0] if mo else 0)
-    status = " ".join(str(x[1]) for x in (dk, mo) if x).lower()
-    if any(b in status for b in BAD):
+    if lifecycle(dk, mo) == "EOL":
         return "RISK", stock
     if stock >= need:
         return "OK", stock
@@ -571,7 +576,7 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
                        "stock": stock, "digikey": dk, "mouser": mo,
                        "mouser_skipped": mpn in skipped,
                        "required": req, "per_board": len(refs),
-                       "quantity": qty}
+                       "quantity": qty, "lifecycle": lifecycle(dk, mo)}
         if hand:
             report[mpn]["why"] = HAND_AT_RISK if verdict == "WARN" else NOT_BOUGHT_HAND
     cache_save(CACHE_NAME, cache_dir, cache)
@@ -633,6 +638,20 @@ def totals(report):
         else:
             out["best"]["unpriced"] += 1
     return out
+
+
+def line_cost(r):
+    """Cheapest extended price of a report line over the sources that quote one (stock aside), or None."""
+    ext = [v["ext"] for v in (r.get("prices") or {}).values() if v.get("ext") is not None]
+    return min(ext) if ext else None
+
+
+def cost_summary(lines, qty):
+    """lines {mpn: {cost, refs, why?}} -> {per_board, top: [(mpn, per_board_cost, refs)] (10 dearest), unknown: [mpn]}.
+    A line's cost is its extended price at `qty` boards / qty; a line with no quoted price is listed, never guessed."""
+    rows = [(m, r["cost"] / qty, r["refs"]) for m, r in lines.items() if not r.get("why") and r.get("cost") is not None]
+    return {"per_board": round(sum(c for _, c, _ in rows), 2), "top": sorted(rows, key=lambda x: -x[1])[:10],
+            "unknown": sorted(m for m, r in lines.items() if not r.get("why") and r.get("cost") is None)}
 
 
 # -------------------------------------------------------------- alternates
@@ -999,6 +1018,13 @@ def quantity_table(report, qty, log=print):
         f"{t['mouser']['short']} short)  cheapest-in-stock "
         f"{t['best']['ext']:.2f} ({t['best']['lines']} lines, "
         f"{t['best']['unpriced']} unpriced)")
+    cs = cost_summary({m: {"cost": line_cost(r), "refs": r["refs"], "why": r.get("why")} for m, r in report.items()}, qty)
+    log(f"    BOM cost per board at {qty} boards: ${cs['per_board']:.2f} (best quoted price per line, "
+        f"{len(cs['unknown'])} line(s) without a price)")
+    for m, c, refs in cs["top"]:
+        log(f"      ${c:8.2f}  {m[:28]:28s} [{' '.join(refs[:6])}]")
+    if cs["unknown"]:
+        log("      no price: " + ", ".join(cs["unknown"]))
     counts = {}
     for r in report.values():
         counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1

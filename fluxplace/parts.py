@@ -31,7 +31,8 @@ from . import questions as QS
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ("PART_MPN_MISSING", "PART_MPN_IN_VALUE", "PART_MFR_MISSING", "PART_DATASHEET_MISSING", "PART_PINMAP_UNSOURCED",
          "PART_PACKAGE_MISMATCH", "PART_PINCOUNT_MISMATCH", "PART_NO_STOCK", "PART_GENERIC", "PART_FOOTPRINT_MISSING",
-         "PART_PACKAGE_MISSING", "PART_MPN_VALUE_CONFLICT", "PART_UNKNOWABLE")
+         "PART_PACKAGE_MISSING", "PART_MPN_VALUE_CONFLICT", "PART_UNKNOWABLE", "SOURCING_NOT_AVAILABLE", "SOURCING_WAIVED", "PART_NRND",
+         "BOM_COST_OVER_TARGET")
 _MECH_REF = re.compile(r"^(MH|MK|H|TP|FID|NT|LOGO|G|MP|SH)\d", re.I)
 _MECH_FP = re.compile(r"MountingHole|Fiducial|TestPoint|Logo|Symbol:|NetTie|Mounting_|Standoff", re.I)
 _PASSIVE_REF = re.compile(r"^(R|C|L|FB|RN)\d", re.I)
@@ -67,7 +68,9 @@ def settings(cons):
     return {"generic": p.get("generic_passives"), "passive_datasheet": str(p.get("passive_datasheet", "fail")).lower(),
             "package": str(p.get("package", "warn")).lower(), "need": int(p.get("stock_need", 10)),
             "pinmap_exempt": tuple(p.get("pinmap_exempt", ())), "waive": list(p.get("waive", ())),
-            "skip_variants": set(p.get("skip_variants", ()))}
+            "skip_variants": set(p.get("skip_variants", ())),
+            "require_stock": bool(((cons or {}).get("sourcing") or {}).get("require_stock")),
+            "alternates": {m: list(a) for m, a in (p.get("alternates") or {}).items()}, "pin_compatible": set(p.get("pin_compatible", ()))}
 
 
 # ------------------------------------------------------------------ value / MPN text
@@ -418,8 +421,13 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
             if s:
                 v = s.get("verdict")
                 row["stock"] = f"{v} {s.get('stock', 0)}"
-                if v in ("NONE", "RISK", "LEAD"):
+                if s.get("lifecycle") == "NRND":
+                    out.append(_nrnd(ref, mpn, st, stock))
+                if v == "RISK" or (v in ("NONE", "LEAD") and not st["require_stock"]):
                     out.append(_f(FAIL, "PART_NO_STOCK", f"{ref} {mpn}: stock grade {v} ({s.get('stock', 0)} on hand)", refs=[ref]))
+                elif v in ("NONE", "LEAD", "LOW") and st["require_stock"]:     # D71hf: readily available at refs x [bom] quantity_target
+                    out.append(_f(FAIL, "SOURCING_NOT_AVAILABLE", f"{ref} {mpn}: stock grade {v}, {s.get('stock', 0)} on hand, "
+                                  f"{s.get('required') or '?'} needed at the build quantity (require_stock)", refs=[ref]))
                 elif v == "LOW":
                     out.append(_f(WARN, "PART_NO_STOCK", f"{ref} {mpn}: low stock ({s.get('stock', 0)})", refs=[ref]))
                 elif v == "ERR":
@@ -444,18 +452,74 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
     from . import elec as EL
     out += EL.check_spec(spec, cons, ds_dir, mpn_map)          # datasheet-driven electrical checks, before placement
     order = {FAIL: 0, WARN: 1, INFO: 2}
-    out = [x for x in out if x["code"] == "PART_UNKNOWABLE" or not _waived(x, st["waive"])]     # an unknowable part has no waiver
+    def keep(x):                                 # an unknowable part has no waiver
+        return x["code"] == "PART_UNKNOWABLE" or not _waived(x, st["waive"])
+    if st["require_stock"]:
+        out = [_unavailable_waived(x, st["waive"]) if _is_unavailable(x) else x for x in out if keep(x) or _is_unavailable(x)]
+    else:
+        out = [x for x in out if keep(x)]
+    out += cost_findings(cons, stock)
     out.sort(key=lambda x: (order[x["level"]], x["code"], x["msg"]))
     return {"findings": out, "rows": rows, "skipped": skipped, "unchecked": unchecked, "generic": sorted(generic),
             "values": values, "lookup": lookup_on, "stock_on": stock is not None}
 
 
-def _waived(f, waive):
+def _is_unavailable(f):
+    return f["code"] in ("SOURCING_NOT_AVAILABLE", "PART_NO_STOCK") and f["level"] == FAIL
+
+
+def _waiver(f, waive):
+    """The waiver entry ('CODE:regex' or 'CODE:regex -- reason') that covers `f`, or None.  PART_NO_STOCK entries also cover
+    SOURCING_NOT_AVAILABLE (the require_stock form of the same finding)."""
     for w in waive:
         code, _, rx = w.partition(":")
-        if f["code"] == code and (not rx or re.search(rx, f["msg"]) or any(re.search(rx, r) for r in f["refs"])):
-            return True
-    return False
+        rx = rx.partition(" -- ")[0]
+        if (f["code"] == code or (code == "PART_NO_STOCK" and f["code"] == "SOURCING_NOT_AVAILABLE")) and (
+                not rx or re.search(rx, f["msg"]) or any(re.search(rx, r) for r in f["refs"])):
+            return w
+    return None
+
+
+def _waived(f, waive):
+    return _waiver(f, waive) is not None
+
+
+def _unavailable_waived(f, waive):
+    """Under require_stock a waived unavailable part is never silent: it stays as a WARN naming the waiver's reason."""
+    w = _waiver(f, waive)
+    if not w or not _is_unavailable(f):
+        return f
+    why = w.partition(" -- ")[2] or "no reason recorded in the waiver"
+    return _f(WARN, "SOURCING_WAIVED", f"waived unavailable part: {why} ({f['msg']})", refs=f["refs"])
+
+
+def _nrnd(ref, mpn, st, stock):
+    """NRND = still made and sold, steered to a successor: WARN; INFO when the project approves an alternate (`[parts.alternates]`)
+    that is in stock or listed `[parts] pin_compatible`."""
+    alts = st["alternates"].get(mpn, [])
+    ok = [a for a in alts if a in st["pin_compatible"] or ((stock or {}).get(a) or {}).get("verdict") == "OK"]
+    if ok:
+        a = ok[0]
+        how = "pin-compatible" if a in st["pin_compatible"] else f"in stock ({stock[a].get('stock', 0)})"
+        return _f(INFO, "PART_NRND", f"{ref} {mpn}: not recommended for new designs; approved alternate {a} is {how}", refs=[ref])
+    return _f(WARN, "PART_NRND", f"{ref} {mpn}: not recommended for new designs (NRND), "
+              + (f"approved alternate(s) {', '.join(alts)} neither in stock nor listed pin_compatible" if alts else "no approved alternate in [parts.alternates]"),
+              refs=[ref])
+
+
+def cost_findings(cons, stock):
+    """[bom] cost_target_usd: WARN when the per-board BOM cost at the build quantity (best quoted price per line) exceeds it.
+    Lines with no quoted price are listed in the message, never guessed."""
+    tgt = ((cons or {}).get("bom") or {}).get("cost_target_usd")
+    qty = build_quantity(cons)
+    if not (tgt and qty and stock):
+        return []
+    from . import sourcing as S
+    cs = S.cost_summary({m: {"cost": s.get("cost"), "refs": s.get("refs") or []} for m, s in stock.items() if s.get("refs") and not s.get("alt")}, qty)
+    unk = f"; no price for {len(cs['unknown'])}: {', '.join(cs['unknown'][:8])}" if cs["unknown"] else ""
+    top = ", ".join(f"{m} ${c:.2f}" for m, c, _ in cs["top"][:3])
+    return [_f(WARN if cs["per_board"] > float(tgt) else INFO, "BOM_COST_OVER_TARGET" if cs["per_board"] > float(tgt) else "BOM_COST",
+               f"BOM cost per board at {qty} boards ${cs['per_board']:.2f} vs target ${float(tgt):.2f}; dearest: {top}{unk}")]
 
 
 def counts(findings):
@@ -492,7 +556,8 @@ def fetch_stock(mpns, need=10, cache_dir=None, refresh=False, log=lambda m: None
         by = {m: (r or ["?"]) for m, r in by.items()}
     rep, _ = S.check(by, need=need, cache_dir=cache_dir, refresh=refresh, log=log, qty=int(qty) if qty else None)
     return ({m: {"verdict": r["verdict"], "stock": r["stock"], "required": r.get("required"), "per_board": r.get("per_board"),
-                 "chosen": r.get("chosen"), "ext": r.get("chosen_ext")} for m, r in rep.items()} if rep else None)
+                 "chosen": r.get("chosen"), "ext": r.get("chosen_ext"), "lifecycle": r.get("lifecycle"), "refs": r.get("refs"),
+                 "cost": S.line_cost(r) if "prices" in r else None} for m, r in rep.items()} if rep else None)
 
 
 def build_quantity(cons):
@@ -523,8 +588,12 @@ def evaluate(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, api=True, c
                 m = c.get("mpn") or mm.get(c.get("ref"))
                 if m and not c.get("dnp"):
                     refs.setdefault(m, []).append(c.get("ref"))
-            stock = fetch_stock(mpns, need=st["need"], cache_dir=cache_dir, refs=refs,
+            alts = {a: refs[m] for m, al in st["alternates"].items() if m in refs for a in al}     # an approved alternate is graded like its part
+            stock = fetch_stock(mpns | set(alts), need=st["need"], cache_dir=cache_dir, refs={**alts, **refs},
                                 qty=qty if qty is not None else build_quantity(cons))
+            for a in set(alts) - mpns:
+                if stock and a in stock:
+                    stock[a]["alt"] = True
     elif not api:
         data = stock = None
     res = run(spec, cons, facts=facts, mpn_map=mm, ds_dir=ds_dir, data=data, stock=stock, session=session)
