@@ -273,8 +273,9 @@ def test_try_order_is_canonical_across_runs(tmp_path, monkeypatch):
                  crit=[{"net": "BT1_RF", "class": "rf", "reason": ""}, {"net": "XTAL_IN", "class": "clock", "reason": ""}])
         return tried
     r1, r2, r3 = run(1), run(2), run(3)
-    assert len(r1) == 9 * len(CR.SEARCH) and r1 == r2 == r3                         # k11: every search step per connection
-    r1 = r1[::len(CR.SEARCH)]
+    # k11: every search step per connection; an RF net on each outer layer alone, then on both
+    assert len(r1) == (6 * 3 + 3) * len(CR.SEARCH) and r1 == r2 == r3
+    r1 = r1[::3 * len(CR.SEARCH)]
     assert r1[:6] == sorted(r1[:6], key=lambda t: t[1])                              # by endpoint coordinates within a net
 
 
@@ -378,3 +379,56 @@ def test_clean_start_that_does_not_close_every_crystal_net_is_not_adopted(tmp_pa
 def test_critroute_may_release_the_nets_it_re_laid():
     from fluxplace import pipeline as PL
     assert "critroute" in PL.RELEASING_STAGES
+
+
+def _rf_apply(tmp_path, monkeypatch, suggest, cons=None):
+    lays = _fake_board(monkeypatch, opens_good=True)
+    monkeypatch.setattr(HR, "suggest", suggest)
+    paths = []
+    lay0 = HR.lay
+    monkeypatch.setattr(HR, "lay", lambda board, net, path, **kw: paths.append(path) or lay0(board, net, path, **kw))
+    board = str(tmp_path / "b.kicad_pcb")
+    open(board, "w").write("base")
+    res = CR.apply(board, str(tmp_path / "o.kicad_pcb"), None, None, cons or {}, str(tmp_path / "a.jsonl"),
+                   crit=[{"net": "BT1_RF", "class": "rf", "reason": ""}])
+    return paths, res
+
+
+def test_rf_single_layer_path_in_a_wider_window_comes_before_a_via(tmp_path, monkeypatch):
+    """W16 BT_SW_RFC: both outer layers were searched at once, so the 3 mm window gave a 2-via path and the 6 mm window, where the
+    net runs on one layer, was never searched (RF_VIA_COUNT 3, limit 1)."""
+    def suggest(board, net, layers=None, margin=None, **kw):
+        if len(layers) == 1:
+            return {"found": True, "path": "ONE-LAYER", "vias": 0} if layers == ["B.Cu"] and margin == 6.0 else {"found": False, "reason": "no grid path"}
+        return {"found": True, "path": "TWO-VIAS", "vias": 2}
+    paths, res = _rf_apply(tmp_path, monkeypatch, suggest)
+    assert paths == ["ONE-LAYER"] and res["rf_over"] == []
+
+
+def test_rf_net_over_its_via_limit_takes_the_fewest_vias_and_is_reported(tmp_path, monkeypatch):
+    """W16 BT1_RF: 6 vias from the first (2 mm) window. With no single-layer path every window is searched and the path with the fewest
+    vias is laid; the result names the limit and what sealed the layer."""
+    def suggest(board, net, layers=None, margin=None, pitch=None, **kw):
+        if len(layers) == 1:
+            return {"found": False, "reason": "no grid path", "sealed_by": {"limiting_obstacles": [{"item": "track PAIR_P"}]}}
+        return {"found": True, "path": f"V{margin}", "vias": 2 if (pitch, margin) == (0.1, 3.0) else 6}
+    paths, res = _rf_apply(tmp_path, monkeypatch, suggest, cons={"rf": {"max_vias": 1}})
+    assert paths == ["V3.0"]
+    assert res["rf_over"] == [{"net": "BT1_RF", "vias": 2, "limit": 1, "sealed_by": ["track PAIR_P"]}]
+    assert "over the limit 1: single layer sealed by track PAIR_P" in res["lines"][0]
+
+
+def test_rf_path_inside_the_via_limit_is_laid_from_the_first_window(tmp_path, monkeypatch):
+    paths, res = _rf_apply(tmp_path, monkeypatch, lambda board, net, layers=None, **kw:
+                           {"found": True, "path": "V", "vias": 2} if len(layers) > 1 else {"found": False, "reason": "no free grid cell"},
+                           cons={"rf": {"max_vias": 2}})
+    assert paths == ["V"] and res["rf_over"] == []
+
+
+def test_search_takes_a_plain_layer_list_as_its_other_callers_pass_it():
+    """gaps.py calls search(..., lays, ...) with one list of layers: it is one layer set, never one set per character."""
+    seen = []
+    HRf = types.SimpleNamespace(suggest=lambda board, net, layers=None, **kw: seen.append(layers) or {"found": False, "reason": "no grid path"})
+    list(CR.search(HRf, "b", "N", None, None, ["F.Cu", "B.Cu"], None, None, {}, None, 2.0))
+    assert seen == [["F.Cu", "B.Cu"]] * len(CR.SEARCH)
+

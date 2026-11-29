@@ -62,6 +62,12 @@ def tracks_of(B, net):
             "vias": sum(1 for v in B["vias"] if v["net"] == net)}
 
 
+def via_limit(cons, net):
+    """(limit, stated) of vias on an RF net: `[nets.NET] max_vias` > `[rf] max_vias` > 1; stated = the constraints give it."""
+    rf, per = (cons or {}).get("rf", {}), (cons or {}).get("nets", {}).get(net, {})
+    return int(per.get("max_vias", rf.get("max_vias", 1))), "max_vias" in per or "max_vias" in rf
+
+
 def rf_grade(net, tr, stackup, planes, cons, fmap=None):
     """[{level, code, kind, msg}] for one RF net; the same code review.check_rf reports."""
     from . import review as R
@@ -70,8 +76,7 @@ def rf_grade(net, tr, stackup, planes, cons, fmap=None):
     tol = float(rf.get("tolerance_pct", 10.0))
     wtol = float(rf.get("width_tol_mm", 0.02))
     per_net = (cons or {}).get("nets", {})
-    stated = "max_vias" in per_net.get(net, {}) or "max_vias" in rf       # a limit the constraints state, not the default
-    lim = int(per_net.get(net, {}).get("max_vias", rf.get("max_vias", 1)))
+    lim, stated = via_limit(cons, net)                                    # stated: a limit the constraints give, not the default
     min_seg, neck = float(rf.get("min_segment_mm", 1.0)), float(rf.get("neck_max_mm", 1.5))
     out = []
     if tr.get("vias", 0) > lim:

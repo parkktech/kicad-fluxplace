@@ -185,22 +185,36 @@ def _drop(p):
         gaps._rm(stem + ext)
 
 
-def search(HR, board, net, i, cons_path, layers, avoid, width, rec, M, via_cost):
-    """k11: HR.suggest over SEARCH, one result per step (found or not); a path that the lay refuses gets the next step's path.
-    Same path twice is skipped; endpoints that are not two islands stop the search."""
+def search(HR, board, net, i, cons_path, layers, avoid, width, rec, M, via_cost, via_left=None, layer_sets=None):
+    """k11: HR.suggest over SEARCH for each layer set in turn (`layer_sets`, default the one set `layers`), one result per step (found or not); a path that the lay refuses gets the
+    next step's path. Same path twice is skipped; endpoints that are not two islands stop the search; a single layer with no free cell
+    at an endpoint is left at once (a wider window does not open a pad).
+    `via_left` (RF: the vias the net may still take): a path with more vias is held back until every window of its layer set was
+    searched, then the held paths follow, fewest vias first (W16 BT_SW_RFC: 2 vias in the 3 mm window, none in the 6 mm one)."""
+    from . import events as EV
     seen = set()
-    for pitch, margin, cap in SEARCH:
-        r = HR.suggest(board, net, conn=i, constraints=cons_path, layers=layers or None, avoid=avoid or None, width=width, rec=rec,
-                       M=M, via_cost=via_cost, pitch=pitch, margin=margin, max_nodes=cap)
-        if r.get("found"):
-            if r.get("path") in seen:
-                continue
-            seen.add(r.get("path"))
-        else:
-            r = dict(r, reason=f"p{pitch}/m{margin}: {r.get('reason') or ''}")
-        yield r
-        if "not two separate islands" in str(r.get("reason") or ""):
-            return
+    layer_sets = layer_sets or [layers]
+    for layers in layer_sets:
+        held = []
+        for pitch, margin, cap in SEARCH:
+            EV.emit("progress", "critroute", step=f"critroute: {net} search {'+'.join(layers or ['all'])} p{pitch}/m{margin}")
+            r = HR.suggest(board, net, conn=i, constraints=cons_path, layers=layers or None, avoid=avoid or None, width=width, rec=rec,
+                           M=M, via_cost=via_cost, pitch=pitch, margin=margin, max_nodes=cap)
+            if r.get("found"):
+                if r.get("path") in seen:
+                    continue
+                seen.add(r.get("path"))
+                if via_left is not None and r.get("vias", 0) > via_left:
+                    held.append(r)
+                    continue
+            else:
+                r = dict(r, reason=f"{'+'.join(layers) + ' ' if len(layer_sets) > 1 else ''}p{pitch}/m{margin}: {r.get('reason') or ''}")
+            yield r
+            if "not two separate islands" in str(r.get("reason") or ""):
+                return
+            if "no free grid cell" in str(r.get("reason") or "") and layers is not layer_sets[-1]:
+                break
+        yield from sorted(held, key=lambda r: r.get("vias", 0))
 
 
 def clean_start(board, nets):
@@ -234,8 +248,11 @@ def apply(board, out, actions, cons_path, cons, attempts, log=None, crit=None):
     from . import rfroute as RFR
     rf_outer = RFR.outer_layers(default_layers)
     rf_w = RFR.widths(board, cons, [c["net"] for c in crit if c["class"] == "rf"], rf_outer) if rf_outer else {}
+    from . import qualaudit as QA
+    for net in rf_w:
+        rf_w[net]["max_vias"] = QA.via_limit(cons, net)[0]
     from . import netclass as NC
-    T = {"cur": board, "base": gaps.measure(board), "tried": set(), "kept": [], "lines": [], "n_try": 0, "open_now": None}
+    T = {"cur": board, "base": gaps.measure(board), "tried": set(), "kept": [], "lines": [], "n_try": 0, "open_now": None, "over": {}}
     released = []
     xt = [n for n in order if any(c["net"] == n and c.get("reason") in NC.TOTAL_COPPER for c in crit)]
     clean, n_cut = clean_start(board, xt) if xt else (None, 0)
@@ -261,7 +278,8 @@ def apply(board, out, actions, cons_path, cons, attempts, log=None, crit=None):
         gaps._sidecars(cur, out)
         _drop(cur)
         cur = out
-    return {"board": cur, "kept": kept, "tried": n_try, "open_nets": sorted(open_now), "lines": lines, "released": released}
+    return {"board": cur, "kept": kept, "tried": n_try, "open_nets": sorted(open_now), "lines": lines, "released": released,
+            "rf_over": [dict(v, net=k) for k, v in sorted(T["over"].items())]}
 
 
 def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_w, attempts):
@@ -272,10 +290,12 @@ def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_
     for net in order:
         a = acts.get("nets", {}).get(net, {})
         layers = a.get("layers") or default_layers
-        width = None
+        width, layer_sets, lim = None, [layers], None
         if net in rf_w:                                 # RF: outer layers at the impedance width, never the default width on an inner layer
             layers = [x for x in layers if x in rf_outer] or rf_outer
-            width = rf_w[net]["w"]
+            width, lim = rf_w[net]["w"], rf_w[net].get("max_vias")
+            # pad to pad on ONE outer layer first, through every search window; both outer layers (vias) only after that
+            layer_sets = ([[x] for x in layers] if len(layers) > 1 else []) + [layers]
         avoid = _avoid(a.get("avoid"))
         while True:
             M = HR._model(cur, cons_path)
@@ -292,10 +312,14 @@ def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_
             from . import events as EV
             EV.emit("progress", "critroute", step=f"critroute: {net} connection {n_try} (search + lay)")   # no silent minutes (stall watch)
             t0 = time.time()
-            result, why, whys = "no-path", "", []
-            for r in search(HR, cur, net, i, cons_path, layers, avoid, width, rec, M, RF_VIA_COST if net in rf_w else 2.0):
+            result, why, whys, sealers = "no-path", "", [], []
+            have = sum(1 for o in getattr(M, "obs", ()) if o.kind == "via" and o.net == net)
+            for r in search(HR, cur, net, i, cons_path, layers, avoid, width, rec, M, RF_VIA_COST if net in rf_w else 2.0,
+                            via_left=None if lim is None else max(0, lim - have), layer_sets=layer_sets):
                 if not r.get("found"):
                     whys.append(str(r.get("reason") or "")[:120])
+                    sb = r.get("sealed_by")
+                    sealers += [str(o.get("item")) for o in (sb.get("limiting_obstacles") or [] if isinstance(sb, dict) else [])[:2]]
                     continue
                 tmp = HR._tmp_beside(board, f"critroute{n_try}")   # named from the stage input: a name built on `cur` grew by one tag per kept path (ENAMETOOLONG at ~14)
                 try:
@@ -316,6 +340,9 @@ def _route(T, order, board, acts, crit, cons_path, default_layers, rf_outer, rf_
                         if cur != board:
                             _drop(cur)
                         kept.append({"net": net, "conn": i, "len_mm": r.get("length_mm")})
+                        if lim is not None and have + r.get("vias", 0) > lim:      # connected beats open; the stage reports it with what sealed the layer
+                            T["over"][net] = {"vias": have + r.get("vias", 0), "limit": lim, "sealed_by": sorted(set(sealers))[:4]}
+                            why += f", vias {have + r.get('vias', 0)} over the limit {lim}: single layer sealed by {', '.join(sorted(set(sealers))[:4]) or 'n/a'}"
                         cur, base = tmp, m
                         tmp = None
                 except _Refused as e:
@@ -402,9 +429,15 @@ def stage(c, n, board):
     if res.get("released"):
         out["released"] = res["released"]                   # commit point: their earlier (locked) copper was replaced, not damaged
     LF = length_findings(RD.load(res["board"]), cls, [x for x in names if x not in still], c.cons)
+    VF = [{"level": "WARN", "code": "RF_VIA_COUNT", "net": o["net"], "value": o["vias"], "limit": o["limit"],
+           "msg": f"{o['net']}: {o['vias']} vias (limit {o['limit']}); no single-layer path, sealed by {', '.join(o['sealed_by']) or 'n/a'}"}
+          for o in res.get("rf_over") or []]
+    if VF:
+        out["line"] += "; rf vias over limit: " + ", ".join(f"{f['net']} {f['value']}/{f['limit']}" for f in VF)
     if LF:
-        out["findings"] = LF
         out["line"] += "; length: " + "; ".join(f["msg"].split(" (")[0] for f in LF)
+    if LF or VF:
+        out["findings"] = LF + VF
         out["verdict"] = "fail" if any(f["level"] == "FAIL" for f in LF) else "warn"
     if unanswered:
         from . import packets as PK, questions as QS
