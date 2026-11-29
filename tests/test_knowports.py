@@ -81,3 +81,16 @@ def test_isolation_fit():
 
 def test_new_codes_have_a_gap_owner():
     assert gapmap._X["PORT_DC_TOLERANCE"] == gapmap._X["ISOLATION_FIT"] == (None, gapmap.OWNER_DATA)
+
+
+def test_series_fed_pin_is_graded_by_clamp_current():
+    def run(r, facts):
+        s = {"components": [{"ref": "J1", "value": "hdr"}, {"ref": "R1", "value": r}, {"ref": "R2", "value": "10k"}, {"ref": "U1", "value": "adc", "mpn": "ADC"}],
+             "nets": {"ID": [["J1", "1"], ["R1", "1"]], "ID_A": [["R1", "2"], ["R2", "2"], ["U1", "3"]], "+3V3": [["R2", "1"]]}}
+        return [(x["level"], x["msg"]) for x in _rows(s, facts={"ADC": facts})]
+    adc = {"abs_max_in_v": 3.6, "clamp_ma": 10, "_src": {"clamp_ma": "adc.pdf#p5"}}
+    assert [(lv, "8.4 mA" in m and "adc.pdf#p5" in m) for lv, m in run("1k", adc)] == [("WARN", True)]     # inside the stress rating, far over a tenth of it
+    assert [(lv, "0.84 mA of 10 mA" in m) for lv, m in run("10k", adc)] == [("INFO", True)]
+    assert run("470R", adc)[0][0] == "FAIL"                                                                 # 17.9 mA: over the absolute maximum
+    lv, m = run("1k", {"abs_max_in_v": 3.6})[0]
+    assert lv == "WARN" and "`clamp_ma`" in m

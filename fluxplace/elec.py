@@ -40,15 +40,17 @@ Port and isolation knowledge (docs/KNOWLEDGE.md; both grade FAIL only on a cited
                      array above its `vrwm_v` (or at / over `vbr_min_v`), a zener at / over `vz_v`, an IC pin over `abs_max_in_v`
                      (directly or at the computed divider voltage), a capacitor under its rating, a unidirectional clamp
                      (`bidirectional` false) on an AC net. WARN: the fact is missing (named), a unidirectional clamp on a port whose
-                     `low_v` nobody stated, an IC over its limit behind a series resistor with no leg to ground. INFO: one row per net
+                     `low_v` nobody stated, an IC behind a series resistor with no leg to ground whose clamp current is over
+                     `clamp_derate` of the pin's `clamp_ma` (FAIL over `clamp_ma` itself; WARN too when that fact is missing). INFO: one row per net
                      with every margin. Ground and declared [power] rails are skipped (SUPPLY_RANGE / CAP_VOLTAGE_MARGIN own them).
   ISOLATION_FIT      a bus transceiver (a `cm_range_v` fact, or CANH/CANL pin names) against `[env] ground_offset_v`: not `isolated`
                      and the offset over its receiver common-mode range = FAIL; `isolated` with `[env] same_ground = true` and the
                      offset x `[elec] iso_margin` (2) inside the range = INFO "isolation may be unnecessary".
-  facts   vrwm_v vbr_min_v vz_v (V), bidirectional isolated (bool), abs_max_in_v (V, number or {pin: V, "all": V}), cm_range_v (+-V of the receiver)
+  facts   vrwm_v vbr_min_v vz_v (V), bidirectional isolated (bool), abs_max_in_v (V, number or {pin: V, "all": V}), clamp_ma (mA, absolute maximum current into a pin), cm_range_v (+-V of the receiver)
   [ports] connectors = ["J1", "J2*"]   refs (globs) of the connectors that leave the product; none listed = not evaluated (INFO)
           dc_min_v = 12                DC every port pin must stand; default from `[env] transient`: auto-12v -> 12, auto-24v -> 24, else not evaluated
           low_v = 0                    lowest voltage a port pin sees vs board ground (negative: it swings below ground); unset = unknown
+          clamp_derate = 0.1           share of an absolute-maximum pin current (`clamp_ma`) a series-fed pin may carry at dc_min_v
           ac_nets = ["^LINE_"]         regexes of nets that carry AC (audio pairs by name are AC already: netclass.pair_kind)
           [ports.J2] dc_min_v low_v    per-connector override
   [env]   ground_offset_v = 2          worst ground difference to the far bus nodes, steady or transient (same battery and chassis in a
@@ -64,7 +66,7 @@ import re
 CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED",
          "PORT_DC_TOLERANCE", "ISOLATION_FIT")
 FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout",
-             "vrwm_v", "vbr_min_v", "vz_v", "bidirectional", "abs_max_in_v", "cm_range_v", "isolated")
+             "vrwm_v", "vbr_min_v", "vz_v", "bidirectional", "abs_max_in_v", "clamp_ma", "cm_range_v", "isolated")
 _GND = re.compile(r"^(GND\w*|AGND|DGND|PGND|VSS\w*|EARTH|0V)$", re.I)
 _POWER = re.compile(r"^(\+?\d+V\d*\w*|V(CC|DD|BAT|BATT|IN|BUS)\w*)$", re.I)
 _VRATE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?![\w])", re.I)
@@ -500,6 +502,7 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
         noeval.setdefault(code, {}).setdefault("no `[ports] connectors` (the connectors that leave the product)", []).append("constraints")
         return []
     ac_rx = [re.compile(x) for x in ports.get("ac_nets") or ()]
+    derate = float(ports.get("clamp_derate", 0.1))          # INF: share of an absolute-maximum pin current a port may inject for good
     out, seen = [], set()
 
     def other(ref, net):
@@ -523,7 +526,7 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
             def bad(level, ref, text):
                 out.append(_f(level, code, f"{ref} on {net} ({j}, {v:g} V DC): {text}", refs=[ref, j]))
 
-            def part(ref, pin, vn, proven, how):
+            def part(ref, pin, vn, proven, how, rs=None):
                 """Grade one pin of one part at vn volts (proven: vn is arithmetic on stated values, not an upper bound)."""
                 c = comps.get(ref) or {"ref": ref}
                 fx = facts.get(_mpn(c, mpn_map)) or {}
@@ -571,9 +574,20 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                         am = next((x for k, x in am.items() if k in _names(c, pin)), am.get("all"))
                     if am is None:
                         bad("WARN", ref, f"pin {pin} sees {at}; {c.get('value', '')} has no fact `abs_max_in_v` (absolute maximum voltage on that pin)")
+                    elif vn > float(am) and not proven and rs and fx.get("clamp_ma") is not None:
+                        ima, lim = (vn - float(am)) / rs * 1e3, float(fx["clamp_ma"])       # the pin's clamp holds it near the limit
+                        text = (f"pin {pin} clamps at its absolute maximum {float(am):g} V{how}: {ima:.3g} mA into the pin, absolute maximum "
+                                f"{lim:g} mA ({src.get('clamp_ma')})")
+                        if ima > lim * derate:
+                            bad("FAIL" if ima > lim else "WARN", ref, text + ("" if ima > lim else
+                                f"; a stress rating, not an operating point: keep it under {lim * derate:.3g} mA ([ports] clamp_derate {derate:g}), "
+                                f"raise the series resistor or add a leg to ground"))
+                        else:
+                            ok.append(f"{ref}.{pin} clamp {ima:.3g} mA of {lim:g} mA{how}")
                     elif vn > float(am):
                         bad("FAIL" if proven else "WARN", ref, f"pin {pin} sees {at}, absolute maximum {float(am):g} V ({src.get('abs_max_in_v')})"
-                            + ("" if proven else "; only a series resistor limits it (no leg to ground): check the pin's clamp current"))
+                            + ("" if proven else "; only a series resistor limits it (no leg to ground) and the part has no fact `clamp_ma` "
+                                                 "(absolute maximum current into the pin)"))
                     else:
                         ok.append(f"{ref}.{pin} abs max {float(am):g} V at {at} ({float(am) / vn:.1f}x)")
                 else:
@@ -615,7 +629,7 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                         c2 = comps.get(r2)
                         if c2 and r2 != ref and not c2.get("dnp") and (r2, p2) not in done and not _two_pin(c2, by_ref, r"^R\d"):
                             done.add((r2, p2))
-                            part(r2, p2, vm, proven, how)
+                            part(r2, p2, vm, proven, how, None if proven else rs)
             if ok:
                 out.append(_f("INFO", code, f"{net} ({j}) at {v:g} V DC: " + "; ".join(ok), refs=sorted(refs | {j})))
     return out
