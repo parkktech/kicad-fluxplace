@@ -316,6 +316,23 @@ def test_dc_drop_zone_that_misses_an_end_does_not_help_it():
     assert r1 == pytest.approx(r0)                                   # fill not reaching a node adds nothing (track under the fill edge is not credited: conservative)
 
 
+def test_dc_drop_crosses_two_touching_zone_fills_and_not_a_gap():
+    # W16 +3V3: a strip zone filled flush against the plane pour (KiCad: zero clearance, zero overlap, one net) was
+    # two unjoined islands, so loads fed through the strip read "L102 and U5.7 not connected" on a board with 0 opens
+    def board(x_b):
+        d = Bd()
+        d.pad(1, 10, 0, "P", 0.2)
+        d.pad(2, 90, 0, "P", 0.2)
+        _filled_zone(d, "P", 0, -10, 50, 10)
+        _filled_zone(d, "P", x_b, -10, 100, 10)
+        return CH.measure_paths(d.b, ["P"], ROWS, zones=True)["P"][0]
+    assert not board(51)["found"]                                    # 1 mm of bare laminate between the fills: open
+    p = board(50)                                                    # fills abut along x = 50 (20 mm border, contact radius 5 mm)
+    assert p["found"]
+    half = CH.zone_squares(40.0, 50 * 20, 20.0, 0.1)                 # pad -> the contact site at (50, 0), per island
+    assert p["layer_sq"]["F.Cu"] == pytest.approx(2 * half, rel=0.02)
+
+
 # ---------------------------------------------------------------- DC drop: from/to endpoints
 def _dc_board():
     d = Bd()

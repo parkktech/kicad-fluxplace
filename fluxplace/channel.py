@@ -293,20 +293,63 @@ def zone_squares(d, area, short, a):
     return d / w_s + math.log(max(min(d, w_s) / max(a, 1e-3), 1.0)) / math.pi
 
 
-def _zone_links(board, net, nodes, link, res):
+def _island_poly(ps, k):
+    """Island `k` of a fill (outline + its holes) as its own polygon set."""
+    import pcbnew
+    s = pcbnew.SHAPE_POLY_SET()
+    s.AddOutline(ps.Outline(k))
+    for h in range(ps.HoleCount(k)):
+        s.AddHole(ps.Hole(k, h))
+    return s
+
+
+def _island_contacts(A, B):
+    """Where two filled islands of one net on one layer touch -> [(x, y, contact radius mm)], one per contact site. KiCad
+    fills a higher-priority same-net zone flush against the lower one (zero clearance, zero overlap): the copper is one
+    piece and KiCad's connectivity joins it. Site = A grown by TOL, intersected with B; its centre is the bbox centre and
+    its radius a quarter of the bbox long side (the disc equivalent of a line contact of that length: an overlap of the
+    same extent conducts better, so this errs high)."""
+    import pcbnew
+    ba = A.BBox()
+    ba.Inflate(pcbnew.FromMM(TOL))
+    if not ba.Intersects(B.BBox()):
+        return []
+    g = pcbnew.SHAPE_POLY_SET(A)
+    g.Inflate(pcbnew.FromMM(TOL), pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, pcbnew.FromMM(TOL / 4))
+    g.BooleanIntersection(B)
+    out = []
+    for m in range(g.OutlineCount()):
+        bb = g.Outline(m).BBox()
+        c = bb.Centre()
+        out.append((c.x / 1e6, c.y / 1e6, max(bb.GetWidth(), bb.GetHeight()) / 4e6))
+    return out
+
+
+def _zone_links(board, net, nodes, link, res, new):
     """Filled zone copper of the net as conductors. OUR OWN MATH (D71da / LESSONS-W15 rule 1: KiCad has no resistance
     calculation): every pair of nodes (pad, via barrel, track end) that a filled island of the net on a layer contains
     (KiCad's fill polygon holds the node's centre) is joined by one edge of zone_squares(). An ESTIMATE of a 2-D sheet,
     not a bound: strip + contact spreading is right for a compact island; an island with slots, a U shape or a neck
     between the two nodes has more resistance than this (not modelled). Nodes = [(node, x, y, layer-name set, contact
-    radius mm)]. Only nodes the fill actually contains are joined; a net with no filled zone gets no edge."""
+    radius mm)]. Only nodes the fill actually contains are joined; a net with no filled zone gets no edge. Two islands
+    that touch (fills of two zones of the net: a strip zone against the plane pour) share one new node (`new`) per
+    contact site (_island_contacts), so a path crosses from one fill into the next and pays both islands' squares."""
     import pcbnew
     layer_names = {l for _n, _x, _y, ls, _a in nodes for l in ls}
+    isl = []
     for ln, ps, k, area in _zone_islands(board, net, layer_names):
-        bb = ps.Outline(k).BBox()
-        short = min(bb.GetWidth(), bb.GetHeight()) / 1e6
         inside = [(n, x, y, a) for n, x, y, ls, a in nodes if ln in ls
                   and ps.Contains(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)), k)]
+        isl.append((ln, _island_poly(ps, k), area, inside))
+    for i, (ln, A, _a, ins_a) in enumerate(isl):
+        for ln2, B, _b, ins_b in isl[:i]:
+            for x, y, a in (_island_contacts(A, B) if ln2 == ln else []):
+                c = (new(), x, y, a)
+                ins_a.append(c)
+                ins_b.append(c)
+    for ln, poly, area, inside in isl:
+        bb = poly.BBox()
+        short = min(bb.GetWidth(), bb.GetHeight()) / 1e6
         for i, (u, ux, uy, ua) in enumerate(inside):
             for v, vx, vy, va in inside[:i]:              # every pair once
                 d = math.hypot(ux - vx, uy - vy)
@@ -405,7 +448,7 @@ def _graph(board, net, rows, zones=False):
                    min(p.GetBoundingBox().GetWidth(), p.GetBoundingBox().GetHeight()) / 2e6) for n, _l, p in pad_nodes]
         znodes += [(vn, vx, vy, set(span), vr) for vn, vx, vy, vr, span, _vi in vnodes]
         znodes += [(n, x, y, {board.GetLayerName(l)}, seginfo[i // 2]["w"] / 2) for i, (n, x, y, l) in enumerate(ends)]
-        _zone_links(board, net, znodes, link, True)
+        _zone_links(board, net, znodes, link, True, new)
     return adj, pad_nodes, seginfo, {vn: vi for vn, _x, _y, _r, _s, vi in vnodes}
 
 
