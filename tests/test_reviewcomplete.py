@@ -79,3 +79,28 @@ def test_w16_unclassified_packages_now_classify():
         assert R.packages_agree(d, f)[0] == "ok", (d, f)
     assert R.packages_agree("-", "L_0402_1005Metric")[0] == "unknown"          # no data: stays UNCHECKED, message says why
     assert R.packages_agree("0603", "0805")[0] == "family" and R.packages_agree("SOT-23-5", "SOT-23-6")[0] == "pins"
+
+
+def _cn_low(monkeypatch, dk_mo):
+    monkeypatch.setattr(L, "check", lambda *a, **k: {"M": {"grade": "CN_LOW", "row": {"lcsc": "C1", "stock": 2}}})
+    rep = {"M": {"digikey": dk_mo[0], "mouser": dk_mo[1]}}
+    monkeypatch.setattr(S, "check", lambda by, **k: (rep, {}))
+
+
+def _cn(fab, qty=10, **src):
+    cons = {"sourcing": {"china": True, **src}, "bom": {"quantity_target": qty}, "fab": {"profile": fab}}
+    return R.check_china({"mpn_map": {"U1": "M", "U2": "M"}}, cons)
+
+
+def test_cn_low_follows_the_buying_channel_pcbway_turnkey(monkeypatch):
+    _cn_low(monkeypatch, ((500, "In Stock"), None))               # 2 refs x 10 boards = 20 needed
+    f = _cn(["pcbway-standard", "jlcpcb-standard"])
+    assert [(x["level"], x["code"]) for x in f] == [("INFO", "CN_LOW")] and "alternate JLCPCB profile only" in f[0]["msg"]
+    assert _cn("jlcpcb-standard")[0]["level"] == "WARN"           # a JLCPCB profile keeps the LCSC grade
+    assert _cn(["pcbway-standard"], buy="lcsc")[0]["level"] == "WARN"
+
+
+def test_cn_low_stays_warn_when_digikey_mouser_are_low_too(monkeypatch):
+    _cn_low(monkeypatch, ((5, "In Stock"), (12, "In Stock")))     # best 12 < 20
+    f = _cn("pcbway-standard")
+    assert f[0]["level"] == "WARN" and "DigiKey/Mouser best 12 < 20" in f[0]["msg"]

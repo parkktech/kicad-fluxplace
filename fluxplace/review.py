@@ -1457,11 +1457,33 @@ def check_docs(facts, spec, ds_dir, strict=True):
 # ==========================================================================
 # 4c. China-build availability — LCSC / JLCPCB stock
 # ==========================================================================
+def _turnkey_buy(cons):
+    """True when the fab in use buys parts by MPN from DigiKey/Mouser (PCBWay turnkey); False when it fills from LCSC (JLCPCB).
+    `[sourcing] buy = "mpn" | "lcsc"` says it; unset, the first `[fab] profile` row (the fab in use) decides."""
+    c = cons or {}
+    buy = (c.get("sourcing") or {}).get("buy")
+    if buy:
+        return buy != "lcsc"
+    prof = (c.get("fab") or {}).get("profile") or ""
+    first = prof[0] if isinstance(prof, list) and prof else prof
+    return bool(first) and not str(first).startswith("jlcpcb")
+
+
+def _dk_mouser_best(by, qty, cache_path):
+    """{mpn: best DigiKey/Mouser stock} for the MPNs the lookup answered (a part neither carries is absent)."""
+    from . import sourcing as S
+    rep, _ = S.check(by, need=qty, cache_dir=os.path.dirname(cache_path) if cache_path else None, both=True, log=lambda m: None)
+    return {m: max((x[0] for x in (r.get("digikey"), r.get("mouser")) if x), default=0) for m, r in rep.items()}
+
+
 def check_china(facts, cons, cache_path=None, log=lambda m: None):
     """[sourcing] china = true -> every MPN must be in the JLCPCB/LCSC
     library with stock >= cn_need (default 100). A part DigiKey has and LCSC
     does not is an import on the assembly line. CN_ABSENT/CN_NONE FAIL,
-    CN_LOW WARN; waive per part with a consign note."""
+    CN_LOW WARN; waive per part with a consign note.
+    A fab that buys by MPN (PCBWay turnkey, see _turnkey_buy) does not draw from LCSC: CN_LOW is then graded on the
+    best DigiKey/Mouser stock at refs x [bom] quantity_target, an LCSC-low line is INFO, and CN_LOW WARN stays only
+    when DigiKey/Mouser are low too."""
     src = (cons or {}).get("sourcing", {})
     if not src.get("china"):
         return []
@@ -1474,6 +1496,12 @@ def check_china(facts, cons, cache_path=None, log=lambda m: None):
         by.setdefault(mpn, []).append(ref)
     res0 = L.check([alias.get(m, m) for m in by], need=need, cache_path=cache_path, log=log)
     res = {m: res0[alias.get(m, m)] for m in by}
+    low = {m: by[m] for m, r in res.items() if r["grade"] == "CN_LOW"}
+    turnkey = bool(low) and _turnkey_buy(cons)
+    if turnkey:
+        from .parts import build_quantity
+        qty = build_quantity(cons) or 1
+        dm = _dk_mouser_best(low, qty, cache_path)
     out = []
     for mpn, r in sorted(res.items()):
         refs = sorted(by[mpn])
@@ -1485,8 +1513,15 @@ def check_china(facts, cons, cache_path=None, log=lambda m: None):
             out.append(_f(FAIL, "CN_NONE", f"{' '.join(refs)} {mpn}: LCSC {row.get('lcsc')} "
                           f"has 0 stock", refs=refs))
         elif r["grade"] == "CN_LOW":
-            out.append(_f(WARN, "CN_LOW", f"{' '.join(refs)} {mpn}: LCSC {row.get('lcsc')} "
-                          f"stock {row.get('stock')} < {need}", refs=refs))
+            lcsc = f"LCSC {row.get('lcsc')} stock {row.get('stock')} < {need}"
+            if turnkey and mpn in dm:
+                want = len(refs) * qty
+                ok = dm[mpn] >= want
+                out.append(_f(INFO if ok else WARN, "CN_LOW",
+                              f"{' '.join(refs)} {mpn}: " + ("LCSC low (alternate JLCPCB profile only): " if ok else "") + lcsc
+                              + f"; DigiKey/Mouser best {dm[mpn]} {'>=' if ok else '<'} {want} at {qty} boards", refs=refs))
+            else:
+                out.append(_f(WARN, "CN_LOW", f"{' '.join(refs)} {mpn}: {lcsc}", refs=refs))
         elif r["grade"] == "ERR":
             out.append(_f(WARN, "CN_UNCHECKED", f"{' '.join(refs)} {mpn}: LCSC stock not checked: {r.get('why') or 'lookup failed'}",
                           refs=refs))
