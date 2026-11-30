@@ -10,6 +10,7 @@ contact rating; source "file.pdf#pN (dossier)").
 Fact keys
   vin_min, vin_max   V   recommended supply range of the pins in `supply_pins` (list of pin names or numbers); a number, or {pin: V} when pins differ
   no_supply          bool  true: the part has no supply pin (TVS array, passive divider); the datasheet page says what it is
+  no_bulk            bool  true: the part asks for a pin bypass only, no bulk capacitor of its own (rail bulk is not assigned to it)
   supply_pins        []  which pins the range / `i_max_ma` apply to
   i_max_ma           mA  maximum supply current (a number for the first supply pin, or {pin: mA})
   i_out_max_a        A   rated output current of a regulator / switch (the source limit)
@@ -65,7 +66,7 @@ import re
 
 CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED",
          "PORT_DC_TOLERANCE", "ISOLATION_FIT")
-FACT_KEYS = ("no_supply", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout",
+FACT_KEYS = ("no_supply", "no_bulk", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout",
              "vrwm_v", "vbr_min_v", "vz_v", "bidirectional", "abs_max_in_v", "clamp_ma", "cm_range_v", "isolated")
 _GND = re.compile(r"^(GND\w*|AGND|DGND|PGND|VSS\w*|EARTH|0V)$", re.I)
 _POWER = re.compile(r"^(\+?\d+V\d*\w*|V(CC|DD|BAT|BATT|IN|BUS)\w*)$", re.I)

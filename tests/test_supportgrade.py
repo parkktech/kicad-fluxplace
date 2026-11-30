@@ -28,3 +28,8 @@ def test_ic_whose_facts_say_no_bulk_is_not_a_bulk_owner():
     assert PB.asks_no_bulk(spec, "U1", facts, {}) is True
     assert PB.asks_no_bulk(spec, "U2", facts, {}) is False
     assert PB.asks_no_bulk(spec, "U9", facts, {}) is False          # no facts: nothing is known, the default grading stands
+
+
+def test_no_bulk_is_a_recordable_fact():
+    from fluxplace import elec as EL
+    assert "no_bulk" in EL.FACT_KEYS
