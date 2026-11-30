@@ -5,8 +5,7 @@ import math
 
 from . import pairaudit as PA
 from . import pairfb as FB
-
-COUPLE = 1.5      # a point is coupled when the other leg is within COUPLE x (width + gap) centre to centre
+from .pairlay import COUPLE      # a point is coupled when the other leg is within COUPLE x (width + gap) centre to centre
 
 
 def _pt_seg(p, a, b):

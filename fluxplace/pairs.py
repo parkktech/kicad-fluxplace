@@ -544,13 +544,17 @@ def lay_section(ctx, D, O, ta, tb, rule, nets, plan_only=False, ring=None, prese
         _claim(items, bb[0], nets[0])
         _claim(items, bb[1], nets[1])
         skew += ba[2] + bb[2]
-        left_mm = 0.0
+        left_mm, rb = 0.0, None
         if abs(skew) > ctx["tol"](nets[0]):
             gapl = {l: geo[l][1] for l in sig}
+            rb = {"net": nets[1 if skew > 0 else 0], "mate": nets[0 if skew > 0 else 1], "plain": cn if skew > 0 else cp, "extra": abs(skew),
+                  "side": -pol if skew > 0 else pol, "clr": clr, "gap": gapl}
             if skew > 0:
                 cn, left_mm = PL.bump(items, cn, nets[1], skew, -pol, clr, ctx["skip"], 0, len(cn), hmax=max(0.6, min(2.0, abs(skew) / 6)), mate=nets[0], gap=gapl)
             else:
                 cp, left_mm = PL.bump(items, cp, nets[0], -skew, pol, clr, ctx["skip"], 0, len(cp), hmax=max(0.6, min(2.0, abs(skew) / 6)), mate=nets[1], gap=gapl)
+        if rb:
+            rb["tall"] = cn if skew > 0 else cp
         Pp, Np = ba[0] + cp + bb[0], ba[1] + cn + bb[1]
         items.rollback(mark)
         if left_mm > P["skew_frac"] * ctx["limit"](nets[0]):          # out of tolerance (or marginal) copper is not locked in: the router keeps the pair
@@ -561,7 +565,7 @@ def lay_section(ctx, D, O, ta, tb, rule, nets, plan_only=False, ring=None, prese
         _claim(items, Np, nets[1])
         return {"ok": True, "P": Pp, "N": Np, "vias": len(vias), "layers": [r["layer"] for r in runs],
                 "lenP": PL.piece_len(Pp), "lenN": PL.piece_len(Np), "skew": round(abs(skew) if abs(skew) <= ctx["tol"](nets[0]) else left_mm, 3),
-                "uncompensated": round(left_mm, 3)}
+                "uncompensated": round(left_mm, 3), "rebump": rb if rb and left_mm <= 0.02 else None}
     return {"ok": False, "reason": reason, "blockers": blockers}
 
 
@@ -1036,6 +1040,8 @@ def _lay_pair(ctx, pr, info, rule, plan_only):
             out["nok"] += 1
             out["pcs"][pr[0]] += r["P"]
             out["pcs"][pr[1]] += r["N"]
+            if r.get("rebump"):
+                out.setdefault("rebump", []).append(r["rebump"])
             for of, parts in r.get("newparts", []):                    # a new dog-bone exit is written once
                 if of not in newdone:
                     newdone.add(of)
@@ -1288,6 +1294,7 @@ def plan(board, cons=None, spec=None, plan_only=False, only=None, B=None, log=la
         log(f"pairs: pass {res['passes']} score {st['score']} (best {best['score']})")
         if st["score"] > best["score"]:                       # never rip a pair to gain nothing
             best = st
+    recs = []
     for pr in best["order"]:
         c = best["res"][pr]
         c["e"]["key"] = [key[pr][0], key[pr][1], round(key[pr][2], 3)]
@@ -1295,9 +1302,17 @@ def plan(board, cons=None, spec=None, plan_only=False, only=None, B=None, log=la
         if c["nok"] and not plan_only and (c["full"] or P["keep_partial"]):   # a half-laid pair is no state: its copper is not written
             for net, pcs in c["pcs"].items():
                 res["laid"][net] = res["laid"].get(net, []) + pcs
+            recs += c.get("rebump", [])
             res["keep"] += c["keep"]
             if c["full"]:
                 res["strip"] += list(pr)
+    if recs and not plan_only:
+        fin = G.Items.of_board(B, old_nets=pair_nets, edge_extra=max(0.0, edge - clr))
+        for net, pcs in list(res["laid"].items()) + list(_old_pieces(res["keep"]).items()):
+            _claim(fin, pcs, net)
+        old = [(net, (("seg", o["layer"], o["a"], o["b"], o["w"]) if kind == "seg" else ("via", o["x"], o["y"], o["d"])))
+               for net, lst in best["grid"].old.items() if net not in res["strip"] for kind, o in lst]
+        res["reshaped"] = reshape(fin, res["laid"], recs, pair_nets, old, B, _old_pieces(res["keep"]))
     # fan-out copper of the pairs that keep theirs: only what the new copper does not foul stays (the rest would be a DRC error)
     if res["laid"] and not plan_only:
         new = G.Items(B["copper"])
@@ -1313,6 +1328,44 @@ def plan(board, cons=None, spec=None, plan_only=False, only=None, B=None, log=la
     res["order"] = ["/".join(pr) for pr in best["order"]]
     res["secs"] = round(time.time() - t0, 1)
     return res
+
+
+def _path_len(B, net, pcs):
+    """the review's pad-to-pad length (pairaudit.profile) of `net` with `pcs` as its only copper; None when they do not join its pads."""
+    from . import pairaudit as PA
+    r = PA.profile({"pads": B["pads"], "copper": B["copper"],
+                    "segs": [{"net": net, "layer": p[1], "a": p[2], "b": p[3], "w": p[4]} for p in pcs if p[0] == "seg"],
+                    "vias": [{"net": net, "x": p[1], "y": p[2], "d": p[3], "layers": set(B["copper"])} for p in pcs if p[0] == "via"]}, net)
+    return r["length"] if r["path"] else None
+
+
+def reshape(fin, laid, recs, skip, old, B, kept):
+    """skew trapezoids of the settled legs swapped for low ones (PL.bump low=True) -> number of legs reshaped.  Runs after every
+    lay decision is taken, so no pair is laid differently for it (W16: low trapezoids inside the lay cost PCIE_TX its 0-via
+    path).  A leg keeps its trapezoids unless the low ones take the whole skew clear of the final copper `fin` and of the fan-out
+    copper that stays (`old` = [(net, piece)]), and the pair's skew as the review measures it (pad to pad, `kept` = the fan-out
+    pieces a net leaves through) is no larger than with the laid ones: a trapezoid lower than half the track is no length there."""
+    n = 0
+    for rb in recs:
+        pcs, t = laid.get(rb["net"]) or [], rb["tall"]
+        k = next((i for i in range(len(pcs) - len(t) + 1) if pcs[i:i + len(t)] == t), None)
+        if k is None:
+            continue
+        low, left = PL.bump(fin, rb["plain"], rb["net"], rb["extra"], rb["side"], rb["clr"], skip, 0, len(rb["plain"]), mate=rb["mate"], gap=rb["gap"], low=True)
+        if left > 0.02:
+            continue
+        new = pcs[:k] + low + pcs[k + len(t):]
+        lens = [_path_len(B, n_, p_ + kept.get(n_, [])) for n_, p_ in ((rb["net"], pcs), (rb["net"], new), (rb["mate"], laid.get(rb["mate"]) or []))]
+        if None in lens or abs(lens[1] - lens[2]) > abs(lens[0] - lens[2]) + 0.005:
+            continue
+        mine = G.Items(B["copper"])
+        _claim(mine, low, rb["net"])
+        if any(PL.check(mine, [pc], net, rb["clr"], ())[0] < rb["clr"] - 1e-6 for net, pc in old):
+            continue
+        laid[rb["net"]] = new
+        _claim(fin, low, rb["net"])
+        n += 1
+    return n
 
 
 def _bad(c):
@@ -1638,7 +1691,7 @@ def run(board, cons=None, spec=None, out=None, plan_only=False, only=None, log=l
     res = plan(board, cons_plan, spec, plan_only=plan_only or not out, only=only, log=log, guide=guide)
     rep = {"board": board, "out": out, "plan_only": bool(plan_only or not out), "secs": res["secs"], "signal_layers": res["signal_layers"],
            "passes": res.get("passes", 0), "order": res.get("order", []), "negotiation": res.get("negotiation"), "escape": res.get("escape"),
-           "repair_warn": res.get("repair_warn", []),
+           "repair_warn": res.get("repair_warn", []), "reshaped": res.get("reshaped", 0),
            "plane_layers": res["plane_layers"], "pairs": []}
     B2 = res["B"]
     if out and not plan_only:
@@ -1733,7 +1786,8 @@ def format_text(rep, top=None):
     out = [f"pairs: {rep['verdict']} - {rep['complete']}/{rep['total']} {'planned' if rep['plan_only'] else 'complete'}; "
            f"signal layers {' '.join(l[:-3] for l in rep['signal_layers'])}; {rep['secs']} s"
            + (f", negotiation {rep['negotiation']['passes']} pass(es) {rep['negotiation']['secs']} s on {rep['negotiation']['workers']} worker(s)" if rep.get("negotiation") else "")
-           + (f"; {rep.get('added', 0)} locked items written, {rep.get('removed', 0)} fan-out items replaced" if not rep["plan_only"] else "")]
+           + (f"; {rep.get('added', 0)} locked items written, {rep.get('removed', 0)} fan-out items replaced" if not rep["plan_only"] else "")
+           + (f"; skew trapezoids of {rep['reshaped']} leg(s) reshaped low" if rep.get("reshaped") else "")]
     rows = sorted(rep["pairs"], key=lambda r: (r["status"] in ("complete", "planned"), r["pair"]))
     if rep.get("states"):
         out.append("pairs states: " + ", ".join(f"{k} {v}" for k, v in rep["states"].items() if v)

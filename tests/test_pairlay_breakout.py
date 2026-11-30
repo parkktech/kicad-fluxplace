@@ -81,3 +81,65 @@ def test_bump_judges_the_partner_against_the_pair_gap():
     items.seg((0.0, -0.45), (20.0, -0.45), w, "B.Cu", "X")               # a foreign track on the bump side still refuses it
     assert PL.bump(items, leg, "N", 0.32, -1, clr, (), 0, 1, mate="P", gap=gap)[1] == pytest.approx(0.32)
     assert PL.bump(items, leg, "N", 0.32, -1, clr, (), 0, 1, mate="P", gap=0.2)[1] <= 0.32      # gap above the clearance: no slack needed
+
+
+def _leg_pair(w, gap, L):
+    items = G.Items(["F.Cu"])
+    items.seg((0.0, w + gap), (L, w + gap), w, "F.Cu", "P")
+    items.seg((0.0, 0.0), (L, 0.0), w, "F.Cu", "N")
+    return items, [("seg", "F.Cu", (0.0, 0.0), (L, 0.0), w)]
+
+
+def _uncoupled(leg, w, gap, L):
+    from fluxplace import pairuncoupled as PU
+    B = {"segs": [{"net": "N", "layer": p[1], "a": p[2], "b": p[3]} for p in leg] + [{"net": "P", "layer": "F.Cu", "a": (0.0, w + gap), "b": (L, w + gap)}]}
+    return PU.uncoupled(B, "N", "P", PU.COUPLE * (w + gap)), PU.uncoupled(B, "P", "N", PU.COUPLE * (w + gap))
+
+
+def _settled(w, gap, L, extra=1.0):
+    from fluxplace import pairs as PR
+    items, plain = _leg_pair(w, gap, L)
+    tall, left = PL.bump(items, plain, "N", extra, -1, 0.13, (), 0, 1, hmax=0.6, mate="P", gap={"F.Cu": gap})
+    assert left <= 0.02
+    pre, post = ("seg", "F.Cu", (-1.0, 0.0), (0.0, 0.0), w), ("seg", "F.Cu", (L, 0.0), (L + 1.0, 0.0), w)
+    laid = {"N": [pre] + tall + [post], "P": [("seg", "F.Cu", (-1.5, w + gap), (L + 1.5, w + gap), w)]}       # as long as N with its trapezoids
+    rec = {"net": "N", "mate": "P", "plain": plain, "tall": tall, "extra": extra, "side": -1, "clr": 0.13, "gap": {"F.Cu": gap}}
+    pad = lambda net, x, y: {"ref": "J" + net + str(int(x)), "num": "1", "net": net, "x": x, "y": y, "w": 0.2, "h": 0.2, "ex": 0.1, "ey": 0.1, "min": 0.2, "layers": {"F.Cu"},
+                             "angle": 0.0, "shape": "rect", "delta": (0.0, 0.0), "tht": False, "np": False, "drill": 0.0, "rr": 0.0}
+    B = {"copper": ["F.Cu"], "pads": [pad("N", -1.0, 0.0), pad("N", L + 1.0, 0.0), pad("P", -1.5, w + gap), pad("P", L + 1.5, w + gap)]}
+    return PR, items, laid, rec, tall, pre, post, B
+
+
+def test_reshape_swaps_tall_skew_trapezoids_for_coupled_ones_at_the_same_length():
+    """W16 ETH_L1 / ETH_L3 / USB_J (PAIR_ROUTED_UNCOUPLED): 0.6-2 mm trapezoids put both legs out of the coupling distance at every bump.
+    After the lay the settled leg gets trapezoids under (COUPLE - 1) x (width + gap): same length, no uncoupled length."""
+    w, gap, L = 0.15, 0.25, 20.0
+    PR, items, laid, rec, tall, pre, post, B = _settled(w, gap, L)
+    assert _uncoupled(tall, w, gap, L)[0] > 1.0
+    assert PR.reshape(items, laid, [rec], (), [], B, {}) == 1
+    low = laid["N"][1:-1]
+    assert laid["N"][0] == pre and laid["N"][-1] == post and PL.piece_len(low) == pytest.approx(PL.piece_len(tall), abs=0.03)
+    assert PR._path_len(B, "N", laid["N"]) == pytest.approx(PR._path_len(B, "N", [pre] + tall + [post]), abs=0.03)
+    assert min(min(p[2][1], p[3][1]) for p in low) >= -(PL.COUPLE - 1) * (w + gap) and _uncoupled(low, w, gap, L) == (0.0, 0.0)
+
+
+def test_reshape_keeps_the_laid_trapezoids_when_low_ones_do_not_fit():
+    w, gap = 0.15, 0.25
+    PR, items, laid, rec, tall, pre, post, B = _settled(w, gap, 6.0)                 # too short for 1 mm of low trapezoids
+    assert PR.reshape(items, laid, [rec], (), [], B, {}) == 0 and laid["N"] == [pre] + tall + [post]
+    PR, items, laid, rec, tall, pre, post, B = _settled(w, gap, 20.0)
+    stub = ("N2", ("seg", "F.Cu", (0.0, -0.4), (20.0, -0.4), w))                 # fan-out copper that stays: a low trapezoid would foul it
+    assert PR.reshape(items, laid, [rec], (), [stub], B, {}) == 0 and laid["N"] == [pre] + tall + [post]
+    foreign = G.Items(["F.Cu"])                                                    # final copper beside the leg
+    foreign.seg((0.0, w + gap), (20.0, w + gap), w, "F.Cu", "P")
+    foreign.seg((0.0, -0.4), (20.0, -0.4), w, "F.Cu", "X")
+    assert PR.reshape(foreign, laid, [rec], (), [], B, {}) == 0 and laid["N"] == [pre] + tall + [post]
+
+
+def test_reshape_keeps_the_laid_trapezoids_when_the_measured_skew_would_grow(monkeypatch):
+    """W16 USB3_M2_RX: equal copper length, but the pad-to-pad measure differed by 0.14 mm over the low trapezoids (skew 0.131 -> 0.269)."""
+    PR, items, laid, rec, tall, pre, post, B = _settled(0.15, 0.25, 20.0)
+    real = PR._path_len
+    monkeypatch.setattr(PR, "_path_len", lambda B, net, pcs: real(B, net, pcs) + (0.14 if net == "N" and pcs != [pre] + tall + [post] else 0.0))
+    assert PR.reshape(items, laid, [rec], (), [], B, {}) == 0 and laid["N"] == [pre] + tall + [post]
+

@@ -531,12 +531,17 @@ def breakout(items, pads, ends, t, layer, w, nets, clr, skip_old, bias=0.0, fall
     return None, f"break-outs at {pads[0]['ref']} foul each other", None
 
 
-def bump(items, pieces, net, extra, side, clr, skip_old, lo, hi, hmax=0.6, flat=0.3, lead=0.15, mate=None, gap=None):
+COUPLE = 1.5      # a leg is coupled while its partner is within COUPLE x (width + gap) centre to centre (the review's measure)
+
+
+def bump(items, pieces, net, extra, side, clr, skip_old, lo, hi, hmax=0.6, flat=0.3, lead=0.15, mate=None, gap=None, low=False):
     """lengthen `pieces[lo:hi]` (the coupled part of the short leg) by `extra` mm with 45 degree trapezoids on the side
     away from the partner (`side` = +1 left of travel), nearest the ends first.  -> (pieces, mm still missing).
     `mate` = the partner net, `gap` = the pair gap ({layer: mm} or mm): a trapezoid starts and ends on the leg, one pair gap
     from the partner, so the partner is judged against the gap, not the routing clearance (as `breakout` does).  With the gap
-    under the clearance (0.127 against 0.130) every trapezoid was refused and no skew was ever compensated."""
+    under the clearance (0.127 against 0.130) every trapezoid was refused and no skew was ever compensated.
+    `low`: trapezoids just under (COUPLE - 1) x (width + gap) high: the partner stays inside the coupling distance, so the
+    compensation adds no uncoupled length (more of them; pairs.reshape swaps them in on the settled legs)."""
     def _mate(layer):
         g = gap.get(layer) if isinstance(gap, dict) else gap
         return (mate, clr - g) if mate and g is not None and g < clr else None
@@ -557,6 +562,9 @@ def bump(items, pieces, net, extra, side, clr, skip_old, lo, hi, hmax=0.6, flat=
         prev = a
         while extra > 0.02:
             hgt = min(hmax, extra / k2)
+            g = gap.get(p[1]) if isinstance(gap, dict) else gap
+            if low and g:
+                hgt = min(hgt, 0.9 * (COUPLE - 1) * (p[4] + g))
             if s0 + 2 * hgt + flat + lead > L:
                 break
             p1 = (a[0] + u[0] * s0, a[1] + u[1] * s0)
