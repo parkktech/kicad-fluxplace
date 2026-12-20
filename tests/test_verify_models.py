@@ -91,28 +91,12 @@ def test_rotate_xyz_matches_z_only_model_to_fp_when_no_pitch_or_roll():
         assert math.isclose(z0, z1, abs_tol=1e-9)
 
 
-def test_rotate_xyz_minus90_0_90_matches_real_df40c_geometry():
-    # sanity check against the actual vendor STEP this bug was found on, if
-    # it's present in this checkout's sibling project; skipped otherwise so
-    # this test suite has no hard dependency on another repo's tree.
-    step = ("/var/kicad/utv-comms-bridge/hardware/lib/3dmodels/"
-           "DF40C-100DS-0.4V_51_.step")
-    if not os.path.exists(step):
-        import pytest
-        pytest.skip("sibling utv-comms-bridge checkout not present")
-    pts = MV.step_points(step)
-    assert len(pts) > 50
+def test_rotate_xyz_minus90_0_90_lays_a_standing_connector_flat():
+    # a 22.6 x 2.1 x 3.4 mm body authored with its height along y: after the footprint's (-90, 0, 90) the height is z
+    pts = [(x, y, z) for x in (-11.3, 11.3) for y in (-2.1, 0.0) for z in (-1.7, 1.7)]
     out = MV._rotate_xyz(pts, -90, 0, 90)
-    zs = [z for _, _, z in out]
-    zmin, zmax = min(zs), max(zs)
-    # stacking height per the footprint's own descr is 1.5mm; the rotated
-    # Z-extent must land in that ballpark, not the model's raw ~22.6mm
-    # length (what you get if the rotation is skipped/ignored).
-    assert 1.0 < (zmax - zmin) < 3.0
-    # and the near-zero bound (the seat face) must genuinely be near zero —
-    # that's what makes offset.z the whole story for this asset.
-    seat = zmin if abs(zmin) <= abs(zmax) else zmax
-    assert abs(seat) < 0.2
+    size = [max(p[i] for p in out) - min(p[i] for p in out) for i in range(3)]
+    assert [round(v, 6) for v in size] == [3.4, 22.6, 2.1]
 
 
 # --------------------------------------------------- verify_footprint (pcbnew)

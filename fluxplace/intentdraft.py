@@ -17,6 +17,7 @@ from . import connectors as CN
 from . import geom as GM
 from . import intent as IT
 
+from . import blockdef as _BD
 _CARD = re.compile(r"M\.?2|NGFF|mPCIe|PCIe|card[-_ ]?edge|SIM|SD[-_ ]?card", re.I)
 _B2B = re.compile(r"mezzanine|board[-_ ]?to[-_ ]?board|b2b|DF\d\d", re.I)
 _STANDOFF = re.compile(r"^(H|MH|SO|ST)\d")
@@ -163,7 +164,7 @@ def draft(B, cons=None, spec=None):
 
 def cmd_intent_draft(a):
     from . import constraints as C, routediag as RD
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     B = RD.load(a.board)
     text, st = draft(B, cons, spec)

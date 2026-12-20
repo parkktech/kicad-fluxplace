@@ -5,6 +5,14 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import limits as LM, decider as DC
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _fake_model_allowed(monkeypatch):
+    """These tests answer through their own fake model command; the isolation guard still refuses a real one."""
+    monkeypatch.setenv("FLUXPLACE_AI", "1")
+
 
 
 def stub(answer):

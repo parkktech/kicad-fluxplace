@@ -15,6 +15,7 @@ from . import routediag as RD
 from . import events as EV
 from . import snapshot as SN
 
+from . import blockdef as _BD
 DEFAULTS = {"enabled": False, "cell_mm": 1.0, "escape_mm": 3.0, "min_nets": 2, "pair_clear_mm": 2.0,
             "max_area_frac": 0.25, "ghost_budget_min": 40, "jobs": 4, "max_rounds": 3, "no_gain_rounds": 1,
             "variants": [[2, 3.0], [1, 3.0], [3, 2.0]], "res_cost": 200.0, "off_cost": 20.0, "corridor_mm": 1.0,
@@ -526,7 +527,7 @@ def lean_krt(a, board, outdir, budget_min, extra=(), only=None, info=None):
     cons = C.load(a.constraints) if getattr(a, "constraints", None) else {}
     spec = None
     try:
-        spec = _json.load(open(a.spec)) if getattr(a, "spec", None) else None
+        spec = _BD.load_spec(a.spec) if getattr(a, "spec", None) else None
     except (OSError, ValueError):
         spec = None
     R = RR.rules_for(cons, copy, SimpleNamespace(track=getattr(a, "track", None), clearance=getattr(a, "clearance", None)))
@@ -937,7 +938,7 @@ def _worker(jobfile):
     try:
         acfg = job["a"]
         cons = C.load(acfg["constraints"]) if acfg.get("constraints") else {}
-        spec = json.load(open(acfg["spec"])) if acfg.get("spec") else None
+        spec = _BD.load_spec(acfg["spec"]) if acfg.get("spec") else None
         P = params(cons)
         cand = _mk(job["dir"])
         crit = set(job["critical"])

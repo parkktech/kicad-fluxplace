@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("pcbnew")
 from fluxplace import boardwrite as BW, pipeline as PL, renet as RN       # noqa: E402
-from tests import planboards as G                                         # noqa: E402
+from tests import pcbgen, planboards as G                                         # noqa: E402
 
 U = iter(range(10_000_000))
 
@@ -37,7 +37,7 @@ def _args(tmp_path, board, **kw):
     d = dict(board=board, workdir=str(tmp_path / "W"), constraints=None, spec=None, from_stage="route", to_stage="route",
              status=False, waive=[], force=True, api=False, route_budget=60, route_timeout=30, stall_rounds=1,
              replace_on_stall=False, layers=["F.Cu", "B.Cu"], track=0.2, clearance=0.2, router_py=sys.executable,
-             router_dir=str(tmp_path / "krt"))
+             router_dir=pcbgen.router(tmp_path))
     d.update(kw)
     return argparse.Namespace(**d)
 

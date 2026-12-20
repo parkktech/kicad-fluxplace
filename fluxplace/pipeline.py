@@ -16,7 +16,7 @@ pipeline definition never fails because of it.
 import contextlib
 import io
 import json
-from . import stopgate as SG
+from . import blockdef as BD, provenance as PV, stopgate as SG
 import os
 import re
 import shutil
@@ -26,6 +26,7 @@ import time
 from . import routeconn as RC
 from . import kickoff as KO_
 
+from . import blockdef as _BD
 STAGES = ["ready", "floorplan-check", "anchor-check", "place", "route-ready", "critroute", "route", "close", "tune", "trace-finish", "silk", "review"]
 # the constructive flow (docs/FLOW.md): modules -> floorplan -> fan-out (gate FANOUT_OK) -> plan-route (channels, WARN) -> route -> audit -> silk -> review
 CONSTRUCTIVE = ["ready", "modules", "floorplan", "fanout", "pour-tie", "placetour", "lookahead", "pairs", "tune", "critroute", "plan-route", "route", "close", "trace-finish", "silk", "review"]
@@ -235,7 +236,7 @@ class Ctx:
         if state is not None:
             state["answers"] = self.answers
         self.cons = C.load(a.constraints, getattr(a, "board", None))
-        self.spec = json.load(open(a.spec)) if a.spec else None
+        self.spec = BD.load_spec(a.spec) if a.spec else None
 
     def dir(self, n, name):
         d = os.path.join(self.work, f"{n}-{name}")
@@ -1211,7 +1212,7 @@ def st_silk(c, n, board):
     if rc != 0:                                                # B8: what the fit could not fix, by gap kind (gapmap), for the ledger and the review
         try:
             from . import gapmap as GM, silk as SK
-            _sc, _cfg, fnd = SK.run_check(out, c.cons, spec=json.load(open(c.spec_path)) if c.spec_path else None)
+            _sc, _cfg, fnd = SK.run_check(out, c.cons, spec=_BD.load_spec(c.spec_path) if c.spec_path else None)
             for f in fnd:
                 if f["level"] == "FAIL":
                     left.setdefault(GM.kind(f["code"]) or "other", {}).setdefault(f["code"], 0)
@@ -2240,7 +2241,7 @@ def _specsync_entry(c, work, board, st):
     if rc == 2:
         print("pipeline: specsync: schematic and board disagree (exit 2, no stage started)", flush=True)
         return rc
-    c.spec = json.load(open(c.spec_path))
+    c.spec = _BD.load_spec(c.spec_path)
     return 0
 
 
@@ -2706,6 +2707,7 @@ def _run(a):
             print("pipeline: " + st["undocumented"] + " (recorded in state.json and the ledger; repeated in the final report)", flush=True)
         st["stages"][name] = {"verdict": res["verdict"], "line": res.get("line", ""),
                               "dir": f"{i + 1}-{name}", "board": board}
+        PV.stage(work, name, prev, board, PV.record(cli=getattr(a, "kicad_cli", None) or "kicad-cli", constraints=a.constraints, spec=c.spec_path))
         if i == i0 and st.get("renet"):
             st["stages"][name]["renet"] = {k: st["renet"][k] for k in ("nets", "items", "pads")}
         if res.get("gate"):
@@ -2778,6 +2780,7 @@ def _run(a):
             break
         if name == "close" and res["verdict"] in ("pass", "warn") and "tune" not in STAGES_[i + 1:i1 + 1]:
             board = _retune_relaid(c, work, board, st, i + 1, STAGES_[i + 1:])
+            PV.stage(work, name, prev, board, PV.record(cli=getattr(a, "kicad_cli", None) or "kicad-cli", constraints=a.constraints, spec=c.spec_path))
         done = i
     if rc == 0:
         SG.clear_stop(work)

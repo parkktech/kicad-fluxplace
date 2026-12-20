@@ -8,6 +8,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import planboards as PB
 from fluxplace import decider as DC, pinswap as PS, questions as QS, routediag as RD
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _fake_model_allowed(monkeypatch):
+    """These tests answer through their own fake model command; the isolation guard still refuses a real one."""
+    monkeypatch.setenv("FLUXPLACE_AI", "1")
+
 
 Q = {"id": "rule-floors", "topic": "rule-floors", "found": "no floors", "default": "relaxed", "settle": "fab sheet",
      "options": [{"choice": "standard", "consequence": "0.127 mm"}, {"choice": "relaxed", "consequence": "0.2 mm"}]}

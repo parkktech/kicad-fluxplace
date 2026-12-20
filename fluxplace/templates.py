@@ -26,6 +26,14 @@ Chain: the first and last parts stay; the interior parts are spread along the st
 them in order (equal gaps) and seated at the nearest legal seat. `monotonic` in the report says
 whether the interior still progresses along the line.
 
+    [placement.template.bank]           # rigid copies of one placed block instance (spec `replicate`, blockdef.py)
+    kind = "replicate"
+    source = "A"                        # the instance that is already placed
+    at.B = [120, 40, 90]                # anchor position and rotation of each copy; only the block's layout.rotations
+
+Replicate: every part keeps its pose relative to the block's anchor, so loops, Kelvin pairs and polarity are those of the source.
+Mirroring does not exist.  A copy that is illegal anywhere is not placed at all.
+
 Legality (legality.Legal) decides every seat: same-side courtyards, outline, keep-outs, no-THT regions.
 After a template is placed the placer treats the whole group (members, passengers and the support
 parts of member ICs) as ONE rigid unit; a group that contains a fixed part (the root of a fixed tree)
@@ -41,7 +49,51 @@ PASSES = 4
 SLACK_MM = 2.0
 
 
-def load(B, cons):
+def _replica(name, t, spec):
+    """Refs and per-copy targets of a kind = "replicate" template; ValueError on anything the block does not allow."""
+    inst = (spec or {}).get("block_instances") or {}
+    src, at = t.get("source"), t.get("at") or {}
+    miss = [i for i in [src, *at] if i not in inst]
+    if miss or not at:
+        raise ValueError(f"template {name}: " + (f"no block instance {miss[0]!r} in the spec" if miss else "no `at` position"))
+    s = inst[src]
+    if not s.get("anchor") or not s.get("rotations"):
+        raise ValueError(f"template {name}: block {s['block']} declares no layout.anchor / layout.rotations")
+    for i, pose in at.items():
+        if i == src or inst[i]["sha256"] != s["sha256"]:
+            raise ValueError(f"template {name}: {i} is not another instance of {s['block']} {s['version']}")
+        if len(pose) != 3 or pose[2] not in s["rotations"]:
+            raise ValueError(f"template {name}: {i} rotation must be one of {s['rotations']} (the block's layout.rotations)")
+    return s, {i: (inst[i]["refs"], at[i]) for i in sorted(at)}
+
+
+def place_replica(B, cons, t, fixed=(), legal=None):
+    """Copy the source instance's relative placement to every target. -> (moves, report); all parts of a copy or none."""
+    from . import legality as LGL
+    P, src, moves, bad = B["parts"], t["instance"], {}, []
+    legal = legal or LGL.Legal(B, cons, fixed)
+    anchor = P[src["refs"][src["anchor"]]]
+    for name, (refs, (x, y, turn)) in t["copies"].items():
+        start = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs.values()}
+        before = _issue_set(B, cons, fixed)
+        why = [f"{r} is fixed" for r in refs.values() if r in fixed or P[r].get("locked")]
+        why += [f"{r} is on the other side" for k, r in refs.items() if P[r]["side"] != P[src["refs"][k]]["side"]]
+        if not why:
+            for k, r in refs.items():
+                q = P[src["refs"][k]]
+                dx, dy = GM.rot(q["pos"][0] - anchor["pos"][0], q["pos"][1] - anchor["pos"][1], turn)
+                _put(B, legal, r, (round(x + dx, 4), round(y + dy, 4), (q["angle"] + turn) % 360))
+            why = [str(i) for i in sorted(_issue_set(B, cons, fixed) - before, key=str)]
+        if why:
+            for r, pose in start.items():
+                _put(B, legal, r, pose)
+            bad.append(f"{name}: " + "; ".join(why[:3]))
+        else:
+            moves.update({r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs.values()})
+    return moves, {"name": t["name"], "kind": "replicate", "placed": len(t["copies"]) - len(bad), "copies": len(t["copies"]), "refused": bad}
+
+
+def load(B, cons, spec=None):
     """[{name, kind, members, passengers_of, ...}] from [placement.template.*]; raises ValueError for a
     template naming an unknown part."""
     out = []
@@ -49,12 +101,16 @@ def load(B, cons):
         if not isinstance(t, dict):
             continue
         kind = t.get("kind")
-        if kind == "tree":
+        if kind == "replicate":
+            s, copies = _replica(name, t, spec)
+            t = dict(t, instance=s, copies=copies)
+            refs = [r for m in [s["refs"], *(c[0] for c in copies.values())] for r in m.values()]
+        elif kind == "tree":
             refs = list(t.get("leaves", [])) + list(t.get("combiners", [])) + [t["root"]]
         elif kind == "chain":
             refs = list(t.get("refs", []))
         else:
-            raise ValueError(f"template {name}: kind must be 'tree' or 'chain'")
+            raise ValueError(f"template {name}: kind must be 'tree', 'chain' or 'replicate'")
         miss = [r for r in refs if r not in B["parts"]]
         if miss:
             raise ValueError(f"template {name}: unknown part(s) {', '.join(miss)}")

@@ -69,14 +69,32 @@ def test_pair_audit_measures_only_the_pairs_whose_signature_is_new(tmp_path, mon
     assert calls == [[("D_P", "D_N")]] and r1 == r2          # the second audit of the same legs measured nothing
 
 
-def test_a_spent_budget_still_gives_the_needed_drc_its_floor_and_critroute_logs_without_a_path(tmp_path):
-    from fluxplace import tune as TU, critroute as CR
+def test_a_spent_budget_still_gives_the_needed_drc_its_floor():
+    from fluxplace import tune as TU
     t = [0.0]
     b = TU.Budget(10, 0, clock=lambda: t[0])
     t[0] = 500.0                                          # spent: remaining < 0
     assert b.drc_timeout() >= 120.0 and TU.Budget(None, 0).drc_timeout() == 600
-    import inspect
-    assert "if attempts:" in inspect.getsource(CR.apply)  # attempts=None (close driver) must not crash the rung
+
+
+def test_critroute_lays_without_an_attempt_log(tmp_path, monkeypatch):
+    """The close driver calls the rung with attempts=None: the connection is tried and reported, and no log is written."""
+    from fluxplace import calllog, critroute as CR, gaps, handroute as HR
+    end = lambda x: {"kind": "pad", "x": x, "y": 20.0, "layer": "F.Cu"}
+    rec = {"net": "RF1", "a": end(10.0), "b": end(30.0), "rules": {"class": "Default", "width": 0.2, "clearance": 0.2, "via_dia": 0.6, "via_drill": 0.3}}
+    monkeypatch.setattr(HR, "_model", lambda board, cons=None, **kw: None)
+    monkeypatch.setattr(HR, "open_nets", lambda board, constraints=None, **kw: {"connections": [rec]})
+    monkeypatch.setattr(HR, "suggest", lambda *a, **kw: {"found": False, "reason": "walled in"})
+    monkeypatch.setattr(gaps, "measure", lambda p, kicad_cli="kicad-cli": {"opens": 1, "shorts": 0})
+    monkeypatch.setattr(gaps, "signal_layers", lambda b: ["F.Cu", "B.Cu"])
+    board = tmp_path / "b.kicad_pcb"
+    board.write_text("base")
+    logged = []
+    monkeypatch.setattr(calllog, "append", lambda r, path, **k: logged.append(path))
+    run = lambda attempts: CR.apply(str(board), str(tmp_path / "o.kicad_pcb"), None, None, {}, attempts, crit=[{"net": "RF1", "class": "rf", "reason": ""}])
+    r = run(None)
+    assert r["tried"] == 1 and "walled in" in r["lines"][0] and logged == []
+    assert run("log.jsonl")["tried"] == 1 and logged == ["log.jsonl"]
 
 
 def test_slow_rungs_get_a_share_of_the_close_budget_not_the_full_cap():

@@ -6,8 +6,8 @@ import sys
 
 
 def _ctx(a):
-    from . import constraints as C
-    spec = json.load(open(a.spec)) if getattr(a, "spec", None) else None
+    from . import blockdef as BD, constraints as C
+    spec = BD.load_spec(a.spec) if getattr(a, "spec", None) else None
     return C.load(getattr(a, "constraints", None)), spec
 
 
@@ -137,6 +137,11 @@ def _calibrate(a, cons, spec):
 
 # ------------------------------------------------------------------ plan-compare
 def cmd_plan_compare(a):
+    if a.map_a.endswith(".toml"):                    # a case file: the same netlist in several enclosure / fabrication cases
+        from . import casecompare as CC
+        return CC.cmd(a)
+    if not a.map_b:
+        raise SystemExit("plan-compare: give two maps, or one CASES.toml")
     from . import fluxmap as FM
     A, Bm = FM.load(a.map_a), FM.load(a.map_b)
     va, vb = A.get("verdict") or {}, Bm.get("verdict") or {}
@@ -294,7 +299,7 @@ def add_parsers(sub):
     pr_.add_argument("--json", default=None, help="also write the ledger here")
     pr_.set_defaults(fn=cmd_relieve)
 
-    pc = sub.add_parser("plan-compare", help="two maps' plan verdicts side by side")
+    pc = sub.add_parser("plan-compare", help="two maps' plan verdicts side by side; or one CASES.toml: the same netlist in several enclosure / fab cases")
     pc.add_argument("map_a")
-    pc.add_argument("map_b")
+    pc.add_argument("map_b", nargs="?", default=None)
     pc.set_defaults(fn=cmd_plan_compare)

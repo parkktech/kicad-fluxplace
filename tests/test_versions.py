@@ -5,8 +5,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import versions as VS
 REAL_MEASURE = VS.measure
 
-REAL = "/var/kicad/utv-comms-bridge/docs/resume/boards.json"
-
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
@@ -232,21 +230,22 @@ def test_env_registry_path_relative_to_root(tmp_path, fake, monkeypatch):
     assert (tmp_path / "meta/reg.json").exists() and (tmp_path / "meta/RESUME-W1.md").exists()
 
 
-def test_real_registry_format_reads_with_boards_missing(tmp_path, capsys):
-    if not os.path.exists(REAL):
-        pytest.skip("real utv-comms-bridge registry not present")
-    (tmp_path / "docs/resume").mkdir(parents=True)
-    shutil.copy(REAL, tmp_path / "docs/resume/boards.json")
-    before = open(REAL, "rb").read()
+def test_a_registry_whose_boards_are_not_here_still_reads(tmp_path, fake, capsys):
+    """A checkout without the git-ignored run folders: the status names the version, warns, and changes nothing."""
+    a, b = git_repo(tmp_path / "a"), tmp_path / "b"
+    init(a, "W7")
+    (b / "docs/resume").mkdir(parents=True)
+    shutil.copy(a / "docs/resume/boards.json", b / "docs/resume/boards.json")
+    before = (b / "docs/resume/boards.json").read_bytes()
     capsys.readouterr()
-    call(tmp_path, "status")
+    call(b, "status")
     out = capsys.readouterr().out
-    assert "ACTIVE BOARD VERSION: %s" % json.load(open(REAL))["active"] in out   # live project state: never hardcode
+    assert "ACTIVE BOARD VERSION: W7" in out
     assert "WARNING: CURRENT board missing on disk" in out
     assert "WARNING: no resume file for the active version" in out
-    call(tmp_path, "start-context", "--hook-json")
+    call(b, "start-context", "--hook-json")
     assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]
-    assert open(REAL, "rb").read() == before
+    assert (b / "docs/resume/boards.json").read_bytes() == before
 
 
 def test_commit_does_not_sweep_in_other_staged_files(tmp_path):

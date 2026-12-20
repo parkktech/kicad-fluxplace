@@ -42,6 +42,7 @@ import re
 from . import connectors as CN
 from . import geom as GM
 
+from . import blockdef as _BD
 SIDES = ("left", "right", "top", "bottom")
 NORMAL = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}
 ATTACH_MM = 15.0
@@ -1137,7 +1138,7 @@ def gate(board, cons, spec, out=print, top=12, B=None):
 def cmd_intent(a):
     import json
     from . import constraints as C, questions as QS, routediag as RD, boardwrite as BW
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     S, cons, spec = QS.guard(a, "intent", a.board, cons, spec, topics=("connector-entry",))
     board = a.board

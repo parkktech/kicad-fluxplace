@@ -44,3 +44,13 @@ per distinct value; it never invents or accepts a part number on its own.
     stock_need = 10
     enforce = false               # true: place/schematic stop on a FAIL
     waive = ["PART_MFR_MISSING:^R"]
+
+### Findings without a waiver
+
+| code | meaning |
+|---|---|
+| `PART_UNCONNECTED` | the spec has a netlist and this electrical part is on no net of it (intended: component `"unconnected": "why"`, then INFO) |
+| `FP_UNRESOLVED` | the part is not on the board and its footprint is in neither `[docs] project_libs` nor an installed KiCad library: its pads are unknown (found under another library name: `FP_LIB_UNKNOWN`, WARN) |
+| `BLOCK_NOT_APPROVED`, `BLOCK_RECORD_INCOMPLETE` | a replicated block that does not meet the project's `[blocks]` policy ([schematic.md](schematic.md)) |
+
+`ready --allow-undocumented` does not pass them either.

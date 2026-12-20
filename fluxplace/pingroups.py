@@ -31,6 +31,7 @@ import re
 
 from . import magnetics as MG
 
+from . import blockdef as _BD
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ("PINGRP_PAIR_SPLIT", "PINGRP_ROLE_MISUSE", "PINGRP_TIED_SHORT", "PINGRP_POLARITY", "PINGRP_UNSOURCED",
          "PINGRP_PIN_UNRESOLVED", "PINGRP_NONE_DECLARED")
@@ -234,7 +235,7 @@ def summary(findings):
 def cmd_pin_groups(a):
     import json
     from . import constraints as C, review as R
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     if not spec:
         raise SystemExit("pin-groups: --spec is required (parts declare their groups there)")
     cons = C.load(a.constraints)

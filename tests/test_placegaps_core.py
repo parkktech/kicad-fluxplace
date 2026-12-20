@@ -298,7 +298,8 @@ def test_detect_stage_is_detect_only_and_writes_reports(tmp_path, monkeypatch):
 def test_detect_stage_never_raises(tmp_path):
     r = PG.detect_stage("floorplan", "/no/such/board.kicad_pcb", None, None, str(tmp_path), printer=None)
     assert r["report"] is not None or r["errors"]                                      # unreadable board: errors, not an exception
-    r = PG.detect_stage("floorplan", "/no/such/board.kicad_pcb", {}, {}, "/proc/forbidden/x", printer=lambda *_: 1 / 0)
+    (tmp_path / "file").write_text("")                                                 # a file where a folder is needed
+    r = PG.detect_stage("floorplan", "/no/such/board.kicad_pcb", {}, {}, str(tmp_path / "file" / "x"), printer=lambda *_: 1 / 0)
     assert "line" in r
 
 

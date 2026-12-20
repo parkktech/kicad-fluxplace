@@ -34,6 +34,7 @@ import re
 import subprocess
 from fluxplace import procs as _procs
 
+from . import blockdef as _BD
 MM = 1.0                      # kicad_sch works in mm
 PIN_PITCH = 2.54
 GRID = 1.27
@@ -62,8 +63,7 @@ def refkey(ref):
 
 def from_spec(spec_path):
     """-> (name, [{ref,value,fp,pins:[(pad,net)]}], nets)"""
-    with open(spec_path) as fh:
-        spec = json.load(fh)
+    spec = _BD.load_spec(spec_path)
     pins = {}
     for net, conns in spec["nets"].items():
         for ref, pad in conns:
@@ -258,8 +258,7 @@ def verify(sch_path, spec_path, kicad_cli="kicad-cli"):
         if nodes:
             got[name] = nodes
 
-    with open(spec_path) as fh:
-        spec = json.load(fh)
+    spec = _BD.load_spec(spec_path)
     want = {net: {(r, str(p)) for r, p in conns} for net, conns in spec["nets"].items()}
 
     missing = sorted(set(want) - set(got))

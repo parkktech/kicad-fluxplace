@@ -58,9 +58,10 @@ KICAD_MIN = (10, 0)
 # role and is unaffected: a fab is where the board is made, not where the parts
 # are bought.
 # --------------------------------------------------------------------------
-SOURCING_POLICY = ("DigiKey and Mouser only. No LCSC/jlcparts, no SnapEDA, no "
-                   "vendor CDNs. JLCPCB/PCBWay are fabricators here, not part "
-                   "sources.")
+SOURCING_POLICY = ("Stock and price come from DigiKey and Mouser, the two sources "
+                   "implemented; [sourcing] distributors narrows them. No "
+                   "LCSC/jlcparts or SnapEDA stock figures. Board fabricators "
+                   "are not part sources.")
 FORBIDDEN_SOURCES = ("lcsc", "jlcparts", "snapeda", "octopart", "easyeda")
 
 REQUIREMENTS = [
@@ -254,6 +255,24 @@ def check_one(req):
 
 def check_all():
     return [check_one(r) for r in REQUIREMENTS]
+
+
+def evidence():
+    """What a report must cite about this installation, in check_all()'s record shape: the code revision and the KiCad libraries.
+    Nothing here is a requirement: an unknown revision says so."""
+    import glob
+    import os
+    from . import __version__, codefreeze as CF, schblocks as SB
+    sha = CF._git("rev-parse", "HEAD")
+    dirty = bool(sha) and bool(CF._git("status", "--porcelain", "--", "cli.py", "fluxplace", "plugins"))
+    rows = [("revision", "fluxplace revision", bool(sha),
+             f"{sha or 'unknown (not a git checkout)'}{' +uncommitted changes' if dirty else ''}, version {__version__}")]
+    for kind, pat in (("footprints", "*.pretty"), ("symbols", "*.kicad_sym")):
+        dirs = SB._kicad_dirs(kind)
+        rows.append((f"lib-{kind}", f"KiCad {kind} libraries", bool(dirs),
+                     "; ".join(f"{d} ({len(glob.glob(os.path.join(d, pat)))})" for d in dirs) or "none found"))
+    return [{"key": k, "label": lb, "tier": "evidence", "ok": ok, "detail": d, "why": "recorded with every result", "hint": "",
+             "pip": None, "apt": None, "kind": "evidence"} for k, lb, ok, d in rows]
 
 
 def missing(results=None, tiers=None):

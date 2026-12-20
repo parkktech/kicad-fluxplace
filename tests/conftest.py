@@ -2,7 +2,24 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/ is a package: test helpers (pcbgen, ...) import from here under any xdist order
-import pytest
+GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guard")
+sys.path.insert(0, GUARD)
+import fxguard  # noqa: E402
+import pytest  # noqa: E402
+
+PROJECT_TESTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "project")
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    """Writes outside the temp directory, model calls and network connections are refused and fail the test (tests/guard/fxguard.py)."""
+    log = tmp_path.parent / (tmp_path.name + ".violations")
+    monkeypatch.setenv(fxguard.ENV_LOG, str(log))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(x for x in (GUARD, os.environ.get("PYTHONPATH")) if x))
+    yield
+    if log.exists():
+        pytest.fail("test isolation violated:\n" + "\n".join(sorted(set(log.read_text().splitlines()))), pytrace=False)
+
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +29,7 @@ def _events_isolated(monkeypatch, tmp_path):
     for k in ("FLUXPLACE_EVENTS", "FLUXPLACE_RUN", "FLUXPLACE_STAGE", "FLUXPLACE_NESTED"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(eta, "TIMINGS", str(tmp_path / "_timings" / "timings.jsonl"))
+    monkeypatch.setenv("FLUXPLACE_TIMINGS", str(tmp_path / "_timings" / "timings.jsonl"))       # the same for a cli.py started by a test
     yield
 
 
@@ -88,5 +106,13 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.xdist_group("serial"))
 
 
+def pytest_ignore_collect(collection_path, config):
+    """tests/project reads the project files FLUXPLACE_PROJECT_TESTS names: never part of the generic suite."""
+    if str(collection_path).startswith(PROJECT_TESTS) and not os.environ.get("FLUXPLACE_PROJECT_TESTS"):
+        return True
+    return None
+
+
 def pytest_configure(config):
+    fxguard.install()
     config.addinivalue_line("markers", "replay: slow-tier real-board replay (tests/replay); skipped unless GATE_REPLAY=1")

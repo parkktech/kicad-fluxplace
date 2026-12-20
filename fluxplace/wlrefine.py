@@ -49,6 +49,7 @@ from . import legality as LGL
 from . import netclass as NC
 from . import preroute as PR
 
+from . import blockdef as _BD
 DEFAULTS = {"enabled": False, "time_limit_s": 600.0, "passes": 4, "batch": 40, "max_try": 8, "reach_mm": 3.0, "w_decap": 3.0,
             "w_support": 1.0, "soft_tol_mm": 0.5, "hot_frac": 0.9}
 ROT = {0: (1, 0, 0, 1), 90: (0, 1, -1, 0), 180: (-1, 0, 0, -1), 270: (0, -1, 1, 0)}   # geom.rot for right angles, exact
@@ -900,7 +901,7 @@ def stage_step(board, cons, spec, log=None, check=None):
 def cmd_wl_refine(a):
     from . import constraints as C
     cons = C.load(a.constraints)
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     out = a.out or os.path.splitext(a.board)[0] + ".wl.kicad_pcb"
     if os.path.abspath(out) == os.path.abspath(a.board):
         raise SystemExit("wl-refine: --out must differ from the input board")

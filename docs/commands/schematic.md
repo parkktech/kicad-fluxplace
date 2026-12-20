@@ -44,3 +44,16 @@ V1.5 150 / 117 -> 11; razor-cm5 board 182 / 131 -> 13; razor01-dig 300 / 296 -> 
 ## --layout flat
 
 The original single sheet: every pin a stub + global label (`schematic.py`), same netlist verify.
+
+## Reusable blocks (`replicate`)
+
+A spec can ask for copies of one reviewed block file instead of listing every part:
+
+    "replicate": [{"block": "bank.block.json", "instance": "A", "refs": {"U1": "U101"}, "ports": {"VM": "BANK1_VM"}}]
+
+`schematic` expands it, writes `<out>.spec.json` beside the drawing and verifies the drawing against that; the input spec is not written.
+`parts`, `ready`, `pipeline` and the `--spec` board commands expand it in memory. Block format and the list of refusals:
+`fluxplace/blockdef.py`. `refs` and `ports` must be complete; private nets become `<instance>_<net>`. What a project demands of a block
+(record fields, approved reviews) is its `[blocks]` policy, off by default; a demand that is not met blocks layout and has no waiver.
+
+`schematic` still draws an unfinished spec, and prints `layout: BLOCKED` with the items that no flag bypasses.

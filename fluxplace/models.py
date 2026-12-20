@@ -49,7 +49,12 @@ except ImportError:                                   # run as a script (helper 
 
 
 def credentials():
-    """-> dict with any of DIGIKEY_CLIENT_ID/SECRET, MOUSER_API_KEY found."""
+    """-> the keys found, of the distributors the project asks (redact.asks): no key, no request."""
+    from .redact import asks
+    return {k: v for k, v in _credentials().items() if asks(k.split("_")[0].lower())}
+
+
+def _credentials():
     keys = ("DIGIKEY_CLIENT_ID", "DIGIKEY_CLIENT_SECRET", "MOUSER_API_KEY",
             "NEXAR_CLIENT_ID", "NEXAR_CLIENT_SECRET", "ELEMENT14_API_KEY")
     out = {k: os.getenv(k) for k in keys if os.getenv(k)}

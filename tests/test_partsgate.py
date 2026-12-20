@@ -18,16 +18,16 @@ def _spec():
     return {"components": [
         {"ref": "R1", "value": "10k", "lib": "L", "fp": "R_0603_1608Metric", "mpn": "RC0603FR-0710KL", "mfr": "Yageo"},
         {"ref": "R2", "value": "4.7k", "lib": "L", "fp": "R_0603_1608Metric"},                       # generic passive
-        {"ref": "U1", "value": "AMP", "lib": "L", "fp": "SOIC-8", "mpn": "AMP1234ID", "mfr": "ACME", "package": "SOIC-8",
+        {"ref": "U1", "value": "AMP", "lib": "Package_SO", "fp": "SOIC-8_3.9x4.9mm_P1.27mm", "mpn": "AMP1234ID", "mfr": "ACME", "package": "SOIC-8",
          "pinmap": {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5", "F": "6", "G": "7", "H": "8"}, "pinmap_source": "AMP1234ID.pdf#p4"}],
-        "nets": {"N1": [["R1", "1"], ["U1", "1"]]}}
+        "nets": {"N1": [["R1", "1"], ["U1", "1"]], "N2": [["R2", "1"], ["U1", "2"]]}}
 
 
 def _facts(models=True):
     m = ["${KIPRJMOD}/m.step"] if models else []
     return {"board_path": "/x/b.kicad_pcb", "parts": {r: {"footprint": f, "models": list(m), "pads_total": n}
                                                       for r, f, n in (("R1", "R_0603_1608Metric", 2), ("R2", "R_0603_1608Metric", 2),
-                                                                      ("U1", "SOIC-8", 8))}}
+                                                                      ("U1", "SOIC-8_3.9x4.9mm_P1.27mm", 8))}}
 
 
 def _ds(tmp):

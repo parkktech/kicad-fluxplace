@@ -1,6 +1,6 @@
 """gaps.py: classify, guard, rung dispatch and the close loop. Fakes only: no kicad-cli, no pcbnew boards."""
 from fluxplace import procs as _procs_mod
-import hashlib, json, os, shutil, sys
+import hashlib, json, os, shutil, sys, time
 from collections import Counter
 import pytest
 from fluxplace import refusal as refusal_mod
@@ -1017,10 +1017,14 @@ def test_rung_cap_flow_override_minutes(monkeypatch, loop):
 
 
 def test_rung_cap_keeps_small_remaining_budget(monkeypatch, loop):
-    seen = []
+    """The rung gets all that is left of a budget under the cap: 100 s less what the close has used, no share taken off."""
+    seen, at = [], []
     _ctx_spy(monkeypatch, seen)
+    for r in GP.DISPATCH["open-free"]:
+        monkeypatch.setitem(GP.RUNGS, r, lambda *a, _f=GP.RUNGS[r]: at.append(time.monotonic()) or _f(*a))
+    t0 = time.monotonic()
     _close(loop["board"], loop["work"], budget_min=100 / 60, attempts=loop["attempts"], log=lambda m: None)
-    assert seen[0] == pytest.approx(100, abs=1)
+    assert 100 - (at[0] - t0) - 0.5 <= seen[0] <= 100
 
 
 def test_attempt_cand_is_refused_candidate_vector(monkeypatch, loop):

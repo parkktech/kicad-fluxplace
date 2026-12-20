@@ -11,7 +11,7 @@ import time
 
 from . import events as EV
 
-TIMINGS = os.path.join(os.path.expanduser("~"), ".config", "fluxplace", "timings.jsonl")
+TIMINGS = os.environ.get("FLUXPLACE_TIMINGS") or os.path.join(os.path.expanduser("~"), ".config", "fluxplace", "timings.jsonl")
 HISTORY_N = 20
 TICK_S = 60.0
 DEFAULT_SECS = {"ready": 5, "place": 600, "pairs": 900, "lookahead": 2400, "route": 3600, "close": 3600,

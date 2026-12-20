@@ -212,3 +212,103 @@ def test_check_bom_budget_and_summary():
     assert out[0]["level"] == "FAIL" and "bom-opt" in out[1]["msg"]
     out = R.run(dict(f), spec=SPEC, cons={"bom": {"max_parts": 5}})
     assert [x["code"] for x in out if x["code"].startswith("BOM_")] == ["BOM_SUMMARY"]
+
+
+# ---------------------------------------------------------------- [[bom.alternative]]
+def _alt(small, approved="D1", **base):
+    opt = {"name": "2512", "facts": {"power_w": 2.0, "tolerance_pct": 1.0}, "part_mm2": 21.0, "support_mm2": 0.0, "escape_mm2": 4.0, "source": "fixture"}
+    return {"bom": {"alternative": [{"name": "shunt", "refs": ["R*"], "approved": approved, "require": {"power_w_min": 1.0, "tolerance_pct_max": 1.0},
+                                     "option": [dict(opt, **base), dict(opt, **dict({"name": "0603", "part_mm2": 4.0}, **small))]}]}}
+
+
+def _alt_run(cons, n=4):
+    from fluxplace import bomopt as BO
+    comps = [{"ref": f"R{i}", "value": "5m", "fp": "R_2512"} for i in range(1, n + 1)]
+    r = BO.analyze(comps, {}, None, cons)
+    return r["alternatives"][0], {f["code"]: f for f in r["findings"]}
+
+
+def test_smaller_package_below_its_rating_is_rejected_whatever_it_saves():
+    a, f = _alt_run(_alt({"facts": {"power_w": 0.1, "tolerance_pct": 1.0}}))
+    assert a["ranking"] == ["2512"] and a["options"][1]["status"] == "rejected" and a["options"][1]["delta_mm2"] == -68.0
+    assert "power_w 0.1 below the minimum 1" in f["BOM_ALT_REJECTED"]["msg"] and f["BOM_ALT_REJECTED"]["level"] == "INFO"
+    a, f = _alt_run(_alt({}, facts={"power_w": 2.0, "tolerance_pct": 5.0}))
+    assert a["ranking"] == ["0603"] and f["BOM_ALT_REJECTED"]["level"] == "FAIL"           # the part in the design itself
+
+
+def test_small_part_with_a_large_support_circuit_loses():
+    assert _alt_run(_alt({}))[0]["ranking"] == ["0603", "2512"]
+    assert _alt_run(_alt({"support_mm2": 12.0, "escape_mm2": 10.0}))[0]["ranking"] == ["2512", "0603"]
+
+
+def test_unknown_fact_area_or_approval_is_not_ranked():
+    a, f = _alt_run(_alt({"facts": {"tolerance_pct": 1.0}}))
+    assert a["ranking"] == ["2512"] and a["options"][1]["reasons"] == ["power_w unknown"] and "BOM_ALT_UNKNOWN" in f
+    assert _alt_run(_alt({"escape_mm2": None}))[0]["options"][1]["status"] == "unknown"
+    assert _alt_run(_alt({}, approved=None))[0]["ranking"] == ["0603", "2512"]       # approval is the project's policy, off by default
+    c = _alt({}, approved=None)
+    c["bom"]["alternatives_need_approval"] = True
+    assert _alt_run(c)[0]["ranking"] == []
+
+
+def _ds(tmp_path, mpn="PART1", **facts):
+    import hashlib, json
+    d = tmp_path / "ds"
+    d.mkdir(exist_ok=True)
+    (d / "p.pdf").write_bytes(b"sheet")
+    (d / "datasheets.json").write_text(json.dumps({mpn: {"file": "p.pdf", "sha256": hashlib.sha256(b"sheet").hexdigest(),
+                                                         "facts": {k: {"value": v, "source": "p2"} for k, v in facts.items()}}}))
+    return str(d)
+
+
+def _one(tmp_path, ds, require, option=None, **row):
+    from fluxplace import bomopt as BO
+    lib = tmp_path / "own.pretty"
+    lib.mkdir(exist_ok=True)
+    (lib / "P.kicad_mod").write_text('(footprint "P" (fp_rect (start -3 -2) (end 3 2) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))'
+                                     ' (fp_line (start -9 -9) (end 9 9) (layer "F.Fab")))')
+    cons = {"docs": {"datasheets": ds, "project_libs": [str(lib)]}, "env": row.pop("env", {}), "bom": {"derate": row.pop("project_derate", {}), "alternative": [
+        dict({"name": "n", "refs": ["R*"], "require": require, "option": option or [{}]}, **row)]}}
+    r = BO.analyze([{"ref": f"R{i}", "value": "5m", "lib": "own", "fp": "P", "mpn": "PART1"} for i in (1, 2)], {}, None, cons)
+    return r["alternatives"][0]["options"], {f["code"]: f for f in r["findings"]}
+
+
+def test_fitted_part_is_checked_against_its_own_datasheet(tmp_path):
+    o, f = _one(tmp_path, _ds(tmp_path, power_w=2.0), {"power_w_min": 1.0})
+    assert o[0]["status"] == "ok" and o[0]["mpn"] == "PART1" and o[0]["facts"]["power_w"] == {"value": 2.0, "source": "p.pdf p2"} and "BOM_ALT_RANK" not in f
+    o, f = _one(tmp_path, _ds(tmp_path, power_w=2.0), {"power_w_min": 1.5}, project_derate={"power_w": 0.5})
+    assert f["BOM_ALT_REJECTED"]["level"] == "FAIL" and "power_w 2 x 0.5 = 1 below the minimum 1.5" in f["BOM_ALT_REJECTED"]["msg"]
+    assert _one(tmp_path, _ds(tmp_path, power_w=2.0), {"power_w_min": 1.5}, project_derate={"power_w": 0.5}, derate={"power_w": 0.8})[0][0]["status"] == "ok"
+
+
+def test_rating_falls_with_temperature_only_at_a_known_temperature(tmp_path):
+    ds = _ds(tmp_path, power_w=2.0, power_w_vs_temp=[[70, 1.0], [170, 0.0]])
+    assert "no at_c" in _one(tmp_path, ds, {"power_w_min": 1.5})[0][0]["reasons"][0]
+    o, _f = _one(tmp_path, ds, {"power_w_min": 1.5}, env={"temp_max_c": 120})
+    assert o[0]["reasons"] == ["power_w 2 x 0.5 at 120 C = 1 below the minimum 1.5"]
+    assert _one(tmp_path, ds, {"power_w_min": 1.5}, env={"temp_max_c": 120}, at_c=70)[0][0]["status"] == "ok"
+
+
+def test_evidence_that_is_gone_or_changed_is_unknown(tmp_path):
+    ds = _ds(tmp_path, power_w=2.0)
+    (tmp_path / "ds" / "p.pdf").write_bytes(b"another revision")
+    o, f = _one(tmp_path, ds, {"power_w_min": 1.0})
+    assert o[0]["status"] == "unknown" and "not the file the facts" in f["BOM_ALT_UNKNOWN"]["msg"]
+    o, _f = _one(tmp_path, ds, {"power_w_min": 1.0}, [{"mpn": "NOBODY", "facts": {"power_w": 3.0}}])
+    assert o[0]["reasons"] == ["power_w has no source"]
+
+
+def test_application_needs_and_the_size_from_the_footprint(tmp_path):
+    ds = _ds(tmp_path, terminals=4, grade="B", body_mm=[6.4, 3.2])
+    opts = [{"support_mm2": 0, "escape_mm2": 1.0}, {"name": "x", "facts": {"terminals": 2, "grade": "A"}, "source": "s", "part_mm2": 5.0, "support_mm2": 0, "escape_mm2": 0}]
+    o, _f = _one(tmp_path, ds, {"terminals_is": 4, "grade_in": ["A", "B"]}, opts)
+    assert o[1]["reasons"] == ["terminals is 2, needs 4"] and o[0]["area_mm2"] == 50.0
+    assert o[0]["reasons"] == ["the body 6.4 x 3.2 mm is larger than the courtyard 6 x 4 mm of own:P"]
+
+
+def test_repeated_groups_without_an_alternative_are_listed():
+    from fluxplace import bomopt as BO
+    comps = [{"ref": f"{k}{i}", "value": "x", "fp": "R_0402"} for k in "RU" for i in range(1, 6)]
+    codes = {f["code"]: f for f in BO.analyze(comps, {}, None, _alt({}))["findings"]}
+    assert codes["BOM_ALT_NOT_EVALUATED"]["refs"] == ["U1", "U2", "U3", "U4", "U5"]
+    assert "BOM_ALT_NOT_EVALUATED" not in {f["code"] for f in BO.analyze(comps, {}, None, {})["findings"]}

@@ -152,7 +152,7 @@ class Placer:
         self.max_rounds = int(pl.get("max_rounds", 6))
         self.origin = self.snapshot()
         self.bad0 = self.issues()
-        self.templates = TP.load(B, self.cons)
+        self.templates = TP.load(B, self.cons, spec)
         self.groups = {}         # template name -> refs, rigid after the template is placed
         self.reports = []
         self.best = None         # (score, snapshot)
@@ -293,6 +293,15 @@ class Placer:
             return
         L = LGL.Legal(self.B, self.cons, self.fixed)
         for t in self.templates:
+            if t["kind"] == "replicate":                 # rigid copies: each one its own group, nothing re-seated inside it
+                mv, rep = TP.place_replica(self.B, self.cons, t, self.fixed, legal=L)
+                self.moves.update(mv)
+                self._nets()
+                self.log(f"template {rep['name']} (replicate): {rep['placed']} of {rep['copies']} placed" + "".join(f"; REFUSED {x}" for x in rep["refused"]))
+                self.groups[t["name"]] = list(t["instance"]["refs"].values())
+                for i, (refs, _at) in t["copies"].items():
+                    self.groups[f"{t['name']}.{i}"] = list(refs.values())
+                continue
             mv, rep = TP.place(self.B, self.cons, self.spec, t, self.cls, self.fixed, log=self.log, legal=L)
             self.moves.update(mv)
             self._nets()

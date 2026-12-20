@@ -391,6 +391,11 @@ class GlobalRoute:
             y0, y1 = ay + (by - ay) * t0, ay + (by - ay) * t1
             self._add_rect("copper", (min(x0, x1) - hw, min(y0, y1) - hw, max(x0, x1) + hw, max(y0, y1) + hw), [l], g)
 
+    def _via_span(self, rec):
+        """Layer ids a planned via's copper stands on: the pad's layer down to its escape layer, or every layer."""
+        a, b = self.lid.get(rec.get("layer")), self.lid.get(rec.get("escape_layer"))
+        return range(self.nl) if a is None or b is None else range(min(a, b), max(a, b) + 1)
+
     def _plan_vias(self):
         self.remove_tag("planvia")
         r = self.pr["via_mm"] / 2
@@ -398,7 +403,7 @@ class GlobalRoute:
         for rec in self.plan.pins.values():
             v = rec.get("via")
             if v:
-                self._add_rect("planvia", (v[0] - r, v[1] - r, v[0] + r, v[1] + r), range(self.nl), g)
+                self._add_rect("planvia", (v[0] - r, v[1] - r, v[0] + r, v[1] + r), self._via_span(rec), g)
                 self.via_used[self.cell_of(v[0], v[1])] += 1
 
     # ------------------------------------------------------------------ capacity
@@ -481,7 +486,8 @@ class GlobalRoute:
         part = self.B["parts"][ref]
         if rec and rec.get("kind") == "via":
             x, y = rec["via"]
-            return None, self.cell_of(x, y), (x, y), "via"
+            own = self.lid.get(rec.get("escape_layer"))                      # a microvia ends on one layer, a through via on all
+            return None if own is None else [own], self.cell_of(x, y), (x, y), "via"
         lay = [self.lid[l] for l in q["layers"] if l in self.lid]
         allowed = None if (q["tht"] or len(lay) > 1) else lay
         x, y = q["x"], q["y"]

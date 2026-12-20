@@ -189,7 +189,9 @@ def _same(listed, mpn):
 def _lcsc_codes(mpn):
     """LCSC codes for an MPN: jlcsearch (community mirror) first, JLCPCB's parts-search endpoint second; the full MPN, then
     the MPN with trailing packaging characters dropped (a listing may carry another reel code)."""
-    from . import sourcing as S
+    from . import redact as RD, sourcing as S
+    if not RD.asks("lcsc"):
+        return []
     n = re.sub(r"[^A-Za-z0-9]", "", mpn)
     seen, codes = set(), []
     for q in [mpn] + [n[:-k] for k in (1, 2) if len(n) - k >= 8]:

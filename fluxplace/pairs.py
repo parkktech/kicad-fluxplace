@@ -28,6 +28,7 @@ import numpy as np
 from . import pairgeo as G
 from . import pairlay as PL
 
+from . import blockdef as _BD
 KIND_RANK = {"pcie": 0, "usb3": 0, "eth": 1, "usb2": 2, "other": 3, "audio": 4}
 FLOOR = 0.127
 
@@ -1906,7 +1907,7 @@ def cmd_only(a, cons, spec):
 def cmd_pairs(a):
     from . import constraints as C
     cons = C.load(a.constraints)
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     if getattr(a, "only", None):
         return cmd_only(a, cons, spec)
     out = None if a.plan_only else (a.out or os.path.splitext(a.board)[0] + ".pairs.kicad_pcb")

@@ -34,6 +34,7 @@ from . import routediag as RD
 from . import routestatus as RS
 from . import snapshot as SN
 
+from . import blockdef as _BD
 DEFAULTS = {"enabled": False, "max_rounds": 10, "no_gain_rounds": 2, "jobs": 4, "judge_top": 4, "judge_min": 4.0,
             "cands": 12, "ladder_budget_min": 15.0, "hot": 0.5, "nudge_mm": [0.5, 1.0, 2.0], "move_routed": True,
             "guard_opens": 2, "guard_vias_frac": 0.03, "budget_min": 45.0, "relieve_empty_rounds": 2}
@@ -605,7 +606,7 @@ def _worker(jobfile):
         acfg = job["a"]
         a = SimpleNamespace(**acfg)
         cons = C.load(acfg["constraints"]) if acfg.get("constraints") else {}
-        spec = json.load(open(acfg["spec"])) if acfg.get("spec") else None
+        spec = _BD.load_spec(acfg["spec"]) if acfg.get("spec") else None
         P = params(cons)
         P["judge_min"] = float(job["judge_min"])
         j = judge(a, job["board"], job["dir"], P, cons, spec)

@@ -41,7 +41,10 @@ def refill(board, out=None):
 
 
 def _helper(board, fill):
-    r = _procs.run([PY, RC.HELPER, board] + (["--fill"] if fill else []), capture_output=True, text=True, timeout=900)
+    for _try in (1, 2):                            # the KiCad process can die under load (drcguard.drc_json has the same second try)
+        r = _procs.run([PY, RC.HELPER, board] + (["--fill"] if fill else []), capture_output=True, text=True, timeout=900)
+        if r.returncode == 0:
+            break
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout)[-300:])
     return json.loads([l for l in r.stdout.splitlines() if l.startswith("{")][-1])

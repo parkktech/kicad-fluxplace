@@ -53,7 +53,8 @@ def plan_params(cons=None, **over):
     pr["clearance_mm"] = max(pr["clearance_mm"], float((((cons or {}).get("fab")) or {}).get("min_clearance_mm", 0)))
     # the owner's floor (`[plan] floor_mm`, default 0.127): a lower [plan] value is raised to it and recorded, unless the caller is
     # deliberately evaluating a sub-floor option (`[plan] allow_subfloor = true`, plan-options only; such results are never offered)
-    pr["floor_mm"] = float(pc.get("floor_mm", 0.127))
+    from . import hdi as HD
+    pr["floor_mm"] = float(pc.get("floor_mm", HD.default_floor(cons)))
     pr["floor_clamped"] = []
     if not pc.get("allow_subfloor"):
         for k in ("track_mm", "clearance_mm", "design_track_mm", "design_clearance_mm"):
@@ -569,6 +570,10 @@ def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs
             rec["cands"] = len(cand[(best_ph, key)])
     _stub_conflicts(plan, needs, pr)
     plan.stats = {"phase": best_ph, "sites_tested": len(site_cache), "needs": len(needs)}
+    from . import hdi as HD
+    micro = HD.escape(B, cons, pr, plan, ob)
+    if micro:
+        plan.stats["microvia"] = micro
     _findings(B, pr, plan, parts, ob, fine_refs)
     _oversubscribed(B, pr, plan, parts, ob, fine_refs, site_ok, best_ph)
     plan.findings = plan.extra + plan.findings

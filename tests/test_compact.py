@@ -142,10 +142,21 @@ def test_intake_scripted():
     out = []
     intent = IN.run(ask=lambda p: next(script, ""), say=out.append)
     assert intent["interfaces"][0]["placement"] == "remote"
-    assert "DT-compatible" in intent["interfaces"][0]["panel_connector"] or \
-           intent["interfaces"][0]["panel_connector"]
+    assert intent["interfaces"][0]["panel_connector"] == IN.UNDECIDED and "environment" not in intent
     assert intent["mounting"]["holes"] is True
     assert intent["mounting"]["pattern"] == "corners"
+
+
+def test_intake_prefers_nothing_the_project_did_not_name():
+    from fluxplace import intake as IN
+    ask = lambda: (lambda p, it=iter(["power", "1", "", "2"]): next(it, ""))
+    row = IN.run(ask=ask(), say=lambda s: None)["interfaces"][0]
+    assert row["board_connector"] == row["panel_connector"] == IN.UNDECIDED
+    cat = {"on_board": {"ours": ["Our header", "lib:X"]}, "panel": {"power": "our bulkhead"}, "environment": "industrial", "transient": "none"}
+    it = iter(["power", "1", "1", "2"])
+    r = IN.run(ask=lambda p: next(it, ""), say=lambda s: None, answers={"catalog": cat})
+    assert (r["interfaces"][0]["board_connector_note"], r["interfaces"][0]["panel_connector"]) == ("lib:X", "our bulkhead")
+    assert (r["environment"]["location"], r["environment"]["transient"]) == ("industrial", "none")
 
 
 def test_intake_answers_passthrough():

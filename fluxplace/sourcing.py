@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .redact import urlopen as _redact_urlopen, redact as _redact, setting as _redact_setting, HostSkipped
+from .redact import urlopen as _redact_urlopen, redact as _redact, setting as _redact_setting, asks as _asks, HostSkipped
 
 from .models import credentials
 
@@ -568,6 +568,7 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
                 cache[mpn] = {"_t": time.time(), "dk": dk, "mo": mo}
             elif not tr:           # a skipped host / a 429 says nothing about the part: not cached; any other failure is, with the good half
                 cache[mpn] = {"_t": time.time(), "_neg": True, "errs": errs, "dk": dk, "mo": mo}     # short-lived: see NEG_TTL
+        dk, mo = dk if _asks("digikey") else None, mo if _asks("mouser") else None               # a cached row of a distributor the project does not ask
         verdict, stock = grade(dk, mo, req, errors=errs)
         if hand and verdict != "ERR":
             verdict = "INFO" if verdict == "OK" else "WARN"

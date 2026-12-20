@@ -21,6 +21,7 @@ courtyards of fixed parts that belong to no block assigned there.
 REGION_OVERFULL (FAIL): a region/side above the utilisation limit, or a part (>= 25 mm2) that has no
 free rectangle its size (either orientation) anywhere in its region's free area (the "no slot" case).
 Blocks sharing a region/side are judged together.
+ENVELOPE_COLLISION / ENVELOPE_UNKNOWN (FAIL): the enclosure in three dimensions, when [enclosure] declares one (envelope.py).
 """
 import fnmatch
 import math
@@ -219,7 +220,8 @@ def check(B, cons=None, spec=None, fixed=None):
                     findings.append(_f("FAIL", "REGION_OVERFULL",
                                        f"{name} side {side}: no free slot for {r} ({w:.1f} x {h:.1f} mm) in the "
                                        f"{fa:.0f} mm2 free area", refs=[r], value=round(a, 1), limit=0))
-    return findings, rows
+    from . import envelope as EN
+    return findings + EN.findings(B, cons), rows
 
 
 def PCK_fixed(B, cons):
@@ -236,6 +238,9 @@ def format_text(findings, rows, title=""):
                      f"{r['free']:9.0f} {100 * r['util']:5.0f}%  {', '.join(r['blocks'])}")
     for f in findings:
         L.append(f"  {f['level']:4s} {f['code']}: {f['msg']}")
-    n = sum(1 for f in findings if f["level"] == "FAIL")
-    L.append(f"  RESULT: {'REGION_OVERFULL (%d)' % n if n else 'fits'}")
+    n = {}
+    for f in findings:
+        if f["level"] == "FAIL":
+            n[f["code"]] = n.get(f["code"], 0) + 1
+    L.append("  RESULT: " + (", ".join(f"{k} ({v})" for k, v in n.items()) or "fits"))
     return "\n".join(L)

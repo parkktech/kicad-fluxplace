@@ -1603,19 +1603,23 @@ def check_via_types(facts, cons):
     ([fab] blind_vias / buried_vias / microvias = true)."""
     vias = facts.get("vias") or []
     if not vias:
-        return []
+        from . import hdi as HD
+        return HD.check(cons)
     fab = (cons or {}).get("fab", {})
     allowed = {k for k, key in (("blind", "blind_vias"), ("buried", "buried_vias"),
                                 ("micro", "microvias")) if fab.get(key)}
+    from . import hdi as HD
+    own = HD.check(cons, vias)
+    allowed |= {s["kind"] for s in HD.structures(cons)[0]}           # a declared structure says the process has it; HD.check compares the sizes
     bad = [v for v in vias if v["type"] != "through" and v["type"] not in allowed]
     if not bad:
-        return []
+        return own
     bad.sort(key=lambda v: (v["net"], v["x"], v["y"]))
     detail = "; ".join(f"{v['net']} ({v['x']:g},{v['y']:g}) {v['layers']}"
                         for v in bad[:10])
     if len(bad) > 10:
         detail += f"; ... {len(bad) - 10} more"
-    return [_f(FAIL, "VIA_TYPE",
+    return own + [_f(FAIL, "VIA_TYPE",
                f"{len(bad)} blind/buried/micro via(s) on a through-via-only "
                f"profile: {detail} — set [fab] blind_vias / buried_vias / "
                f"microvias = true if the quoted fab process supports them, "

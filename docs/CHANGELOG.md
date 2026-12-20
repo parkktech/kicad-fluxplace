@@ -1,5 +1,28 @@
 # Change log (moved from the README)
 
+## 0.10.0 - 2026-12-19
+
+New, inactive until a project declares it: replicated circuit blocks (`docs/commands/blocks.md`), 3D envelopes (`floorplan-check.md`), ratings and
+derating from the datasheet on file (`bom-opt.md`), via structures and microvia escape (`review.md`), case comparison (`plan-compare.md`),
+`[sourcing] distributors`. Reports carry a provenance record.
+
+Behavior that changed:
+- `ready` stops on a fitted part with no connection and on a footprint no library holds, also with `--allow-undocumented`. State an intended one with
+  `"unconnected": "why"` in the spec.
+- `intake` records an unanswered question as `undecided`.
+- `patch`, `launder`, `auto` take the fab profile from the project's `[fab]` before the old default.
+- `FLUXPLACE_AI=0` switches off every model call; model calls no longer load user or project settings.
+- The congestion verdict no longer depends on the footprint order in the file; scores of existing boards can move slightly.
+
+## 2026-12-19
+
+- parts/ready: an electrical part on no net (PART_UNCONNECTED) and a footprint in no library (FP_UNRESOLVED) block layout, no waiver
+- reusable blocks: `replicate` in a spec expands a reviewed block file; templates `kind = "replicate"` copies its placement
+- floorplan-check / anchor-check / map: connector, lever, lid and boss envelopes in three dimensions ([enclosure])
+- bom-opt: [[bom.alternative]] judges replacements on ratings before whole-circuit area
+- plan-compare CASES.toml: enclosure and fabrication cases, reproducible ranking, reopened checks
+- doctor reports the code revision and the KiCad libraries; `__version__` matches pyproject (0.9.0)
+
 ## 2026-11-27
 
 - re-net/incremental runs strip foreign copper on swapped/new pads before the zone refill (open_pads)

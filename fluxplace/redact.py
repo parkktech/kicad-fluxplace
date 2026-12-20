@@ -59,6 +59,8 @@ def configure(cons):
     _CFG.clear()
     try:
         _CFG.update({k: v for k, v in ((cons or {}).get("parts") or {}).items() if k in DEFAULTS})
+        if "distributors" in ((cons or {}).get("sourcing") or {}):
+            _CFG["distributors"] = [str(x).lower() for x in cons["sourcing"]["distributors"]]
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -74,6 +76,19 @@ def setting(key):
         except (TypeError, ValueError):
             continue
     return DEFAULTS[key]
+
+
+def distributors():
+    """The distributors a lookup may ask: env FLUXPLACE_DISTRIBUTORS (comma list) > [sourcing] distributors > every one with credentials."""
+    import os
+    raw = os.environ.get("FLUXPLACE_DISTRIBUTORS")
+    return [x.strip().lower() for x in raw.split(",") if x.strip()] if raw is not None else _CFG.get("distributors")
+
+
+def asks(name):
+    """May this source be asked?  Names: digikey, mouser, nexar, element14, lcsc."""
+    d = distributors()
+    return d is None or name in d
 
 
 def _limits():

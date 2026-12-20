@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 
 from . import boardfile as BF
 
+from . import blockdef as _BD
 __all__ = ["load_sch_netlist", "board_truth", "diff", "apply", "sync", "format_diff"]
 
 _AUTO = ("unconnected-", "Net-(")
@@ -330,7 +331,7 @@ def apply(spec, d):
 
 def sync(board, sch, spec_path, write=False, log=print, ds_dir=None):
     """Diff (and with write=True, apply in place with a backup + change log).  Returns (diff, exit_code)."""
-    spec = json.load(open(spec_path))
+    spec = _BD.load_spec(spec_path)
     from . import sourcing as SRC
     mp_path = SRC.find_map(board)
     mp = {}
@@ -346,6 +347,7 @@ def sync(board, sch, spec_path, write=False, log=print, ds_dir=None):
         return d, 2
     rc = 1 if d["fails"] else 0
     if write and n:
+        _BD.refuse_write(spec_path, "spec-sync")
         bak = f"{spec_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
         shutil.copy2(spec_path, bak)
         out = apply(spec, d)

@@ -3,9 +3,14 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as G
+import pytest
 from fluxplace import boardtext as BT, snapvias as SV, routeconn as RC, routediag as RD
 
-RC.PY = "/nonexistent/python3"
+
+@pytest.fixture(autouse=True)
+def _text_connectivity(monkeypatch):
+    """No pcbnew helper in this file: the text connectivity answers.  Per test, so it cannot leak into other files."""
+    monkeypatch.setattr(RC, "PY", "/nonexistent/python3")
 
 
 def seg(a, b, net="N0", layer="F.Cu", w=0.15, extra=""):

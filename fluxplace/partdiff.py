@@ -19,6 +19,7 @@ import re
 from . import pingroups as PG
 from . import questions as QS
 
+from . import blockdef as _BD
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 
 
@@ -105,11 +106,11 @@ def cmd_part_diff(a):
     cons = C.load(a.constraints)
     sess = QS.Session(a.spec or (a.specs[0] if a.specs else "part-diff"), cons, QS.parse_answers(a.answer), a.assume_defaults, "part-diff")
     if a.specs and len(a.specs) == 2:
-        old, new = (json.load(open(p)) for p in a.specs)
+        old, new = (_BD.load_spec(p) for p in a.specs)
         findings, tables = compare_specs(old, new, _mm(a.mpn_map_old), _mm(a.mpn_map_new))
         label = f"{os.path.basename(a.specs[0])} -> {os.path.basename(a.specs[1])}"
     elif a.spec and a.ref and a.new_mpn:
-        spec = json.load(open(a.spec))
+        spec = _BD.load_spec(a.spec)
         o = next((c for c in spec.get("components", []) if c.get("ref") == a.ref), None)
         if not o:
             raise SystemExit(f"part-diff: {a.ref} is not in {a.spec}")

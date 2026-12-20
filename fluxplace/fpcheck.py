@@ -14,6 +14,7 @@ distance, so rotated and rounded pads are measured on their real outline (no rec
 
 Codes (FAIL unless noted): FP_PAD_CLEARANCE, FP_PAD_HOLE_CLEARANCE, FP_KEEPOUT_SELF, FP_PAD_OUTSIDE_COURTYARD (WARN),
 FP_UNREADABLE, FP_UNCHECKED (pcbnew missing: the geometry is NOT CHECKED, which is a blocker, not a pass),
+FP_UNRESOLVED (the spec names a footprint that is in no library and not on the board: its pads are unknown), FP_LIB_UNKNOWN (WARN),
 LANDPATTERN_PAD_MISMATCH / _MISSING / _EXTRA, LANDPATTERN_VENDOR_MISSING.
 """
 import glob
@@ -348,6 +349,36 @@ def apply_allow(findings, spec, ds_dir=None):
     return out
 
 
+def unresolved(spec, cons=None, facts=None, ds_dir=None, refs=None):
+    """FP_UNRESOLVED per spec part that is not on the board and whose footprint is in neither [docs] project_libs nor an installed
+    KiCad library.  Found only under another library name: FP_LIB_UNKNOWN (WARN).  `refs` limits the parts.  No installed library at
+    all: one finding, the footprints are NOT CHECKED."""
+    from . import review as R, schblocks as SB
+    docs = (cons or {}).get("docs", {})
+    drawn = R.project_drawn(docs.get("project_libs", ()), ds_dir or docs.get("datasheets"))
+    on_board = set((facts or {}).get("parts") or ())                # its pads are on the board; a different name is PART_FOOTPRINT_MISMATCH
+    roots, out, seen = SB._kicad_dirs("footprints"), [], {}
+    for c in (spec or {}).get("components", []):
+        ref, lib, name = c.get("ref"), c.get("lib") or "", str(c.get("fp") or "").split(":")[-1]
+        if ":" in str(c.get("fp") or ""):
+            lib = str(c["fp"]).split(":")[0]
+        if not name or not lib or c.get("dnp") or (refs is not None and ref not in refs) or name in drawn or ref in on_board:
+            continue
+        if not roots:
+            return [_f(FAIL, "FP_UNCHECKED", "no KiCad footprint library found: the spec's footprints are NOT CHECKED")]
+        if (lib, name) not in seen:
+            own = any(os.path.isfile(os.path.join(d, lib + ".pretty", name + ".kicad_mod")) for d in roots)
+            seen[lib, name] = lib if own else next((os.path.basename(os.path.dirname(f))[:-7] for d in roots for f in sorted(
+                glob.glob(os.path.join(d, "*.pretty", glob.escape(name) + ".kicad_mod")))), None)
+        at = seen[lib, name]
+        if at and at != lib:
+            out.append(_f(WARN, "FP_LIB_UNKNOWN", f"{ref}: library {lib} not found; {name} exists in {at} - name the library the part uses", [ref]))
+        elif not at:
+            out.append(_f(FAIL, "FP_UNRESOLVED", f"{ref}: footprint {lib}:{name} is in no library ([docs] project_libs, installed KiCad) "
+                          "- pads unknown, layout cannot start", [ref]))
+    return out
+
+
 def refused_waivers(waivers):
     """INFO findings for each waiver entry that names an FP_* / LANDPATTERN_* code (the waiver is not applied)."""
     out = []
@@ -381,6 +412,7 @@ def gate_findings(spec, cons, facts, ds_dir=None, board_path=None):
             refs = [r for r, p in (facts or {}).get("parts", {}).items() if (p.get("footprint") or "").split(":")[-1] == name]
             out.append(dict(f, refs=refs or []))
     out += table_findings(facts, spec, ds_dir or docs.get("datasheets"))
+    out += unresolved(spec, cons, facts, ds_dir)
     return apply_allow(out, spec, ds_dir or docs.get("datasheets"))
 
 

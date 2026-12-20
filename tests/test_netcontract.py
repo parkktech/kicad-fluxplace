@@ -69,33 +69,34 @@ def test_old_copper_is_not_judged_only_added_copper(tmp_path):
     assert BW.contract_check(prev, new, CONS)["ok"]
 
 
+def tables_agree(path, cons):
+    from fluxplace import batchroute as BR, drcguard as DG, lockpolicy as LP, ripolicy as RP
+    B = RD.load(path)
+    cls = NC.classify(B, cons)
+    con = NC.contract(B, cons, cls=cls)
+    names = sorted(con)
+    prot = DG.protected_nets(cons, names)
+    ctl = RP.controlled_nets(cls, cons, names)
+    for n, e in con.items():
+        assert e["protected"] == (n in prot)
+        assert e["controlled"] == ctl.get(n)
+        assert e["lock"] == LP.level(n, cons, names)
+        assert e["rank"] == BR.CONTROLLED.get(e["class"])
+        if e["protected"] and e["class"] == "rf":
+            assert e["lock"] == "hard" and e["owner"] == "rf" and e["layers"]
+        if e["class"] == "pair":
+            assert e["owner"] == "pairs"
+        if n in cls:
+            assert cls[n]["owner"] in set(NC.OWNER.values()) | {"router"}
+
+
 def test_the_tables_agree_on_every_net_of_the_corpus_boards(tmp_path):
     """Property: the contract and the five former tables (protected, controlled, lock level, routing rank, owner) are consistent per net."""
-    from fluxplace import batchroute as BR, drcguard as DG, lockpolicy as LP, ripolicy as RP
-    boards = [mk(tmp_path, "a.kicad_pcb", "")]
-    W16 = "/var/kicad/utv-comms-bridge/W16"
-    default = os.pathsep.join(os.path.join(W16, x) for x in ("stageA/models-1/out.kicad_pcb", "view/finish2-route.kicad_pcb"))
-    for extra in (os.environ.get("FLUXPLACE_CORPUS_BOARDS") or default).split(os.pathsep):
-        if extra and os.path.isfile(extra):
-            boards.append(extra)
+    boards = [mk(tmp_path, "a.kicad_pcb", ""), mk(tmp_path, "b.kicad_pcb", _fp("U3", 50, "USB_DP", "GND") + _fp("U4", 60, "USB_DM", "SIG")
+                                                  + seg_w("RF_ANT", (20, 20), (40, 20), 0.3))]
+    boards += [x for x in os.environ.get("FLUXPLACE_CORPUS_BOARDS", "").split(os.pathsep) if x]       # a project's own boards, on request
     for path in boards:
-        B = RD.load(path)
-        cls = NC.classify(B, CONS)
-        con = NC.contract(B, CONS, cls=cls)
-        names = sorted(con)
-        prot = DG.protected_nets(CONS, names)
-        ctl = RP.controlled_nets(cls, CONS, names)
-        for n, e in con.items():
-            assert e["protected"] == (n in prot)
-            assert e["controlled"] == ctl.get(n)
-            assert e["lock"] == LP.level(n, CONS, names)
-            assert e["rank"] == BR.CONTROLLED.get(e["class"])
-            if e["protected"] and e["class"] == "rf":
-                assert e["lock"] == "hard" and e["owner"] == "rf" and e["layers"]
-            if e["class"] == "pair":
-                assert e["owner"] == "pairs"
-            if n in cls:
-                assert cls[n]["owner"] in set(NC.OWNER.values()) | {"router"}
+        tables_agree(path, CONS)
 
 
 def test_a_rails_step_that_lays_inner_copper_on_an_outer_only_rail_is_stripped_at_the_step_not_at_the_commit(tmp_path):

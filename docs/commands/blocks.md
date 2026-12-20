@@ -32,3 +32,6 @@ runs as for every board write (pads, nets, footprints, poses must not change).
 `[placement] blocks_dir` keep priority. With neither present, a `[blocks]` table makes `blocks_of` return the inventory above
 (claims + automatic grouping). With no `[blocks]` table either, the legacy rules apply unchanged, so placement scores do not change
 for boards that do not opt in.
+
+Every command reads the expanded spec. Commands that write the spec back (`spec-sync --write`, `parts-apply`, `spec-check --write`) refuse one that
+replicates blocks: change the block file or the instance instead.

@@ -285,11 +285,12 @@ def test_child_that_never_started_and_one_killed_inside_the_router():
 
 def test_close_ends_with_a_time_line_that_sums_to_the_wall_time(monkeypatch, loop):
     monkeypatch.setitem(GP.RUNGS, "patch", _write("fix"))
-    out = []
+    out, t0 = [], time.monotonic()
     res = _close(loop["board"], loop["work"], attempts=loop["attempts"], log=out.append)
-    t = res["time_accounting"]
+    wall, t = time.monotonic() - t0, res["time_accounting"]
     assert sum(v for k, v in t.items() if k != "total") == pytest.approx(t["total"], abs=0.1)
-    assert abs(t["total"] - res["minutes"] * 60) < 1.0
+    assert 0 < t["total"] <= wall + 0.1 and wall - t["total"] < 1.0                     # against the clock: `minutes` is rounded to 0.1 (6 s)
+    assert res["minutes"] == pytest.approx(t["total"] / 60, abs=0.051)
     assert set(t) == set(CX.CATS) | {"total"}
     assert any(l.startswith("close time ") and "sum 100.0%" in l for l in out)
     assert any("disconnected components with an applicable attempt 1" in l and "connections closed 1" in l for l in out)

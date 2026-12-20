@@ -40,6 +40,7 @@ import urllib.request
 
 from .redact import urlopen as _redact_urlopen
 
+from . import blockdef as _BD
 __all__ = ["datasheet_temp", "fetch", "load_manifest", "page_text", "evidence", "spec_check",
            "PASSIVE_PREFIXES", "manifest_path"]
 
@@ -592,7 +593,7 @@ def collect_mpns(mpn_map=None, board=None, spec=None):
         from . import pcbway
         found |= {p["mpn"] for p in pcbway._footprints(open(board, encoding="utf-8").read()) if p.get("mpn")}
     if spec:
-        sp = spec if isinstance(spec, dict) else json.load(open(spec))
+        sp = spec if isinstance(spec, dict) else _BD.load_spec(spec)
         found |= {c["mpn"] for c in sp.get("components", []) if isinstance(c.get("mpn"), str) and c["mpn"]}
     return sorted(found)
 

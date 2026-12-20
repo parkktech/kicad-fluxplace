@@ -16,7 +16,9 @@ when `[parts] passive_datasheet = "warn"`), PART_PINMAP_UNSOURCED, PART_PACKAGE_
 (NONE/RISK/LEAD; LOW is WARN), PART_GENERIC (a passive given by value only: FAIL unless `[parts] generic_passives = true` or the
 answer `generic-passives=accept`), PART_FOOTPRINT_MISSING, PART_PACKAGE_MISSING (WARN; FAIL with `[parts] package = "required"`),
 PART_MPN_VALUE_CONFLICT (WARN: the part number written in the value text is not the MPN on record), PART_UNKNOWABLE (the part's
-component dossier found no source for a REQUIRED fact: a hard blocker, no waiver; the message names the proposed knowable replacement).
+component dossier found no source for a REQUIRED fact: a hard blocker, no waiver; the message names the proposed knowable replacement),
+PART_UNCONNECTED (an electrical part on no net; INFO when the spec says so on purpose: component `"unconnected": "why"`), FP_UNRESOLVED (fpcheck.unresolved: the footprint exists in no library) and
+BLOCK_NOT_APPROVED / BLOCK_RECORD_INCOMPLETE (blockdef: the [blocks] policy): no waiver either.
 
 `--fix --out SPEC2` writes a COPY with only what is unambiguous (a value that a distributor lookup confirms as exactly that MPN
 gets its `mpn`; `mfr` and `package` come from an exact lookup).  Everything else is a QUESTION (`part-mpn:<value>`), never a guess.
@@ -32,7 +34,8 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ("PART_MPN_MISSING", "PART_MPN_IN_VALUE", "PART_MFR_MISSING", "PART_DATASHEET_MISSING", "PART_PINMAP_UNSOURCED",
          "PART_PACKAGE_MISMATCH", "PART_PINCOUNT_MISMATCH", "PART_NO_STOCK", "PART_GENERIC", "PART_FOOTPRINT_MISSING",
          "PART_PACKAGE_MISSING", "PART_MPN_VALUE_CONFLICT", "PART_UNKNOWABLE", "SOURCING_NOT_AVAILABLE", "SOURCING_WAIVED", "PART_NRND",
-         "BOM_COST_OVER_TARGET")
+         "BOM_COST_OVER_TARGET", "PART_UNCONNECTED", "FP_UNRESOLVED", "BLOCK_NOT_APPROVED", "BLOCK_RECORD_INCOMPLETE")
+NO_WAIVER = ("PART_UNKNOWABLE", "PART_UNCONNECTED", "FP_UNRESOLVED", "BLOCK_NOT_APPROVED", "BLOCK_RECORD_INCOMPLETE")
 _MECH_REF = re.compile(r"^(MH|MK|H|TP|FID|NT|LOGO|G|MP|SH)\d", re.I)
 _MECH_FP = re.compile(r"MountingHole|Fiducial|TestPoint|Logo|Symbol:|NetTie|Mounting_|Standoff", re.I)
 _PASSIVE_REF = re.compile(r"^(R|C|L|FB|RN)\d", re.I)
@@ -449,11 +452,20 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
             out.append(_f(INFO if acc else FAIL, "PART_GENERIC",
                           f"{ref} ({rows[ref]['value']}): generic passive, no MPN" + ("" if acc else " (not accepted: constraints [parts] generic_passives)"),
                           refs=[ref]))
+    from . import blockdef as BD, fpcheck as FC
+    if spec.get("nets"):                                       # a spec with a netlist: a part outside it is an unfinished circuit
+        wired = {str(p[0]) for pins in spec["nets"].values() for p in pins}
+        for ref in sorted(set(rows) - wired):
+            why = next((c.get("unconnected") for c in spec["components"] if c.get("ref") == ref), None)
+            out.append(_f(INFO, "PART_UNCONNECTED", f"{ref} ({rows[ref]['value']}): on no net by design: {why}", refs=[ref]) if why else
+                       _f(FAIL, "PART_UNCONNECTED", f"{ref} ({rows[ref]['value']}): on no net of the spec - layout cannot start", refs=[ref]))
+    out += [_f(x["level"], x["code"], x["msg"], x["refs"]) for x in FC.unresolved(spec, cons, facts, ds_dir, refs=set(rows))]
+    out += [_f(*x) for x in BD.policy_findings(spec, cons)]
     from . import elec as EL
     out += EL.check_spec(spec, cons, ds_dir, mpn_map)          # datasheet-driven electrical checks, before placement
     order = {FAIL: 0, WARN: 1, INFO: 2}
     def keep(x):                                 # an unknowable part has no waiver
-        return x["code"] == "PART_UNKNOWABLE" or not _waived(x, st["waive"])
+        return x["code"] in NO_WAIVER or not _waived(x, st["waive"])
     if st["require_stock"]:
         out = [_unavailable_waived(x, st["waive"]) if _is_unavailable(x) else x for x in out if keep(x) or _is_unavailable(x)]
     else:
@@ -703,9 +715,12 @@ def autogate(spec_path, cons=None, board=None, cmd="", ds_dir=None, mpn_map_path
     """The gate other commands call at spec load: offline (no network), one summary line.  Stops (SystemExit) on a FAIL only when
     `[parts] enforce = true`; `pipeline` has its own hard stage (`ready`).  -> the findings."""
     try:
-        spec = json.load(open(spec_path))
+        with open(spec_path) as fh:
+            json.load(fh)
     except (OSError, ValueError):
         return []
+    from . import blockdef as BD
+    spec = BD.load_spec(spec_path)
     mm = {}
     if mpn_map_path and os.path.exists(mpn_map_path):
         mm = {k: v for k, v in json.load(open(mpn_map_path)).items() if not k.startswith("_") and isinstance(v, str) and v}

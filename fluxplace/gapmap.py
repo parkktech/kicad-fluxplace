@@ -38,12 +38,17 @@ _X = {
     "CONGESTION": ("ghost-hot", "placetour"),
     "SWLOOP_LARGE": ("row-pin-bypass", "floorplan"),
     "MAG_": ("row-other", "floorplan"),
-    "BLOCK_SCATTERED": ("row-other", "floorplan"),
     "HOLE_TO_HOLE": ("clearance", "floorplan"),
     "REF_PLANE_GAP": (None, "route"),
     "STALE_FILL": (None, "close"),
     "CRIT_LENGTH_OVER_BUDGET": (None, "critroute"),      # 3055caa: WARN unless [critroute] hard; the critroute search is the owner
     "SOURCE_OVERLOAD": (None, OWNER_DATA),
+    "VIA_STRUCT_INCOMPLETE": (None, OWNER_DATA),
+    "VIA_ASPECT": (None, OWNER_DATA),
+    "VIA_STRUCT_UNDECLARED": (None, "route"),
+    "VIA_STACKED": (None, "route"),
+    "MPN_MAP_MISSING": (None, OWNER_DATA),         # nobody named the parts
+    "SOURCING_NOT_AVAILABLE": (None, OWNER_DATA),  # another part or an accepted lead time
     "FUSE_SIZING": (None, OWNER_DATA),
     "CHANNEL_MAX": ("row-away", "floorplan"),
     # routing
@@ -56,6 +61,7 @@ _X = {
     "PAIR_UNMEASURED": ("pair-unmeasured", "tune"),
     "PAIR_SKEW": ("pair-skew", "tune"),
     "PAIR_STUB": ("pair-stub", "tune"),
+    "PAIR_VIA_STUB": (None, "pairs"),              # the pairs stage removes vias a pair never changes layer at; a served layer's stub is physics
     "PAIR_IMPEDANCE_OFF": ("pair-impedance", "pairs"),
     "PAIR_NARROWED": ("pair-impedance", "pairs"),
     "PAIR_IMPEDANCE_UNREACHABLE": (None, OWNER_DATA),
@@ -85,6 +91,12 @@ _X = {
     "PAD_OFF_BOARD": ("row-edge", "floorplan"),
     # parts, data, spec: the ready gate asks, the owner answers
     "DATASHEET_MISSING": ("part-datasheet", "ready"),
+    "BLOCK_": (None, OWNER_DATA),
+    "BLOCK_SCATTERED": ("row-other", "floorplan"),
+    "BOM_ALT_": (None, OWNER_DATA),
+    "ENVELOPE_": (None, OWNER_DATA),
+    "FP_UNRESOLVED": (None, OWNER_DATA),
+    "PART_UNCONNECTED": (None, OWNER_DATA),
     "PART_NO_STOCK": ("part-stock", "ready"),
     "PART_": (None, "ready"),
     "MPN_MISSING": (None, "ready"),

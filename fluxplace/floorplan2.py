@@ -35,6 +35,7 @@ import numpy as np
 from . import geom as GM
 from . import modules as MD
 
+from . import blockdef as _BD
 THETA = (0, 90, 180, 270)
 CS = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}      # (cos, sin) of KiCad rotation
 
@@ -1541,7 +1542,7 @@ def _live_crit(res):
 
 def cmd_floorplan(a):
     from . import constraints as C, routediag as RD
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     from . import questions as QS
     S, cons, spec = QS.guard(a, "floorplan", a.board, cons, spec)

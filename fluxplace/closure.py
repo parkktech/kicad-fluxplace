@@ -38,6 +38,7 @@ from . import routeconn as RC
 from . import routediag as RD
 from . import routerules as RR
 
+from . import blockdef as _BD
 CONTROLLED = ("pair", "rf", "clock", "switch_node")
 
 
@@ -565,7 +566,7 @@ def format_text(rep, top=10):
 
 def cmd_closure(a):
     cons = C.load(a.constraints)
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cl = dict(cons.get("closure") or {})
     for k in ("track", "clearance", "via"):
         if getattr(a, k, None):

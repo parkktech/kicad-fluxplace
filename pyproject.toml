@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluxplace"
-version = "0.9.0"
+dynamic = ["version"]
 description = "Signal-flow placement, routing, DFM and fab packaging for KiCad 10 — a full PCB engineering suite."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Jason Ratzlaff" }]
 keywords = ["kicad", "pcb", "placement", "autoplace", "routing", "dfm", "manufacturing"]
 
@@ -41,6 +41,10 @@ models = [
     "easyeda2kicad>=0.8",
     "curl_cffi>=0.7",
 ]
+# Exact size of a STEP model as an enclosure envelope (stepbox.py). Without it the size is "unknown", never guessed.
+step = [
+    "cadquery-ocp>=7.7",
+]
 # Everything a workstation needs to run the whole pipeline.
 all = [
     "python-docx>=1.1",
@@ -60,6 +64,9 @@ fluxplace-mcp = "fluxplace.mcp_server:main"
 [project.urls]
 Homepage = "https://github.com/parkktech/kicad-fluxplace"
 Source = "https://github.com/parkktech/kicad-fluxplace"
+
+[tool.setuptools.dynamic]
+version = { attr = "fluxplace.__version__" }                  # the one place the version is written
 
 [tool.setuptools]
 packages = ["fluxplace"]

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fluxplace import graph as G, topology as T, placement as P
 
 
+from fluxplace import blockdef as _BD
 def _load(board_path):
     from fluxplace import kicad_io as IO
     board = IO.load(board_path)
@@ -534,7 +535,7 @@ def _fill_tb(a, rep=None):
     path = getattr(a, "out", None) if (rep is not None and getattr(a, "out", None)
                                        and os.path.exists(a.out)) else a.board
     cons = C.load(getattr(a, "constraints", None))
-    spec = _json.load(open(a.spec)) if getattr(a, "spec", None) else None
+    spec = _BD.load_spec(a.spec) if getattr(a, "spec", None) else None
     if getattr(a, "fill_title_block", False) and not getattr(a, "dry_run", False):
         S = Q.Session(path, cons, Q.parse_answers(getattr(a, "answer", None)),
                       bool(getattr(a, "assume_defaults", False)), "title-block")
@@ -788,11 +789,13 @@ def _cand_argv(a, k, outdir):
         v += ["--hub", a.hub]
     v += ["auto", "--board", a.board, "--out", outdir,
           "--pad", str(a.pad), "--route-timeout", str(a.route_timeout or 900),
-          "--profile", a.profile, "--router-py", a.router_py,
+          "--router-py", a.router_py,
           "--router-dir", a.router_dir, "--kicad-cli", a.kicad_cli,
           "--candidates", "1", "--jitter-seed", str(k), "--no-fab"]
     if a.floor is not None:
         v += ["--floor", str(a.floor)]
+    if a.profile:
+        v += ["--profile", a.profile]
     if a.constraints:
         v += ["--constraints", a.constraints]
     if a.layers:
@@ -882,8 +885,8 @@ def cmd_auto_candidates(a):
                    os.path.join(a.out, "fab"), kicad_cli=a.kicad_cli,
                    formats=(_cons or {}).get("fab", {}).get("formats"), cons=_cons)
     from fluxplace import profiles as PROF
-    fchecks, fsummary = PROF.check_board(os.path.join(a.out, "routed.kicad_pcb"),
-                                         PROF.get(a.profile))
+    a.profile, prof = PROF.resolve(a.profile, _cons, "jlcpcb", a.board)
+    fchecks, fsummary = PROF.check_board(os.path.join(a.out, "routed.kicad_pcb"), prof)
     print(f"    fab-profile [{a.profile}]: {fsummary}")
     for lvl, code, msg in fchecks:
         print(f"    fab-profile {lvl} {code}: {msg}")
@@ -991,9 +994,9 @@ def cmd_patch(a):
     on a routed board (DRC-guarded; reverts routes that regress DRC)."""
     from fluxplace import patch as PATCH, constraints as CONS
     from fluxplace import profiles as PROF
-    prof = PROF.get(a.profile)
-    PROF.write_pro_limits(os.path.splitext(a.board)[0] + ".kicad_pro", prof)
     cons = CONS.load(a.constraints)
+    a.profile, prof = PROF.resolve(a.profile, cons, "jlcpcb-advanced", a.board)
+    PROF.write_pro_limits(os.path.splitext(a.board)[0] + ".kicad_pro", prof)
     nw = {n: CONS.power_width_mm(cons, n, 0.5)
           for n in (cons or {}).get("power", {})}
     res = PATCH.patch_board(a.board, a.out or a.board, kicad_cli=a.kicad_cli,
@@ -1012,8 +1015,8 @@ def cmd_launder(a):
     stitch vias, vias against holes). Guarded per round."""
     import gc
     import pcbnew
-    from fluxplace import launder as LAU, profiles as PROF
-    prof = PROF.get(a.profile)
+    from fluxplace import constraints as CONS, launder as LAU, profiles as PROF
+    a.profile, prof = PROF.resolve(a.profile, CONS.load(a.constraints) if a.constraints else None, "jlcpcb-advanced", a.board)
     b = pcbnew.LoadBoard(a.board)
     PROF.apply_board_limits(b, prof, pcbnew)
     out = a.out or a.board
@@ -1590,6 +1593,9 @@ def cmd_fabconform(a):
     import json as _json
     from fluxplace import fabconform as FX, constraints as C
     cons = C.load(a.constraints) if a.constraints else {}
+    if not a.houses:
+        from fluxplace import fabcaps as FC
+        a.houses = ",".join(FC.profile_list((cons.get("fab") or {}).get("profile")) or sorted(FC.data()["vendors"]))
     rep = FX.run(a.board, cons, houses=a.houses, out=a.out, relax_clearance=a.relax_clearance)
     print(FX.table(rep))
     if a.out:
@@ -1699,7 +1705,7 @@ def _review_findings(a, board, stage, log_dir=None):
     spec = None
     spec_path = getattr(a, "spec", None)
     if spec_path:
-        spec = _json.load(open(spec_path))
+        spec = _BD.load_spec(spec_path)
     partdata = {}
     if (cons.get("sourcing") or {}).get("china"):
         try:
@@ -1762,9 +1768,12 @@ def _review_gate(a, stage="review", hard=True):
     for l in R.knowledge_lines(findings, C.load(getattr(a, "constraints", None)), facts):
         print(l, flush=True)
     if getattr(a, "json", None) and stage == "review":
+        from fluxplace import provenance as PV
+        prov = PV.of_args(a, baseline=base)
         with open(a.json, "w") as fh:
-            _json.dump({"baseline": base_info, "findings": findings} if base_info else findings, fh, indent=1)
-        print(f"review: wrote {a.json}")
+            _json.dump({"baseline": base_info, "findings": findings, "provenance": prov} if base_info else findings, fh, indent=1)
+        print(f"review: wrote {a.json}, {PV.sidecar(a.json, prov)}")
+        print(PV.line(prov))
     if hard and n["fail"]:
         raise SystemExit(f"ABORT before {stage}: {n['fail']} review FAIL(s). "
                          f"Fix them, waive them (--waive CODE:REGEX) or pass "
@@ -2192,7 +2201,7 @@ def cmd_speccheck(a):
     evidence on the cited page. Exit 1 on FAIL."""
     import json as _json
     from fluxplace import partdocs as PD2
-    spec = _json.load(open(a.spec))
+    spec = _BD.load_spec(a.spec)
     mpn_map = {}
     if a.mpn_map:
         mpn_map = {k: v for k, v in _json.load(open(a.mpn_map)).items()
@@ -2201,6 +2210,7 @@ def cmd_speccheck(a):
         spec, rep = PD2.cite(spec, a.datasheets, mpn_map=mpn_map, only_missing=not a.recite,
                              log=lambda m: print(m, flush=True))
         if a.write:
+            _BD.refuse_write(a.spec, "spec-check --write")
             with open(a.spec, "w") as fh:
                 _json.dump(spec, fh, indent=1)
             print(f"spec-check: pinmap_source written for "
@@ -2247,9 +2257,9 @@ def cmd_review(a):
 def cmd_bomopt(a):
     """Part-count report; exit 1 only on a FAIL budget finding."""
     import json as _json
-    from fluxplace import bomopt as BO
+    from fluxplace import blockdef as BD, bomopt as BO
     from fluxplace import constraints as C
-    spec = _json.load(open(a.spec))
+    spec = BD.load_spec(a.spec)
     mpn = _json.load(open(a.mpn_map)) if a.mpn_map else None
     res = BO.analyze(spec.get("components", []), spec.get("nets", {}), mpn,
                      C.load(a.constraints))
@@ -2274,7 +2284,8 @@ def cmd_bomopt(a):
           f"(candidates — review each)")
     if a.json:
         with open(a.json, "w") as fh:
-            _json.dump(res, fh, indent=1)
+            from fluxplace import provenance as PV
+            _json.dump(dict(res, provenance=PV.of_args(a)), fh, indent=1)
         print(f"bom-opt: wrote {a.json}")
     if any(f["level"] == "FAIL" for f in res["findings"]):
         raise SystemExit(1)
@@ -2390,8 +2401,8 @@ def cmd_route_diagnose(a):
 def _text_ctx(a):
     """(constraints dict, spec dict|None) from --constraints / --spec."""
     import json as _json
-    from fluxplace import constraints as C
-    spec = _json.load(open(a.spec)) if getattr(a, "spec", None) else None
+    from fluxplace import blockdef as BD, constraints as C
+    spec = BD.load_spec(a.spec) if getattr(a, "spec", None) else None
     return C.load(getattr(a, "constraints", None), getattr(a, "board", None)), spec
 
 
@@ -2439,7 +2450,7 @@ def cmd_templates(a):
     cons, spec = _text_ctx(a)
     B = RD.load(a.board)
     try:
-        T = TP.load(B, cons)
+        T = TP.load(B, cons, spec)
     except ValueError as e:
         raise SystemExit(f"templates: {e}")
     if not T:
@@ -2448,8 +2459,15 @@ def cmd_templates(a):
     L = LGL.Legal(B, cons, fixed)
     before = L.issues()
     iss0, org = LGL.issue_set(B, cons, fixed), LGL.origin_of(B)
-    moves = {}
+    moves, refused = {}, []
     for t in T:
+        if t["kind"] == "replicate":
+            mv, rep = TP.place_replica(B, cons, t, fixed=fixed, legal=L)
+            moves.update(mv)
+            refused += rep["refused"]
+            print(f"template {rep['name']} (replicate): {rep['placed']} of {rep['copies']} copies placed"
+                  + "".join(f"\n  REFUSED {x}" for x in rep["refused"]))
+            continue
         mv, rep = TP.place(B, cons, spec, t, fixed=fixed, legal=L)
         moves.update(mv)
         print(TP.format_report(rep))
@@ -2462,6 +2480,8 @@ def cmd_templates(a):
     if a.out:
         BW.move_file(a.board, a.out, moves)
         print(f"templates: moved {len(moves)} part(s); wrote {a.out}")
+    if refused:
+        raise SystemExit(1)
 
 
 def cmd_floorplan_check(a):
@@ -2523,7 +2543,7 @@ def cmd_route_ready(a):
 
 def cmd_anchor_check(a):
     """Per-anchor rotation table; --apply rotates the misoriented ones to their best option."""
-    from fluxplace import routediag as RD, anchors as AN, boardwrite as BW
+    from fluxplace import routediag as RD, anchors as AN, boardwrite as BW, envelope as EN
     cons, spec = _text_ctx(a)
     B = RD.load(a.board)
     res = AN.evaluate(B, cons, spec)
@@ -2531,6 +2551,9 @@ def cmd_anchor_check(a):
     print(AN.format_text(res, tol))
     bad = [r for r in res if r["worse_pct"] > tol and r["best"]["delta"] % 360 != 0]
     print(f"anchor-check: {len(res)} anchor(s), {len(bad)} ANCHOR_MISORIENTED (> {tol:g}% worse than best)")
+    env = EN.findings(B, cons)                       # connector envelopes as placed; [] when [enclosure] declares none
+    for x in env:
+        print(f"  {x['level']:4s} {x['code']}: {x['msg']}")
     if a.apply:
         if not a.out:
             raise SystemExit("anchor-check --apply needs --out")
@@ -2552,6 +2575,11 @@ def cmd_anchor_check(a):
         if done:
             BW.run_post_write(a.out, done)
         print(f"anchor-check --apply: rotated {', '.join(sorted(mv)) or 'nothing'}; wrote {a.out}")
+        env = EN.findings(RD.load(a.out), cons)
+        if env:
+            print(f"anchor-check --apply: {len(env)} envelope finding(s) on the written board: {env[0]['msg']}")
+    if env:
+        raise SystemExit(1)
 
 
 def cmd_silk(a):
@@ -2798,7 +2826,7 @@ def cmd_doctor(a):
     res = deps.check_all()
     if a.json:
         import json as _json
-        print(_json.dumps(res, indent=2))
+        print(_json.dumps(res + deps.evidence(), indent=2))
     else:
         print(deps.report(res, show_ok=not a.problems_only))
         from fluxplace import knowledge as _KB
@@ -2814,6 +2842,8 @@ def cmd_doctor(a):
             "and the spec/keep-out/policy gates read the board file directly; "
             "commands that WRITE a board (place, repair, patch, finish, tune, "
             "planes) need KiCad <= 10 until the IPC port")))
+        for e in deps.evidence():
+            print("%s: %s" % (e["label"], e["detail"]))
     if a.install:
         pips = deps.pip_installable(res)
         if pips:
@@ -3120,16 +3150,23 @@ def cmd_schematic(a):
     prove it by exporting its netlist and diffing against the source."""
     from fluxplace import schematic as SC
     import json as _json
+    blocked = []
     if a.spec:
         from fluxplace import parts as _PT, constraints as _C
-        _PT.autogate(a.spec, _C.load(getattr(a, "constraints", None)), a.board, "schematic", a.datasheets, a.mpn_map)
+        _expand_blocks(a)
+        blocked = [f for f in _PT.autogate(a.spec, _C.load(getattr(a, "constraints", None)), a.board, "schematic", a.datasheets, a.mpn_map)
+                   if f["code"] in _PT.NO_WAIVER]
+        if blocked:
+            print("layout: BLOCKED - %d open item(s) no flag bypasses; the drawing is a draft" % len(blocked))
+            for f in blocked[:10]:
+                print("  %s %s" % (f["code"], f["msg"]))
     if a.spec and a.datasheets and not a.undocumented:
         from fluxplace import partdocs as PD2
         mpn_map = {}
         if a.mpn_map:
             mpn_map = {k: v for k, v in _json.load(open(a.mpn_map)).items()
                        if not k.startswith("_") and isinstance(v, str)}
-        finds = PD2.spec_check(_json.load(open(a.spec)), a.datasheets, mpn_map=mpn_map)
+        finds = PD2.spec_check(_BD.load_spec(a.spec), a.datasheets, mpn_map=mpn_map)
         fails = [f for f in finds if f[0] == "FAIL"]
         for level, code, ref, msg in fails:
             print(f"  FAIL {code:24s} {msg}")
@@ -3159,6 +3196,25 @@ def cmd_schematic(a):
                 if v.get(k): print("    %s: %s" % (k, v[k][:8]))
             for d in v.get("differing_nets", [])[:5]: print("    DIFF %s" % d)
         if a.json: print(_json.dumps(v, indent=2))
+
+
+def _expand_blocks(a):
+    """A spec with `replicate` entries: write the expanded spec beside the drawing and continue on it (the input is never written)."""
+    import json as _json
+    from fluxplace import blockdef as BD
+    with open(a.spec) as fh:
+        if not _json.load(fh).get("replicate"):
+            return
+    spec = BD.load_spec(a.spec)
+    out = os.path.splitext(os.path.abspath(a.out))[0] + ".spec.json"
+    if os.path.realpath(out) == os.path.realpath(a.spec):
+        raise SystemExit("schematic: --out would overwrite the input spec; choose another name")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as fh:
+        _json.dump(spec, fh, indent=1)
+    print("blocks: %d instance(s) expanded: %s; wrote %s" % (len(spec["block_instances"]), ", ".join(
+        "%s = %s %s" % (n, i["block"], i["version"]) for n, i in sorted(spec["block_instances"].items())), out))
+    a.spec = out
 
 
 def _schematic_blocks(a):
@@ -3636,8 +3692,8 @@ def build_parser():
                      help="guard-accept every N nets (crash loses one "
                           "chunk, not the run)")
     ppa.add_argument("--constraints", default=None)
-    ppa.add_argument("--profile", default="jlcpcb-advanced",
-                     help="fab profile stamped into the working "
+    ppa.add_argument("--profile", default=None,
+                     help="fab profile (default: the project's [fab], else jlcpcb-advanced) stamped into the working "
                           ".kicad_pro so guard DRC judges at the "
                           "process floor")
     ppa.add_argument("--kicad-cli", default="kicad-cli")
@@ -3648,7 +3704,8 @@ def build_parser():
                               "floor + delete DRC-named parasitic copper")
     pla.add_argument("--board", required=True)
     pla.add_argument("--out", default=None)
-    pla.add_argument("--profile", default="jlcpcb-advanced")
+    pla.add_argument("--profile", default=None, help="default: the project's [fab], else jlcpcb-advanced")
+    pla.add_argument("--constraints", default=None, help="[fab] is read")
     pla.add_argument("--kicad-cli", default="kicad-cli")
     pla.set_defaults(fn=cmd_launder)
 
@@ -3708,8 +3765,8 @@ def build_parser():
     pau.add_argument("--constraints", default=None,
                      help="TOML constraint file: per-net currents/widths/pours, "
                           "per-pair skew limits (see fluxplace/constraints.py)")
-    pau.add_argument("--profile", default="jlcpcb",
-                     help="fabricator constraint profile: " + ", ".join(sorted(
+    pau.add_argument("--profile", default=None,
+                     help="fabricator constraint profile (default: the project's [fab], else jlcpcb): " + ", ".join(sorted(
                          __import__("fluxplace.profiles", fromlist=["PROFILES"]).PROFILES)))
     pau.add_argument("--no-finish", dest="finish", action="store_false",
                      help="skip the adaptive step-down anneal (one route pass only)")
@@ -3845,7 +3902,7 @@ def build_parser():
                          help="make the board build first time at every selected fab house: guarded fixes for copper under a house "
                               "minimum (track, via ring, drill), per-house order options for the rest")
     pfc.add_argument("board")
-    pfc.add_argument("--houses", default="jlcpcb,pcbway", help="comma list of vendors or <vendor>-<tier> profiles (default jlcpcb,pcbway)")
+    pfc.add_argument("--houses", default=None, help="comma list of vendors or <vendor>-<tier> profiles (default: the [fab] profile list, else every vendor known)")
     pfc.add_argument("--constraints", default=None, help="[pairs] impedance targets / [rf] / [power] are read")
     pfc.add_argument("--write", dest="out", default=None, metavar="OUT", help="write the fixed board here (+ sidecars); without it nothing is written")
     pfc.add_argument("--relax-clearance", action="store_true",

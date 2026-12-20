@@ -50,8 +50,9 @@ def test_history_window_is_last_20():
     assert len(ETA._ratios("place")) == 20
 
 
-def test_record_never_raises(monkeypatch):
-    monkeypatch.setattr(ETA, "TIMINGS", "/proc/definitely/not/writable/timings.jsonl")
+def test_record_never_raises(monkeypatch, tmp_path):
+    (tmp_path / "file").write_text("")                                  # a file where a folder is needed: nothing below it can be written
+    monkeypatch.setattr(ETA, "TIMINGS", str(tmp_path / "file" / "not" / "writable" / "timings.jsonl"))
     ETA.record({}, "route", 1.0, "pass")
     assert ETA.estimate({}, ["route"])["secs_left"] == 3600.0
 

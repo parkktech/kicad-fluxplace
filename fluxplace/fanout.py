@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections import Counter
 
+from . import blockdef as _BD
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fanout_helper.py")
 MARK = "@@FANOUT@@"
 
@@ -426,7 +427,7 @@ def drop_new_drc_copper(board_in, out, d0, d1, keep):
 
 def cmd_fanout(a):
     from . import constraints as C
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     from . import questions as QS
     S, cons, spec = QS.guard(a, "fanout", a.board, cons, spec)

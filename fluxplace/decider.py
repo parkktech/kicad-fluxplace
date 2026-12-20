@@ -17,6 +17,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 
 from . import knowledge as KB
@@ -78,23 +79,24 @@ def call_model(text, cons, model, tools=None, cwd=None, timeout=None, info=None,
     tools: the built-in tools the model may use ("Read" for page pictures in `cwd`, "WebSearch,WebFetch" to find documents; default
     none), run without session or project settings; info: a dict that receives cost_usd (the CLI's total_cost_usd);
     timeout / budget_usd cap one call. The cost of the last call is also kept in LAST["cost_usd"]."""
-    if os.environ.get("FLUXPLACE_AI_OFFLINE"):
-        return None, "offline (FLUXPLACE_AI_OFFLINE)"
+    if os.environ.get("FLUXPLACE_AI_OFFLINE") or os.environ.get("FLUXPLACE_AI", "1").lower() in ("0", "off", "no"):
+        return None, "offline (FLUXPLACE_AI=0 or FLUXPLACE_AI_OFFLINE)"
     cmd = _cmd(cons)
     if not cmd or not shutil.which(cmd[0]):
         return None, f"no model command ({cmd[0] if cmd else 'empty'})"
     if cmd == DEFAULT_CMD:
-        cmd = cmd + ["--model", model]
+        cmd = cmd + ["--model", model, "--no-session-persistence", "--setting-sources", ""]      # the prompt is all that is meant to leave: no user or project settings
         if tools is not None:
             cmd[cmd.index("--tools") + 1] = tools
-            cmd += ["--no-session-persistence", "--setting-sources", ""] + (["--allowedTools", tools] if tools else [])   # -p asks for no permission
+            cmd += ["--allowedTools", tools] if tools else []                                     # -p asks for no permission
         if effort:
             cmd += ["--effort", str(effort)]
         if budget_usd:
             cmd += ["--max-budget-usd", str(budget_usd)]
     try:
-        r = subprocess.run(cmd, input=text, capture_output=True, text=True, cwd=cwd,
-                           timeout=float(timeout or _ai(cons).get("decide_timeout_s", 120)), env=dict(os.environ, FLUXPLACE_AI_MODEL=model))
+        with tempfile.TemporaryDirectory(prefix="fxai-") as empty:      # without a folder to read, run in an empty one: no instruction file, no git status
+            r = subprocess.run(cmd, input=text, capture_output=True, text=True, cwd=cwd or empty,
+                               timeout=float(timeout or _ai(cons).get("decide_timeout_s", 120)), env=dict(os.environ, FLUXPLACE_AI_MODEL=model))
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"model call failed ({type(e).__name__})"
     if r.returncode != 0:

@@ -9,7 +9,7 @@ pytest.importorskip("pcbnew")
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import pipeline as PL                                      # noqa: E402
-from tests import planboards as G                                         # noqa: E402
+from tests import pcbgen, planboards as G                                         # noqa: E402
 from tests.test_renet import routed, two                                  # noqa: E402
 from tests.test_incplace import routed as inc_routed                      # noqa: E402
 
@@ -59,7 +59,7 @@ def _run(tmp_path, monkeypatch, b, **kw):
         monkeypatch.setitem(PL.FUNCS, s, lambda c, n, board, s=s: seen.append(s) or {"verdict": "pass", "line": "fake", "board": board})
     a = args(b, workdir=str(tmp_path / "W"), spec=None, status=False, waive=[], force=True, api=False, flow="constructive",
              route_budget=60, route_timeout=30, stall_rounds=1, replace_on_stall=False, layers=["F.Cu", "B.Cu"], track=0.2,
-             clearance=0.2, router_py=sys.executable, router_dir=str(tmp_path / "krt"), **kw)
+             clearance=0.2, router_py=sys.executable, router_dir=pcbgen.router(tmp_path), **kw)
     return PL.run(a), seen, PL.load_state(a.workdir)
 
 

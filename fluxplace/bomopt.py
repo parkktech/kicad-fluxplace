@@ -341,9 +341,150 @@ def analyze(components, nets, mpn_map=None, cons=None):
         out.append(_f(INFO, "BOM_DNP_COUNT",
                       f"{len(dnp)} do-not-populate part(s): {_names(dnp, 15)}", refs=dnp))
 
+    alts = alternatives(bom.get("alternative") or [], fitted, cons, {c.get("ref"): mpn_map.get(c.get("ref")) or c.get("mpn") for c in components or []},
+                        {c.get("ref"): c["fp"] if ":" in str(c.get("fp")) else f"{c['lib']}:{c['fp']}" if c.get("lib") and c.get("fp") else None for c in components or []})
+    for a in alts:
+        out += a.pop("findings")
+    if alts:
+        done = {r for a in alts for r in a["refs"]}
+        left = sorted((_nsort(v) for v in idents.values() if len(v) >= array_min and not set(v) <= done), key=lambda v: (-len(v), v[0]))
+        if left:
+            out.append(_f(WARN, "BOM_ALT_NOT_EVALUATED", f"{len(left)} repeated part group(s) in no [[bom.alternative]]: "
+                          + "; ".join(f"{len(v)} x {parts[v[0]]['value']} ({_names(v, 3)})" for v in left[:6]), refs=[r for v in left for r in v]))
     order = {FAIL: 0, WARN: 1, INFO: 2}
     out.sort(key=lambda f: (order[f["level"]], f["code"], f["msg"]))
-    return {"summary": summary, "findings": out}
+    res = {"summary": summary, "findings": out}
+    if alts:
+        res["alternatives"] = alts
+    return res
+
+
+AREAS = ("part_mm2", "support_mm2", "escape_mm2")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def share_at(curve, t):
+    """Usable share of a rating at temperature `t` from [[temp, share], ...]: straight lines between the points, flat outside them."""
+    pts = sorted((float(x), float(y)) for x, y in curve)
+    if t <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if t <= x1:
+            return y0 + (y1 - y0) * (t - x0) / (x1 - x0)
+    return pts[-1][1]
+
+
+def _judge(facts, require, derate, at_c):
+    """([why rejected], [why unknown]) of one option against `require`: FACT_min / FACT_max = number, FACT_is = value, FACT_in = [values].
+    A minimum is met by the derated rating: the project's share (`derate`) times the part's own curve (fact FACT_vs_temp) at `at_c`."""
+    bad, unk = [], []
+    for k, lim in sorted(require.items()):
+        fact, _, way = k.rpartition("_")
+        v = facts.get(fact)
+        if way in ("is", "in"):
+            ok = lim if way == "in" and isinstance(lim, list) else [lim]
+            (unk if v is None else bad if v not in ok else []).append(
+                f"{fact} unknown" if v is None else f"{fact} is {v}, needs {' or '.join(map(str, ok))}")
+        elif way not in ("min", "max") or not _num(lim):
+            unk.append(f"requirement {k} is not FACT_min / FACT_max = number, FACT_is or FACT_in")
+        elif not _num(v):
+            unk.append(f"{fact} unknown")
+        elif way == "max":
+            if v > lim:
+                bad.append(f"{fact} {v:g} above the maximum {lim:g}")
+        else:
+            share, how, curve = float(derate.get(fact, 1.0)), "", facts.get(fact + "_vs_temp")
+            if curve and at_c is None:
+                unk.append(f"{fact} falls with temperature and no at_c or [env] temp_max_c is given")
+                continue
+            share *= share_at(curve, float(at_c)) if curve else 1.0
+            if share != 1.0:
+                how = f" x {share:.3g}" + (f" at {at_c:g} C" if curve else "") + f" = {v * share:.4g}"
+            if v * share < lim:
+                bad.append(f"{fact} {v:g}{how} below the minimum {lim:g}")
+    return bad, unk
+
+
+def alternatives(rows, fitted, cons=None, mpns=None, fps=None):
+    """[[bom.alternative]]: the fitted part of a repeated circuit and its complete replacements, judged on ratings first and whole-circuit
+    area second.
+
+        [bom]
+        alternatives_need_approval = false          # true: a row without `approved` ranks nothing
+        derate = {power_w = 0.5}                    # usable share of a rating, for every row; a row's own `derate` adds to or replaces it
+        [[bom.alternative]]
+        name = "sense resistor"
+        refs = ["R1*"]
+        approved = "D12"                            # the decision behind these requirements
+        require = {power_w_min = 1.0, tolerance_pct_max = 1.0, terminals_is = 4, grade_in = ["A", "B"]}
+        at_c = 85                                   # temperature for FACT_vs_temp curves (default [env] temp_max_c)
+        [[bom.alternative.option]]                  # the first option is the baseline; alone it is a rating check of the fitted part
+        mpn = "..."                                 # facts come from its datasheet on file ([docs] datasheets), each with its page
+        fp = "Lib:Name"                             # part area = this footprint's own courtyard
+        facts = {power_w = 2.0, power_w_vs_temp = [[70, 1.0], [155, 0.0]]}     # typed in: needs `source`; a datasheet fact wins over it
+        part_mm2 = 21.0                             # instead of fp; per instance, like the support parts and the escape ring
+        support_mm2 = 0.0
+        escape_mm2 = 4.0
+        source = "maker sheet p3"
+
+    The baseline without mpn or fp takes them from the spec when every ref has the same one.  Only an option that meets every requirement with
+    known, sourced numbers is ranked; area never offsets a rating, and a fact nobody recorded is unknown, never assumed."""
+    from . import evidence as EV
+    cons, bom = cons or {}, (cons or {}).get("bom") or {}
+    ds_dir, env, res = (cons.get("docs") or {}).get("datasheets"), (cons.get("env") or {}).get("temp_max_c"), []
+    same = lambda m, refs: next(iter(v)) if len(v := {(m or {}).get(r) for r in refs}) == 1 else None
+    for row in rows:
+        name, refs = row.get("name") or "?", _nsort([r for r in fitted if _glob_any(r, row.get("refs") or [])])
+        req, opts, f = row.get("require") or {}, [], []
+        derate, at_c = {**(bom.get("derate") or {}), **(row.get("derate") or {})}, row.get("at_c", env)
+        gap = [w for w, ok in (("no requirement set", req), ("the requirement set is not approved", row.get("approved") or not bom.get("alternatives_need_approval")),
+                               ("refs match no fitted part", refs), ("has no option", row.get("option"))) if not ok]
+        for i, o in enumerate(row.get("option") or []):
+            mpn, fp = o.get("mpn") or (same(mpns, refs) if i == 0 else None), o.get("fp") or (same(fps, refs) if i == 0 and "part_mm2" not in o else None)
+            typed = {k: {"value": v, "source": o.get("source")} for k, v in (o.get("facts") or {}).items()}
+            read, why_not = EV.ratings(mpn, ds_dir) if mpn else ({}, None)
+            facts = {**typed, **read}
+            used = {k: v for k, v in facts.items() if any(r.rpartition("_")[0] == k.removesuffix("_vs_temp") for r in req)}
+            bad, unk = _judge({k: v["value"] for k, v in facts.items()}, req, derate, at_c)
+            unk += [f"{k} has no source" for k, v in sorted(used.items()) if not v["source"]]
+            if why_not and any(u.endswith(" unknown") for u in unk):
+                unk.append(why_not)
+            area = {k: o.get(k) for k in AREAS}
+            if fp and area["part_mm2"] is None:
+                path = EV.footprint_file(fp, cons)
+                box = EV.courtyard(path) if path else None
+                if box:
+                    area["part_mm2"] = round(box[0] * box[1], 3)
+                    body = facts.get("body_mm", {}).get("value")
+                    if isinstance(body, (list, tuple)) and len(body) >= 2 and any(x > y + 1e-6 for x, y in zip(sorted(body[:2]), sorted(box))):
+                        bad.append(f"the body {body[0]:g} x {body[1]:g} mm is larger than the courtyard {box[0]:g} x {box[1]:g} mm of {fp}")
+                else:
+                    unk.append(f"footprint {fp} " + ("draws no courtyard" if path else "not found"))
+            only = len(row["option"]) == 1                              # a rating check compares no areas
+            unk += [] if only else [f"{k} unknown" for k in AREAS if not _num(area[k])]
+            st = "rejected" if bad else "unknown" if unk or gap else "ok"
+            opts.append({"name": o.get("name") or mpn or f"option {i + 1}", "baseline": i == 0, "status": st, "reasons": bad + unk or (gap if st == "unknown" else []),
+                         "area_mm2": round(sum(float(area[k]) for k in AREAS) * len(refs), 3) if all(_num(area[k]) for k in AREAS) else None,
+                         "mpn": mpn, "facts": used, "source": o.get("source") or "; ".join(sorted({v["source"] for v in used.values() if v["source"]})) or None})
+        base = opts[0] if opts else None
+        for o in opts:
+            o["delta_mm2"] = round(o["area_mm2"] - base["area_mm2"], 3) if None not in (o["area_mm2"], base["area_mm2"]) else None
+            if o["status"] == "rejected":
+                f.append(_f(FAIL if o["baseline"] else INFO, "BOM_ALT_REJECTED", f"{name}: {o['name']}{' (baseline)' if o['baseline'] else ''}: "
+                            + "; ".join(o["reasons"]), refs=refs))
+            elif o["status"] == "unknown":
+                f.append(_f(WARN, "BOM_ALT_UNKNOWN", f"{name}: {o['name']} {'not ranked' if len(opts) > 1 else 'not judged'}: " + "; ".join(o["reasons"]), refs=refs))
+        for g in gap if not opts else []:
+            f.append(_f(WARN, "BOM_ALT_UNKNOWN", f"{name}: {g}", refs=refs))
+        rank = [o["name"] for o in sorted((o for o in opts if o["status"] == "ok"), key=lambda o: (o["area_mm2"] or 0, not o["baseline"], o["name"]))]
+        if rank and len(opts) > 1:
+            f.append(_f(INFO, "BOM_ALT_RANK", f"{name} x{len(refs)}: " + " < ".join(
+                f"{n} {next(o['area_mm2'] for o in opts if o['name'] == n):g} mm2" for n in rank), refs=refs))
+        res.append({"name": name, "refs": refs, "approved": row.get("approved"), "options": opts, "ranking": rank, "findings": f})
+    return res
 
 
 def _by(items, fn):

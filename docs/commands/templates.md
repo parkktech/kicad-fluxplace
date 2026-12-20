@@ -31,3 +31,13 @@ both ends fixed, 2-pad nets only and exactly two neighbours; on the real board t
 U5 -> T500 -> K1 (neither end fixed; T500 also has a net straight to U5, not only via U5's DC-block C500)
 and CAN controller -> isolated transceiver -> choke -> J400 (controller not fixed, CAN_H/L are 3-pad nets with
 the ESD diode, the transceiver also has supply/enable neighbours).
+
+## `kind = "replicate"`: rigid copies of a placed block
+
+    [placement.template.bank]
+    kind = "replicate"
+    source = "A"                 # the block instance that is placed and reviewed
+    at.B = [120, 40, 90]         # anchor x, y and rotation; the rotation must be in the block's layout.rotations
+
+Needs `--spec` with the `replicate` entries. Every part keeps its pose relative to the block's anchor; there is no mirroring. A copy that
+would be illegal anywhere is not placed at all, and `templates` exits 1. Tracks are not copied.

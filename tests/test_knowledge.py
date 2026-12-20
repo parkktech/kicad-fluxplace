@@ -74,6 +74,7 @@ def test_constraints_resolve_ai_knowledge_beside_the_project_root(tmp_path):
 
 def test_decider_prompt_has_the_knowledge_block_and_the_record_carries_the_ids(monkeypatch, tmp_path):
     monkeypatch.delenv("FLUXPLACE_AI_OFFLINE", raising=False)
+    monkeypatch.setenv("FLUXPLACE_AI", "1")                              # the model command below is a fake one
     own(monkeypatch, tmp_path)
     log = tmp_path / "log"
     cons = echo_stub({"choice": "waive", "rationale": "inside the drop budget", "evidence": ["finding"]})(tmp_path / "prompt.txt")
@@ -95,6 +96,7 @@ def test_decider_prompt_has_the_knowledge_block_and_the_record_carries_the_ids(m
 
 def test_default_choice_and_learn_off_write_no_inbox_row(monkeypatch, tmp_path):
     monkeypatch.delenv("FLUXPLACE_AI_OFFLINE", raising=False)
+    monkeypatch.setenv("FLUXPLACE_AI", "1")                              # the model command below is a fake one
     cons = echo_stub({"choice": "fix", "rationale": "r", "evidence": ["e"]})(tmp_path / "p.txt")
     assert DC.decide(Q, [], cons, str(tmp_path / "log"))["knowledge"] == []
     assert not (tmp_path / "_knowledge" / KB.INBOX).exists()
@@ -106,6 +108,7 @@ def test_default_choice_and_learn_off_write_no_inbox_row(monkeypatch, tmp_path):
 
 def test_act_prompt_and_record_carry_the_packet_knowledge(monkeypatch, tmp_path):
     monkeypatch.delenv("FLUXPLACE_AI_OFFLINE", raising=False)
+    monkeypatch.setenv("FLUXPLACE_AI", "1")                              # the model command below is a fake one
     own(monkeypatch, tmp_path)
     ids, lines = KB.for_prompt(KB.query_of("open", nets=["N1"], stage="close", text="open net fine-pitch pad via sealed pocket"))
     assert ids == ["ONE-SHOT-LEDGER:L9"]
@@ -121,6 +124,7 @@ def test_act_prompt_and_record_carry_the_packet_knowledge(monkeypatch, tmp_path)
 
 def test_ai_waiver_query_uses_the_finding_code_and_logs_the_ids(monkeypatch, tmp_path):
     monkeypatch.delenv("FLUXPLACE_AI_OFFLINE", raising=False)
+    monkeypatch.setenv("FLUXPLACE_AI", "1")                              # the model command below is a fake one
     own(monkeypatch, tmp_path)
     cons = echo_stub({"choice": "fix", "rationale": "no datasheet line", "evidence": ["finding"]})(tmp_path / "prompt.txt")
     f = R._f(R.FAIL, "POWER_WIDTH", "+5V: 0.2 mm < 0.6 mm", refs=["U1"])

@@ -148,3 +148,14 @@ A check that could not run or left items ungraded (codes in `review.INCOMPLETE_C
 `*_DELAY_UNKNOWN`, `POLICY_UNCHECKED`, `PINMAP_UNVERIFIED`, `RF_NO_STACKUP`, ...) makes the review say
 `review: INCOMPLETE - not covered: CODE xN` and exit 1, distinct from pass and fail. Cover it with `[review] waive` (with a
 reason) or `--allow-incomplete` (exit 0, line still printed). `--fail-on never` never exits 1.
+
+## Microvias and other via structures (`[[fab.via]]`)
+
+Declare the structures the project's fab builds (kind, layers, pad, drill, source; format: the head of `fluxplace/hdi.py`). The review then checks every
+blind, buried and micro via against them: `VIA_STRUCT_UNDECLARED`, `VIA_STACKED`, `VIA_ASPECT`, `VIA_STRUCT_INCOMPLETE`. `plan-route` uses them to take
+the pins of dense parts down, layer by layer. No fab's numbers are built in. Without a declaration nothing changes.
+
+## What a report was made from
+
+`review --json X.json` also writes `X.provenance.json`: the fluxplace revision, the KiCad version, the sha256 of every input and the seed. `parts`,
+`bom-opt` and `plan-compare` hold the same record inside their JSON; `pipeline` keeps one per stage in `<workdir>/provenance.json`.

@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 
 from . import geom as GM
 
+from . import blockdef as _BD
 SMALL = re.compile(r"^(C|R|L|FB|Y|X|XO|D|LED|F)\d")
 MECH = re.compile(r"^(MH|MK|FID|TP|H)\d")
 SIDES = ("N", "E", "S", "W")
@@ -454,7 +455,7 @@ def store(path, M):
 def cmd_modules(a):
     from . import constraints as C
     from . import fanout as FO
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     from . import questions as QS
     S, cons, spec = QS.guard(a, "modules", a.board, cons, spec)

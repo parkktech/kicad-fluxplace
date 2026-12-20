@@ -3,9 +3,15 @@ import json, os, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as G
+import pytest
 from fluxplace import batchroute as BR, routediag as RD, routestatus as RS, routeconn as RC
 
-RC.PY = "/nonexistent/python3"       # no pcbnew helper in tests: the text connectivity answers
+
+@pytest.fixture(autouse=True)
+def _text_connectivity(monkeypatch):
+    """No pcbnew helper in this file: the text connectivity answers.  Per test, so it cannot leak into other files."""
+    monkeypatch.setattr(RC, "PY", "/nonexistent/python3")
+
 
 # argv: src --output dst [--max-ripup N] --nets a b c ; behaviour from $FAKE_CFG (json)
 FAKE = r'''

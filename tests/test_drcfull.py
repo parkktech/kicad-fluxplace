@@ -88,9 +88,10 @@ def _fake_drc(monkeypatch, boards):
     monkeypatch.setattr(_procs_mod, "run", run)
 
 
-def test_guard_sees_no_net_increase(monkeypatch):
+def test_guard_sees_no_net_increase(monkeypatch, tmp_path):
     """A = real 501 (X=2, Y=1, Z=1, BULK=497); B = real 500 after a lay closed one X open (X=1, Y=1, Z=1, BULK=497).
     Both lists are capped; B's list has Y where A's omitted it. Completed, the guard's per-net diff shows only X down."""
+    monkeypatch.chdir(tmp_path)                                          # the DRC report is written beside the (relative) board name
     conn = {"A.kicad_pcb": _conn({"X": 2, "Y": 1, "Z": 1, "BULK": 497}),
             "B.kicad_pcb": _conn({"X": 1, "Y": 1, "Z": 1, "BULK": 497})}
     listed = {"A.kicad_pcb": _listed({"X": 2, "BULK": 497}), "B.kicad_pcb": _listed({"X": 1, "Y": 1, "BULK": 497})}
@@ -105,8 +106,9 @@ def test_guard_sees_no_net_increase(monkeypatch):
     assert base == {"X": 2, "Y": 1, "Z": 1, "BULK": 497} and cand == {"X": 1, "Y": 1, "Z": 1, "BULK": 497}
 
 
-def test_uncapped_list_untouched_by_guard(monkeypatch):
+def test_uncapped_list_untouched_by_guard(monkeypatch, tmp_path):
     """Below the cap the guard sees exactly the kicad-cli list, nothing synthesised."""
+    monkeypatch.chdir(tmp_path)                                          # the DRC report is written beside the (relative) board name
     small = {"unconnected_items": [_entry("X", 0), _entry("Y", 0)], "violations": []}
     _fake_drc(monkeypatch, {"S.kicad_pcb": small})
     monkeypatch.setattr(DF, "_conn", lambda *a: pytest.fail("not asked below cap"))

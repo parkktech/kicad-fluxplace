@@ -25,6 +25,7 @@ from . import boardwrite as BW
 from . import boardfile as BF
 from . import escapeplan as EP
 from . import globalroute as GR
+from . import hdi as HD
 from . import netclass as NC
 
 COST = {"per_cm2": 1.0, "layer_pair": 0.40, "track_tight": 0.08, "track_subfloor": 0.30, "via_small": 0.06, "via_in_pad": 0.20,
@@ -166,7 +167,7 @@ def scratch_cons(cons, rules, base_track=BASE_TRACK):
     """Constraints dict for an option: the standard class (0.15 / 0.15) unless the option changes it."""
     c = copy.deepcopy(cons)
     pl = c.setdefault("plan", {})
-    if subfloor(rules, float(pl.get("floor_mm", FLOOR))):
+    if subfloor(rules, float(pl.get("floor_mm", HD.default_floor(cons, FLOOR)))):
         pl["allow_subfloor"] = True
     pl.setdefault("track_mm", base_track)
     pl.setdefault("clearance_mm", base_track)
@@ -221,7 +222,7 @@ def relative_cost(area_cm2, rules, layers, cons, base_layers=4):
     pen = 0.0
     if layers > base_layers:
         pen += c["layer_pair"] * (layers - base_layers) / 2.0
-    if subfloor(rules, float(((cons.get("plan") or {}).get("floor_mm", FLOOR)))):
+    if subfloor(rules, float((cons.get("plan") or {}).get("floor_mm", HD.default_floor(cons, FLOOR)))):
         pen += c["track_subfloor"]
     elif rules.get("track_mm") is not None and rules["track_mm"] < BASE_TRACK - 1e-9:
         pen += c["track_tight"]
@@ -318,7 +319,7 @@ def evaluate(job):
            "score": v["score"], "confidence": v["confidence"], "conf_terms": v["conf_terms"], "pass": passes(R),
            "sealed": v["components"]["sealed"] + v["components"]["oversub"], "overflow": v["components"]["overflow"],
            "no_via_site": v["components"]["no_via_site"], "counts": codes, "cost": round(cost, 1), "cost_pen": round(pen, 2),
-           "layers": nlay, "subfloor": subfloor(rules, float((cons.get("plan") or {}).get("floor_mm", FLOOR))), "neck_violations": nv, "controlled": {k: list(x) for k, x in cm.items()},
+           "layers": nlay, "subfloor": subfloor(rules, float((cons.get("plan") or {}).get("floor_mm", HD.default_floor(cons, FLOOR)))), "neck_violations": nv, "controlled": {k: list(x) for k, x in cm.items()},
            "return_path": codes.get("PLAN_RETURN_PATH", 0), "placed": placed, "moved": moved, "mean_move_mm": round(mean_d, 2),
            "risk_frac": R["risk_frac"], "cell_mm": R["pr"]["cell_mm"], "routable_pct": round(100 * (1 - R["risk_frac"])), "causes": R["causes"]["units"], "seconds": round(time.time() - t0, 1), "board": path}
     m = FM.build(B, cons, spec, path, cls=R["cls"])
@@ -522,7 +523,7 @@ def search(board, cons, spec, outdir, max_grow=6, workers=None, place_evals=120,
     base["findings_obj"] = None
     base_view = {"findings": R0["findings"], "gr": R0["gr"], "pr": R0["pr"]}
     bl = {"base_board": bb}
-    fl = float(((cons.get("plan") or {}).get("floor_mm", FLOOR)))
+    fl = float((cons.get("plan") or {}).get("floor_mm", HD.default_floor(cons, FLOOR)))
     fab = (cons.get("fab") or {})
     sub_t = float(fab.get("min_track_mm", 0.10))
     sub_c = float(fab.get("min_clearance_mm", 0.10))

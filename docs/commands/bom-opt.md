@@ -38,3 +38,16 @@ exempt = ["MH*", "J*"]   # refs ignored entirely (MH/MK/H/FID/TP always are)
 keep_values = ["R12"]    # refs whose value must not be merged
 keep_links = ["R40"]     # 0-ohm links that must stay
 ```
+
+## Component alternatives and rating checks (`[[bom.alternative]]`)
+
+Judges the fitted part of a repeated circuit, alone or against complete replacements (format: `bomopt.alternatives`).
+
+- Facts come from the part's datasheet on file (`[docs] datasheets`, `parts-fact`), each with its page, and only while the file is the one that was
+  read. A typed-in fact needs a `source`.
+- `[bom] derate = {power_w = 0.5}` is the usable share of a rating; a fact `power_w_vs_temp` is applied at `at_c` or `[env] temp_max_c`.
+- `require`: `FACT_min`, `FACT_max`, `FACT_is`, `FACT_in`. Below a required rating = `rejected`; a missing fact, area or source = `unknown`.
+- The rest is ranked by part + support + escape area. Give `fp` and the part area is the footprint's own courtyard.
+
+`BOM_ALT_REJECTED` is a FAIL for the fitted part and INFO for a replacement. `BOM_ALT_NOT_EVALUATED` lists repeated groups no entry covers.
+`[bom] alternatives_need_approval = true` ranks only rows that name the decision that approved them.

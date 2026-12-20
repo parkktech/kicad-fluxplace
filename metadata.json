@@ -33,17 +33,21 @@
   ],
   "versions": [
     {
+      "version": "0.10.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Reusable circuit blocks; 3D envelopes with STEP sizes; ratings and derating from datasheets on file; via structures and microvia escape; case comparison; provenance records; project-chosen fab and distributors; sandboxed tests."
+    },
+    {
       "version": "0.9.0",
       "status": "development",
       "kicad_version": "10.0",
-      "download_url": "https://github.com/parkktech/kicad-fluxplace/archive/refs/tags/v0.9.0.zip",
       "changelog": "Packaging-rules gate P1-P8; PCBWay and JLCPCB fab sets; delivery for a new version of an existing delivery; review/fab/deliver --baseline; spec-sync; limits registry and AI limit research; fabconform; extension docs."
     },
     {
       "version": "0.8.0",
       "status": "development",
-      "kicad_version": "10.0",
-      "download_url": "https://github.com/parkktech/kicad-fluxplace/archive/refs/tags/v0.8.0.zip"
+      "kicad_version": "10.0"
     }
   ]
 }

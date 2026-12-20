@@ -107,10 +107,49 @@ def apply_board_limits(board, prof, pcbnew):
     return prof
 
 
-def get(name):
-    if name not in PROFILES:
-        raise KeyError(f"unknown fab profile {name!r} — have {sorted(PROFILES)}")
-    return dict(PROFILES[name])
+def get(name, layers=None):
+    """A profile above by name, or any `[fab] profile` name of the capability table (fabcaps): its limits over the generic geometry."""
+    if name in PROFILES:
+        return dict(PROFILES[name])
+    from . import fabcaps as FC
+    try:
+        r = FC.limits(name, layers)
+    except FC.FabProfileError:
+        raise KeyError(f"unknown fab profile {name!r} — have {sorted(set(PROFILES) | set(FC.names()))}") from None
+    return _shape(r["floors"], r["limits"])
+
+
+def _shape(floors, lim=None):
+    """`[fab]` floors (+ a capability row) in the form of PROFILES; what neither states comes from the conservative `proto`."""
+    p, lim = dict(PROFILES["proto"]), lim or {}
+    for k, f in (("track_min", "min_track_mm"), ("clearance_min", "min_clearance_mm"), ("via_dia_min", "min_via_dia_mm"), ("via_drill_min", "min_drill_mm")):
+        p[k] = floors.get(f, p[k])
+    p["via_dia_min"] = round(max(p["via_dia_min"], p["via_drill_min"] + 2 * floors.get("min_annular_mm", 0.0)), 4)
+    p["floor"] = max(p["track_min"], p["clearance_min"])
+    for k, f in (("edge_clearance", "copper_to_edge"), ("hole_clearance", "hole_to_copper_inner"), ("hole_to_hole", "hole_to_hole_pth")):
+        p[k] = lim.get(f, p[k])
+    via = (p["via_dia_min"], p["via_drill_min"])
+    p["fanout_via"], p["route_via"] = via, tuple(max(a, b) for a, b in zip(via, p["route_via"]))
+    return p
+
+
+def resolve(name, cons, fallback, board=None, log=print):
+    """-> (name, profile): the one asked for, else the project's [fab], else `fallback`, and then it is said that nobody chose it."""
+    fab = (cons or {}).get("fab") or {}
+    layers = None
+    if board and os.path.isfile(board):
+        from . import fabcaps as FC
+        layers = FC.board_layer_count(board)
+    if name:
+        return name, get(name, layers)
+    if isinstance(fab.get("profile"), str) and fab["profile"] in PROFILES and not any(k.startswith("min_") for k in fab):
+        return fab["profile"], get(fab["profile"])
+    if fab.get("profile") or any(k.startswith("min_") for k in fab):
+        from . import constraints as C, fabcaps as FC
+        f = C.fab_profile(cons, layers=layers)
+        return f["profile"] or "[fab]", _shape(f, FC.limits(fab["profile"], layers)["limits"] if fab.get("profile") else None)
+    log(f"fab profile: neither --profile nor [fab] given, using {fallback}")
+    return fallback, get(fallback)
 
 
 def check_board(board_path, profile, pcbnew=None):
@@ -171,7 +210,7 @@ def order_guidance(profile_name, copper_layers, signal_layers, size_mm, cons):
     appended to the fab MANIFEST — service tier, the stackup preset string an
     upload tool will show, impedance/skew answers, and rail currents, all from
     the profile + engineering constraints (never guessed at order time)."""
-    info = ORDER_INFO.get(profile_name, ORDER_INFO["proto"])
+    info = ORDER_INFO.get(profile_name) or dict(service="as quoted for the project's [fab] limits", pick="{n}-Layer", stackup="the project's [stackup]")
     lines = ["", "ORDER / UPLOAD GUIDANCE — what to pick",
              f"  fab service : {info['service']}   [profile {profile_name}]",
              f"  board       : {copper_layers} copper layers "

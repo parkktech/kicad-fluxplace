@@ -3,10 +3,17 @@ import json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as G
+import pytest
 from fluxplace import routeconn as RC, routediag as RD, routepar as RP, routerules as RR, routeaudit as RA, pairaudit as PA
 from fluxplace import railroute as RL, batchroute as BR, routestatus as RS
 
-RC.PY = "/nonexistent/python3"
+
+@pytest.fixture(autouse=True)
+def _text_connectivity(monkeypatch):
+    """No pcbnew helper in this file: the text connectivity answers.  Per test, so it cannot leak into other files."""
+    monkeypatch.setattr(RC, "PY", "/nonexistent/python3")
+
+
 REPO = os.path.join(os.path.dirname(__file__), "..")
 CONS = {"fab": {"min_track_mm": 0.127, "min_clearance_mm": 0.127, "min_via_dia_mm": 0.4, "min_drill_mm": 0.2}}
 

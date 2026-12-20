@@ -284,6 +284,7 @@ def test_decider_call_model_passes_tools_cwd_and_reports_cost(tmp_path, monkeypa
         seen.update(cmd=cmd, cwd=k.get("cwd"))
         return R()
     monkeypatch.delenv("FLUXPLACE_AI_OFFLINE", raising=False)
+    monkeypatch.setenv("FLUXPLACE_AI", "1")                              # the model command below is a fake one
     monkeypatch.setattr(DC.shutil, "which", lambda c: "/bin/" + c)
     monkeypatch.setattr(DC.subprocess, "run", run)
     info = {}

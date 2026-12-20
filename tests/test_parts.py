@@ -20,7 +20,7 @@ def spec(*cs, nets=None):
 
 
 def codes(res, level=None):
-    return sorted((f["code"], f["refs"][0]) for f in res["findings"] if level in (None, f["level"]))
+    return sorted((f["code"], (f["refs"] or [""])[0]) for f in res["findings"] if level in (None, f["level"]))
 
 
 def test_value_is_not_an_mpn_for_electrical_values():

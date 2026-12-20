@@ -6,6 +6,7 @@ import os
 from . import questions as QS
 
 
+from . import blockdef as _BD
 def _flags(p):
     kw = {"default": argparse.SUPPRESS}
     p.add_argument("--full", dest="full_output", action="store_true", help="every finding, not the worst N", **kw)
@@ -28,7 +29,8 @@ def _common(p, board=True):
 def load(a, need_board=False):
     """(spec, cons, facts|None, mpn_map, ds_dir)."""
     from . import constraints as C, review as R, parts as P, sourcing as S
-    spec = json.load(open(a.spec))
+    from . import blockdef as BD
+    spec = BD.load_spec(a.spec)                # `replicate` entries expanded: the gate sees every instance
     cons = C.load(getattr(a, "constraints", None))
     from . import redact as _RD
     _RD.configure(cons)                        # [parts] http_* / lookup_budget_s: the limits of the distributor lookups
@@ -71,13 +73,15 @@ def cmd_parts(a):
         if not a.out:
             raise SystemExit("parts --fix needs --out (the input spec is never overwritten)")
         sp2, done = P.apply_fix(spec, res, res.get("data"), sess)
-    path = P.write_report(res, _stem(a), extra={"fixed": done})
+    from . import provenance as PV
+    prov = PV.of_args(a)
+    path = P.write_report(res, _stem(a), extra={"fixed": done, "provenance": prov})
     if path:
         from . import reportdir as RD
         RD.announce(path, path[:-4] + ".json")
     if a.json:
         print(json.dumps({"totals": P.totals(res["findings"]), "counts": P.counts(res["findings"]), "skipped": res["skipped"],
-                          "unchecked": res["unchecked"], "findings": res["findings"]}, indent=1))
+                          "unchecked": res["unchecked"], "findings": res["findings"], "provenance": prov}, indent=1))
     elif getattr(a, "quiet", False):
         t = P.totals(res["findings"])
         print(f"parts: {'FAIL' if t['FAIL'] else 'ok'} - {t['FAIL']} FAIL, {t['WARN']} WARN")
@@ -242,7 +246,7 @@ def cmd_parts_fetch(a):
     """Datasheets through the ordered source chain (dsfetch): every attempt recorded, every file validated."""
     from . import dsfetch as D, parts as P
     ds = a.datasheets
-    spec = json.load(open(a.spec)) if a.spec else None
+    spec = _BD.load_spec(a.spec) if a.spec else None
     mpns = [m.strip() for x in a.mpns for m in str(x).split(",") if m.strip()]   # comma- and space-separated alike
     if spec:
         from . import partdocs as PD

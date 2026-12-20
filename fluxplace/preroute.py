@@ -425,13 +425,14 @@ def _mst_edges(pts):
 
 
 def routed_edges(B, cls):
-    """[(net, a, b)] MST edges of every non-rail net (the ratsnest)."""
+    """[(net, a, b)] MST edges of every non-rail net (the ratsnest).  In net and position order: equal distances are tied the same way
+    whatever order the file lists its footprints in (KiCad saves them by random uuid)."""
     out = []
-    for net, ps in NC.net_pads(B).items():
+    for net, ps in sorted(NC.net_pads(B).items()):
         info = cls.get(net)
         if not info or info["class"] == "rail" or len(ps) < 2:
             continue
-        for a, b in _mst_edges([NC.pad_xy(p) for p in ps]):
+        for a, b in _mst_edges(sorted(NC.pad_xy(p) for p in ps)):
             out.append((net, a, b))
     return out
 
@@ -567,7 +568,7 @@ def congestion(B, cls, cons=None):
         return hs, vs
 
     edges = routed_edges(B, cls)
-    for net, a, b in sorted(edges, key=lambda e: -math.hypot(e[1][0] - e[2][0], e[1][1] - e[2][1])):
+    for net, a, b in sorted(edges, key=lambda e: (-round(math.hypot(e[1][0] - e[2][0], e[1][1] - e[2][1]), 6), e)):
         best = None
         for hf in (True, False):
             hs, vs = cells(a, b, hf)

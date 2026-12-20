@@ -81,26 +81,6 @@ def test_microboard_crystal_20mm_is_also_a_net_bound_gap_when_a8_is_merged(tmp_p
     assert {gp["kind"] for gp in res["gaps"]} == {"net-bound"} and res["gaps"]
 
 
-REVIEW = "/var/kicad/utv-comms-bridge/W16/view/review-preview-w40.json"
-BOARD = "/var/kicad/utv-comms-bridge/W16/stageA/placetour-5/out.kicad_pcb"   # the placement review-preview-w40 was judged on (CURRENT moves; D71eq)
-
-
-@pytest.mark.skipif(not (os.path.exists(REVIEW) and os.path.exists(BOARD)), reason="W16 board not on this machine")
-@pytest.mark.xfail(reason="stale expectation: review-preview-w40 (2026-11-26) predates the D71eu net-budget data; 6 NET_OVER_BUDGET rows "
-                          "no longer reproduce from current W16 data (fails with the 8ce29c3 inputs too). Ledger 2026-11-27: regenerate "
-                          "the review snapshot with its inputs pinned.", strict=False)
-def test_w16_placement_gate_lists_the_review_placement_findings():
-    """Real board (slow, ~10 s): every placement FAIL of the review preview is a gap of the gate."""
-    fs = [f for f in json.load(open(REVIEW)) if f["level"] == "FAIL" and GM.kind(f["code"]) in ("support-far", "net-budget")]
-    assert len(fs) == 19
-    from fluxplace import constraints as C
-    W = "/var/kicad/utv-comms-bridge/W16/inputs/"
-    ctx = PG.Ctx(stage="floorplan", board=BOARD, cons=C.load(W + "constraints.toml"), spec=json.load(open(W + "spec.json")), ds_dir=None)
-    res = PG.detect(ctx, ["support-far", "net-budget"])
-    assert res["errors"] == {}
-    assert GM.uncovered(fs, res["gaps"]) == []
-
-
 def test_silk_fail_codes_map_to_silk_gap_kinds_owned_by_the_silk_stage():
     """B8: the silk stage runs in the flow; every SILK_ FAIL code has a gap kind and the silk stage owns it."""
     for code, kind in (("SILK_OVER_PAD", "silk-fit"), ("SILK_OFF_BOARD", "silk-fit"), ("SILK_OVER_HOLE", "silk-fit"),

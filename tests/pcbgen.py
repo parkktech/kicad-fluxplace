@@ -56,3 +56,11 @@ def four_layers(path):
     plane = '(zone (net 1) (net_name "GND") (layer "In2.Cu") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 100 0) (xy 100 80) (xy 0 80))))\n'
     open(path, "w").write(txt.rstrip().rstrip(")") + plane + ")\n")
     return path
+
+
+def router(tmp_path):
+    """A router install as far as the locator looks (py_router/route.py); a test that uses it fakes the routing itself."""
+    f = tmp_path / "krt" / "py_router" / "route.py"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("raise SystemExit('stub router: not for routing')\n")
+    return str(f.parent.parent)

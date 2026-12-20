@@ -75,6 +75,12 @@ def _spec():
             "nets": {"USB_P": [["R1", "1"]], "USB_N": [["R1", "2"]], "RF_GNSS": [["R1", "1"]]}}
 
 
+def _mystery(s):
+    """A part that is wired and drawn but undocumented: what --allow-undocumented is for."""
+    s["components"].append({"ref": "U1", "value": "mystery", "lib": "Package_SO", "fp": "SOIC-8_3.9x4.9mm_P1.27mm"})
+    s["nets"]["USB_P"].append(["U1", "1"])
+
+
 def _cons(tmp, extra=""):
     c = tmp / "c.toml"
     c.write_text('[parts]\ngeneric_passives = true\n[stackup]\nplanes = ["In1.Cu", "In4.Cu"]\n' +
@@ -102,7 +108,7 @@ def test_ready_computes_classes_from_the_declared_stackup(tmp_path, capsys):
 def test_ready_fails_and_exit_codes(tmp_path, capsys):
     sp = tmp_path / "s.json"
     s = _spec()
-    s["components"].append({"ref": "U1", "value": "mystery", "lib": "L", "fp": "SOIC-8"})
+    _mystery(s)
     sp.write_text(json.dumps(s))
     with pytest.raises(SystemExit) as e:
         cli.main(["ready", str(sp), "--constraints", _cons(tmp_path), "--no-api", "--datasheets", str(tmp_path)])
@@ -153,7 +159,7 @@ def test_not_ready_board_is_stamped_and_fab_deliver_refuse(tmp_path, capsys):
     b = _board(tmp_path)
     sp = tmp_path / "s.json"
     s = _spec()
-    s["components"].append({"ref": "U1", "value": "mystery", "lib": "L", "fp": "SOIC-8"})
+    _mystery(s)
     sp.write_text(json.dumps(s))
     cons = _cons(tmp_path)
     cli.main(["ready", str(sp), "--board", b, "--constraints", cons, "--no-api", "--allow-undocumented", "--datasheets", str(tmp_path), "--allow-incomplete",
@@ -173,7 +179,7 @@ def test_pipeline_ready_stage_blocks_and_allow_incomplete_stamps(tmp_path):
     b = _board(tmp_path)
     sp = tmp_path / "s.json"
     s = _spec()
-    s["components"].append({"ref": "U1", "value": "mystery", "lib": "L", "fp": "SOIC-8"})
+    _mystery(s)
     sp.write_text(json.dumps(s))
     cons = _cons(tmp_path)
     kw = dict(spec=str(sp), constraints=cons, answer=["rule-floors=standard"], to_stage="floorplan-check")

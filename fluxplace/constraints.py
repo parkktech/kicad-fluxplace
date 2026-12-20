@@ -159,6 +159,8 @@ def load(path, project=None):
     kn = (d.get("ai") or {}).get("knowledge")
     if isinstance(kn, (list, tuple)):               # [ai] knowledge: relative to the project root = the nearest folder above the constraints file that has the path
         d["ai"]["knowledge"] = [_up(path, str(k)) for k in kn]
+    if isinstance(d.get("enclosure"), dict):        # model files named there are the constraints file's, not the cwd's
+        d["enclosure"]["_dir"] = os.path.dirname(os.path.abspath(path))
     sch = (d.get("happy") or {}).get("schematic")
     if isinstance(sch, str) and sch and not os.path.isabs(sch):      # B15: a relative schematic is the constraints file's, not the cwd's
         d["happy"]["schematic"] = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), sch))
@@ -656,6 +658,8 @@ COORD_KEYS = (
     ("placement.group.*.centre", "xy", "[placement.group.NAME] centre = [x, y]"),
     ("intent.region.rect", "xy", "[[intent.region]] rect = [x0, y0, x1, y1]"),
     ("plan.pour.region", "xy", "[[plan.pour]] region = [x0, y0, x1, y1] | [[x, y], ...]"),
+    ("enclosure.zone.rect", "xy", "[[enclosure.zone]] rect = [x0, y0, x1, y1]"),
+    ("placement.template.*.at.*", "xy2", "[placement.template.NAME] at.INSTANCE = [x, y, rotation]"),
     ("thermal.*.rect", "xy", "[thermal.NAME] rect = [x0, y0, x1, y1]"),
     ("thermal.*.polygon", "xy", "[thermal.NAME] polygon = [[x, y], ...]"),
 )

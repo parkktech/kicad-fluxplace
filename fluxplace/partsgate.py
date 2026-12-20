@@ -20,11 +20,12 @@ import tempfile
 from . import decider as DC, knowledge as KN, parts as P
 from . import modelpaths as MP
 
+from . import blockdef as _BD
 NEEDS = ("mpn", "mfr", "stock", "datasheet", "pinmap", "package", "model")
 _CODE_NEED = {"PART_GENERIC": "mpn", "PART_MPN_MISSING": "mpn", "PART_MPN_IN_VALUE": "mpn", "PART_MFR_MISSING": "mfr",
               "PART_NO_STOCK": "stock", "PART_DATASHEET_MISSING": "datasheet", "PART_UNKNOWABLE": "datasheet", "PART_PINMAP_UNSOURCED": "pinmap",
               "PART_PACKAGE_MISMATCH": "package", "PART_PINCOUNT_MISMATCH": "package", "PART_FOOTPRINT_MISSING": "package",
-              "PART_FOOTPRINT_MISMATCH": "package", "PART_PACKAGE_MISSING": "package"}
+              "PART_FOOTPRINT_MISMATCH": "package", "PART_PACKAGE_MISSING": "package", "PART_UNCONNECTED": "netlist", "BLOCK_NOT_APPROVED": "review", "BLOCK_RECORD_INCOMPLETE": "review"}
 OWNER_FIELDS = ("footprint", "fp", "value", "rating", "pinout")
 _STANDIN = re.compile(r"stand-?in|placeholder|dummy|generic", re.I)
 
@@ -88,7 +89,9 @@ def gate(spec, cons, facts, res, qty=None, ds_dir=None):
             continue
         if f["code"] == "PART_PACKAGE_MISSING" and f["level"] != P.FAIL:
             continue                       # a part with no package string (connector, module) is blocked only by `[parts] package = "required"`
-        for r in f["refs"]:
+        if f["level"] == P.FAIL and f["code"] in ("PART_UNCONNECTED", "BLOCK_NOT_APPROVED", "BLOCK_RECORD_INCOMPLETE"):      # an unfinished or unreviewed circuit is not a documentation gap: never bypassed
+            geometry.append(f)
+        for r in f["refs"] or ["SPEC"]:
             out.setdefault(r, []).append({"need": need, "code": f["code"], "detail": f["msg"]})
     unchecked = []
     models = []                            # refs with a missing / unresolvable / out-of-library 3D model: never bypassed
@@ -390,7 +393,7 @@ def validate(spec, cons, facts, mm, ds, prop, lookup, stocker, model_ok=None, ds
             tm[c["ref"]] = mpn
     r2 = P.run(trial, cons, facts=facts, mpn_map=tm, ds_dir=ds, data={mpn: d}, stock={mpn: sk} if sk else {})
     for f in r2["findings"]:
-        if f["level"] == P.FAIL and set(f["refs"]) & set(refs) and f["code"] != "PART_NO_STOCK":
+        if f["level"] == P.FAIL and set(f["refs"]) & set(refs) and f["code"] not in ("PART_NO_STOCK", "PART_UNCONNECTED", "FP_UNRESOLVED"):      # the last two are gaps of the spec, not of this proposal: `ready` blocks on them
             reasons.append(f"{f['code']}: {f['msg']}")
     if model_ok is not None:
         for r in refs:
@@ -405,7 +408,7 @@ def validate(spec, cons, facts, mm, ds, prop, lookup, stocker, model_ok=None, ds
 def apply(spec_path, mpn_map_path, proposals, cons, facts, ds, lookup, stocker, model_ok=None, ds_ok=None, dry_run=False, dropin=None):
     """Validate every proposal, then write all that pass to the spec and the mpn_map in one step.
     -> {"applied": [...], "owner": [...], "rejected": [...]}."""
-    spec = json.load(open(spec_path))
+    spec = _BD.load_spec(spec_path)
     mm_all = json.load(open(mpn_map_path)) if mpn_map_path and os.path.exists(mpn_map_path) else {}
     mm = {k: v for k, v in mm_all.items() if not k.startswith("_") and isinstance(v, str)}
     rep = {"applied": [], "owner": [], "rejected": []}
@@ -439,6 +442,7 @@ def apply(spec_path, mpn_map_path, proposals, cons, facts, ds, lookup, stocker, 
             rep["owner" if verdict == "owner" else "rejected"].append(
                 {"proposal": i, "what": label, "reasons": why, "refs": prop.get("refs") or [prop.get("ref")]})
     if patches and not dry_run:
+        _BD.refuse_write(spec_path, "parts-apply")
         by = {c.get("ref"): c for c in spec["components"]}
         for p in patches:
             for r in p["refs"]:
