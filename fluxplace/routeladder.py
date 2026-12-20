@@ -166,7 +166,7 @@ class Ladder:
                   "most-constrained-first": sorted(nets, key=lambda n: (-diag.get(n, 0), -len(pads.get(n, ())), ln(n), n))}
         out = []
         for name, od in orders.items():
-            sig = ("order", name, tuple(od))
+            sig = ("order", tuple(od))                       # two orders that come out the same are one try
             if sig in self.tried or self.left() < 20:
                 continue
             self.tried.add(sig)
@@ -201,7 +201,8 @@ class Ladder:
         """-> {rungs: [records], exhausted, timed_out}."""
         timed_out = False
         while True:
-            nets = sorted(self.conn(self.best), key=lambda n: (self.conn(self.best)[n], n))
+            now = self.conn(self.best)
+            nets = sorted(now, key=lambda n: (now[n], n))
             if not nets:
                 break
             if self.left() < 15:

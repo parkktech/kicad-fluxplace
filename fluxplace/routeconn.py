@@ -22,7 +22,23 @@ HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "conn_helper.p
 TOL = 0.02
 
 
+_SEEN = {}                              # (bytes of the board and its project, fill) -> open connections: a ladder asks about its best board at every step
+
+
 def _pcbnew(board, fill, timeout):
+    import hashlib
+    h = hashlib.sha256()
+    for p in (board, os.path.splitext(board)[0] + ".kicad_pro", os.path.splitext(board)[0] + ".kicad_dru"):
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+    key = (h.hexdigest(), bool(fill))
+    if key not in _SEEN:
+        _SEEN[key] = _helper(board, fill, timeout)
+    return dict(_SEEN[key])
+
+
+def _helper(board, fill, timeout):
     r = _procs.run([PY, HELPER, board] + (["--fill"] if fill else []),
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:

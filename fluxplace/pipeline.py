@@ -16,7 +16,7 @@ pipeline definition never fails because of it.
 import contextlib
 import io
 import json
-from . import blockdef as BD, provenance as PV, stopgate as SG
+from . import blockdef as BD, custody as CST, provenance as PV, stopgate as SG
 import os
 import re
 import shutil
@@ -182,6 +182,9 @@ def _sidecar(src, dst):
     if os.path.exists(s):
         shutil.copy(s, os.path.splitext(dst)[0] + ".kicad_pro")
         _RR_.enforce_project(os.path.splitext(dst)[0] + ".kicad_pro")      # D71dz: hole_to_hole is an error on every stage board
+    s = os.path.splitext(src)[0] + ".kicad_dru"            # the project's own DRC rules
+    if os.path.exists(s):
+        shutil.copy(s, os.path.splitext(dst)[0] + ".kicad_dru")
     pn = os.path.splitext(src)[0] + ".pins.json"           # pin-conflict decisions (pins.py) travel with the board: review reports them
     if os.path.exists(pn):
         shutil.copy(pn, os.path.splitext(dst)[0] + ".pins.json")
@@ -539,6 +542,49 @@ def st_route(c, n, board):
     return res
 
 
+WHOLE_SHARE = 0.6                # of --route-budget for the whole-board call; the batch rounds and the ladder have the rest
+
+
+def route_first(cons):
+    """`[route] first = "batch"` goes straight to the batch rounds; default: the whole-board chain (krtchain.py) first."""
+    return str(((cons or {}).get("route") or {}).get("first", "whole")).lower() != "batch"
+
+
+def _all_joined(board):
+    """KiCad's own answer (fills renewed): no connection of `board` is open.  No answer = no."""
+    from . import drcguard as DG
+    try:
+        n = len(DG.drc_json(board).get("unconnected_items") or [])
+    except Exception as e:                               # noqa: BLE001
+        print(f"route: whole-board result not verified ({type(e).__name__}: {str(e)[:100]})", flush=True)
+        return False
+    if n:
+        print(f"route: KiCad finds {n} open connection(s) on the whole-board result: the batch rounds go on from it", flush=True)
+    return not n
+
+
+def _exits(c, d, board):
+    """the way out of every pin of a fixed pad row, laid before any router runs (exits.py); kept only when the DRC is not worse."""
+    if ((c.cons or {}).get("route") or {}).get("exits") is not True:          # off: the router spends more vias elsewhere than the exits save
+        return board
+    from . import drcguard as DG, exits as EX, tracefinish as TF
+    from .freshproc import in_fresh_process
+    out = os.path.join(d, "exits.kicad_pcb")
+    try:
+        _sidecar(board, out)
+        rec = in_fresh_process("fluxplace.exits", "lay", board, out, getattr(c, "cons_path", None))
+        if not rec["laid"]:
+            return board
+        if not TF._guard_ok(DG.drc_json(board), DG.drc_json(out), ignore=TF.DANGLING_TYPES):
+            print("route: connector exits not kept (DRC)", flush=True)
+            return board
+        print(f"route: connector exits: {rec['laid']} pin(s) led round their row, crossings {rec['before']} -> {rec['after']}", flush=True)
+        return out
+    except Exception as e:                               # noqa: BLE001 - the router finds its own way out
+        print(f"route: connector exits not laid ({type(e).__name__}: {str(e)[:100]})", flush=True)
+        return board
+
+
 def _st_route(c, n, board):
     """Batch routing with checkpoints (batchroute.py): fan-out first, then power, critical, rest, local nets
     first; one time-boxed router call per batch, a checkpoint board after each, a leftovers pass, then the
@@ -574,6 +620,8 @@ def _st_route(c, n, board):
                     "next": [QS.questions_path(board)]}
         raise
     c.cons, c.spec = c_cons, c_spec
+    if have_krt and not getattr(a, "renet", None):
+        board = _exits(c, d, board)
     if getattr(a, "route_mode", None) == "krt-whole":        # the four-call KiCadRoutingTools chain (krtchain.py)
         from . import krtchain as KC, routetour as RT
         if RT.params(c.cons)["enabled"]:                     # D71ct: final-routing tournament of KRT variants
@@ -584,6 +632,19 @@ def _st_route(c, n, board):
     _sidecar(board, best)
     t0 = time.time()
     budget = float(a.route_budget)
+    whole = None
+    if rname == "krt" and route_first(c.cons) and set(a.layers) == set(route_layers(board, None, c.cons)) and not getattr(a, "renet", None) and not _resume_finish(a, d, board, best):
+        # the whole board in one call sees every net at once: faster and more complete than batches, which finish what it leaves
+        from . import krtchain as KC
+        try:
+            a.route_budget = WHOLE_SHARE * budget
+            whole = KC.run(c, n, board)
+        except Exception as e:                           # noqa: BLE001 - the batch rounds route the board as before
+            whole = {"verdict": "fail", "line": f"{type(e).__name__}: {str(e)[:120]}", "board": None}
+        finally:
+            a.route_budget = budget
+        if whole.get("verdict") == "pass" and _all_joined(whole["board"]):
+            return whole
     spath = os.path.join(d, "routed.kicad_pcb.status.json")
     S = BR.settings(c.cons)
     R = RR.rules_for(c.cons, board, a)
@@ -614,9 +675,16 @@ def _st_route(c, n, board):
         except (RuntimeError, OSError, ValueError):
             return sum(conn(path).values())
 
+    if whole is not None:                                # its board stays only when it has fewer opens than the input
+        wb = whole.get("board")
+        if not (wb and os.path.exists(wb) and nfail(wb) < nfail(board)):
+            whole, wb = None, board
+        if os.path.abspath(wb) != os.path.abspath(best):
+            _copy(wb, best)
+        _sidecar(board, best)
     tm = time.time()
     state = {"best": nfail(best), "timeouts": 0, "halvings": 0, "ckpts": 0}
-    state["start"] = state["best"]
+    state["start"] = nfail(board) if whole else state["best"]
     # what one audit of this board costs: a round is followed by a merge, a post-step and a connectivity count that
     # no router timeout covers, so the rounds stop that much earlier (charged to their budget, not to the ladder's)
     overhead = min(0.25 * rounds_budget, 3.0 * (time.time() - tm))
@@ -673,7 +741,7 @@ def _st_route(c, n, board):
             b0 = state["best"]
             frrec["adopted"] = keep(frrec["out"]) < b0  # every later board is built on it, sub-floor copper included
     from . import pairfb as PFB
-    hybrid = bool(frrec or resume)
+    hybrid = bool(frrec or resume or whole)
     start_board = best if hybrid else board            # hybrid finish: what Freerouting left goes to the per-net router
     if hybrid:
         B = RD.load(start_board)                       # the audit baseline is the board the router starts from, not the pre-Freerouting one:
@@ -2708,6 +2776,7 @@ def _run(a):
         st["stages"][name] = {"verdict": res["verdict"], "line": res.get("line", ""),
                               "dir": f"{i + 1}-{name}", "board": board}
         PV.stage(work, name, prev, board, PV.record(cli=getattr(a, "kicad_cli", None) or "kicad-cli", constraints=a.constraints, spec=c.spec_path))
+        CST.record(board, "pipeline:" + name, parent=os.path.basename(prev))
         if i == i0 and st.get("renet"):
             st["stages"][name]["renet"] = {k: st["renet"][k] for k in ("nets", "items", "pads")}
         if res.get("gate"):
@@ -2781,6 +2850,7 @@ def _run(a):
         if name == "close" and res["verdict"] in ("pass", "warn") and "tune" not in STAGES_[i + 1:i1 + 1]:
             board = _retune_relaid(c, work, board, st, i + 1, STAGES_[i + 1:])
             PV.stage(work, name, prev, board, PV.record(cli=getattr(a, "kicad_cli", None) or "kicad-cli", constraints=a.constraints, spec=c.spec_path))
+            CST.record(board, "pipeline:" + name, parent=os.path.basename(prev))
         done = i
     if rc == 0:
         SG.clear_stop(work)
