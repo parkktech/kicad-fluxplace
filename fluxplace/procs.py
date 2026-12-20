@@ -269,7 +269,15 @@ def popen(cmd, **kw):
 
 
 def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem_cap_mb=None, **kw):
-    """subprocess.run in its own process group; the whole group is reaped on timeout / interrupt / error / memory cap."""
+    """subprocess.run in its own process group; the whole group is reaped on timeout / interrupt / error / memory cap.
+    A `kicad-cli pcb drc` of a board already answered is answered from drccache.py."""
+    from . import drccache as DC
+    q = DC.question(cmd, kw.get("cwd")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
+    if q:
+        hit = DC.fetch(q, cmd)
+        if hit is not None:
+            return hit
+        was = os.stat(q[1]).st_mtime_ns if os.path.exists(q[1]) else None
     if capture_output:
         if kw.get("stdout") is not None or kw.get("stderr") is not None:
             raise ValueError("stdout and stderr arguments may not be used with capture_output.")
@@ -299,6 +307,8 @@ def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem
         rc = p.poll()
         if hit:
             raise MemoryExceeded(p.args, hit[0], float(mem_cap_mb), output=out, stderr=err)
+        if q and rc == 0 and os.path.exists(q[1]):
+            DC.store(q, was is None or os.stat(q[1]).st_mtime_ns != was)
         if check and rc:
             raise subprocess.CalledProcessError(rc, p.args, output=out, stderr=err)
         return subprocess.CompletedProcess(p.args, rc, out, err)

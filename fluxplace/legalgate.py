@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import geom as GM
+from . import geom as GM, procs as PROCS
 
 KINDS = ("overlap", "outside", "forbidden", "no_tht", "pad_short", "hole", "hardware")
 DRC_TYPES = ("shorting_items", "courtyards_overlap", "clearance", "hole_clearance", "solder_mask_bridge", "copper_edge_clearance",
@@ -200,7 +200,7 @@ def _drc(board, pro_from=None, cli="kicad-cli", timeout=600):
             shutil.copyfile(pro, os.path.join(td, "b.kicad_pro"))
         rpt = os.path.join(td, "drc.json")
         try:
-            subprocess.run([cli, "pcb", "drc", "--format", "json", "--severity-error", "--output", rpt, tb],
+            PROCS.run([cli, "pcb", "drc", "--format", "json", "--severity-error", "--output", rpt, tb],
                            capture_output=True, text=True, timeout=timeout)
             return json.load(open(rpt)).get("violations", [])
         except (OSError, subprocess.SubprocessError, ValueError):

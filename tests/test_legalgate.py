@@ -132,7 +132,8 @@ def test_selection_prefers_fewer_crossings_then_wire_among_passing_starts(monkey
         def total(self, c):
             return 0.0
     mk = lambda cr, wl: {"fanout_ok": True, "construct_failed": [], "legality_new": {}, "blocked": [], "escaped": 1, "required": 1, "annealed": {"cross": cr, "wl": wl}}
-    outs = {"construct": mk(3, 10.0), "source": mk(2, 99.0)}
+    outs = {"construct": mk(3, 10.0), "source": mk(2, 99.0), "flow": mk(9, 999.0)}
+    monkeypatch.setenv("FLUXPLACE_SERIAL", "1")
     monkeypatch.setattr(F2, "_one", lambda *a, **k: ((outs[a[8]]), Pl(), None))
     r = F2.floorplan_once(None, {}, None, (0, 0, 0, 0), argparse.Namespace(start="both"), "", "", "t")
     assert r[0]["start"] == "source"
