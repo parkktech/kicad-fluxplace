@@ -251,6 +251,45 @@ def via_glue_saving(segs, vias):
     return out
 
 
+def pad_glue_saving(segs, pads):
+    """{index in segs: mm}: the same rule at a pad a leg ends on.  KiCad replaces the chain of track that starts at the pad's centre and stays
+    inside the pad by the straight line from the centre to where the chain leaves it (measured: V1.5.4 ETH_P3_N at T3.12, 0.3 + 0.217 +
+    0.166 mm of bends counted as 0.555).  Only where the copper leaves the pad once: a pad the track runs through is no leg end.
+    `segs` = PCB_TRACK of ONE net, `pads` = its PADs; straight pieces only."""
+    import pcbnew
+    mm = pcbnew.ToMM
+    out = {}
+    for p in pads:
+        c = p.GetPosition()
+        rows = []
+        for k, t in enumerate(segs):
+            if t.GetClass() != "PCB_TRACK" or not p.IsOnLayer(t.GetLayer()):
+                continue
+            ia, ib = p.HitTest(t.GetStart()), p.HitTest(t.GetEnd())
+            if ia or ib:
+                rows.append((k, t, ia, ib))
+        exits = [r for r in rows if r[2] != r[3]]
+        if len(exits) != 1 or len({r[1].GetLayer() for r in rows}) != 1:
+            continue
+        if not any(math.hypot(mm(q.x - c.x), mm(q.y - c.y)) < 0.005 for r in rows for q in (r[1].GetStart(), r[1].GetEnd())):
+            continue
+        part = {k: t.GetLength() / 1e6 for k, t, ia, ib in rows if ia and ib}
+        k, t, ia, _ib = exits[0]
+        p0, p1 = (t.GetStart(), t.GetEnd()) if ia else (t.GetEnd(), t.GetStart())
+        lo, hi = 0.0, 1.0
+        at = lambda s: pcbnew.VECTOR2I(int(p0.x + (p1.x - p0.x) * s), int(p0.y + (p1.y - p0.y) * s))      # noqa: E731
+        for _ in range(24):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if p.HitTest(at(mid)) else (lo, mid)
+        e = at(lo)
+        straight = math.hypot(mm(e.x - c.x), mm(e.y - c.y))
+        part[k] = t.GetLength() / 1e6 * lo - straight
+        if sum(part.values()) > 0:
+            for k, v in part.items():
+                out[k] = out.get(k, 0.0) + v
+    return out
+
+
 def _eff_len(t, pads, mm):
     """Segment length (mm) with the part inside the net's own pads removed -> (effective, inside)."""
     import pcbnew

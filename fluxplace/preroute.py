@@ -327,6 +327,7 @@ def pair_escape_blocked(B, cls, cons=None):
                + " -> " + ", ".join(f"move {r} >= {v:.2f} mm {s_}" for (r, s_), v in sorted(need.items())),
                refs=[ref] + sorted({q["ref"] for _a, _r, q in hits}), value=len(hits), limit=0, cls="pair")
         f["pins"] = sorted(f"{ref}.{n}" for a, _r, _q in hits for n in a["pins"])
+        f["pair_nets"] = sorted({n for a, _r, _q in hits for n in a["nets"]})
         f["moves"] = [{"ref": r, "dir": s_, "mm": round(v, 3)} for (r, s_), v in sorted(need.items())]
         out.append(f)
     return out
