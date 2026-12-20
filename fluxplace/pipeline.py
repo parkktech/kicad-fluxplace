@@ -1298,8 +1298,20 @@ def st_tune(c, n, board):
 
 def st_trace_finish(c, n, board):
     """Trace finishing (TRACE-FINISH-SPEC): one flow, switched by [finish] enabled; absent = board handed on unchanged."""
-    from . import tracefinish as TF
-    return TF.stage(c, n, board)
+    from . import netisland as NI, tracefinish as TF
+    res = TF.stage(c, n, board)
+    if not NI.wanted(c.cons) or res.get("verdict") == "fail":
+        return res
+    out = os.path.join(c.dir(n, "trace-finish"), "islands.kicad_pcb")
+    try:
+        rec = NI.run(res["board"], out, c.cons)
+    except Exception as e:                                     # noqa: BLE001 - the routed board stands without them
+        return dict(res, verdict="warn", line=f"{res['line']}; islands not laid: {type(e).__name__}: {str(e)[:100]}")
+    say = f"{res['line']}; copper islands: {len(rec['laid'])} laid" + (f", {len(rec['refused'])} refused by DRC" if rec["refused"] else "")
+    if not rec["laid"]:
+        return dict(res, line=say, verdict="warn")
+    _sidecar(res["board"], out)
+    return dict(res, board=out, line=say)
 
 
 def st_silk(c, n, board):
