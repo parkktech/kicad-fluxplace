@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 2026-12-20
+
+- schematic: a diode's arrow points at its cathode (pin names K / A of the spec, else pad 1). It always pointed right or down; the netlist was right
+
 ## 0.10.0 - 2026-12-19
 
 New, inactive until a project declares it: replicated circuit blocks (`docs/commands/blocks.md`), 3D envelopes (`floorplan-check.md`), ratings and

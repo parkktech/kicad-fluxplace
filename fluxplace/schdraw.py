@@ -89,7 +89,7 @@ class Draw:
             s["x"] = -s["x"]
             if s.get("orient") == "h":         # a horizontal passive swaps ends
                 s["pa"], s["pb"] = s["pb"], s["pa"]
-                s["lib"] = passive_lib(self.lib, s["pk"], "h", s["pa"], s["pb"])
+                s["lib"] = passive_lib(self.lib, s["pk"], "h", s["pa"], s["pb"], s.get("k"))
             s["fields"] = [(n, v, -x, y, {"left": "right", "right": "left"}.get(j, j), h) for n, v, x, y, j, h in s["fields"]]
             s["pins"] = [(-x, y, n) for x, y, n in s["pins"]]
         self.wires = [[-a, b, -c, d, n] for a, b, c, d, n in self.wires]
@@ -149,9 +149,22 @@ def pkind(ref):
     return "Z"
 
 
-def passive_lib(lib, kind, orient, pa, pb):
-    """2-pin symbol. orient 'v': pa top, pb bottom; 'h': pa left, pb right. Pins end 2 grid from the centre."""
+def cathode_pad(c, pa, pb):
+    """Cathode pad of a two-pin diode: the pin names of the spec (K / A), else pad 1 (KiCad's D_* and LED_* footprints), else pb."""
+    names = {p: str(c["pins"][p].get("name") or "").strip().upper() for p in (pa, pb)}
+    for p, other in ((pa, pb), (pb, pa)):
+        if names[p] in ("K", "C", "CATHODE") or names[other] in ("A", "ANODE"):
+            return p
+    return pa if pa == "1" else pb
+
+
+def passive_lib(lib, kind, orient, pa, pb, cathode=None):
+    """2-pin symbol. orient 'v': pa top, pb bottom; 'h': pa left, pb right. Pins end 2 grid from the centre.
+    A diode points at `cathode` (pa or pb, default pb)."""
     name = "P%s%s_%s_%s" % (kind, orient, re.sub(r"[^A-Za-z0-9]", "_", pa), re.sub(r"[^A-Za-z0-9]", "_", pb))
+    flip = kind == "D" and cathode == pa and pa != pb
+    if flip:
+        name += "_K" + re.sub(r"[^A-Za-z0-9]", "_", pa)      # the same pads with the other polarity are another symbol
     lid = "fluxplace:" + name
     if lid in lib.syms:
         return lid
@@ -179,9 +192,10 @@ def passive_lib(lib, kind, orient, pa, pb):
                 a = math.pi * k / 6.0
                 pts.append((0.35 * math.sin(a), -1 + 0.5 * i + 0.25 - 0.25 * math.cos(a)))
         g.append(poly(pts))
-    elif kind == "D":           # anode (pa) at top / left
-        g.append(poly([(-0.6, -0.4), (0.6, -0.4), (0, 0.4), (-0.6, -0.4)], "outline"))
-        g.append(poly([(-0.6, 0.4), (0.6, 0.4)]))
+    elif kind == "D":           # anode (pa) at top / left, turned round when pa is the cathode
+        s = -1 if flip else 1
+        g.append(poly([(-0.6, -0.4 * s), (0.6, -0.4 * s), (0, 0.4 * s), (-0.6, -0.4 * s)], "outline"))
+        g.append(poly([(-0.6, 0.4 * s), (0.6, 0.4 * s)]))
         g.append(poly([(0, -1), (0, -0.4)]))
         g.append(poly([(0, 0.4), (0, 1)]))
     elif kind == "F":
@@ -260,7 +274,8 @@ def put_power(d, lib, net, kind, x, y, up):
 def put_passive(d, lib, c, orient, x, y, pa, pb, M, text_side=1):
     """Passive centred at (x, y); pa is the pad at top/left. text_side: +1 text right of a vertical part, -1 left."""
     kind = pkind(c["ref"])
-    lid = passive_lib(lib, kind, orient, pa, pb)
+    k = cathode_pad(c, pa, pb) if kind == "D" else None
+    lid = passive_lib(lib, kind, orient, pa, pb, k)
     na, nb = c["pins"][pa]["net"], c["pins"][pb]["net"]
     if orient == "v":
         pins = [(x, y - 2, na), (x, y + 2, nb)]
@@ -279,7 +294,7 @@ def put_passive(d, lib, c, orient, x, y, pa, pb, M, text_side=1):
         d.rects.append((x - 1.4, y - 0.9, x + 1.4, y + 0.9, "body"))
     fields.append(("Footprint", c["fp"], x, y, "", True))
     d.syms.append({"lib": lid, "ref": c["ref"], "value": c["value"], "fp": c["fp"], "x": x, "y": y, "kind": "part",
-                   "fields": fields, "pins": pins, "dnp": c["dnp"], "orient": orient, "pa": pa, "pb": pb, "pk": kind})
+                   "fields": fields, "pins": pins, "dnp": c["dnp"], "orient": orient, "pa": pa, "pb": pb, "pk": kind, "k": k})
     d.lib = lib
     for px, py, n in pins:
         d.pts.append((px, py, n))

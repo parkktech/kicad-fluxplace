@@ -147,3 +147,30 @@ def test_gate_fails_on_any_difference(tmp_path):
     M2 = I.load(spec=spec(tmp_path))
     M2["comps"]["R1"]["value"] = "10k"
     assert SB.compare(M2, net, names)["differing_components"][0]["ref"] == "R1"
+
+
+def _arrow(lib, lid):
+    """(tip x, tip y) of the diode triangle in library mm, y up."""
+    import re
+    m = re.search(r"polyline \(pts ((?:\(xy \S+ [^)]+\) ?){4})\).*?fill \(type outline\)", lib.syms[lid])
+    return [tuple(map(float, p)) for p in re.findall(r"\(xy (\S+) ([^)]+)\)", m.group(1))][2]
+
+
+@pytest.mark.parametrize("names,pa,cathode", [(("K", "A"), "1", "1"), (("K", "A"), "2", "1"), (("A", "K"), "1", "2"),
+                                              (("A", "K"), "2", "2"), (("", ""), "1", "1"), (("", ""), "2", "1")])
+def test_diode_points_at_its_cathode(names, pa, cathode):
+    pb = {"1": "2", "2": "1"}[pa]
+    c = {"ref": "D1", "value": "D", "fp": "", "dnp": False,
+         "pins": {"1": {"name": names[0], "net": "N1"}, "2": {"name": names[1], "net": "N2"}}}
+    for orient, axis, first in (("h", 0, -1), ("v", 1, 1)):      # pa is left (x < 0) or top (y > 0)
+        lib = type("L", (), {"syms": {}})()
+        lid = D.passive_lib(lib, "D", orient, pa, pb, D.cathode_pad(c, pa, pb))
+        assert _arrow(lib, lid)[axis] * first * (1 if pa == cathode else -1) > 0
+
+
+def test_mirrored_diode_still_points_at_its_cathode():
+    lib = type("L", (), {"syms": {}})()
+    a = D.passive_lib(lib, "D", "h", "1", "2", "1")
+    b = D.passive_lib(lib, "D", "h", "2", "1", "1")               # ends swapped by Drawing.mirror
+    assert _arrow(lib, a)[0] < 0 < _arrow(lib, b)[0]
+    assert D.passive_lib(lib, "D", "h", "1", "2", "2") != a       # other polarity on the same pads: another symbol
