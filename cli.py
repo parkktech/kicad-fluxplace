@@ -2755,7 +2755,8 @@ def cmd_models(a):
         lib_dir = _models_lib_dir(a)
         mpn_map, mpn_map_path = _models_mpn_map(a, S, _json)
         sources_json = _models_sources_json(a, mpn_map_path, lib_dir)
-        rep = M.fetch_missing(a.board, mpn_map, lib_dir, sources_json)
+        from fluxplace import constraints as C, prior as PRI
+        rep = M.fetch_missing(a.board, mpn_map, lib_dir, sources_json, prior=PRI.models(C.load(getattr(a, "constraints", None))))
         for ref, mpn, fname in rep["attached"]:
             print(f"  {ref:6s} attached   {mpn} -> {fname}")
         for ref, reason in rep["unresolved"]:
@@ -4264,6 +4265,7 @@ def build_parser():
     pmo.add_argument("--path-prefix", default=None,
                      help="write model paths as PREFIX/name.step (e.g. "
                           "'${KIPRJMOD}/../lib/3dmodels') instead of absolute")
+    pmo.add_argument("--constraints", default=None, help="constraints TOML; its [parts] prior boards are used before any lookup (--fetch)")
     pmo.add_argument("--audit-only", action="store_true",
                      help="just list footprints with missing/broken models")
     pmo.add_argument("--force", action="store_true",

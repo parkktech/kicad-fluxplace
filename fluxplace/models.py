@@ -788,8 +788,9 @@ def _safe_name(text):
     return re.sub(r"[^A-Za-z0-9._-]", "_", (text or "").strip()) or "part"
 
 
-def fetch_missing(board_path, mpn_map, lib_dir, sources_json, log=print):
+def fetch_missing(board_path, mpn_map, lib_dir, sources_json, log=print, prior=None):
     """For every electrical footprint missing a model (`missing_models`):
+    take the body a previous version used for the same MPN and footprint (`prior`: prior.models()), else
     look up its MPN's LCSC code (`lcsc.lookup`, cached per MPN this run),
     fetch the body from EasyEDA (`easyeda_model`), copy it into `lib_dir`,
     attach it to the footprint (rotation/offset 0 — orientation is a render
@@ -798,6 +799,7 @@ def fetch_missing(board_path, mpn_map, lib_dir, sources_json, log=print):
     The board is saved (to `board_path`) only if something was attached.
     -> {"attached": [(ref, mpn, filename)], "unresolved": [(ref, reason)]}."""
     from . import kicad_io as IO
+    from . import parts as P
     from . import lcsc  # lazy: lcsc -> sourcing -> models (credentials) cycle
     board = IO.load(board_path)
     board_dir = os.path.dirname(os.path.abspath(board_path))
@@ -824,6 +826,22 @@ def fetch_missing(board_path, mpn_map, lib_dir, sources_json, log=print):
         mpn = mpn_map.get(ref)
         if not mpn:
             result["unresolved"].append((ref, "no MPN mapping"))
+            continue
+        old = (prior or {}).get((P._norm(mpn), fp_name.split(":")[-1]))
+        if old:
+            src, offset, rotation, was = old
+            dest = lib_dir / os.path.basename(src)
+            if not dest.exists():
+                shutil.copyfile(src, dest)
+            elif dest.read_bytes() != pathlib.Path(src).read_bytes():
+                result["unresolved"].append((ref, f"{dest.name} in the library differs from the one {os.path.basename(was)} uses"))
+                continue
+            attach(board.FindFootprintByReference(ref), f"${{KIPRJMOD}}/../lib/3dmodels/{dest.name}" if use_kiprjmod else str(dest),
+                   {"offset": offset, "rotation": rotation})
+            result["attached"].append((ref, mpn, dest.name))
+            sources["real"][ref] = f"{mpn} — body and seat of the previous version {os.path.basename(was)} -> {dest}"
+            changed = True
+            log(f"  {ref} {mpn}: previous version {os.path.basename(was)} -> {dest.name}")
             continue
         if mpn in lcsc_cache:
             row = lcsc_cache[mpn]
