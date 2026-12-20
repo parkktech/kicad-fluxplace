@@ -44,6 +44,15 @@ per distinct value; it never invents or accepts a part number on its own.
     stock_need = 10
     enforce = false               # true: place/schematic stop on a FAIL
     waive = ["PART_MFR_MISSING:^R"]
+    prior = ["spec-v1.json", {spec = "v2.json", board = "v2.kicad_pcb"}, "BOM-v1.csv"]   # previous versions, newest first
+
+### Previous versions first (`prior`)
+
+A new revision reads its previous versions before the network. Paths are relative to the constraints file. For the same
+manufacturer part number, `parts --fix` takes the manufacturer and package; with the same footprint and pin map it also takes the
+datasheet citation and land pattern. `models --fetch --constraints` takes the 3D body and its seat from the previous board. A part
+whose manufacturer and package are found this way is not looked up again, so the distributor's pin-count cross-check is skipped for
+it. Stock is always looked up, because it goes stale.
 
 ### Findings without a waiver
 
