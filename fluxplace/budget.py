@@ -676,6 +676,9 @@ def _gap_bound(dx, dy, ea, eb):
     return np.maximum(gx, gy) + SQRT2M1 * np.minimum(gx, gy)
 
 
+_POSE = {}                              # pose_lower_bound answers of this process
+
+
 def pose_lower_bound(B, ref, anchors, pads, step=LEN_GRID):
     """Certified lower bound on max over pad pairs (movable `ref` pad, anchor pad) and (its own pad pairs, rigid) over EVERY pose of `ref`:
     centre anywhere in the board box that keeps its smallest courtyard half extent inside, 8 orientations, one pose shared by all its pads.
@@ -683,13 +686,19 @@ def pose_lower_bound(B, ref, anchors, pads, step=LEN_GRID):
     import numpy as np
     part = B["parts"][ref]
     c = part.get("court") or (0, 0, 0, 0)
+    offs_all = [list(o) for o in _orients(part, pads)]
+    key = (repr(sorted([tuple(round(v, 6) if isinstance(v, (int, float)) else tuple(np.round(v, 6)) for v in q) for q in o] for o in offs_all)),
+           repr(sorted((round(a["x"], 6), round(a["y"], 6), tuple(np.round(_half(a), 6)) if np.ndim(_half(a)) else round(_half(a), 6)) for a in anchors)),
+           tuple(B["bbox"]), step, round(min(c[2] - c[0], c[3] - c[1]), 6))          # the part's present pose is in none of these
+    if key in _POSE:
+        return _POSE[key]
     m = min(c[2] - c[0], c[3] - c[1]) / 2.0
     x0, y0, x1, y1 = B["bbox"]
     xs = np.arange(x0 + m, max(x0 + m, x1 - m) + step, step)
     ys = np.arange(y0 + m, max(y0 + m, y1 - m) + step, step)
     X, Y = np.meshgrid(xs, ys)
     best = float("inf")
-    for offs in _orients(part, pads):
+    for offs in offs_all:
         f = np.zeros_like(X)
         for i, (dx, dy, e) in enumerate(offs):
             for a in anchors:
@@ -697,7 +706,8 @@ def pose_lower_bound(B, ref, anchors, pads, step=LEN_GRID):
             for dx2, dy2, e2 in offs[i + 1:]:
                 f = np.maximum(f, float(_gap_bound(dx - dx2, dy - dy2, e, e2)))
         best = min(best, float(f.min()))
-    return max(0.0, best - LIP * step / 2 ** 0.5)
+    _POSE[key] = max(0.0, best - LIP * step / 2 ** 0.5)
+    return _POSE[key]
 
 
 def routed_length(B, net):

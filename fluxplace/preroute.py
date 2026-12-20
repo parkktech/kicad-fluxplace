@@ -46,6 +46,7 @@ from . import geom as GM
 from . import netclass as NC
 from . import legality as LGL
 from . import placechecks as PCK
+from . import ratsnest as RN
 
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
@@ -403,65 +404,15 @@ def _seg_in(r, s):
 
 
 # ------------------------------------------------------------------ ratsnest
-def _mst_edges(pts):
-    n = len(pts)
-    if n < 2:
-        return []
-    d = [math.inf] * n
-    par = [0] * n
-    d[0] = 0
-    done, edges = [False] * n, []
-    for _ in range(n):
-        i = min((k for k in range(n) if not done[k]), key=lambda k: d[k])
-        done[i] = True
-        if i:
-            edges.append((pts[par[i]], pts[i]))
-        for k in range(n):
-            if not done[k]:
-                dd = math.hypot(pts[i][0] - pts[k][0], pts[i][1] - pts[k][1])
-                if dd < d[k]:
-                    d[k], par[k] = dd, i
-    return edges
-
-
 def routed_edges(B, cls):
-    """[(net, a, b)] MST edges of every non-rail net (the ratsnest).  In net and position order: equal distances are tied the same way
-    whatever order the file lists its footprints in (KiCad saves them by random uuid)."""
-    out = []
-    for net, ps in sorted(NC.net_pads(B).items()):
-        info = cls.get(net)
-        if not info or info["class"] == "rail" or len(ps) < 2:
-            continue
-        for a, b in _mst_edges(sorted(NC.pad_xy(p) for p in ps)):
-            out.append((net, a, b))
-    return out
-
-
-def _ccw(a, b, c):
-    return (c[1] - a[1]) * (b[0] - a[0]) - (b[1] - a[1]) * (c[0] - a[0])
-
-
-def _cross(e, f):
-    a, b, c, d = e[1], e[2], f[1], f[2]
-    if a == c or a == d or b == c or b == d:
-        return False
-    return (_ccw(a, b, c) * _ccw(a, b, d) < 0) and (_ccw(c, d, a) * _ccw(c, d, b) < 0)
+    """[(net, a, b)] the ratsnest of every non-rail net (ratsnest.py: the placer searches the same one)."""
+    return RN.board_edges(B, cls)
 
 
 def ratsnest_crossings(edges):
-    h = GM.Hash(8.0)
-    for i, (n, a, b) in enumerate(edges):
-        h.add(i, (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])), "x")
-    cnt = 0
-    for i, e in enumerate(edges):
-        r = (min(e[1][0], e[2][0]), min(e[1][1], e[2][1]), max(e[1][0], e[2][0]), max(e[1][1], e[2][1]))
-        for j in h.hits(r, "x"):
-            if j > i and edges[j][0] != e[0] and _cross(e, edges[j]):
-                cnt += 1
-    return cnt
+    return RN.crossings(edges)
 
 
-# ------------------------------------------------------------------ congestion
 def layer_split(B, cons=None):
     """(signal layers, plane layers) as counted by the congestion model and by the pairs lay.  Decided by, in order:
     `[preroute] signal_layers = ["F.Cu", ...]` / `plane_layers = [...]` (names); the stackup's planes (`[stackup] planes` or the profile's:

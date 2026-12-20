@@ -1675,7 +1675,7 @@ class FileEval(Evaluator):
             return tr
         m = self._cost(p)
         for k in ("wl", "cross"):
-            if self.m.get(k) and m.get(k, 0) > self.m[k] * (1 + self.TOL):
+            if self.m.get(k) and m.get(k, 0) > self.m[k] * (1 + self.TOL) + (2 if k == "cross" else 0):     # + 2 as in never_worse: one crossing of 25 is already 4 %
                 tr["refusal"] = f"score:{k} {self.m[k]:.0f}->{m[k]:.0f} (+{100 * (m[k] / self.m[k] - 1):.1f} % > 2 %)"
                 return tr
         tr["m"] = m

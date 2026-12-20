@@ -8,7 +8,7 @@ Objective, lexicographic in effect (hard constraint, then gates, then a weighted
   1. LEGAL: every member legal by legality.Legal (courtyards, outline + edge clearance, keep-outs, no-THT, pad shorts); hard.
   2. FAN-OUT: after every search the whole-board fan-out is re-run (fanout.py); the modules that own a blocked pin get a halo
      (`--halo`, grows by 0.4 mm a round) and are searched again, up to `--rounds`. Passing = FANOUT_OK.
-  3. crossings (port-to-port, ports = the pins of one net inside one block; edges chained by x) x `w_cross`, plus weighted
+  3. crossings (spanning tree of pads, ratsnest.py) x `w_cross`, plus weighted
      wire length: sum over nets of class weight x pin half-perimeter, plus a penalty over the net budget (RF and pairs shortest);
      plane/pour nets are excluded (they leave by via).
   4. channel overflow: plan-route's calibrated global router on the result, reported (not searched).
@@ -37,6 +37,7 @@ from . import modules as MD
 
 from . import blockdef as _BD
 THETA = (0, 90, 180, 270)
+COS4, SIN4 = np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
 CS = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}      # (cos, sin) of KiCad rotation
 
 
@@ -81,7 +82,9 @@ class Plan:
         self.L = LGL.Legal(B, cons, fx)
         self.cls = NC.classify(B, cons, spec)
         pr = EP.plan_params(cons)
-        self.plane = set(EP.plane_nets(B, cons, self.cls, pr))
+        self.plane_info = EP.plane_nets(B, cons, self.cls, pr)
+        self.plane = set(self.plane_info)
+        self.cor_pitch = B["track"] + B["clearance"]
         self._nets(NC)
         self.base_issues = base if base is not None else self.L.issues()      # `base`: the issues of the INPUT board; without it the board as handed in (already seated)
         self._ints = {}
@@ -104,6 +107,9 @@ class Plan:
         pads = dict(NC.net_pads(self.B))
         links, link_info = IT.plan_links(self.B, self.cons)   # --- intent: `near` items as two-pin nets with a budget
         pads.update(links)
+        # a supply on a plane has no length; a wide connection without a plane is copper, loss and room in proportion to its width
+        from . import corridor as CO, power as PW
+        wide = {n: 1.0 + min(3.0, PW.track_width_mm(self.cons, n, 0.0) or 0.0) for n in CO.power_lanes(self.B, self.cons, self.plane_info)}
         pm, px, py, pn = [], [], [], []
         self.net_name, self.net_w, self.net_budget = [], [], []
         ports = defaultdict(lambda: defaultdict(list))
@@ -117,7 +123,7 @@ class Plan:
             c = self.cls.get(net) or link_info.get(net, {})
             ni = len(self.net_name)
             self.net_name.append(net)
-            self.net_w.append(float(c.get("weight", 1.0)))
+            self.net_w.append(max(float(c.get("weight", 1.0)), wide.get(net, 0.0)))
             self.net_budget.append(c.get("budget") if c.get("budget") is not None else 1e9)
             for q in ps:
                 m = self.idx[self.of[q["ref"]]]
@@ -145,24 +151,82 @@ class Plan:
                 pt_y.append(sum(b for a, b in v) / len(v))
         self.tn, self.tm, self.tx, self.ty = (np.array(v) for v in (pt_n, pt_m, pt_x, pt_y))
         self.tstarts = np.searchsorted(self.tn, np.arange(len(self.net_name)))
+        self._ratsnest(NC)
+
+    def _ratsnest(self, NC):
+        """the board's ratsnest (ratsnest.py, the one the pre-route gate counts) riding on the modules, and the lanes it needs (corridor.py)."""
+        from . import corridor as CO, preroute as PR, ratsnest as RN
+        sig = RN.signal_pads(self.B, self.cls)
+        f = self.cons.get("floorplan") or {}
+        self.cor_w = float(f.get("corridor_weight", 1.0))
+        pads = NC.net_pads(self.B)
+        # a rail without a plane or pour of its own is laid as tracks like any signal: it crosses things
+        tracked = sorted(n for n in pads if n not in sig and n in self.cls and len(pads[n]) > 1 and n not in self.plane_info)
+        wide = [n for n in CO.power_lanes(self.B, self.cons, self.plane_info) if n not in sig and n not in tracked] if self.cor_w > 0 else []
+        names = sorted(sig) + tracked + wide
+        body, rx, ry, net, ids = [], [], [], [], []
+        for k, n in enumerate(names):
+            for q, i in zip(pads[n], RN.pad_ids(pads[n])):
+                m = self.idx[self.of[q["ref"]]]
+                body.append(m)
+                rx.append(q["x"] - self.mods[m]["pos"][0])
+                ry.append(q["y"] - self.mods[m]["pos"][1])
+                net.append(k)
+                ids.append(i)
+        self.rats = RN.Net(body, rx, ry, net, ids, self.n, mute=[n in wide for n in names])
+        self.rats_names = names
+        self.cor = None
+        if self.cor_w > 0 and names:
+            cell = float(f.get("corridor_cell_mm", CO.CELL))
+            nl = PR.signal_layer_count(self.B, self.cons)
+            w = CO.lane_widths(self.B, self.cons, self.cls, names, self.plane_info, self.B["track"] + self.B["clearance"])
+            util = float((self.cons.get("preroute") or {}).get("utilisation", CO.UTIL))
+            self.cor = CO.Corridor(self.B, self.rats, [w[n] for n in names], CO.pad_blocks(self.B, self.of, self.mods, self.idx, nl, cell), nl, cell, util)
+        self._hp = None
+        self.nets_of = [np.unique(self.pn[self.pm == i]) for i in range(self.n)]
+        self.pads_of = [np.where(self.pn == k)[0] for k in range(len(self.net_name))]
+
+    def exits(self, on=True):
+        """the pins of the fixed pad rows take their best way out (exits.py) at the present poses; from here on the ratsnest starts at
+        those points. on=False: at the pads again. -> the record of exits.choose"""
+        from . import exits as EX
+        r = self.rats
+        if getattr(self, "_pad_at", None) is None:
+            self._pad_at = (r.rx.copy(), r.ry.copy())
+        r.rx, r.ry = self._pad_at[0].copy(), self._pad_at[1].copy()
+        r.pose = self._hp = None
+        rec = None
+        fixed = {p for p in self.B["parts"] if self.fixed[self.idx[self.of[p]]]} if on else set()
+        if fixed:
+            self._spans(r.update(self.X, self.Y, self.T))
+            k = [i for i in range(len(r.ia)) if r.ia[i] >= 0 and not r.mute[i]]
+            edges = [(self.rats_names[r.en[i]], tuple(map(float, r.a[i])), tuple(map(float, r.b[i]))) for i in k]
+            if edges:
+                pick, opts, rec = EX.choose(self.B, edges, fixed)
+                for i, e, j, o in zip(k, edges, pick, opts):
+                    for _ref, at, _end in o[j][2]:
+                        q = r.ia[i] if tuple(at) == e[1] else r.ib[i]
+                        x, y = (o[j][0][3] if tuple(at) == e[1] else o[j][0][-4])
+                        m = r.body[q]
+                        if self.T[m] % 360 == 0:
+                            r.rx[q], r.ry[q] = x - self.X[m], y - self.Y[m]
+                r.pose = self._hp = None
+        if self.cor is not None:
+            self.cor.restart()
+        return rec
 
     def world(self, m, x, y):
         """world coords of rel points (arrays) of module indices m."""
-        th = self.T[m]
-        c = np.array([CS[t][0] for t in th]) if len(th) else np.zeros(0)
-        s = np.array([CS[t][1] for t in th]) if len(th) else np.zeros(0)
+        q = (self.T[m] // 90) % 4
+        c, s = COS4[q], SIN4[q]
         return self.X[m] + x * c + y * s, self.Y[m] + (-x * s + y * c)
 
     def cost_parts(self, w_cross=4.0):
-        wx, wy = self.world(self.pm, self.px, self.py)
-        x0 = np.minimum.reduceat(wx, self.starts)
-        x1 = np.maximum.reduceat(wx, self.starts)
-        y0 = np.minimum.reduceat(wy, self.starts)
-        y1 = np.maximum.reduceat(wy, self.starts)
-        hp = (x1 - x0) + (y1 - y0)
-        wl = float((self.net_w * hp).sum())
-        over = float((self.net_w * np.maximum(0.0, hp - self.net_budget)).sum())
-        cr = self.crossings()
+        ch = self.rats.update(self.X, self.Y, self.T)
+        self._spans(ch)
+        wl = float((self.net_w * self._hp).sum())
+        over = float((self.net_w * np.maximum(0.0, self._hp - self.net_budget)).sum())
+        cr = self.rats.count()
         mov = ~self.fixed
         if mov.any():
             bx = float(np.ptp(self.X[mov])) + float(np.ptp(self.Y[mov]))
@@ -173,32 +237,41 @@ class Plan:
                "intent": self.intent.penalty() if self.intent.items else 0.0}
         if self.bo_reg and self.bo_w:
             out["breakout"] = self.bo_w * self.breakout_pen()
+        if self.cor is not None:
+            out["corridor"] = self.cor_w * self.cor.short() * self.cor.cell / self.cor_pitch
         if self.stay.any():
             out["stay"] = float((self.stay * (np.abs(self.X - self.src[0]) + np.abs(self.Y - self.src[1]) + 2.0 * (self.T != 0))).sum())
         return out
 
     def total(self, p, w_cross=4.0):
-        return p["wl"] + 4.0 * p["over"] + w_cross * p["cross"] + 0.2 * p["compact"] + p.get("block", 0.0) + p.get("intent", 0.0) + p.get("stay", 0.0) + p.get("breakout", 0.0)
+        return p["wl"] + 4.0 * p["over"] + w_cross * p["cross"] + 0.2 * p["compact"] + p.get("block", 0.0) + p.get("intent", 0.0) + p.get("stay", 0.0) + p.get("breakout", 0.0) + p.get("corridor", 0.0)
+
+    def _spans(self, changed):
+        """half-perimeter per net, only the nets of the changed modules afresh."""
+        if self._hp is None or len(changed) > max(8, self.n // 3):
+            if not len(self.starts):
+                self._hp = np.zeros(0)
+                return
+            wx, wy = self.world(self.pm, self.px, self.py)
+            self._hp = ((np.maximum.reduceat(wx, self.starts) - np.minimum.reduceat(wx, self.starts))
+                        + (np.maximum.reduceat(wy, self.starts) - np.minimum.reduceat(wy, self.starts)))
+            return
+        if not len(changed):
+            return
+        nets = np.unique(np.concatenate([self.nets_of[i] for i in changed]))
+        if not len(nets):
+            return
+        pads = [self.pads_of[k] for k in nets]
+        k = np.concatenate(pads)
+        at = np.concatenate([[0], np.cumsum([len(p) for p in pads])[:-1]]).astype(int)
+        wx, wy = self.world(self.pm[k], self.px[k], self.py[k])
+        self._hp[nets] = ((np.maximum.reduceat(wx, at) - np.minimum.reduceat(wx, at))
+                          + (np.maximum.reduceat(wy, at) - np.minimum.reduceat(wy, at)))
 
     def crossings(self):
-        """port-to-port crossing count: ports of one net chained by x, edges of different nets that intersect."""
-        tx, ty = self.world(self.tm, self.tx, self.ty)
-        order = np.lexsort((ty, tx, self.tn))
-        n, x, y = self.tn[order], tx[order], ty[order]
-        same = n[1:] == n[:-1]
-        a0 = np.stack([x[:-1][same], y[:-1][same]], 1)
-        a1 = np.stack([x[1:][same], y[1:][same]], 1)
-        nn = n[:-1][same]
-        if len(nn) < 2:
-            return 0
-        d1 = a1 - a0
-        c1 = d1[:, None, 0] * (a0[None, :, 1] - a0[:, None, 1]) - d1[:, None, 1] * (a0[None, :, 0] - a0[:, None, 0])
-        c2 = d1[:, None, 0] * (a1[None, :, 1] - a0[:, None, 1]) - d1[:, None, 1] * (a1[None, :, 0] - a0[:, None, 0])
-        d2 = d1
-        c3 = d2[None, :, 0] * (a0[:, None, 1] - a0[None, :, 1]) - d2[None, :, 1] * (a0[:, None, 0] - a0[None, :, 0])
-        c4 = d2[None, :, 0] * (a1[:, None, 1] - a0[None, :, 1]) - d2[None, :, 1] * (a1[:, None, 0] - a0[None, :, 0])
-        hit = (c1 * c2 < 0) & (c3 * c4 < 0) & (nn[:, None] != nn[None, :])
-        return int(np.triu(hit, 1).sum())
+        """crossing count of the board's ratsnest (ratsnest.py): the same topology and the same pads as the pre-route gate."""
+        self._spans(self.rats.update(self.X, self.Y, self.T))
+        return self.rats.count()
 
     # -- occupancy raster (prefilter only: Legal decides)
     RES = 0.25
@@ -520,6 +593,25 @@ class Plan:
             self.restore(i, old)
         return ok, old
 
+    def try_many(self, new):
+        """{module: (X, Y, th)} applied together when every one is legal -> state for undo_many, else None and nothing has changed."""
+        x0, y0, x1, y1 = self.B["bbox"]
+        if any(not (x0 < x < x1 and y0 < y < y1) for x, y, _ in new.values()):
+            return None
+        old = []
+        for i, (x, y, t) in new.items():
+            old.append((i, self.apply(i, x, y, t), self.X[i], self.Y[i], self.T[i]))
+            self.X[i], self.Y[i], self.T[i] = x, y, t
+        if all(self.legal(i) for i in new):
+            return old
+        self.undo_many(old)
+        return None
+
+    def undo_many(self, old):
+        for i, st, x, y, t in reversed(old):
+            self.restore(i, st)
+            self.X[i], self.Y[i], self.T[i] = x, y, t
+
     def park(self, i, orig):
         """module i gives up its rigid pose: every member goes back to its pose on the input board, when that is legal where the others
         stand now (else the module stays unplaced). -> True when parked. The module is reported in `noseat` either way."""
@@ -560,6 +652,13 @@ class Plan:
         self.px[sel] = 2 * d - self.px[sel]
         sel = self.tm == i
         self.tx[sel] = 2 * d - self.tx[sel]
+        sel = self.rats.body == i
+        self.rats.rx[sel] = 2 * d - self.rats.rx[sel]
+        self.rats.pose = self._hp = None
+        if self.cor is not None:
+            sel = self.cor.bb == i
+            self.cor.bx[sel] = 2 * d - self.cor.bx[sel]
+            self.cor.restart()
         b = self.mods[i].get("bbox")
         if b:
             self.mods[i]["bbox"] = [round(2 * d - b[2], 3), b[1], round(2 * d - b[0], 3), b[3]]
@@ -709,7 +808,7 @@ def claims_from(mods, clr=0.10, lane=0.0):
 CONSTRUCT_TRIES = 3                 # passes of the constructive placement: the modules that found no pose go to the front of the next order
 
 
-def construct(P, seed=1, log=print, step=1.0):
+def construct(P, seed=1, log=print, step=1.0, goal=None):
     """place the movable modules, the largest first, each at the legal pose nearest the modules it connects to. A module that finds no
     pose in a pass goes to the front of the next order (CONSTRUCT_TRIES passes, deterministic; the pass with the fewest failures
     stands). A module with no legal pose is left UNPLACED (P.unplaced(i)): the source pose is taken only when it is itself legal there.
@@ -725,7 +824,7 @@ def construct(P, seed=1, log=print, step=1.0):
                     conn[a, b] += P.net_w[ni] / max(1, len(ms) - 1)
     best, last = None, None
     for _try in range(CONSTRUCT_TRIES):
-        failed = _construct_pass(P, order, conn, step)
+        failed = _construct_pass(P, order, conn, step, goal)
         last = list(order)
         if best is None or len(failed) < len(best[0]):
             best = (list(failed), list(order))
@@ -733,7 +832,7 @@ def construct(P, seed=1, log=print, step=1.0):
             break
         order = sorted(failed, key=lambda i: (-P.mods[i]["area"], P.mods[i]["name"])) + [i for i in order if i not in failed]
     if best[1] != last:                    # the last pass was not the best one: place it again, same order
-        failed = _construct_pass(P, best[1], conn, step)
+        failed = _construct_pass(P, best[1], conn, step, goal)
     for i in failed:                                             # the arranged source pose, only when it is legal where it stands
         ok, _ = P.try_pose(i, float(P.src[0][i]), float(P.src[1][i]), 0)
         if ok:
@@ -741,7 +840,28 @@ def construct(P, seed=1, log=print, step=1.0):
     return [P.mods[i]["name"] for i in failed if P.unplaced(i)]
 
 
-def _construct_pass(P, order, conn, step):
+def flow_goal(P):
+    """{module: (x, y, pull)}: where the signal flow from the fixed parts puts every movable module: the point where the springs of its
+    nets balance (a chain between two connectors stands evenly along it, in order).  None when nothing fixed is connected."""
+    n = P.n
+    W = np.zeros((n, n))
+    for ni in range(len(P.net_name)):
+        ms = np.unique(P.tm[P.tstarts[ni]:(P.tstarts[ni + 1] if ni + 1 < len(P.net_name) else len(P.tm))])
+        if 1 < len(ms) <= 12:
+            W[np.ix_(ms, ms)] += P.net_w[ni] / (len(ms) - 1)
+    np.fill_diagonal(W, 0.0)
+    mov, fix = np.where(~P.fixed)[0], np.where(P.fixed)[0]
+    if not len(mov) or not W[np.ix_(mov, fix)].any():
+        return None
+    x0, y0, x1, y1 = P.B["bbox"]
+    eps = 1e-3 * max(1.0, float(W.max()))
+    A = np.diag(W[mov].sum(1) + eps) - W[np.ix_(mov, mov)]
+    F = W[np.ix_(mov, fix)]
+    gx, gy = np.linalg.solve(A, np.column_stack((F @ P.X[fix] + eps * (x0 + x1) / 2, F @ P.Y[fix] + eps * (y0 + y1) / 2))).T
+    return {int(i): (float(a), float(b), max(0.05, 0.25 * float(W[i].sum()))) for i, a, b in zip(mov, gx, gy)}
+
+
+def _construct_pass(P, order, conn, step, goal=None):
     for i in order:
         P.unplace(i)
     placed = set(i for i in range(P.n) if P.fixed[i])
@@ -755,12 +875,15 @@ def _construct_pass(P, order, conn, step):
             ty = sum(w[j] * P.Y[j] for j in pl) / sum(w[j] for j in pl)
         else:
             tx, ty = (x0 + x1) / 2, (y0 + y1) / 2
+        pull = 0.05
+        if goal is not None and i in goal:
+            tx, ty, pull = goal[i]
         ok = False
         edge_mod = any(r in P.L.edge for r in P.mods[i]["members"])
         occ = P.raster(skip=P.mods[i]["members"], edge=edge_mod, skip_mod=i)
         P._ints = {}
         for R in (6.0, 12.0, 24.0, 60.0, 200.0):
-            cands = _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ)
+            cands = _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ, pull)
             n_try = 0
             for c, X, Y, th in cands:
                 n_try += 1
@@ -780,7 +903,7 @@ def _construct_pass(P, order, conn, step):
     return failed
 
 
-def _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ):
+def _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ, pull=0.05):
     """[(cost, X, Y, th)] sorted: weighted half-perimeter growth of the module's nets against what is placed."""
     mod = P.mods[i]
     sel = np.where(P.pm == i)[0]
@@ -821,7 +944,7 @@ def _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ):
             hp = (nx1 - nx0) + (ny1 - ny0)
             cost += P.net_w[ni] * (hp + 4.0 * np.maximum(0.0, hp - P.net_budget[ni]))
         # a small pull to the target so unconnected modules stay compact
-        cost += 0.05 * np.hypot(gx - tx, gy - ty)
+        cost += pull * np.hypot(gx - tx, gy - ty)
         for k in range(len(gx)):
             out.append((float(cost[k]), float(gx[k]), float(gy[k]), th))
         gx, gy = gx_, gy_
@@ -836,6 +959,31 @@ def _within(cost, cap):
     return cap is None or (cost["wl"] <= cap["wl"] + 1e-6 and cost["cross"] <= cap["cross"])
 
 
+def _twin_move(P, twins, rng, sig):
+    """{module: pose} of one move of a whole instance of a repeated circuit."""
+    g = twins[rng.randrange(len(twins))]
+    a = g[rng.randrange(len(g))]
+    b = g[rng.randrange(len(g))]
+    if any(P.unplaced(i) or i in P.parked for i in a + b):
+        return None
+    ca, cb = (P.X[a].mean(), P.Y[a].mean()), (P.X[b].mean(), P.Y[b].mean())
+    r = rng.random()
+    if r < 0.35 or a == b:                       # the instance as it is, shifted or turned about its middle
+        th = rng.choice((0, 0, 90, 180, 270))
+        dx, dy = (rng.gauss(0, sig), rng.gauss(0, sig)) if th == 0 else (0.0, 0.0)
+        c, s = CS[th]
+        return {i: (ca[0] + (P.X[i] - ca[0]) * c + (P.Y[i] - ca[1]) * s + dx, ca[1] - (P.X[i] - ca[0]) * s + (P.Y[i] - ca[1]) * c + dy,
+                    (int(P.T[i]) + th) % 360) for i in a}
+    turn = {i: (P.mods[j]["angle"] - P.mods[i]["angle"]) % 360 for i, j in zip(a, b)}
+    if any(t % 90 for t in turn.values()):
+        return None
+    if r < 0.7:                                  # trade places part by part: each keeps the arrangement of the place
+        out = {i: (float(P.X[j]), float(P.Y[j]), int(P.T[j] + turn[i]) % 360) for i, j in zip(a, b)}
+        out.update({j: (float(P.X[i]), float(P.Y[i]), int(P.T[i] - turn[i]) % 360) for i, j in zip(a, b)})
+        return out
+    return {i: (float(P.X[j] - cb[0] + ca[0]), float(P.Y[j] - cb[1] + ca[1]), int(P.T[j] + turn[i]) % 360) for i, j in zip(a, b)}      # the twin's arrangement at its own place
+
+
 def anneal(P, iters=4000, seed=1, t0=None, log=print, watch=None, cap=None):
     """cap = {"wl":, "cross":}: a state above either is never kept as the best (the source start must not end worse than it began)."""
     rng = random.Random(seed)
@@ -848,12 +996,28 @@ def anneal(P, iters=4000, seed=1, t0=None, log=print, watch=None, cap=None):
     T0 = t0 if t0 is not None else max(1.0, cs * 0.002)
     acc = 0
     x0, y0, x1, y1 = P.B["bbox"]
+    twins = getattr(P, "twins", None) or []      # repeated circuits (repeats.py): [[module indices of one instance], ...] per circuit
     for it in range(iters):
         if watch is not None and it % WATCH_EVERY == 0:      # F16 (liveview): no random draw, nothing of the search is touched
             watch(it, iters, cs)
         frac = it / max(1, iters)
         T = T0 * (0.02 ** frac)
         sig = max(0.5, 8.0 * (1 - frac))
+        if twins and rng.random() < 0.12:        # a whole channel moves, turns, trades places with its twin or takes over its arrangement
+            new = _twin_move(P, twins, rng, sig)
+            old = P.try_many(new) if new else None
+            if old is None:
+                continue
+            nc = P.cost_parts()
+            ns = P.total(nc)
+            if ns <= cs or rng.random() < math.exp(-(ns - cs) / T):
+                cs, cur = ns, nc
+                acc += 1
+                if cs < best[0] and _within(nc, cap):
+                    best = (cs, P.X.copy(), P.Y.copy(), P.T.copy())
+            else:
+                P.undo_many(old)
+            continue
         r = rng.random()
         i = mov[rng.randrange(len(mov))]
         if r < 0.55:
@@ -1166,21 +1330,119 @@ def _pro(src, dst):
         shutil.copyfile(pro, os.path.splitext(dst)[0] + ".kicad_pro")
 
 
+STARTS = ("construct", "flow", "source")
+
+
 def floorplan_once(board, cons, spec, grow, args, text_in, workdir, tag, log=print):
-    """one size: both starts (constructive, source poses), each annealed and fan-out repaired; the better one wins
-    (passes first, then fewer blocked pins, then the weighted cost). -> (result, Plan, board model)."""
-    best = None
-    for start in (["construct", "source"] if args.start == "both" else [args.start]):
-        r = _one(board, cons, spec, grow, args, text_in, workdir, f"{tag}_{start}", start, log)
-        a = r[0]["annealed"]                    # measured on the written board: the passing start with fewer crossings, then less wire, wins
-        key = (0, a["cross"], a["wl"]) if passes(r[0]) else (1, len(r[0]["blocked"]), r[1].total(a))
+    """one size: every start (constructive, constructive toward the signal flow, source poses), each annealed and fan-out repaired, side by
+    side; then the winner's in-line parts are put in lane order (lanes.py). -> (result, Plan, board model)."""
+    starts = list(STARTS) if args.start == "both" else [args.start]
+    runs = _run_starts([(board, cons, spec, grow, args, text_in, workdir, f"{tag}_{s}", s) for s in starts], log)
+    cands = []
+    for start, r in zip(starts, runs):
+        if r is None:
+            continue
         r[0]["start"] = start
-        log(f"  [{tag}] start {start}: {'pass' if passes(r[0]) else 'FAIL'}, fan-out {r[0]['escaped']}/{r[0]['required']}, crossings {a['cross']}, wire length {a['wl']:.0f}")
-        if best is None or key < best[0]:
-            best = (key, r)
-    res = best[1][0]
-    res["variants"] = "both" if args.start == "both" else args.start
-    return best[1]
+        a = r[0]["annealed"]                    # measured on the written board
+        log(f"  [{tag}] start {start}: {'pass' if passes(r[0]) else 'FAIL'}, fan-out {r[0]['escaped']}/{r[0]['required']}, crossings {a['cross']}, wire length {a['wl']:.0f}, cost {r[1].total(a):.0f}")
+        cands.append(r)
+    if not cands:
+        raise RuntimeError(f"floorplan: no start finished at {tag}")
+    from . import placeselect as PSL
+    win = PSL.choose(cands, cons, spec, lambda t: log(f"  [{tag}] {t}"))
+    win = lane_pass(win, cons, spec, args, workdir, tag, lambda t: log(f"  [{tag}] {t}"))
+    win[0]["variants"] = "both" if args.start == "both" else args.start
+    return win
+
+
+def _run_starts(jobs, log=print):
+    """_one for every job, in processes of their own when there are more cores than one; the results do not depend on the number."""
+    import multiprocessing as mp
+    if len(jobs) < 2 or (os.cpu_count() or 1) < 2 or os.environ.get("FLUXPLACE_SERIAL"):
+        return [_one(*j) for j in jobs]
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    sys.stdout.flush()
+    try:
+        with ProcessPoolExecutor(len(jobs), mp_context=mp.get_context("fork")) as ex:
+            return [f.result() for f in [ex.submit(_one, *j) for j in jobs]]
+    except (BrokenProcessPool, OSError, AttributeError, TypeError) as e:          # a killed child, no fork, a model that does not pickle
+        log(f"floorplan: starts run one after the other ({type(e).__name__}: {e})")
+        return [_one(*j) for j in jobs]
+
+
+def lane_pass(win, cons, spec, args, workdir, tag, log=print):
+    """the in-line parts of the winning placement put in lane order on a copy; kept only when no gate is worse and the cost is better."""
+    from . import boardwrite as BW, fanout as FO, lanes as LN, legalgate as LG, legality as LGL, routediag as RD
+    n = int((cons.get("floorplan") or {}).get("lane_iters", 0))
+    res, P0, _Bn = win
+    if n <= 0 or not passes(res) or not res.get("board"):
+        return win
+    src = res["board"]
+    t0 = time.time()
+    B = RD.load(src)
+    fx = MD.fixed_set(B, cons)
+    M = MD.build(B, cons, spec, arrange=False)
+    cls = P0.cls
+    refs = LN.in_line(B, M, cls, fx, hold=set(getattr(P0.intent, "refs", ()) or ()))
+    if not refs:
+        return win
+    base = LG.baseline(B, cons)
+    M = LN.release(M, B, refs)
+    P = Plan(B, cons, spec, M, log=lambda *a, **k: None, base=base)
+    fa = argparse.Namespace(track=None, clearance=None, via=None, drill=None, via_pad_gap=0.2, reach=2.2, lane=1.0, max_dom=60, nodes=200000, repairs=12, check_only=True)
+    _b, fres = FO.run(src, cons, spec, None, fa, None)
+    set_claims(P, M, B, cons, spec, fres)
+    P.freeze_baseline()
+    P.fixed[[i for i in range(P.n) if P.mods[i]["name"] not in refs]] = True
+    c0 = P.cost_parts()
+    lp = LN.Pass(P, refs, LN.limits_of(B, cons, spec), seed=args.seed, rings=LN.moats(B, set(refs), cons))
+    g0, rounds = lp.crowding(), 3 if (cons.get("floorplan") or {}).get("exits") is True else 1
+    e0 = P.exits() if rounds > 1 else None                     # the order of the parts and the way out of every connector pin decide each other
+    k0 = lp.cost()
+    k1 = None
+    for _ in range(rounds):
+        lp.run(max(1, n // rounds))
+        e1 = P.exits() if rounds > 1 else None
+        k = lp.cost()
+        if k1 is None or k < k1 - 1e-9:
+            k1, keep, best = k, lp.state(), e1
+    for i, x, y, t in keep:
+        P.apply(i, x, y, t)
+        P.X[i], P.Y[i], P.T[i] = x, y, t
+    if rounds > 1:
+        P.exits(on=False)
+    c1 = P.cost_parts()
+    moved = {r: v for r, v in all_moves(P).items() if r in refs and (abs(v[0] - P.src[0][P.idx[r]]) > 1e-3 or abs(v[1] - P.src[1][P.idx[r]]) > 1e-3 or P.T[P.idx[r]])}
+    say = f"lanes: {len(refs)} in-line part(s), crossings {c0['cross']} -> {c1['cross']}, wire length {c0['wl']:.0f} -> {c1['wl']:.0f}, in the escape ring {g0 / LN.MOAT_W:.1f} -> {lp.crowding() / LN.MOAT_W:.1f} mm"
+    if e0 and best:
+        say += f", with the best way out of every connector pin {e0['after']} -> {best['after']} crossings"
+    if not moved or k1 >= k0 - 1e-6:
+        log(say + ": nothing better found")
+        return win
+    out = os.path.join(workdir, f"{tag}_lanes.kicad_pcb")
+    BW.move_file(src, out, moved, post=False)
+    _pro(src, out)
+    Bn, fres = FO.run(out, cons, spec, None, fa, None)
+    per = FO.summarise(Bn, fres)
+    blocked = [p for v in per.values() for p in v["blocked"]]
+    new = LG.new_issues(LGL.Legal(Bn, cons, MD.fixed_set(Bn, cons)).issues(), base)
+    if len(blocked) > len(res["blocked"]) or any(new.values()):
+        log(say + f": refused, {len(blocked)} blocked pin(s), new issues {({k: len(v) for k, v in new.items() if v})}")
+        return win
+    ann = measured(out, cons, spec)
+    if P.total(ann) > P.total(res["annealed"]) + (g0 - lp.crowding()) + 1e-6 and ann["cross"] >= res["annealed"]["cross"]:
+        log(say + ": refused, the written board is no better")
+        return win
+    from . import placereport as PREP, ratsnest as RN
+    tw = [len(PREP.twisted_pairs(RN.board_edges(m, cls), cls)) for m in (B, RD.load(out))]
+    if tw[1] > tw[0]:
+        log(say + f": refused, pairs with crossing legs {tw[0]} -> {tw[1]}")
+        return win
+    log(say + f", {len(moved)} moved, {time.time() - t0:.1f} s: kept")
+    res = dict(res, board=out, annealed=ann, escaped=sum(v["ok"] for v in per.values()), required=sum(v["req"] for v in per.values()), blocked=blocked,
+               lanes={"parts": len(refs), "moved": sorted(moved)}, moved_parts=res["moved_parts"] + len(set(moved) - set(all_moves(P0))))
+    return res, P0, Bn
 
 
 def write_flips(src, dst, flipped, tag=""):
@@ -1197,9 +1459,41 @@ def write_flips(src, dst, flipped, tag=""):
     return facts
 
 
+def set_claims(P, M, B, cons, spec, fres0):
+    """the escape copper, layout keep-outs and breakout regions every module keeps free, from the fan-out result `fres0` of the board."""
+    # claims = the escape copper the WHOLE-board fan-out found on the board as it comes (a solution that coexists with the
+    # neighbours), as geometry relative to each module. (Using the isolated solution for the pins it could not escape was
+    # tried and made the result worse: RN400.7/.8 and U302.2 came back.)
+    whole = defaultdict(list)
+    for pin in fres0["pins"]:
+        if pin.get("ok") and pin["ref"] in M["of"]:
+            m = M["modules"][P.idx[M["of"][pin["ref"]]]]
+            ox, oy = m["pos"]
+            e = {"ok": True, "w": pin.get("w", 0.15), "layer": pin.get("layer")}
+            mx = -1.0 if m.get("mirror") else 1.0            # a module mirrored to the back (backfill.py): the input's escape copper is its mirror image, on the other layer
+            if mx < 0 and e["layer"] in ("F.Cu", "B.Cu"):
+                e["layer"] = "B.Cu" if e["layer"] == "F.Cu" else "F.Cu"
+            if pin.get("stub"):
+                e["stub"] = [[mx * (q[0] - ox), q[1] - oy] for q in pin["stub"]]
+            if pin.get("via"):
+                e["via"] = [mx * (pin["via"][0] - ox), pin["via"][1] - oy]
+            whole[m["name"]].append(e)
+    for m in M["modules"]:
+        m["fanout"] = {"pins": whole.get(m["name"], [])}
+    cl = claims_from(M["modules"])
+    bcl, bregs = breakout_claims(B, cons, spec, M, P)
+    for i, extra in bcl.items():
+        cl[i] = list(cl.get(i, [])) + extra
+    P.set_claims(cl)
+    P.set_keepouts({i: m["keepouts"] for i, m in enumerate(M["modules"]) if m.get("keepouts")})
+    P.set_breakouts(bregs)
+
+
 def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print):
     from . import routediag as RD, boardwrite as BW, fanout as FO, legality as LGL
     t0 = time.time()
+    flow = start == "flow"                       # a constructive start whose targets are the balance points of the signal flow
+    start = "construct" if flow else start
     path_g = board
     fixed_all = None
     moves_g = {}
@@ -1254,34 +1548,7 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
         P = Plan(B, cons, spec, M, log=log, base=base_in)
         fa = argparse.Namespace(track=None, clearance=None, via=None, drill=None, via_pad_gap=0.2, reach=2.2, lane=1.0, max_dom=60,
                                 nodes=200000, repairs=12, check_only=True)
-        # claims = the escape copper the WHOLE-board fan-out found on the board as it comes (a solution that coexists with the
-        # neighbours), as geometry relative to each module. (Using the isolated solution for the pins it could not escape was
-        # tried and made the result worse: RN400.7/.8 and U302.2 came back.)
-        whole = defaultdict(list)
-        okpins = set()
-        for pin in fres0["pins"]:
-            if pin.get("ok") and pin["ref"] in M["of"]:
-                okpins.add((pin["ref"], pin["pin"]))
-                m = M["modules"][P.idx[M["of"][pin["ref"]]]]
-                ox, oy = m["pos"]
-                e = {"ok": True, "w": pin.get("w", 0.15), "layer": pin.get("layer")}
-                mx = -1.0 if m.get("mirror") else 1.0            # a module mirrored to the back (backfill.py): the input's escape copper is its mirror image, on the other layer
-                if mx < 0 and e["layer"] in ("F.Cu", "B.Cu"):
-                    e["layer"] = "B.Cu" if e["layer"] == "F.Cu" else "F.Cu"
-                if pin.get("stub"):
-                    e["stub"] = [[mx * (q[0] - ox), q[1] - oy] for q in pin["stub"]]
-                if pin.get("via"):
-                    e["via"] = [mx * (pin["via"][0] - ox), pin["via"][1] - oy]
-                whole[m["name"]].append(e)
-        for m in M["modules"]:
-            m["fanout"] = {"pins": whole.get(m["name"], [])}
-        cl = claims_from(M["modules"])
-        bcl, bregs = breakout_claims(B, cons, spec, M, P)
-        for i, extra in bcl.items():
-            cl[i] = list(cl.get(i, [])) + extra
-        P.set_claims(cl)
-        P.set_keepouts({i: m["keepouts"] for i, m in enumerate(M["modules"]) if m.get("keepouts")})
-        P.set_breakouts(bregs)
+        set_claims(P, M, B, cons, spec, fres0)
         P.freeze_baseline()
 
         clash = [] if start == "construct" else [i for i in range(P.n) if not P.fixed[i] and not P.claims_ok(i)]
@@ -1298,7 +1565,7 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
             print(f"  [{tag}] units illegal where they stand: {len(moved_u)} re-seated ({', '.join(moved_u[:8])}), {len(left_u)} left ({', '.join(left_u[:8])})", flush=True)
     src = P.cost_parts()
     if start == "construct":
-        failed = construct(P, seed=args.seed, step=args.step)
+        failed = construct(P, seed=args.seed, step=args.step, goal=flow_goal(P) if flow else None)
         P.noseat |= set(failed)
     else:
         failed = []
@@ -1318,13 +1585,18 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     if any(st0.values()):
         print(f"  [{tag}] settled before the search: re-seated {len(st0['reseated'])}, at input poses {len(st0['parked'])}, unplaced {len(st0['unplaced'])}"
               + (f" ({', '.join(st0['unplaced'][:6])})" if st0["unplaced"] else ""), flush=True)
+    if (cons.get("floorplan") or {}).get("repeats", True):
+        from . import repeats as RP
+        P.twins = [g for g in RP.module_sets(RP.find(B, MD.fixed_set(B, cons)), M) if any(len(a) > 1 for a in g)]
+        if P.twins:
+            print(f"  [{tag}] repeated circuits: " + ", ".join(f"{len(g)} x {len(g[0])} blocks ({P.mods[g[0][0]]['name']} ...)" for g in P.twins[:6]), flush=True)
     init = P.cost_parts()
     from . import liveview as LV                 # F16: the constructed placement and the running anneal, when a stream is on
     LV.candidate("floorplan", f"{tag}-construct", P.B, {"modules": P.mods, "of": P.of}, [["cost", round(float(P.total(init)), 3)]], None, cons,
                  lane="trial", phase="construct", verdict="running", full=True)
     cap = None if start == "construct" else {"wl": init["wl"], "cross": init["cross"]}      # the source start never keeps a state worse than the one it starts the search from
     acc, best = anneal(P, iters=args.iters, seed=args.seed, watch=LV.watcher("floorplan", tag, P, cons), cap=cap)
-    if start != "construct":                     # the search leaves supports where the input had them: those beyond their limit go home
+    if True:                                     # supports the search left beyond their limit go home, from every start: the starts are compared in one state
         c0 = P.cost_parts()
         hd, hl = home_supports(P, cons, spec)
         c1 = P.cost_parts()
@@ -1332,7 +1604,7 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     cur = P.cost_parts()
     reverted = {}
     res = {"tag": tag, "grow": list(grow), "modules": P.n, "movable": int((~P.fixed).sum()), "construct_failed": failed,
-           "source": src, "constructed": init, "annealed": cur, "accepted": acc, "rounds": []}
+           "source": src, "far": len(hl), "constructed": init, "annealed": cur, "accepted": acc, "rounds": []}
     out_path = os.path.join(workdir, f"{tag}.kicad_pcb")
     base = path_g
     st1 = settle(P, orig, args.step)
@@ -1735,6 +2007,17 @@ def cmd_floorplan(a):
     except Exception as e:                          # noqa: BLE001
         nw_ok = True
         print(f"  written-board metrics unavailable: {type(e).__name__}: {e}")
+    try:                                                       # what the placement looks like and how it measures: OUT.placement.svg, "quality"
+        from . import placereport as PREP
+        Bq = RD.load(out)
+        qm = PREP.placement(Bq, cons, spec)
+        rep = dict(json.load(open(rp)), quality=qm)
+        json.dump(rep, open(rp, "w"), indent=1, default=str)
+        PREP.svg(Bq, os.path.splitext(out)[0] + ".placement.svg", cons, spec, title=os.path.basename(out))
+        print(f"floorplan: quality: {qm['crossings']} crossings, ratsnest {qm['ratsnest_mm']:g} mm, {qm['aligned_pct']:g} % of like parts aligned, "
+              f"{len(qm['twisted_pairs'])} pair(s) with crossing legs; picture {os.path.splitext(out)[0]}.placement.svg", flush=True)
+    except Exception as e:                                     # noqa: BLE001 - a report never loses a board
+        print(f"floorplan: quality report unavailable ({type(e).__name__}: {str(e)[:80]})", flush=True)
     brc = BO.gate_file(out, cons, spec, rp)
     irc = IT.gate(out, cons, spec) if IT.section(cons) or IT.items(Bn, cons)["edge"] else 0     # --- INTENT gate
     refused = not passes(best) or bool(irc or brc) or ill or not nw_ok
@@ -1770,8 +2053,8 @@ def add_parser(sub):
     p.add_argument("--iters", type=int, default=30000)
     p.add_argument("--rounds", type=int, default=3, help="fan-out repair rounds per size")
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--start", choices=("both", "construct", "source"), default="both",
-                   help="constructive placement, the source poses, or both (the better result wins)")
+    p.add_argument("--start", choices=("both",) + STARTS, default="both",
+                   help="constructive placement, constructive toward the signal flow, the source poses, or all of them (both: the better result wins)")
     p.add_argument("--step", type=float, default=1.0, help="constructive grid mm")
     p.add_argument("--full", dest="full_output", action="store_true")
     p.add_argument("-q", "--quiet", dest="quiet", action="store_true")
