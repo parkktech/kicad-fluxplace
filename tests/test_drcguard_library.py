@@ -9,13 +9,18 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-import pcbgen as g  # noqa: E402
+import pcbnew  # noqa: E402
 from fluxplace import drcguard as DG  # noqa: E402
+from test_pourtie_durable import board  # noqa: E402
 
 
 @pytest.mark.skipif(not shutil.which("kicad-cli"), reason="needs kicad-cli")
 def test_a_footprint_from_a_library_the_copy_does_not_know_is_no_violation(tmp_path):
-    b = g.board(tmp_path, g.fp("U1", 20, 20, [g.pad("1", 0, 0, "A"), g.pad("2", 2, 0, "B")], name="nolib:X"))
+    b = board(str(tmp_path / "b.kicad_pcb"))
+    m = pcbnew.LoadBoard(b)
+    for f in m.GetFootprints():
+        f.SetFPID(pcbnew.LIB_ID("nolib", "X"))
+    m.Save(b)
     raw = str(tmp_path / "raw.json")
     subprocess.run(["kicad-cli", "pcb", "drc", "--severity-all", "--format", "json", "-o", raw, b], capture_output=True, check=True)
     kinds = lambda j: {v["type"] for v in j["violations"]}                              # noqa: E731
