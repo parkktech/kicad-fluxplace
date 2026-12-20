@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import planboards as PB
-from fluxplace import modules as MD, routediag as RD, floorplan2 as FP
+from fluxplace import geom as GM, modules as MD, routediag as RD, floorplan2 as FP
 
 
 def board(tmp, far_cap=False):
@@ -202,3 +202,15 @@ def test_with_blocks_a_part_across_the_board_is_not_welded_to_the_unit(tmp_path)
     cons = {"placement": {"use_blocks": True}, "blocks": {"a": ["U1", "C9"]}}
     M = MD.build(RD.load(PB.write(tmp_path, body)), cons, None, arrange=False)
     assert M["of"]["C9"] == "C9"
+
+
+def test_two_supports_that_stand_in_each_other_on_the_input_are_pulled_apart(tmp_path):
+    """neither was moved by this build, so nobody looked: the unit was illegal against itself and had no legal pose on any board"""
+    sig = [f"S{i}" for i in range(8)]
+    body = PB.column_ic("U1", 40, 40, ["VX"] + sig[1:])
+    two = [PB.pad("1", -0.5, 0, "VX", 0.5, 0.5), PB.pad("2", 0.5, 0, "GND", 0.5, 0.5)]
+    body += PB.fp("C1", 36.0, 36.5, two) + PB.fp("C2", 36.3, 36.5, two)
+    B = RD.load(PB.write(tmp_path, body))
+    assert GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])
+    M = MD.build(B, {}, None, arrange=True)
+    assert M["of"]["C1"] != M["of"]["C2"] or not GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])

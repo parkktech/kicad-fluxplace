@@ -104,7 +104,9 @@ def _legalise_arranged(B, cons, fixed, cl, of, base0, orig, flips, refused, isol
             for k, d in LG.part_new(L, r, known):
                 if mine(r, k, d):
                     bad.setdefault(r, []).append(f"{k} {d}".strip())
-                    victims |= {x for x in (r, LG._other(r, k, d)) if x and x in B["parts"] and moved(x)}
+                    o = LG._other(r, k, d)
+                    inside = o is not None and of.get(o) == of.get(r)          # a clash inside one rigid unit: no pose of the unit is legal, whoever moved
+                    victims |= {x for x in (r, o) if x and x in B["parts"] and (moved(x) or (inside and x in sup and x in orig and not held(x)))}
         victims = sorted(victims)
         if not victims:
             break
