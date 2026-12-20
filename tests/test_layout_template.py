@@ -74,8 +74,8 @@ def test_layout_is_a_fact_key_and_a_dict_fact_is_digit_checked_unless_derived(tm
 def test_no_fact_is_the_s1_result_byte_identical(tmp_path):
     B, c, mv = _seated(tmp_path, None)
     assert "layout" not in c
-    assert mv == {"L1": (27.6, 32.0, 180.0), "C1": (27.6, 28.0, 180.0), "C2": (26.6, 30.5, 270.0), "R1": (33.4, 29.5, 90.0)}
-    assert CL.loop_metrics(B, c) == {"cin_loop_mm": 4.198, "sw_mm": 1.005, "boot_mm": 1.4, "fb_mm": 1.4}
+    assert mv == {"L1": (27.6, 32.0, 180.0), "C1": (27.6, 28.0, 180.0), "C2": (29.6, 32.0, 180.0), "R1": (33.4, 29.5, 90.0)}      # C2 between its two pins (boost, switch)
+    assert CL.loop_metrics(B, c) == {"cin_loop_mm": 4.198, "sw_mm": 1.005, "boot_mm": 1.487, "fb_mm": 1.4}
 
 
 def test_unseated_template_numbers_are_the_s1_numbers_with_or_without_the_fact(tmp_path):
@@ -232,7 +232,7 @@ def test_rows_pass_once_the_module_is_seated(tmp_path):
 @pytest.mark.parametrize("side", ("F", "B"))
 def test_a_derived_keepout_is_soft_and_does_not_make_the_plan_illegal(tmp_path, side):
     lay = dict(LAY, derived=["inductor_keepout_mm"])
-    P, iu, ix = _plan(tmp_path, lay, side, (29.0, 32.0))
+    P, iu, ix = _plan(tmp_path, lay, side, (28.0, 33.0))           # in the keep-out, clear of the unit's own C2
     assert P.legal(iu) and P.legal(ix)
     mod = P.mods[iu]
     ax, ay = mod["pos"]

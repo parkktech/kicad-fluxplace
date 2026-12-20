@@ -46,7 +46,8 @@ def generate(M, out_path, cons=None, title=None, inv=None):
                 pwr_n[0] += 1
                 s["ref_i"] = "#PWR%04d" % pwr_n[0]
             elif s.get("ref") in inv["of"]:          # hidden field: the block the part belongs to (fluxplace blocks)
-                s["fields"] = list(s["fields"]) + [(BK.FIELD, b["name"], s["x"], s["y"], "", True)]
+                hidden = {BK.FIELD: b["name"], **M["comps"][s["ref"]].get("fields", {})}     # what a BOM export needs
+                s["fields"] = list(s["fields"]) + [(k, v, s["x"], s["y"], "", True) for k, v in hidden.items()]
         fname = "%s-%s.kicad_sch" % (stem, I.slug(b["name"]))
         suuid = D._uuid("sheetsym:%s:%s" % (stem, b["name"]))
         lines, paper, _ = D.emit_sheet(

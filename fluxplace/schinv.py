@@ -53,6 +53,7 @@ def from_spec(path):
             pm = ast.literal_eval(pm)
         comps[c["ref"]] = {"ref": c["ref"], "value": str(c.get("value", "")),
                            "fp": "%s:%s" % (c.get("lib", ""), c.get("fp", "")) if c.get("lib") or c.get("fp") else "",
+                           "fields": {k: str(c[v]) for k, v in (("MPN", "mpn"), ("Manufacturer", "mfr"), ("LCSC", "lcsc")) if c.get(v)},
                            "dnp": bool(c.get("dnp")), "pins": {}, "nc": [], "pinmap": {str(k): str(v) for k, v in pm.items()},
                            "errors": []}
     nets = {}

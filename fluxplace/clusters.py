@@ -662,6 +662,9 @@ def _outward(part, pin):
     return (0, 1 if dy >= 0 else -1)
 
 
+BRIDGE_PULL = 0.5           # a part between two pins of one IC: mm at its other end against mm at the pin it serves
+
+
 def seat(B, cl, bounds=None, step=0.25, reach=8.0, log=None, keepouts=True, isolate=False, legal=None,
          strict=False, left=None, flips=None, refused=None, back=None):
     """Re-seat the movable support parts of cluster `cl` around its (fixed) IC.
@@ -709,10 +712,12 @@ def seat(B, cl, bounds=None, step=0.25, reach=8.0, log=None, keepouts=True, isol
             gnd = _pair_ground(icp, pairs, s["pad"]) or gnd
         other = [p for p in part["pads"] if p["num"] != s["via"]]
         is_gnd_cap = bool(other and NC.is_ground(other[0]["net"]) and gnd)
+        # a two-pin part between two pins of this IC (bootstrap, feed-forward, crystal load ...): both ends count, and the way between them may be under the IC
+        far = [p for p in icp["pads"] if len(part["pads"]) == 2 and other and other[0]["net"] and other[0]["net"] == p["net"] and not is_gnd_cap and p["num"] != s["pad"]]
         n_d = int((max(reach, s["limit"]) if strict else reach) / step)
         base = (pin["x"] + ox * pin["ex"], pin["y"] + oy * pin["ey"])
         grid = sorted(((math.hypot(ia * step, it * step), ia * step, it * step)
-                       for ia in range(0, n_d + 1) for it in range(-n_d, n_d + 1)))
+                       for ia in range(-n_d if far else 0, n_d + 1) for it in range(-n_d, n_d + 1)))
         def search():
             pick, best = None, math.inf
             no = Counter()                                       # which check refused how many candidates
@@ -728,6 +733,9 @@ def seat(B, cl, bounds=None, step=0.25, reach=8.0, log=None, keepouts=True, isol
                     if is_gnd_cap:
                         op = next(p for p in pads if p["num"] != s["via"])
                         cost += 0.3 * min(math.hypot(op["x"] - g["x"], op["y"] - g["y"]) for g in gnd)
+                    if far:
+                        op = next(p for p in pads if p["num"] != s["via"])
+                        cost += BRIDGE_PULL * min(math.hypot(op["x"] - q["x"], op["y"] - q["y"]) for q in far)
                     if swp:
                         cost = max(math.hypot(q["x"] - pin["x"], q["y"] - pin["y"]) for q in pads if q["net"] == s["net"])   # the hot node's extent
                     if cin and not _on_cin_side(icp, court, pairs, s["pad"], pads):

@@ -218,3 +218,26 @@ def test_easyeda_model_reuses_a_body_already_in_the_scratch_dir(tmp_path, monkey
     body.write_text("ISO-10303-21;")
     monkeypatch.setattr(M._procs, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stderr="[WARNING] 3D model files already exist, skipping", stdout=""))
     assert M.easyeda_model("C1", d, log=lambda m: None) == body
+
+
+def test_fetch_missing_takes_the_previous_versions_body_and_seat(tmp_path, monkeypatch):
+    import json
+    from fluxplace import prior as PRI
+    old, new = tmp_path / "old.kicad_pcb", tmp_path / "new.kicad_pcb"
+    body = tmp_path / "acme.step"
+    body.write_bytes(b"ISO-10303-21;" + b"x" * 2000)
+    for path, model in ((old, str(body)), (new, None)):
+        board = pcbnew.BOARD()
+        sig = pcbnew.NETINFO_ITEM(board, "SIG")
+        board.Add(sig)
+        _footprint(board, "U1", net=sig, model=model)
+        if model:
+            board.FindFootprintByReference("U1").Models()[0].m_Rotation = pcbnew.VECTOR3D(0, 0, 90)
+        pcbnew.SaveBoard(str(path), board)
+    (tmp_path / "old.json").write_text(json.dumps({"components": [{"ref": "U1", "mpn": "ACME-1"}], "nets": {}}))
+    monkeypatch.setattr(LCSC, "lookup", lambda mpn, **k: pytest.fail("looked up online"))
+    prior = PRI.models({"parts": {"prior": [{"spec": str(tmp_path / "old.json"), "board": str(old)}]}})
+    rep = M.fetch_missing(str(new), {"U1": "ACME-1"}, str(tmp_path / "lib"), str(tmp_path / "s.json"), log=lambda m: None, prior=prior)
+    assert rep["attached"] == [("U1", "ACME-1", "acme.step")] and rep["unresolved"] == []
+    m = list(pcbnew.LoadBoard(str(new)).FindFootprintByReference("U1").Models())[0]
+    assert m.m_Rotation.z == 90 and os.path.exists(m.m_Filename)

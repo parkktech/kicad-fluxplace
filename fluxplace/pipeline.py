@@ -1540,6 +1540,9 @@ def st_fanout(c, n, board):
     if q:
         return q
     line = next((l for l in text.splitlines() if l.startswith("fanout:")), _last_line(text))
+    if os.path.exists(out):
+        from . import boardwrite as BW
+        BW.drop_new_duplicates(board, out)          # twin pads of one net get the same escape twice; before the copper is sealed
     # the gate line decides too: `fanout` returns its verdict code without exiting, so rc alone reads 0 on FANOUT_FAIL
     bad = rc != 0 or any(l.startswith(("fanout: FANOUT_FAIL", "fanout: FANOUT_DRC")) for l in text.splitlines())
     warn = any(l.startswith("fanout: FANOUT_WARN") for l in text.splitlines())      # waived / surface-only pins: left for the router

@@ -62,6 +62,7 @@ def fixed_set(B, cons):
 
 
 ATTACH_MM = 15.0                    # a support farther than this from its module's anchor is its own module
+UNIT_GAP_MM = 3.0                   # with functional blocks: the widest gap inside a rigid unit; what lies beyond it moves on its own, held by its block
 REHOME_PASSES = 4                   # seat / re-home rounds in build (P5); settles in 3
 
 
@@ -74,8 +75,12 @@ def _legalise_arranged(B, cons, fixed, cl, of, base0, orig, flips, refused, isol
     -> {ref: [what it was refused for]} of the parts returned to their input pose (their flip is undone in `flips`)."""
     from . import clusters as CL, legality as LGL, legalgate as LG
     L = LGL.Legal(B, cons, fixed)
-    known = LG.known(base0)
+    on_input = LG.known(base0)
     held = lambda r: r in fixed or MECH.match(r)
+
+    def known(r, k, d):                                  # a conflict inside one module travels with it: no pose of the module can cure it
+        o = LG._other(r, k, d)
+        return on_input(r, k, d) and not (o and of.get(o) == of.get(r) and not (held(o) and held(r)))
 
     moved = lambda r: r in orig and r not in fixed and LG.displaced(B["parts"][r], orig[r]) > LG.MOVE_EPS
     sup = {s["ref"]: (c, s) for c in cl for s in c["supports"] if s["sure"]}
@@ -222,12 +227,11 @@ def build(B, cons=None, spec=None, arrange=True, log=None, strict=False, unseat=
             best = sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
         else:
             cx, cy = _centre(parts[r])
-            cand = [k for k in sorted(mod_c) if same(mods[k]["anchor"], r)]
-            if bl is not None and not cand:          # its block has no anchor here: the part stands alone
+            if bl is not None:                       # with blocks the block pulls it; welding it to the nearest anchor would carry a jack's neighbour round the board
                 mods[r] = {"name": r, "anchor": r, "refs": [r], "group": False}
                 of[r] = r
                 continue
-            cand = cand or sorted(mod_c)
+            cand = sorted(mod_c)
             best = min(cand, key=lambda k: math.hypot(mod_c[k][0] - cx, mod_c[k][1] - cy))
         of[r] = best
         mods[best]["refs"].append(r)
@@ -242,6 +246,19 @@ def build(B, cons=None, spec=None, arrange=True, log=None, strict=False, unseat=
                 continue
             cx, cy = _centre(parts[r])
             if (math.hypot(cx - ax, cy - ay) > ATTACH_MM and r not in seated) or (r in fixed and m["anchor"] not in fixed):
+                m["refs"].remove(r)
+                of.pop(r)
+        if bl is not None and not m["group"] and m["anchor"] not in fixed:      # a rigid unit with a part across the board has no legal pose
+            own_ = {s["ref"] for c in cl if c["ic"] == m["anchor"] for s in c["supports"]} & seated
+            unit_ = [m["anchor"]] + [r for r in m["refs"] if r in own_]
+            rest = [r for r in m["refs"] if r not in unit_]
+            while True:
+                near = [r for r in rest if any(GM.rect_gap(parts[r]["court"], parts[u]["court"]) <= UNIT_GAP_MM for u in unit_)]
+                if not near:
+                    break
+                unit_ += near
+                rest = [r for r in rest if r not in near]
+            for r in rest:
                 m["refs"].remove(r)
                 of.pop(r)
     # mechanical hardware: fixed single-part modules

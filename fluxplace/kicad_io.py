@@ -312,6 +312,12 @@ def board_center(board):
     return _mm(bb.GetCenter().x), _mm(bb.GetCenter().y)
 
 
+def plane_layers(board):
+    """the copper layers the board file types `power` (stackup-define does it for the profile's reference planes), in stack order."""
+    import pcbnew
+    return [board.GetLayerName(x) for x in board.GetEnabledLayers().CuStack() if board.GetLayerType(x) == pcbnew.LT_POWER]
+
+
 def signal_layers(board):
     """Auto-detect the copper layers available for SIGNAL routing = every enabled copper
     layer minus those that are a poured PLANE (a large zone, i.e. a GND/PWR pour). Outer
@@ -591,6 +597,9 @@ def sync_pad_nets(board, netlist_xml):
         name = net.get('name')
         for node in net.iter('node'):
             truth[(node.get('ref'), node.get('pin'))] = name
+    from .schsync import bare_names
+    short = bare_names(board, sorted(set(truth.values())))
+    truth = {k: short[v] for k, v in truth.items()}
     created, refs = [], {}
     assigned = 0
     for fp in board.GetFootprints():

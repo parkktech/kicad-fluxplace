@@ -14,7 +14,7 @@ import os
 import subprocess
 import time
 
-from . import routerules as RR, routeconn as RC, pairfb as PFB
+from . import kicad_io, routerules as RR, routeconn as RC, pairfb as PFB
 
 CAP_S = 1200.0           # one router call, also bounded by the stage's total route budget
 POWER_W = 0.3            # --power-nets width when the rules give none
@@ -29,7 +29,8 @@ PLANE_FRAC = 0.9         # an inner layer is a plane when one zone's outline cov
 
 
 def plane_plan(board):
-    """-> (signal layers, [(net, plane layer)] in stack order): the planes are the inner layers carrying a board-spanning zone."""
+    """-> (signal layers, [(net, plane layer)] in stack order): the planes are the inner layers carrying a board-spanning zone, less
+    the ones the board file types as signal layers when it types any layer as a plane: a pour on a signal layer is routable copper."""
     b = _pcb().LoadBoard(board)
     cu = [b.GetLayerName(x) for x in b.GetEnabledLayers().CuStack()]
     bb = b.GetBoardEdgesBoundingBox()
@@ -42,7 +43,10 @@ def plane_plan(board):
             k = (z.GetNetname(), b.GetLayerName(lid))
             if k[1] not in (cu[0], cu[-1]) and k not in planes:
                 planes.append(k)
-    pl = {lay for _n, lay in planes}
+    typed = kicad_io.plane_layers(b)
+    if typed:
+        planes = [k for k in planes if k[1] in typed]
+    pl = {lay for _n, lay in planes} | set(typed)
     return [x for x in cu if x not in pl], sorted(planes, key=lambda k: cu.index(k[1]))
 
 

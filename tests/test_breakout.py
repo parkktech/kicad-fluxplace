@@ -26,6 +26,11 @@ def conn(ref, x, y, n=20, pitch=0.4, **kw):
     return G.fp(ref, x, y, pads, court=(-2.2, -(n * pitch / 2 + 0.4), 2.2, n * pitch / 2 + 0.4), **kw)
 
 
+def ends(nets, x=90, y=10, side="F"):
+    """one single-pad part per net: the pins of a dense part lead somewhere."""
+    return "".join(G.fp(f"TP{i}", x, y + 2.0 * i, [G.pad("1", 0, 0, n, 1.0, 1.0)], court=(-0.8, -0.8, 0.8, 0.8), side=side) for i, n in enumerate(nets))
+
+
 def qfn(ref, x, y, per=8, pitch=0.5):
     """square QFN: `per` pads a side (0.25 x 0.8), a 3.2 x 3.2 thermal pad on GND."""
     half = (per - 1) * pitch / 2
@@ -253,6 +258,7 @@ def test_fanout_lays_the_templates_first_and_does_not_escape_those_pins_again(tm
     import argparse
     from fluxplace import fanout as FO
     body = conn("J1", 50, 40) + G.fp("J2", 90, 40, [G.pad(str(i + 1), 0, i * 1.0, f"A{i}", 0.6, 0.6) for i in range(20)], court=(-1, -1, 1, 21))
+    body += ends([f"B{i}" for i in range(20)], x=95, y=20, side="B")   # on the other side: their lanes end in a via
     path = G.board(tmp_path, body).replace("b.kicad_pcb", "b.kicad_pcb")
     txt = open(path).read().replace(' (4 "In1.Cu" signal)', "")
     open(path, "w").write(txt)
@@ -275,6 +281,8 @@ def test_crystal_nets_get_no_lane_and_no_via(tmp_path):
     import argparse
     from fluxplace import fanout as FO, netclass as NC
     body = qfn("U1", 50, 40) + G.fp("Y1", 43, 40, [G.pad("1", 0, -1.1, "L3", 1.0, 1.2), G.pad("2", 0, 1.1, "L4", 1.0, 1.2)], court=(-0.8, -2.0, 0.8, 2.0))
+    far = [f"{s}{i}" for s in "LMRT" for i in range(8) if (s, i) not in (("L", 3), ("L", 4))]           # every other pin leads somewhere
+    body += ends(far, y=8)
     path = G.board(tmp_path, body)
     txt = open(path).read().replace(' (4 "In1.Cu" signal)', "")
     open(path, "w").write(txt)
@@ -293,3 +301,17 @@ def test_crystal_nets_get_no_lane_and_no_via(tmp_path):
     B2 = RD.load(out)
     assert not [s for s in B2["segs"] if s["net"] in ("L3", "L4")] and not [v for v in B2["vias"] if v["net"] in ("L3", "L4")]
     assert [s for s in B2["segs"] if s["net"] == "L2"]                           # its neighbours are escaped as before
+
+
+def test_a_pin_whose_net_has_no_other_pad_gets_no_lane(tmp_path):
+    import argparse
+    from fluxplace import fanout as FO
+    body = conn("J1", 50, 40) + G.fp("J2", 90, 40, [G.pad(str(i + 1), 0, i * 1.0, f"A{i}", 0.6, 0.6) for i in range(20)], court=(-1, -1, 1, 21))
+    path, out = G.board(tmp_path, body), str(tmp_path / "o.kicad_pcb")
+    txt = open(path).read().replace(' (4 "In1.Cu" signal)', "")
+    open(path, "w").write(txt)
+    a = argparse.Namespace(track=None, clearance=None, via=None, drill=None, via_pad_gap=0.2, reach=2.2, lane=1.0, max_dom=60, nodes=200000,
+                           repairs=12, check_only=False, no_breakout=False)
+    FO.run(path, {}, None, out, a, None)
+    B = RD.load(out)
+    assert {s["net"] for s in B["segs"]} and not [q for q in B["segs"] + B["vias"] if q["net"].startswith("B")]

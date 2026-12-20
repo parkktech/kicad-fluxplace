@@ -374,7 +374,7 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
         # ---- 5. footprint, package
         if not fp:
             out.append(_f(FAIL, "PART_FOOTPRINT_MISSING", f"{ref} ({value}): no footprint", refs=[ref]))
-        elif ref in parts and (parts[ref].get("footprint") or "") != fp:
+        elif ref in parts and (parts[ref].get("footprint") or "") not in (fp, f"{c.get('lib')}:{fp}"):
             out.append(_f(WARN, "PART_FOOTPRINT_MISMATCH", f"{ref}: spec footprint {fp} but the board has {parts[ref].get('footprint')}",
                           refs=[ref]))
         pkg = c.get("package") or (d or {}).get("package")
@@ -592,8 +592,14 @@ def evaluate(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, api=True, c
     mpns |= {mpn_in_value(c.get("value", "")) for c in spec.get("components", [])
              if not (c.get("mpn") or mm.get(c.get("ref"))) and not c.get("dnp")}
     mpns = {m for m in mpns | set(extra_mpns) if m}
+    from . import prior as PRI
+    pf = PRI.facts(cons)
+    known = {m: pf[_norm(m)] for m in mpns if _norm(m) in pf}
     if api and data is None and mpns:
-        data = fetch_data(mpns, cache_dir=cache_dir)
+        done = {m for m, r in known.items() if r.get("manufacturer") and r.get("package")}     # the previous version answers: no lookup
+        data = fetch_data(mpns - done, cache_dir=cache_dir)
+        if data is not None:
+            data.update({m: {**{k: v for k, v in (data.get(m) or {}).items() if v}, **r} for m, r in known.items()})
         if data is not None and stock is None:
             refs = {}
             for c in spec.get("components", []):
@@ -609,7 +615,8 @@ def evaluate(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, api=True, c
     elif not api:
         data = stock = None
     res = run(spec, cons, facts=facts, mpn_map=mm, ds_dir=ds_dir, data=data, stock=stock, session=session)
-    res["data"] = data
+    res["data"] = data if data is not None else (known or None)      # offline: --fix still has the previous versions
+    res["prior"] = len(known)
     res["stock_data"] = stock
     return res
 
@@ -617,6 +624,7 @@ def evaluate(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, api=True, c
 # ------------------------------------------------------------------ fix
 def apply_fix(spec, res, data, session):
     """-> (spec copy, [what was written]).  Only what is unambiguous; the rest is a question."""
+    from . import prior as PRI
     sp = copy.deepcopy(spec)
     done = []
     by_ref = {c.get("ref"): c for c in sp.get("components", [])}
@@ -649,6 +657,9 @@ def apply_fix(spec, res, data, session):
         if d.get("package") and not c.get("package"):
             c["package"] = d["package"]
             done.append(f"{ref}.package")
+        for k, v in PRI.footprint_fields(d, c).items():
+            c[k] = v
+            done.append(f"{ref}.{k}")
     return sp, done
 
 

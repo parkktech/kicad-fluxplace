@@ -712,6 +712,12 @@ def _track_len_by_layer(board, b=None):
     return out
 
 
+def _typed_planes(board, b=None):
+    import pcbnew
+    from . import kicad_io
+    return kicad_io.plane_layers(b or pcbnew.LoadBoard(board))
+
+
 def copper_layers(board, b=None):
     import pcbnew
     b = b or pcbnew.LoadBoard(board)
@@ -721,8 +727,12 @@ def copper_layers(board, b=None):
 def signal_layers(board, b=None):
     """Copper layers that carry at least 5 % of the board's track length. A plane layer carries almost none,
     and this rule does not depend on zones: boards whose layers are all full pours still resolve. If no layer
-    passes (no tracks, or too many layers to pass), every copper layer counts as signal."""
+    passes (no tracks, or too many layers to pass), every copper layer counts as signal. A board that types its planes
+    (kicad_io.plane_layers) is believed: a signal layer nobody has used yet is still one."""
     cu = copper_layers(board, b)
+    typed = _typed_planes(board, b)
+    if typed:
+        return [n for n in cu if n not in typed]
     lens = _track_len_by_layer(board, b)
     total = sum(lens.values())
     if total <= 0:

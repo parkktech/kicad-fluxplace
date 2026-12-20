@@ -174,3 +174,15 @@ def test_mirrored_diode_still_points_at_its_cathode():
     b = D.passive_lib(lib, "D", "h", "2", "1", "1")               # ends swapped by Drawing.mirror
     assert _arrow(lib, a)[0] < 0 < _arrow(lib, b)[0]
     assert D.passive_lib(lib, "D", "h", "1", "2", "2") != a       # other polarity on the same pads: another symbol
+
+
+def test_symbols_carry_part_number_and_manufacturer(tmp_path):
+    sp = spec(tmp_path)
+    d = json.load(open(sp))
+    next(c for c in d["components"] if c["ref"] == "U1").update(mpn="ACME-1", mfr="Acme", lcsc="C1")
+    json.dump(d, open(sp, "w"))
+    out = str(tmp_path / "t.kicad_sch")
+    st = SB.generate(I.load(spec=sp), out, {})
+    text = "".join(open(f).read() for f in st["files"])
+    for field in ('"MPN" "ACME-1"', '"Manufacturer" "Acme"', '"LCSC" "C1"'):
+        assert text.count("(property " + field) == 1
