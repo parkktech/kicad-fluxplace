@@ -57,7 +57,7 @@ def facts(cons):
                 continue
             row = out.setdefault(P._norm(c["mpn"]), {"matched": c["mpn"], "source": src, "by_fp": {}})
             for k, name in (("mfr", "manufacturer"), ("package", "package")):
-                if c.get(k):
+                if c.get(k) and c[k] != "-":
                     row.setdefault(name, c[k])
             fp = P.fp_name(c)
             if fp and c.get("pinmap_source"):

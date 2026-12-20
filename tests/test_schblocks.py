@@ -147,3 +147,15 @@ def test_gate_fails_on_any_difference(tmp_path):
     M2 = I.load(spec=spec(tmp_path))
     M2["comps"]["R1"]["value"] = "10k"
     assert SB.compare(M2, net, names)["differing_components"][0]["ref"] == "R1"
+
+
+def test_symbols_carry_part_number_and_manufacturer(tmp_path):
+    sp = spec(tmp_path)
+    d = json.load(open(sp))
+    next(c for c in d["components"] if c["ref"] == "U1").update(mpn="ACME-1", mfr="Acme", lcsc="C1")
+    json.dump(d, open(sp, "w"))
+    out = str(tmp_path / "t.kicad_sch")
+    st = SB.generate(I.load(spec=sp), out, {})
+    text = "".join(open(f).read() for f in st["files"])
+    for field in ('"MPN" "ACME-1"', '"Manufacturer" "Acme"', '"LCSC" "C1"'):
+        assert text.count("(property " + field) == 1
