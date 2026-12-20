@@ -75,6 +75,13 @@ def parse_metrics(items):
     return out
 
 
+LIBRARY = ("lib_footprint_issues", "lib_footprint_mismatch")      # about the library table beside the file, not about the board
+
+
+def _errors(j):
+    return sum(1 for v in j.get("violations") or [] if v.get("type") not in LIBRARY)
+
+
 def measure(board, timeout=900, cli=None):
     """{unconnected, errors, ...} from a DRC of a temp COPY of the board ON ITS STORED ZONE FILLS: the fills the fab plots are the
     truth (W16: two vias moved, fills not refilled, 9 clearance errors a refilling DRC never saw). A second DRC with the zones
@@ -86,12 +93,12 @@ def measure(board, timeout=900, cli=None):
         raise RuntimeError("DRC report has no violations list")
     shorts = sum(1 for v in j["violations"] if v.get("type") == "shorting_items")
     split = DG.open_split(j)
-    out = {"unconnected": len(j.get("unconnected_items") or []), "errors": len(j["violations"]), "shorts": shorts,
+    out = {"unconnected": len(j.get("unconnected_items") or []), "errors": _errors(j), "shorts": shorts,
            "track_opens": split["track_opens"], "zone_islands": sum(split["islands"].values()),
            "islands": [[net, layer, n] for (net, layer), n in sorted(split["islands"].items())]}
     try:
         j2 = DG.drc_json(board, cli, timeout)
-        out["refilled"] = {"unconnected": len(j2.get("unconnected_items") or []), "errors": len(j2.get("violations") or [])}
+        out["refilled"] = {"unconnected": len(j2.get("unconnected_items") or []), "errors": _errors(j2)}
         out["stale_fills"] = (out["refilled"]["unconnected"], out["refilled"]["errors"]) != (out["unconnected"], out["errors"])
     except Exception:                                    # noqa: BLE001 - the second opinion never blocks the measure
         pass

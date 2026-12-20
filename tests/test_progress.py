@@ -202,3 +202,8 @@ def test_measure_reads_the_stored_fills_and_flags_stale_fills(tmp_path):
     finally:
         sp.run = old
     assert m["errors"] == 9 and m["refilled"] == {"unconnected": 0, "errors": 0} and m["stale_fills"] is True
+
+
+def test_a_missing_library_table_is_no_board_error():
+    j = {"violations": [{"type": "lib_footprint_issues"}, {"type": "clearance"}, {"type": "lib_footprint_mismatch"}]}
+    assert PG._errors(j) == 1 and PG._errors({}) == 0

@@ -187,3 +187,15 @@ def test_placement_gate_ignores_a_board_without_a_plane(tmp_path):
     crowd = _box("R1", 52.3, 40) + _box("R2", 47.7, 40) + _box("R3", 50, 42.3) + _box("R4", 50, 37.7)
     B = RD.load(G.board(tmp_path, G.fp("C1", 50, 40, [G.pad("2", 0, 0, "GND", 0.6, 0.6)]) + crowd))
     assert PR.pour_tie_blocked(B, {}) == []
+
+
+def test_the_tie_via_keeps_the_clearance_to_copper_on_every_layer(tmp_path):
+    rules = {"via": 0.6, "drill": 0.3, "track": 0.15, "clearance": 0.15}
+    mm = pcbnew.FromMM
+    for gap, free in ((0.05, False), (0.25, True)):
+        b = pcbnew.LoadBoard(board(str(tmp_path / f"g{gap}.kicad_pcb"), foreign=[(11 + 0.3 + 0.4 + gap, 10)]))      # pad 0.8 mm wide
+        ls = pcbnew.LSET()
+        ls.AddLayer(pcbnew.B_Cu)
+        _pad(b, "R0").SetLayerSet(ls)                          # the other side: only the via meets it
+        p = _pad(b)
+        assert PT._site_free(p, pcbnew.F_Cu, mm(10), mm(10), mm(11), mm(10), rules, [], PT._near(b, p)) is free, gap
