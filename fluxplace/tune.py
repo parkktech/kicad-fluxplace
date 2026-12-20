@@ -648,6 +648,41 @@ def bump_plan(L, need_mm, amp_max, period, margin):
     return n, a
 
 
+def _round_line(pts, rad):
+    """a polyline as pieces (start, middle of an arc or None, end), its corners arcs of radius `rad`; pieces without length left out."""
+    from .tracesmooth import arc_of
+    v = [p for k, p in enumerate(pts) if not k or math.dist(p, pts[k - 1]) > 1e-9]
+    out, at = [], v[0]
+    for k in range(1, len(v)):
+        a = arc_of(v[k - 1], v[k], v[k + 1], rad) if rad > 0 and k < len(v) - 1 else None
+        out.append((at, None, a[0] if a else v[k]))
+        if a:
+            out.append(a[:3])
+        at = a[2] if a else v[k]
+    return [x for x in out if x[1] or math.dist(x[0], x[2]) > 2e-6]
+
+
+def round_plan(L, need_mm, amp_max, period, margin, width=0.2):
+    """(n, height, radius) of bumps with round corners that add exactly `need_mm`, or None when no room.  The radius is half the leg
+    spacing (a leg turns into the next one in a half circle), less on a low bump.  Each bump has four round corners, and a corner of
+    radius r is (2 - pi/2) r shorter than the square one: the legs are that much higher.  A straight piece between two arcs is as long
+    as the track is wide or not there at all: shorter ones are slivers no length measurement can follow."""
+    if need_mm <= 0:
+        return None
+    lose = 2.0 * (2.0 - math.pi / 2)                       # per bump: 4 corners, over 2 legs
+    for n in range(1, int((L - 2 * margin) / period + 1e-9) + 1):
+        a = need_mm / (2.0 * n)
+        room = (L - n * period) / 2                       # straight piece before the first leg: the first corner needs its radius of it
+        for r in (period / 4, (period / 2 - width) / 2, (a - width) / (2 - lose), room, room - width):
+            h = a + lose * r
+            if r > room + 1e-9 or 1e-9 < room - r < width - 1e-9:
+                continue
+            if r >= 0.04 and r <= max(0.0, period / 2 - width) / 2 + 1e-9 or r == period / 4:
+                if h - 2 * r >= width - 1e-9 and h <= amp_max + 1e-9:
+                    return n, h, r
+    return None
+
+
 def _partner_side(board, layer, away_from, mid, nvec):
     """PHASE3G G2b: the side (+1 / -1 along nvec) that points AWAY from the nearest copper of net `away_from` on
     `layer` (its track midpoint nearest to `mid`). +1 when that net has no copper there."""
@@ -765,53 +800,69 @@ def candidate_clear(board, pts, layer, net_code, width_mm, clear_mm):
 
 # ------------------------------------------------------------------ paths
 def meander_to(board, net, need_mm, amp_mm=0.6, period_mm=0.8, margin_mm=0.6,
-               candidate=0, log=print, clearance_mm=None, stats=None, away_from=None, locked_ok=False, on_path=None):
+               candidate=0, log=print, clearance_mm=None, stats=None, away_from=None, locked_ok=False, on_path=None, rounded=False):
     """Lengthen `net` by exactly `need_mm` with accordion bumps on its `candidate`-th longest straight segment that
     has room (period_mm = 2 x bump width). Returns the length added (0.0 when no segment has room).
     PHASE3G G2b: away_from = a net name: every bump goes to the side away from that net's nearest copper (its
     partner leg), no alternation. locked_ok: locked copper of `net` is eligible (the pair being tuned); the new
     segments keep the lock flag of the segment they replace. Other nets' locks are never touched.
+    rounded: bumps with round corners (arcs), as tune_match lays them; both ways first, then all to one side when only that is free.
     PHASE3G G1b d/4: on_path = path_segs(...) of `net`: only segments on its pad-to-pad path are candidates (None = all)."""
     import pcbnew
     lockers = [t for t in board.GetTracks() if t.GetNetname() == net and t.GetClass() == "PCB_TRACK"
                and (locked_ok or not t.IsLocked()) and _on(board, t, on_path)]
     lockers.sort(key=lambda t: -t.GetLength())
     straights = [t for t in lockers
-                 if bump_plan(t.GetLength() / 1e6, need_mm, amp_mm, period_mm, margin_mm) is not None]
+                 if (round_plan(t.GetLength() / 1e6, need_mm, amp_mm, period_mm, margin_mm, t.GetWidth() / 1e6) if rounded
+                     else bump_plan(t.GetLength() / 1e6, need_mm, amp_mm, period_mm, margin_mm)) is not None]
     if candidate >= len(straights):
         return 0.0
     seg = straights[candidate]
     s, e = seg.GetStart(), seg.GetEnd()
     sx, sy, ex, ey = s.x / 1e6, s.y / 1e6, e.x / 1e6, e.y / 1e6
     L = math.hypot(ex - sx, ey - sy)
-    n, a = bump_plan(L, need_mm, amp_mm, period_mm, margin_mm)
+    rad = 0.0
+    if rounded:
+        n, a, rad = round_plan(L, need_mm, amp_mm, period_mm, margin_mm, seg.GetWidth() / 1e6)
+    else:
+        n, a = bump_plan(L, need_mm, amp_mm, period_mm, margin_mm)
     ux, uy = (ex - sx) / L, (ey - sy) / L
     nx, ny = -uy, ux
     width, layer, code = seg.GetWidth(), seg.GetLayer(), seg.GetNetCode()
     side = None
     if away_from:
         side = _partner_side(board, layer, away_from, ((sx + ex) / 2, (sy + ey) / 2), (nx, ny))
-    pts = [(sx + u * ux + t * nx, sy + u * uy + t * ny) for u, t in _bump_polyline(L, n, a, period_mm, side)]
     locked = seg.IsLocked()
-    if clearance_mm is not None:                       # geometric pre-check: no DRC run for a bump that cannot pass
-        if stats is not None:
+    pts = None
+    for sd in ([side] if side is not None or not rounded else [None, 1, -1]):
+        q = [(sx + u * ux + t * nx, sy + u * uy + t * ny) for u, t in _bump_polyline(L, n, a, period_mm, sd)]
+        if clearance_mm is None:
+            pts = q
+            break
+        if stats is not None:                          # geometric pre-check: no DRC run for a bump that cannot pass
             stats["geom_checked"] = stats.get("geom_checked", 0) + 1
-        if not candidate_clear(board, pts, layer, code, width / 1e6, clearance_mm):
-            if stats is not None:
-                stats["geom_rejected"] = stats.get("geom_rejected", 0) + 1
-            return 0.0
+        if candidate_clear(board, q, layer, code, width / 1e6, clearance_mm):
+            pts = q
+            break
+        if stats is not None:
+            stats["geom_rejected"] = stats.get("geom_rejected", 0) + 1
+    if pts is None:
+        return 0.0
     RP._remove(board, seg)
     added = 0.0
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-        t = pcbnew.PCB_TRACK(board)
-        t.SetStart(pcbnew.VECTOR2I(int(round(x0 * 1e6)), int(round(y0 * 1e6))))
-        t.SetEnd(pcbnew.VECTOR2I(int(round(x1 * 1e6)), int(round(y1 * 1e6))))
+    V = lambda p: pcbnew.VECTOR2I(int(round(p[0] * 1e6)), int(round(p[1] * 1e6)))      # noqa: E731
+    for p, m, q in _round_line(pts, rad):
+        t = pcbnew.PCB_ARC(board) if m else pcbnew.PCB_TRACK(board)
+        t.SetStart(V(p))
+        if m:
+            t.SetMid(V(m))
+        t.SetEnd(V(q))
         t.SetLayer(layer)
         t.SetWidth(width)
         t.SetNetCode(code)
         t.SetLocked(locked)
         board.Add(t)
-        added += math.hypot(x1 - x0, y1 - y0)
+        added += t.GetLength() / 1e6
     added -= L
     log(f"      {net}: accordion x{n} on {board.GetLayerName(layer)} adds {added:.3f} mm (asked {need_mm:.3f})")
     return added
@@ -962,9 +1013,9 @@ def tune_match(board_path, out_path, groups_, net_lengths, targets, kicad_cli="k
                         n0 = stats.get("drc_runs", 0)
                         ok, base = _guarded_set(
                             board_path, work,
-                            lambda bd, c=cand, a=amp, f=frac: meander_to(
-                                bd, net, need * f, amp_mm=a, period_mm=period,
-                                candidate=c, log=log, clearance_mm=clearance_of(net), stats=stats, on_path=onp) > 0,
+                            lambda bd, c=cand, a=amp, f=frac: any(meander_to(      # round corners; square ones where only they fit
+                                bd, net, need * f, amp_mm=a, period_mm=period, candidate=c, log=log,
+                                clearance_mm=clearance_of(net), stats=stats, on_path=onp, rounded=rd) > 0 for rd in (True, False)),
                             kicad_cli, base, log, stats, bud)
                         tries = 0 if ok else tries + stats.get("drc_runs", 0) - n0
                         if ok:

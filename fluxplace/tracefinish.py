@@ -524,13 +524,14 @@ def centre(board, out, d0, kicad_cli="kicad-cli", log=print):
 
 
 def _pro_copy(board, dst):
-    s, d = os.path.splitext(board)[0] + ".kicad_pro", os.path.splitext(dst)[0] + ".kicad_pro"
-    if os.path.exists(s) and os.path.abspath(s) != os.path.abspath(d):
-        shutil.copyfile(s, d)
+    for x in (".kicad_pro", ".kicad_dru"):
+        s, d = os.path.splitext(board)[0] + x, os.path.splitext(dst)[0] + x
+        if os.path.exists(s) and os.path.abspath(s) != os.path.abspath(d):
+            shutil.copyfile(s, d)
 
 
 def _rm(path):
-    for f in (path, os.path.splitext(path)[0] + ".kicad_pro", os.path.splitext(path)[0] + ".kicad_prl"):
+    for f in (path, *(os.path.splitext(path)[0] + x for x in (".kicad_pro", ".kicad_dru", ".kicad_prl"))):
         if os.path.exists(f):
             os.remove(f)
 
@@ -560,13 +561,36 @@ def stage(c, n, board):
     d_out = centre_rec.pop("report", None) or None
     authorized = authorize(board, out, clean_rec.pop("rows", []))
     _rm(cleaned)
+    smooth_rec = {"kept": False, "why": "[finish] smooth = false"}
+    if fin.get("smooth", True) is not False:
+        from . import netclass as NC, tracesmooth as TS
+        events.emit("progress", STAGE, phase="F1 smooth", note="shortcuts, removable vias, bundles" + (", arcs" if fin.get("curves") is True else ""))
+        sm, before = os.path.join(d, "smooth.kicad_pcb"), os.path.join(d, "unsmoothed.kicad_pcb")
+        try:
+            smooth_rec = _beating("F1 smooth", lambda: TS.smooth(out, sm, NC.classify(B, cons, getattr(c, "spec", None)), cons, kicad_cli, getattr(c, "cons_path", None),
+                                                                 leave=[n for n, k in cls.items() if k in ("RF", "HSF", "HSS")]))
+            if smooth_rec["kept"]:
+                shutil.copyfile(out, before)
+                shutil.copyfile(sm, out)
+                from . import opengate as OG
+                OG.refill(out)                          # the board handed on stores fills that match its copper
+                d_sm = _drc(out, kicad_cli=kicad_cli)
+                authorize_diff(before, out, authorized)
+                d_out = d_sm
+        except Exception as e:                          # noqa: BLE001 - the board as routed stands
+            if os.path.exists(before):
+                shutil.copyfile(before, out)
+            smooth_rec = {"kept": False, "why": f"{type(e).__name__}: {str(e)[:120]}"}
+        for p in (sm, before):
+            if os.path.exists(p):
+                os.remove(p)
     from . import finishfix as FX
     t2 = os.path.join(d, "t2.kicad_pcb")                # the board before the repairs: their write set, and the way back
     shutil.copyfile(out, t2)
     events.emit("progress", STAGE, phase="T3 repair", note="stale copper, power width, acid traps, return vias")
     fix_rec = _beating("T3 repair", lambda: FX.run(out, d_out, cons, getattr(c, "spec", None), getattr(c, "cons_path", None),
                                                     sorted(n for n, k in cls.items() if k in ("RF", "HSF", "HSS")), kicad_cli))
-    changed = bool(clean_rec["removed"]) or bool(centre_rec["moves"]) or fix_rec["changed"]
+    changed = bool(clean_rec["removed"]) or bool(centre_rec["moves"]) or fix_rec["changed"] or smooth_rec["kept"]
     if changed:
         B8 = routediag.load(out, project=None)
         rec8 = f0(out, B8, cons, getattr(c, "spec", None), cls, kicad_cli, phase="F8")     # new copper: measured afresh
@@ -586,9 +610,9 @@ def stage(c, n, board):
         authorize_diff(t2, out, authorized)
     os.remove(t2)
     _emit_criteria("F8", rec8, rows8, sc8, worse)
-    fj = {"stage": STAGE, "passes": {"F0": "done", "T2": "done", "T3": "done", "F8": "done"}, "clean": clean_rec, "centre": centre_rec,
-          "repair": fix_rec,
-          "not_built": ["F1", "F2", "F3", "F4", "F5", "F6", "F7"],
+    fj = {"stage": STAGE, "passes": {"F0": "done", "T2": "done", "F1": "done" if smooth_rec["kept"] else "kept nothing", "T3": "done", "F8": "done"}, "clean": clean_rec, "centre": centre_rec,
+          "repair": fix_rec, "smooth": {k: v for k, v in smooth_rec.items() if k != "rows"},
+          "not_built": ["F2", "F3", "F4", "F5", "F6", "F7"],
           "legality": rec8["hard"], "score": rows8, "not_measured_rules": nm, "facts": rec8["facts"],
           "degenerate": rec8["facts"]["degenerate"], "worse_hard": worse,
           "class_score": {"F0": sc0, "F8": sc8}, "sites_total": {k: len(v) for k, v in rec8["sites"].items()},
@@ -601,6 +625,7 @@ def stage(c, n, board):
     line = (f"trace-finish: {verdict} (F0 base: opens {rec0['opens']}, DRC violations {rec0['violations']}; "
             f"not_measured rules {len(nm)})" + (f" ILLEGAL: {','.join(worse)}" if worse else "")
             + f"; T2 removed {sum(clean_rec['removed'].values())} {clean_rec['removed']}, off-centre {centre_rec['before']} -> {centre_rec['after']}"
+            + (f"; F1 {smooth_rec['shorter_mm']:g} mm shorter, {smooth_rec['bends']} bends and {smooth_rec['vias']} vias fewer, {smooth_rec['arcs']} arcs" if smooth_rec["kept"] else f"; F1 kept nothing ({smooth_rec.get('why')})")
             + (f"; T3 reverted ({','.join(fix_rec['reverted'])} worse)" if fix_rec.get("reverted") else
                f"; T3 stale -{fix_rec['stale']['removed']} ~{fix_rec['stale']['moved']}, power width {len(fix_rec['power']['nets'])} rail(s) widened, acid traps fixed {fix_rec['acid']['fixed']}, "
                f"return vias +{fix_rec['return_vias']['placed']} of {fix_rec['return_vias']['missing']} ({len(fix_rec['return_vias']['no_site'])} no legal site)")

@@ -118,10 +118,11 @@ def _pad_to_pad(board, net, stackup):
             vmm += via_mm(stackup, board.GetLayerName(a[2]), board.GetLayerName(b[2])) or 0.0
             continue
         lyr = board.GetLayerName(a[2])
-        if _item is not None and _item.GetClass() == "PCB_ARC":   # chord is not the length of an arc
-            seg = _item.GetLength() / 1e6
-        else:
-            seg = math.hypot(a[0] - b[0], a[1] - b[1])
+        seg = math.hypot(a[0] - b[0], a[1] - b[1])
+        if _item is not None and _item.GetClass() == "PCB_ARC":   # the chord is not the length of an arc; a hop between copper that merely
+            s, e = _item.GetStart(), _item.GetEnd()               # touches the arc is not the arc
+            if abs(math.hypot(s.x - e.x, s.y - e.y) / 1e6 - seg) < 0.002:
+                seg = _item.GetLength() / 1e6
         by[lyr] = by.get(lyr, 0.0) + seg
     return by, vias, vmm
 

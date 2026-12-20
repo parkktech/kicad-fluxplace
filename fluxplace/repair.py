@@ -123,11 +123,12 @@ def _net_graph(board, netcode, via_cost=0.3):
     # T-junctions: endpoint on another same-layer segment's body
     endpoints = [(k, pcbnew.VECTOR2I(int(k[0] * 1e6), int(k[1] * 1e6)))
                  for k in list(adj) if isinstance(k[0], float)]
-    for t in tracks:
+    near = {k: {q for q, _w, _i in v} for k, v in adj.items()}       # one piece away: joined by that piece already, a hop across the bend
+    for t in tracks:                                                  # between them would cut the corner (an S-turn of arcs measured short)
         la = t.GetLayer()
         a, b = _key(t.GetStart(), la), _key(t.GetEnd(), la)
         for k, pt in endpoints:
-            if k[2] != la or k in (a, b):
+            if k[2] != la or k in (a, b) or k in near[a] or k in near[b]:
                 continue
             if t.HitTest(pt, int(t.GetWidth() / 2)):
                 da = math.hypot(k[0] - a[0], k[1] - a[1])
