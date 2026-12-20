@@ -2,6 +2,17 @@
 
 ## 2026-12-20
 
+Placement and routing quality (details, keys and measurements: `docs/changes/placement-quality.md`):
+- floorplan: one incremental ratsnest for search, gate and report; rails laid as tracks count as crossings; lanes have width (`corridor.py`);
+  a third start in signal-flow order; repeated circuits move and swap as one; in-line parts can be put in lane order (`lanes.py`, `[floorplan] lane_iters = 120`); starts are
+  chosen by support distance, pair twists, then the plan; `OUT.placement.svg` and a "quality" entry.
+- route: the way out of every connector pin can be chosen before the router (`exits.py`, `[route] exits = true`); the whole board goes to the router in one call first, batches
+  finish what is left, also when KiCad finds an open connection the router did not report (`[route] first = "batch"` = as before).
+- trace-finish: pass F1 redraws routed copper: shortcuts, needless via pairs, bundles, arcs (`tracesmooth.py`).
+- tune `--match`: S-turns with round corners. A path through arcs was measured too long or too short; fixed.
+- every `kicad-cli pcb drc` is answered from a cache by content (`drccache.py`, `FLUXPLACE_DRC_CACHE=0` = off).
+- custody: a command that builds on a board stops (exit 3) when parts or copper were changed outside fluxplace (`docs/INSTALL.md`).
+
 - schematic: a diode's arrow points at its cathode (pin names K / A of the spec, else pad 1). It always pointed right or down; the netlist was right
 
 ## 0.10.0 - 2026-12-19
