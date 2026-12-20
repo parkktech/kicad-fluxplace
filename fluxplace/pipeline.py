@@ -563,6 +563,29 @@ def _all_joined(board):
     return not n
 
 
+COPPER_DRC = ("clearance", "hole_clearance", "shorting_items", "tracks_crossing", "hole_to_hole", "copper_edge_clearance")
+
+
+def _violation_nets(board):
+    from . import drcguard as DG
+    return {n for v in DG.drc_json(board).get("violations") or [] if v.get("type") in COPPER_DRC
+            for i in v.get("items") or [] for n in re.findall(r"\[([^\]]+)\]", i.get("description", ""))}
+
+
+def _more_violations(old, new, closed=0):
+    """a try that joins a net by squeezing it through is no gain: a new copper violation (KiCad, errors) counts as much as an open
+    connection.  closed: connections the try joined (then only a board that was clean is defended: it stays clean).  No answer from KiCad = not refused here; the stage gate measures again."""
+    from . import drcguard as DG
+    try:
+        a, b = (sum(v.get("type") in COPPER_DRC for v in DG.drc_json(p).get("violations") or []) for p in (old, new))
+    except Exception:                                    # noqa: BLE001
+        return False
+    bad = b > a and (not closed or a == 0 and b >= closed)
+    if bad:
+        print(f"route: a step refused: {b} copper violation(s) against {a}" + (f" for {closed} connection(s)" if closed else ""), flush=True)
+    return bad
+
+
 def _exits(c, d, board):
     """the way out of every pin of a fixed pad row, laid before any router runs (exits.py); kept only when the DRC is not worse."""
     if ((c.cons or {}).get("route") or {}).get("exits") is not True:          # off: the router spends more vias elsewhere than the exits save
@@ -620,6 +643,7 @@ def _st_route(c, n, board):
                     "next": [QS.questions_path(board)]}
         raise
     c.cons, c.spec = c_cons, c_spec
+    given = board                                        # the stage's input: what a later `--from route` is compared with
     if have_krt and not getattr(a, "renet", None):
         board = _exits(c, d, board)
     if getattr(a, "route_mode", None) == "krt-whole":        # the four-call KiCadRoutingTools chain (krtchain.py)
@@ -633,7 +657,7 @@ def _st_route(c, n, board):
     t0 = time.time()
     budget = float(a.route_budget)
     whole = None
-    if rname == "krt" and route_first(c.cons) and set(a.layers) == set(route_layers(board, None, c.cons)) and not getattr(a, "renet", None) and not _resume_finish(a, d, board, best):
+    if rname == "krt" and route_first(c.cons) and set(a.layers) == set(route_layers(board, None, c.cons)) and not getattr(a, "renet", None) and not _resume_finish(a, d, given, best):
         # the whole board in one call sees every net at once: faster and more complete than batches, which finish what it leaves
         from . import krtchain as KC
         try:
@@ -692,11 +716,12 @@ def _st_route(c, n, board):
     def left_rounds():
         return max(1.0, rounds_budget - overhead - (time.time() - t0))
 
-    def keep(path):
-        """keep-best: only a board with fewer unrouted nets replaces the best-so-far."""
+    def keep(path, squeeze=True):
+        """keep-best: only a board with fewer unrouted nets replaces the best-so-far; with squeeze=False (the ladder: one net pressed in
+        at a time) new copper violations count against it."""
         if path and os.path.exists(path):
             k = nfail(path)
-            if k < state["best"]:
+            if k < state["best"] and (squeeze or not _more_violations(best, path, state["best"] - k)):
                 state["best"] = k
                 shutil.copy(path, best)
                 _sidecar(board, best)
@@ -708,7 +733,22 @@ def _st_route(c, n, board):
 
     def post_round(path):
         """after every round: snap track ends into via centres, join small same-net gaps (never worse than before)."""
-        r = RPO.post_round(path, conn, jgap)
+        was = path + ".was.kicad_pcb"
+        shutil.copy(path, was)
+        _sidecar(path, was)
+        bad = set()
+        for k in range(4):                               # an end that would move into a clearance stays where the router put it
+            r = RPO.post_round(path, conn, jgap, join=k < 3, leave=bad)
+            if not (r["snapped"] or r["joined"]) or not _more_violations(was, path):
+                bad = None
+                break
+            bad |= _violation_nets(path)
+            shutil.copy(was, path)
+        for x in (".kicad_pcb", ".kicad_pro", ".kicad_dru", ".kicad_prl"):
+            if os.path.exists(path + ".was" + x):
+                os.remove(path + ".was" + x)
+        if bad is not None:
+            return dict(r, snapped=0, joined=0)
         post_info["snapped"] += r["snapped"]
         post_info["joined"] += r["joined"]
         post_info["off_centre"] = r["off_centre"]
@@ -726,7 +766,7 @@ def _st_route(c, n, board):
     first, _rest = ST.escape_first(B, cls)
     first = [x for x in first if x in todo]
     frrec = None
-    resume = _resume_finish(a, d, board, best) if have_krt else None    # --from route: continue the finish step on the leftovers
+    resume = _resume_finish(a, d, given, best) if have_krt else None    # --from route: continue the finish step on the leftovers
     if resume:
         todo = sorted(conn(best))
         state["best"] = state["start"] = sum(conn(best).values())
@@ -801,7 +841,7 @@ def _st_route(c, n, board):
                 return _route_cmd(a2, s_, o_, only, power_nets=PW, limited=lim, max_ripup=S["max_ripup"], R=R, rflags=rflags, pair=pair,
                                   gap=pair_gap(c.cons, only[0], getattr(a, 'board', None)) if pair else None, dflags=dflags)
             return BR.make_runner(build2, a.router_dir, extra, spath, S)
-        lad = RLD.Ladder(best, os.path.join(d, "ladder"), run, run_for, conn, keep, lleft, B, c.cons, c.spec, cls, a.layers,
+        lad = RLD.Ladder(best, os.path.join(d, "ladder"), run, run_for, conn, lambda p: keep(p, squeeze=False), lleft, B, c.cons, c.spec, cls, a.layers,
                          trial_s=min(a.route_timeout, 180), post=post_round, log=lambda m: None)
         ladder = lad.climb()
         ladder["line"] = RLD.summary(ladder)
@@ -913,7 +953,7 @@ def _st_route(c, n, board):
         fin = {"untried": len(res["untried"]), "tried_failed": len(res["tried_failed"]), "untried_nets": res["untried"][:40],
                "tried_failed_nets": res["tried_failed"][:40], "resumed": bool(resume)}
         line += f", finish: {fin['untried']} net(s) untried (budget), {fin['tried_failed']} tried and failed" + (" [resumed]" if resume else "")
-    _save_resume(a, d, board, best, res)
+    _save_resume(a, d, given, best, res)
     unc = []
     try:                                                # pairs handed to the router (state c): connected-but-flagged with the numbers
         from . import pairuncoupled as PU

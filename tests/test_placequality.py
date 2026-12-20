@@ -218,3 +218,13 @@ def test_no_drc_is_run_twice_for_the_same_board(tmp_path, monkeypatch):
     (tmp_path / "b.kicad_dru").write_text("rule")
     assert ask() == (True, 4) and ask() == (True, 4)
     assert ask("--save-board") == (True, 5) and ask("--save-board") == (True, 6)
+
+
+def test_a_try_that_squeezes_through_is_refused(monkeypatch):
+    from fluxplace import drcguard as DG, pipeline as PL
+    rep = {"old": 1, "same": 1, "worse": 3, "clean": 0}
+    monkeypatch.setattr(DG, "drc_json", lambda p, **k: {"violations": [{"type": "clearance"}] * rep[p] + [{"type": "silk_overlap"}] * 9})
+    assert not PL._more_violations("old", "same") and PL._more_violations("old", "worse")
+    assert PL._more_violations("clean", "worse", 3) and not PL._more_violations("clean", "worse", 4)      # worth it for four nets, not for three
+    assert not PL._more_violations("old", "worse", 1)                                                    # a dirty board is the gate's business
+    assert not PL._more_violations("old", "no such report")

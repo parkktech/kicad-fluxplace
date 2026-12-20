@@ -32,6 +32,9 @@ Means over seeds 1 to 3, the full router (`--quick 0`), signal nets; supplies ar
 
 (opens: total over the three boards.) The placement routes about as well as before. Lane order helps two kinds of board and hurts one, so it is an option.
 
+Route stage (`pipeline --from route`) on one procio placement, supplies included: released version 2 connections open after 344 s, stage fails;
+this version 0 open, 0 DRC errors after 115 s, stage passes.
+
 Finish pass on 12 routed boards: 7 % fewer vias, 12 % fewer bends, no connection lost, DRC never worse.
 
 Connector exits on 9 placements with such connectors: crossings a third lower, but vias higher on 6 of them (worst 142 -> 196): the detailed router

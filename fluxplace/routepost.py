@@ -10,7 +10,7 @@ from . import joingaps as JG
 from . import snapvias as SV
 
 
-def post_round(path, conn, gap=JG.GAP, join=True, log=lambda m: None):
+def post_round(path, conn, gap=JG.GAP, join=True, log=lambda m: None, leave=()):
     """-> {snapped, joined, skipped, off_centre: [(net, layer, x, y, locked)], open}."""
     rep = {"snapped": 0, "joined": 0, "skipped": [], "off_centre": [], "open": None}
     try:
@@ -19,7 +19,7 @@ def post_round(path, conn, gap=JG.GAP, join=True, log=lambda m: None):
         bak = path + ".post.bak"
         shutil.copy(path, bak)
         text = open(path, errors="surrogateescape").read()
-        new, n, _nv = SV.snap_text(text)
+        new, n, _nv = SV.snap_text(text, leave)
         if n:
             with open(path, "w", errors="surrogateescape") as fh:
                 fh.write(new)

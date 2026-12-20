@@ -83,15 +83,15 @@ def off_centre(text):
     return out
 
 
-def snap_text(text):
-    """-> (new text, number of track ends moved, number of vias involved)."""
+def snap_text(text, leave=()):
+    """-> (new text, number of track ends moved, number of vias involved).  leave: nets whose ends stay where they are."""
     vias, segs, via_at = _scan(text)
     if via_at is None:
         return text, 0, 0
     # moved ends: {(seg idx, 0|1): via}
     move = {}
     for k, s in enumerate(segs):
-        if s["locked"]:                      # locked (fan-out) copper is never edited
+        if s["locked"] or s["net"] in leave:  # locked (fan-out) copper is never edited
             continue
         for e, p in ((0, s["a"]), (1, s["b"])):
             v = via_at(p, s["net"], s["layer"])
