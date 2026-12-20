@@ -235,7 +235,7 @@ def test_track_glue_inside_a_via_annulus_is_not_counted_so_the_pair_is_measured_
 
 
 def test_a_detour_inside_the_pad_a_leg_ends_on_is_not_counted(tmp_path):
-    """V1.5.4 ETH_P3 at the transformer pad: KiCad counts the straight line from the pad centre to the exit, our sum read +0.11 mm and the
+    """A leg ending on a transformer pad: KiCad counts the straight line from the pad centre to the exit, our sum read +0.11 mm and the
     pair went MEASURE_DISAGREE."""
     import pcbnew
     from fluxplace import channel as CH

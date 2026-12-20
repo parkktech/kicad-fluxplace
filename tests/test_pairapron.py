@@ -107,7 +107,7 @@ def test_legaliser_keeps_a_body_out_of_the_apron_and_leaves_the_pairs_own_part(t
 
 
 def test_a_pair_with_its_copper_did_leave_its_pins(tmp_path, monkeypatch):
-    """V1.5.4: the review of a routed board with 0 opens failed two parts whose pairs "cannot leave their pins"."""
+    """The review of a routed board with 0 opens failed two parts whose pairs "cannot leave their pins"."""
     from fluxplace import review as RV
     from fluxplace import routeconn as CN
     B, _f = findings(tmp_path, hub(PAIRS2) + xtal(D2 - 0.6))

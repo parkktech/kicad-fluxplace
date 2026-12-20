@@ -253,8 +253,8 @@ def via_glue_saving(segs, vias):
 
 def pad_glue_saving(segs, pads):
     """{index in segs: mm}: the same rule at a pad a leg ends on.  KiCad replaces the chain of track that starts at the pad's centre and stays
-    inside the pad by the straight line from the centre to where the chain leaves it (measured: V1.5.4 ETH_P3_N at T3.12, 0.3 + 0.217 +
-    0.166 mm of bends counted as 0.555).  Only where the copper leaves the pad once: a pad the track runs through is no leg end.
+    inside the pad by the straight line from the centre to where the chain leaves it (measured on a transformer pad: 0.3 + 0.217 + 0.166 mm of bends counted as
+    0.555).  Only where the copper leaves the pad once: a pad the track runs through is no leg end.
     `segs` = PCB_TRACK of ONE net, `pads` = its PADs; straight pieces only."""
     import pcbnew
     mm = pcbnew.ToMM
