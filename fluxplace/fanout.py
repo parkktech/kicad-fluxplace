@@ -398,7 +398,7 @@ def drop_new_drc_copper(board_in, out, d0, d1, keep):
     """Remove from `out` the tracks/vias that fan-out added (uuid not on `board_in`) and that sit in a violation `d1` has and `d0` has
     not (by drcguard key). -> number of items removed (0 when none could be attributed: the stage then fails as before)."""
     from . import drcguard as DG
-    import pcbnew
+    from .freshproc import in_fresh_process
     base = Counter(DG.key_of(v) for v in d0.get("violations", []) if keep(v))
     new_ids = set()
     for v in d1.get("violations", []):
@@ -411,6 +411,12 @@ def drop_new_drc_copper(board_in, out, d0, d1, keep):
         new_ids |= {it.get("uuid") for it in v.get("items", []) if it.get("uuid")}
     if not new_ids:
         return 0
+    return in_fresh_process("fluxplace.fanout", "_drop_items", os.path.abspath(board_in), os.path.abspath(out), sorted(new_ids))
+
+
+def _drop_items(board_in, out, new_ids):
+    """the write of drop_new_drc_copper, in a process of its own: pcbnew is unusable in a process that removed board items."""
+    import pcbnew
     old = {t.m_Uuid.AsString() for t in pcbnew.LoadBoard(board_in).GetTracks()}
     b = pcbnew.LoadBoard(out)
     gone = [t for t in b.GetTracks() if t.m_Uuid.AsString() in new_ids and t.m_Uuid.AsString() not in old]
