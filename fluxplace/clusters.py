@@ -40,6 +40,13 @@ def _is_support(ref, part):
     return bool(SUPPORT.match(ref)) and part["n_pads"] == 2
 
 
+def _catch_diode(ref, part, cls):
+    """a two-pin diode from a switch node to ground: it carries the inductor current half of the time, the converter is laid out with it."""
+    nets = [p["net"] for p in part["pads"]]
+    return (bool(re.match(r"^D\d", ref)) and part["n_pads"] == 2 and any((cls.get(n) or {}).get("class") == "switch_node" for n in nets)
+            and any(n and NC.is_ground(n) for n in nets))
+
+
 def pad_gap(a, b):
     """Distance between the edges of two pads (their extents, rectangles); 0 when they touch or overlap. Octilinear (the copper an
     octilinear router needs, budget.pad_bound): the one metric of every placement bound, so a support limit and a net budget agree."""
@@ -69,7 +76,7 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
 
     for ref in sorted(parts):
         part = parts[ref]
-        if not _is_support(ref, part) or ref in ic_refs:
+        if not (_is_support(ref, part) or _catch_diode(ref, part, cls)) or ref in ic_refs:
             continue
         sides = []
         for p in part["pads"]:

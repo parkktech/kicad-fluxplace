@@ -537,3 +537,14 @@ def test_a_part_between_two_pins_of_one_ic_is_seated_for_both(tmp_path):
     for p in pads:
         q = next(q for q in ic if q["net"] == p["net"])
         assert abs(p["x"] - q["x"]) + abs(p["y"] - q["y"]) < 4.0, p["net"]
+
+
+def test_the_catch_diode_belongs_to_its_converter(tmp_path):
+    b = g.ic("U1", 20, 20, ["BOOT", "VIN", "EN", "FB", "GND", "SW"], pitch=1.27)
+    b += g.two("L1", 24, 14, "SW", "+5V") + g.two("D3", 45, 40, "GND", "SW") + g.two("D4", 50, 40, "GND", "EN")
+    spec = {"components": [{"ref": "U1", "pins": {"1": "BOOT", "2": "VIN", "3": "EN", "4": "FB", "5": "GND", "6": "SW"}}]}
+    B = RD.load(g.board(tmp_path, b))
+    cls = {n: {"class": "switch_node" if n == "SW" else "signal", "weight": 10.0 if n == "SW" else 1.0} for n in ("SW", "EN", "BOOT", "FB", "VIN", "+5V")}
+    own, _ = CL.ownership(B, cls, {}, spec)
+    assert own["D3"]["ic"] == "U1" and own["D3"]["net"] == "SW"
+    assert "D4" not in own                                  # a clamp on another pin is not the converter's
