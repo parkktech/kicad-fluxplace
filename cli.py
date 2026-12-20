@@ -4691,7 +4691,10 @@ def _main(argv=None):
     from fluxplace import reportdir as RDIR
     RDIR.set_dir(getattr(a, "report_dir", None))
     _silk_hook(a)
+    from fluxplace import custody as CST
+    CST.gate(a)                                  # a board changed outside the flow is not built on (exit 3)
     guard = _guard_begin(a)
+    CST.before(a)
     from fluxplace import liveview as LVW
     try:
         if a.cmd in OUT.COMPACT_CMDS:
@@ -4703,6 +4706,7 @@ def _main(argv=None):
     except SystemExit as e:
         if not _guard_end(guard, a) and not e.code:
             raise SystemExit(1)
+        CST.after(a)
         raise
     except BaseException as ex:
         from fluxplace import fabcaps as _FC
@@ -4720,6 +4724,7 @@ def _main(argv=None):
         raise
     if not _guard_end(guard, a):
         raise SystemExit(1)
+    CST.after(a)                                 # on record: which command wrote the board
     if a.cmd in _HINT_CMDS and not getattr(a, "dry_run", False):
         _sheet_hint(getattr(a, "out", None) or a.board)
     if type(rc) is int and rc:                  # a command that RETURNS its verdict code (fanout, pairs, snap-vias ...)

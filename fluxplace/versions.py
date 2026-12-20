@@ -449,7 +449,8 @@ def _now_block(v):
 
 def _start_text():
     if not os.path.exists(REG):
-        return "WARNING: no board registry at %s (create one: fluxplace versions init --version V --board B)" % rel(REG)
+        from fluxplace import startcard
+        return startcard.card(ROOT) + "\nWARNING: no board registry at %s (create one: fluxplace versions init --version V --board B)" % rel(REG)
     r = load()
     cfg = config(r)
     v, _ = active(r)
@@ -462,7 +463,9 @@ def _start_text():
     text = head + "\n" + now_txt + ("\n" + warns if warns else "")
     if len(text) > CTX_MAX:
         text = text[:CTX_MAX - 20] + "\n...(truncated)"
-    return text
+    from fluxplace import startcard
+    cur = active(r)[1].get("current")
+    return text + "\n" + startcard.card(ROOT, os.path.join(ROOT, cur) if cur else None)
 
 
 def _emit(text, hook):

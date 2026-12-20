@@ -16,8 +16,8 @@ import tempfile
 
 BUDGET = {
     "mcp tools/list": 12000,
-    "mcp instructions": 300,
-    "AGENTS.md": 3072,
+    "mcp instructions": 2600,
+    "AGENTS.md": 4608,
     "README.md": 6144,
     "command output": 3000,      # bytes, per analysis command, default output
     "command lines": 40,
@@ -58,7 +58,7 @@ def measure(include_commands=True):
     tools = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     rows.append(("mcp tools/list (%d tools)" % len(tools),
                  len(json.dumps(tools, separators=(",", ":"))), BUDGET["mcp tools/list"], "B"))
-    rows.append(("mcp instructions", len(M.INSTRUCTIONS), BUDGET["mcp instructions"], "B"))
+    rows.append(("mcp instructions", len(M._instructions()), BUDGET["mcp instructions"], "B"))
     for name in ("AGENTS.md", "README.md"):
         p = os.path.join(ROOT, name)
         if os.path.exists(p):

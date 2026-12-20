@@ -192,10 +192,10 @@ def test_start_context_bounded_json_and_plain(tmp_path, fake, capsys):
     doc = json.loads(capsys.readouterr().out)
     h = doc["hookSpecificOutput"]
     assert h["hookEventName"] == "SessionStart"
-    assert len(h["additionalContext"]) < 2000
+    assert len(h["additionalContext"]) < 3300          # status and NOW within 2000, then the start card
     assert "NOW" in h["additionalContext"] and "fluxplace versions" in h["additionalContext"]
     call(root, "start-context")
-    assert len(capsys.readouterr().out) < 2000
+    assert len(capsys.readouterr().out) < 3300
 
 
 def test_start_context_never_raises(tmp_path, capsys):

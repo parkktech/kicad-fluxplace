@@ -93,3 +93,29 @@ install what it can.
 
 **PCM:** add this repo's `metadata.json` as a Plugin & Content Manager repository for
 one-click install + updates.
+
+## Claude Code: keep the agent on the flow
+
+Two hooks in the PCB project's `.claude/settings.json`. The first prints the start card (state, next command, which command does which job) when a
+session opens; the second refuses home-made placement, routing and board-editing scripts before they run. `FLUXPLACE` is the checkout.
+
+```json
+{"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": "python3 FLUXPLACE/cli.py versions start-context --hook-json"}]}],
+  "PreToolUse": [{"matcher": "Bash|Write|Edit|NotebookEdit",
+                  "hooks": [{"type": "command", "command": "python3 -P FLUXPLACE/fluxplace/agenthook.py"}]}]}}
+```
+
+A script you want to keep using: list it in `.fluxplace/allowed-scripts`, one path pattern a line. The hook sees the command line and the script it
+names, not what that script imports; `custody` (on by default) catches the board afterwards.
+
+## Which command does the job (for agents)
+
+| instead of | use |
+|---|---|
+| a script that sets part positions | `floorplan`, `place`, `relieve`, `clusters --apply`; a wanted position = `[lock.at]` in the constraints |
+| a script that adds or deletes tracks, vias, zones | `pipeline`, `route`, `pairs`; single nets `probe`, `lay`, `shove` |
+| calling KiCadRoutingTools / freerouting yourself | `pipeline` or `route`: they pass the project's rules, pairs and supplies |
+| editing `.kicad_pcb` text | nothing; change the spec or the constraints and run the stage again |
+| your own checker | `route-ready`, `review`, `route-diagnose` |
+| a step no command does | stop, tell the person which capability is missing |

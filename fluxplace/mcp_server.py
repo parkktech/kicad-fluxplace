@@ -35,9 +35,18 @@ import sys
 import traceback
 
 PROTOCOL_VERSION = "2025-06-18"
-INSTRUCTIONS = ("fluxplace: KiCad placement, route gating, review, fab. Output is compact; the full report "
+INSTRUCTIONS = ("Output is compact; the full report "
                 "path is printed. Flags: fluxplace_help_brief. Others: fluxplace_run. Never poll "
                 "logs: fluxplace_route_wait. Failures: fluxplace_doctor.")
+
+
+def _instructions():
+    """the project's start card (startcard.py: rule, state, next command, jobs), then how the tools are named."""
+    try:
+        from fluxplace import startcard
+        return startcard.card() + "\nTools are named fluxplace_<command>. " + INSTRUCTIONS
+    except Exception:                                        # noqa: BLE001 - the server starts whatever the project looks like
+        return "fluxplace: KiCad placement, route gating, review, fab. " + INSTRUCTIONS
 SERVER_NAME = "fluxplace"
 
 # --------------------------------------------------------------------------
@@ -424,7 +433,7 @@ class Server:
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": self._version()},
-            "instructions": INSTRUCTIONS,
+            "instructions": _instructions(),
         }
 
     def _version(self):
