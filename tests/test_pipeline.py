@@ -653,3 +653,15 @@ def test_router_flag_reaches_the_rungs_on_a_resume_without_the_route_stage(tmp_p
     assert seen == {"d": want, "p": sys.executable} and "FLUXPLACE_ROUTER_DIR" not in os.environ
     with pytest.raises(SystemExit):                                 # an explicit router that does not exist is refused
         PL.run(_args(tmp_path, None, from_stage="close", to_stage="close", router_dir=str(tmp_path / "nope")))
+
+
+def test_from_a_later_stage_on_the_original_input_is_refused(tmp_path):
+    from fluxplace.pipeline import _from_on_original_input
+    stages = ["fanout", "route", "close", "trace-finish", "silk", "review"]
+    b0, out = str(tmp_path / "in.kicad_pcb"), str(tmp_path / "run" / "close.kicad_pcb")
+    st = {"board0": b0, "board": out, "stage": "close", "stages": {"fanout": {}, "route": {}, "close": {}}}
+    msg = _from_on_original_input("trace-finish", b0, st, stages)
+    assert msg and out in msg and "fanout, route, close" in msg
+    assert _from_on_original_input("trace-finish", out, st, stages) is None        # the last output given: fine
+    assert _from_on_original_input("fanout", b0, st, stages) is None               # a real restart from the top
+    assert _from_on_original_input(None, b0, st, stages) is None                   # no --from: resume_point decides

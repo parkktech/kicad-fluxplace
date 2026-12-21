@@ -2434,6 +2434,22 @@ def _renet_entry(c, work, board, st, near=(), open_pads=False):
     return out
 
 
+def _from_on_original_input(from_stage, board, st, stages):
+    """--from a later stage given the run's original input board while the workdir already holds later stage output:
+    the stage would start over on the unrouted input. Returns the refusal text, or None."""
+    if not (from_stage and board and st and st.get("board0") and st.get("board")):
+        return None
+    if os.path.abspath(board) != os.path.abspath(st["board0"]) or os.path.abspath(st["board"]) == os.path.abspath(st["board0"]):
+        return None
+    i = stages.index(from_stage) if from_stage in stages else 0
+    done = [n for n in (st.get("stages") or {}) if n in stages and stages.index(n) < i]
+    if not done:
+        return None
+    return (f"pipeline: --from {from_stage} would start from the run's original input {st['board0']}, "
+            f"but this workdir already ran {', '.join(done)}; its last output is {st['board']} (stage {st.get('stage')}). "
+            f"Omit --from to resume, or give that board as the input.")
+
+
 def _classify_update(a, stages):
     """A BOARD that already carries routed copper and no explicit --from is an update (new schematic/BOM on a shipped board): classify it
     against its own copper and pads and pick the entry stage.  New parts off the outline -> incremental floorplan (the re-net and swap
@@ -2595,6 +2611,9 @@ def _run(a):
                 STAGES_.insert(STAGES_.index("fanout"), "relieve")
             else:
                 STAGES_.insert(STAGES_.index("plan-route") + 1, "relieve")
+    stale = _from_on_original_input(a.from_stage, a.board, st, STAGES_)
+    if stale:
+        raise SystemExit(stale)
     rp = None if a.from_stage or getattr(a, "status", False) else SG.resume_point(work, st, STAGES_, os.path.abspath(a.board) if a.board else (st or {}).get("board0"))
     if rp and rp[0] < len(STAGES_):
         a.from_stage = STAGES_[rp[0]]
