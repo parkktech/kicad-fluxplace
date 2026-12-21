@@ -28,6 +28,7 @@ Start: `fluxplace versions start-context`. Never script placement, copper or che
 | IC supports | `clusters BOARD` | `--apply --out OUT` |
 | place | `place --board B --strategy routable --out O` | `--constraints --spec --objective plan` |
 | why not routed | `route-diagnose BOARD` | `--log --nets a,b --constraints --spec` |
+| dense 2-layer board, routers leave opens | `[flow.negotiate] enable = true` in the constraints | route + close stage; keys: head of `fluxplace/negotiate.py` |
 | last open nets | `open-nets window probe lay shove session` | `docs/AI-FINISH.md` |
 | wait for a router | `route-wait STATUS`, `route-status` | `--timeout S --until done\|stall` |
 | review | `--no-sourcing review --board B` | `--spec --no-api --waive --fail-on` |

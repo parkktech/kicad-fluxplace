@@ -727,6 +727,18 @@ def _st_route(c, n, board):
                 _sidecar(board, best)
         return state["best"]
 
+    from . import negotiate as NG
+    if state["best"] and NG.config(c.cons).get("enable"):    # opt-in: all nets together first; the rounds get what it leaves (0 opens = nothing)
+        cand = os.path.join(d, "negotiate.kicad_pcb")
+        try:
+            r_ng = NG.repair(best, cand, c.cons, d, budget_s=0.7 * budget, log=print)
+        except (RuntimeError, OSError, ValueError) as e:
+            r_ng = {"status": f"error {type(e).__name__}"}
+        k_ng = keep(cand)
+        if k_ng < state["start"]:
+            board = cand                               # the rounds, audits and the todo list start from it
+        print(f"  route: negotiate {json.dumps(r_ng)}, {state['start']} -> {k_ng} open connection(s)", flush=True)
+
     from . import routepost as RPO
     jgap = float(((c.cons or {}).get("route") or {}).get("join_gap_mm", 0.3))
     post_info = {"snapped": 0, "joined": 0, "off_centre": []}

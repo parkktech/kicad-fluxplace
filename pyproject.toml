@@ -73,7 +73,7 @@ packages = ["fluxplace"]
 py-modules = ["cli"]
 
 [tool.setuptools.package-data]
-fluxplace = ["sample/*", "data/*.json"]
+fluxplace = ["sample/*", "data/*.json", "native/*.cpp"]
 
 # ---------------------------------------------------------------------------
 # Requirements that pip cannot install. `fluxplace doctor` checks every one of

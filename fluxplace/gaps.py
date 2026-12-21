@@ -1554,6 +1554,13 @@ def _r_relocate(base, out, gaps, ctx):
     return RL.relocate(base, out, gaps, ctx)
 
 
+def _r_negotiate(base, out, gaps, ctx):
+    """Every ordinary net of a small two-layer board re-laid together with negotiated congestion, parts moved with it when the
+    constraints name them (negotiate.py).  Opt-in: [flow.negotiate] enable."""
+    from . import negotiate as NG
+    return NG.repair(base, out, ctx["cons"], ctx["work"], budget_s=max(1.0, _left(ctx) - 60.0), log=ctx.get("log"))
+
+
 def _r_drcfix(base, out, gaps, ctx):
     from . import drcfix as DF
     return _brief(DF.loop(base, out, kicad_cli=ctx["kicad_cli"], cons=ctx["cons"], log=ctx["log"]))
@@ -3069,7 +3076,7 @@ RUNGS = {"joingaps": _r_joingaps, "pourisland": _r_pourisland, "edgesliver": _r_
          "handrepair": _r_handrepair, "krt": _r_krt, "region": _r_region, "drcfix": _r_drcfix, "launder": _r_launder,
          "snapiter": _r_snapiter, "krt_region": _r_krt_region, "krt_locked": _r_krt_locked, "ai": _r_ai, "prune": _r_prune,
          "pairgroup": _r_pairgroup, "relocate": _r_relocate, "maskcut": _r_maskcut, "powerwiden": _r_powerwiden, "padvias": _r_padvias, "railpour": _r_railpour,
-         "powervias": _r_powervias, "tune": _r_tune, "rfroute": _r_rfroute, "unseal": _r_unseal, "relay": _r_relay, "pairrip": _r_pairrip}
+         "powervias": _r_powervias, "tune": _r_tune, "rfroute": _r_rfroute, "unseal": _r_unseal, "relay": _r_relay, "pairrip": _r_pairrip, "negotiate": _r_negotiate}
 
 # pour-tie, planetie, pair and RF rungs join in phase 3 (FLOW-REDESIGN 5)
 DISPATCH = {
@@ -3092,7 +3099,15 @@ DISPATCH = {
     "pair-skew": ["pairgroup", "tune", "ai"],
     "pair-impedance": ["pairgroup", "ai"],     # PHASE3I F2: a pair off its target impedance is re-laid as a group     # PHASE3H B8: tune_pairs (shorter leg meandered) before the agent
 }
-LEVEL = {"pairrip": "L1", "unseal": "L1", "relay": "L1", "relocate": "L1", "region": "L1", "patch_rip": "L1", "ai": "L1", "krt_region": "L1", "krt_locked": "L1", "krt": "L0", "pairgroup": "L1"}  # every other rung is L0
+
+
+def dispatch(kind, cons):
+    """The rungs of a gap kind on this board: DISPATCH, with `negotiate` first for open connections when the constraints enable it."""
+    from . import negotiate as NG
+    return (["negotiate"] if kind == "open-free" and NG.config(cons).get("enable") else []) + DISPATCH[kind]
+
+
+LEVEL = {"pairrip": "L1", "negotiate": "L1", "unseal": "L1", "relay": "L1", "relocate": "L1", "region": "L1", "patch_rip": "L1", "ai": "L1", "krt_region": "L1", "krt_locked": "L1", "krt": "L0", "pairgroup": "L1"}  # every other rung is L0
 
 
 def _tool():
@@ -3297,7 +3312,7 @@ class _NoTime(Exception):
 
 ROUTER_RUNGS = ("krt", "krt_region", "krt_locked", "handrepair", "pairgroup", "rfroute", "patch_rip", "pairrip")   # w78: rungs that start KRT / a router
 ROUTER_FIXED_S = 150.0                           # w78: below this a router call cannot finish (W16 obstacle map + search 170-250 s): not launched
-WHOLE_BOARD = ("prune", "patch", "handrepair")        # w78: rungs that take no net list: one attempt per round for the whole kind, not one per blocker group
+WHOLE_BOARD = ("prune", "patch", "handrepair", "negotiate")        # w78: rungs that take no net list: one attempt per round for the whole kind, not one per blocker group
 GROUPED = ("open-gap", "open-pour", "open-free")          # B6a: kinds whose gaps are attempted per blocker group
 _ZONES = {}
 
@@ -3820,7 +3835,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     byid = {g["id"]: g for g in tg}
                     groups = [[byid[i] for i in grp] for grp in
                               CX.group_by_shared([(g["id"], g.get("nets") or [], blk[g["id"]]) for g in tg])]
-            rungs = [x for x in round_rank.setdefault(kind, _rank(kind, DISPATCH[kind], yields)) if not (x == "ai" and not _ai_pending(ctx_dir_ai(work), tg))]
+            rungs = [x for x in round_rank.setdefault(kind, _rank(kind, dispatch(kind, cons), yields)) if not (x == "ai" and not _ai_pending(ctx_dir_ai(work), tg))]
             for gi, grp in enumerate(groups):
                 key = kind + "|" + hashlib.sha1(",".join(sorted(g["id"] for g in grp)).encode()).hexdigest()[:12]
                 gr = rungs if kind not in RF_OPEN_KINDS or any(g.get("class") == "rf" for g in grp) else [x for x in rungs if x != "rfroute"]
