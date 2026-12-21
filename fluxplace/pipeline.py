@@ -2002,8 +2002,16 @@ def _set_aside_evidence(c, stages, i0, board):
 
 def st_pairs(c, n, board):
     """differential pairs laid by construction and locked (pairs.py); never blocks: an unlaid pair stays with the router."""
-    from . import pairs as PR
-    return PR.stage(c, n, board)
+    from . import pairs as PR, critroute as CR, calllog
+    rf = None
+    if PR.params(c.cons)["enabled"]:                    # RF nets fixed to one outer layer claim their path before the pairs
+        rf = CR.rf_first(board, os.path.join(c.dir(n, "pairs"), "rf-first.kicad_pcb"), c.cons_path, c.cons, c.spec,
+                         calllog.attempts_path(board))
+    res = PR.stage(c, n, rf["board"] if rf else board)
+    if rf and rf["kept"]:
+        res.setdefault("board", rf["board"])
+        res["line"] = f"rf first: {', '.join(sorted({k['net'] for k in rf['kept']}))} on one layer; " + str(res.get("line") or "")
+    return res
 
 
 def st_placetour(c, n, board):

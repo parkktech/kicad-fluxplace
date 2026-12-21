@@ -231,6 +231,34 @@ def clean_start(board, nets):
     return tmp, n
 
 
+def rf_first_nets(B, crit, outer):
+    """{net: layer} of the open RF nets in `crit` whose pads share exactly one outer layer (SMD pads on one side; a through
+    pad, e.g. an antenna feed, joins either side): the nets `rf_first` lays."""
+    out = {}
+    for r in crit:
+        if r["class"] != "rf":
+            continue
+        pads = [p for p in B["pads"] if p.get("net") == r["net"]]
+        common = set(outer).intersection(*[set(p["layers"]) for p in pads]) if len(pads) > 1 else set()
+        if len(common) == 1:
+            out[r["net"]] = next(iter(common))
+    return out
+
+
+def rf_first(board, out, cons_path, cons, spec, attempts):
+    """Before the pairs: every open RF net whose pads all sit on one outer layer is laid pad to pad on that layer only, and locked,
+    so the long flexible pairs route around its short fixed path. Laid after them, the pairs had already sealed that layer and
+    the net hopped through two vias (ledger 2026-12-20). A connection with no single-layer path stays open for critroute.
+    -> apply()'s result, or None when no such net is open."""
+    from . import gaps, rfroute as RFR, routediag as RD
+    crit = [r for r in critical(board, cons, spec, cons_path) if r["class"] == "rf"]
+    nets = rf_first_nets(RD.load(board), crit, RFR.outer_layers(gaps.signal_layers(board))) if crit else {}
+    if not nets:
+        return None
+    acts = {"order": sorted(nets), "nets": {k: {"layers": [v]} for k, v in nets.items()}, "tokens": 0}
+    return apply(board, out, acts, cons_path, cons, attempts, crit=[r for r in crit if r["net"] in nets])
+
+
 def apply(board, out, actions, cons_path, cons, attempts, log=None, crit=None):
     """Lay the suggested path of every open connection of each critical net, in action order (default: `crit` order).
     A path is kept (locked) only when the measured opens fall and the shorts do not rise. The last kept board is copied to
