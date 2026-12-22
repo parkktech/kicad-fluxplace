@@ -113,7 +113,7 @@ class Project:
         self.manifest_hash = digest(self.path)
         self.jobs = {}
         self.views = {}
-        self.stats = dict(cache_hits=0, parsed=0, calls=0, errors=0, output_bytes=0, milliseconds=0)
+        self.stats = dict(block_hits=0, expanded=0, cache_hits=0, parsed=0, calls=0, errors=0, output_bytes=0, milliseconds=0)
 
     def lease(self):
         import fcntl
@@ -170,7 +170,42 @@ class Project:
         for path in (board.with_suffix(".kicad_dru"), board.parent / "fp-lib-table"):
             if path.exists():
                 names.append(path)
-        return {str(p.relative_to(self.root)): digest(p) for p in sorted({self.file(n) for n in names})}
+        hashes = {str(p.relative_to(self.root)): digest(p) for p in sorted({self.file(n) for n in names})}
+        self.specification = self._specification(hashes)
+        return hashes
+
+    def _specification(self, hashes):
+        """Track every replicated template in the candidate revision and input copy."""
+        from .blockdef import expand
+        spec = self.cached("spec", hashes, lambda p: json.loads(p.read_text()))
+        if not spec.get("replicate"):
+            return spec
+        source = self.file(self.config["spec"])
+        dependencies = {source}
+        for row in spec["replicate"]:
+            rel = Path(row["block"])
+            if rel.is_absolute():
+                raise ValueError("Use a project-relative block path")
+            path = self.file(source.parent / rel)
+            if path != Path(os.path.abspath(source.parent / rel)):
+                raise ValueError("Use the actual block path for isolated copies")
+            dependencies.add(path)
+        keys = {}
+        for path in sorted(dependencies):
+            key = str(path.relative_to(self.root))
+            if key not in hashes:
+                hashes[key] = digest(path)
+            keys[key] = hashes[key]
+        entry = self.views.get("expanded")
+        if entry and entry[0] == keys:
+            self.stats["block_hits"] += 1
+            return entry[1]
+        value = expand(spec, str(source.parent))
+        if any(digest(self.file(k)) != sha for k, sha in keys.items()):
+            raise ValueError("Block inputs changed during expansion")
+        self.views["expanded"] = (keys, value)
+        self.stats["expanded"] += 1
+        return value
 
     def tools(self):
         return [{"name": name, "description": desc, "inputSchema": {
@@ -262,10 +297,12 @@ class Project:
             return self.recent(revision, args["index"])
         data = self.cached("components", hashes, lambda p: json.loads(p.read_text()))
         issues = evidence(data)
-        spec = self.cached("spec", hashes, lambda p: json.loads(p.read_text()))
+        spec = self.specification
         mapped = {p["ref"]: p for p in data["parts"]}
         if len(mapped) != len(data["parts"]):
             raise ValueError("Duplicate evidence references")
+        if len({s["ref"] for s in spec.get("components", [])}) != len(spec.get("components", [])):
+            raise ValueError("Duplicate specification references")
         if not spec.get("components"):
             raise ValueError("Empty component specification")
         policy = c.get("selection_review")
@@ -326,9 +363,12 @@ class Project:
                 raise ValueError("Need selection_review and a known component")
             return shortlist(spec["components"], mapped, args["ref"], policy, hashes)
         if name == "component_evidence":
-            return [p for p in data["parts"] if p["ref"] == args["ref"]]
+            return [mapped[args["ref"]]] if args["ref"] in mapped else []
         if name == "explain_finding":
-            return issues[args["index"]]
+            index = args["index"]
+            if type(index) is not int or not 0 <= index < len(issues):
+                raise ValueError("Finding index out of range")
+            return issues[index]
         if name == "propose_change":
             return dict(status, inputs=hashes, flow="constructive", through="review")
         if name == "run_candidate":

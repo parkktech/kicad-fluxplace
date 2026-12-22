@@ -301,3 +301,22 @@ def test_saved_job_history(tmp_path):
     v.jobrunner.publish(work / "exit.json", dict(exit=1))
     result = v.Project(p.path).call("recent_jobs", dict(index=0))
     assert result["jobs"] == [dict(job=work.name, phase="finished", exit=1, stale=True)]
+
+
+def test_block_changes_invalidate_only_expansion(tmp_path):
+    import blockfix as fixture
+    p = project(tmp_path)
+    block = tmp_path / "bank.block.json"
+    block.write_text(json.dumps(fixture.bank()))
+    (tmp_path / "spec.json").write_text(json.dumps(fixture.spec()))
+    first = p.call("project_status", {})
+    assert first["issues"] >= 18
+    assert p.call("project_status", {}) == first
+    assert p.stats["expanded"] == p.stats["block_hits"] == 1
+    assert block.name in p.inputs()
+    block.write_text(json.dumps(dict(fixture.bank(), owner="other")))
+    assert p.call("project_status", {})["revision"] != first["revision"]
+    assert p.stats["expanded"] == 2
+    block.unlink()
+    with pytest.raises(FileNotFoundError):
+        p.call("project_status", {})

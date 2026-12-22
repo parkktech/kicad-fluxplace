@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.23.0 - 2026-12-22
+
+- Track replicated block dependencies and reuse verified MCP expansions. See [roadmap features](roadmap-features.md).
+
 ## 0.22.0 - 2026-12-22
 
 - Unify build allowances and optimize exact-part basket costs across price breaks. See [roadmap features](roadmap-features.md).

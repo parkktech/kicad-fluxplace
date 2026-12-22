@@ -124,3 +124,12 @@ With offers present, project_status summarizes an exact-MPN basket at the
 cheapest eligible line prices including supplied assembly fees. Incomplete
 evidence suppresses the total. This estimate excludes freight and cross-line
 discounts. Confirm manufacturer and quantities before purchase.
+
+## MCP block dependencies (0.23)
+
+Project sessions expand relative block templates inside the project before
+checking evidence. The project revision and isolated candidate now include
+the templates even when omitted from inputs. Absolute paths and symlink
+aliases are refused. Repeated reads reuse an expansion only while all source
+hashes match. session_usage reports expanded and block_hits. A new session
+can use recent_jobs to detect stale results after template edits.

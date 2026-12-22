@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.23.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Track replicated block dependencies and reuse verified MCP expansions."
+    },
+    {
       "version": "0.22.0",
       "status": "development",
       "kicad_version": "10.0",
