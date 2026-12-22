@@ -58,7 +58,7 @@ def test_off_without_the_constraint(tmp_path):
 def test_not_on_the_ladder_unless_enabled():
     assert "negotiate" in GP.RUNGS and GP.LEVEL["negotiate"] == "L1"
     assert all("negotiate" not in GP.dispatch(k, {}) for k in GP.DISPATCH)
-    assert GP.dispatch("open-free", ON)[0] == "negotiate"
+    assert GP.dispatch("open-free", ON)[0] == GP.dispatch("open-gap", ON)[0] == "negotiate"
     assert GP.dispatch("open-free", ON)[1:] == GP.DISPATCH["open-free"]
     assert GP.dispatch("clearance", ON) == GP.DISPATCH["clearance"]
 
@@ -173,3 +173,19 @@ def test_stitching_ties_the_pours_and_respects_a_no_via_area(tmp_path):
     assert r["status"] == "ran" and r["stitched"] >= 4 and opens(out) == 0
     xs = [t.GetPosition().x / 1e6 for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() == pcbnew.PCB_VIA_T]
     assert len(xs) >= 4 and not any(5.0 <= x <= 8.0 for x in xs)
+
+
+def test_the_whole_board_rung_goes_first_and_once_per_round():
+    """17 single-net groups went to the net-by-net router before the whole-board rung was reached (flex ring board, 2026-12-21)"""
+    from fluxplace import closeexec as CX
+    units = [{"key": "a", "kind": "open-gap", "prio": (0, 0, 0), "rungs": ["joingaps", "krt"]},
+             {"key": "b", "kind": "open-free", "prio": (0, 1, 0), "rungs": ["krt", "negotiate"]},
+             {"key": "c", "kind": "open-gap", "prio": (0, 0, 1), "rungs": ["negotiate", "krt"]}]
+    u, r = CX.next_task(units, set(), {})
+    assert (u["key"], r) == ("c", "negotiate")
+    seen, done = [], {("c", "negotiate")}
+    while (t := CX.next_task(units, done, {})) is not None:
+        done.add((t[0]["key"], t[1]))
+        seen.append(t[1])
+    assert "negotiate" not in seen and len(seen) == 4
+    assert CX.next_task(units[:1], set(), {})[1] == "joingaps"       # not enabled: nothing changes

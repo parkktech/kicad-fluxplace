@@ -3104,7 +3104,7 @@ DISPATCH = {
 def dispatch(kind, cons):
     """The rungs of a gap kind on this board: DISPATCH, with `negotiate` first for open connections when the constraints enable it."""
     from . import negotiate as NG
-    return (["negotiate"] if kind == "open-free" and NG.config(cons).get("enable") else []) + DISPATCH[kind]
+    return (["negotiate"] if kind in ("open-gap", "open-free") and NG.config(cons).get("enable") else []) + DISPATCH[kind]
 
 
 LEVEL = {"pairrip": "L1", "negotiate": "L1", "unseal": "L1", "relay": "L1", "relocate": "L1", "region": "L1", "patch_rip": "L1", "ai": "L1", "krt_region": "L1", "krt_locked": "L1", "krt": "L0", "pairgroup": "L1"}  # every other rung is L0

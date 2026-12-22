@@ -666,6 +666,14 @@ COORD_KEYS = (
     ("placement.template.*.at.*", "xy2", "[placement.template.NAME] at.INSTANCE = [x, y, rotation]"),
     ("thermal.*.rect", "xy", "[thermal.NAME] rect = [x0, y0, x1, y1]"),
     ("thermal.*.polygon", "xy", "[thermal.NAME] polygon = [[x, y], ...]"),
+    ("flow.negotiate.area.rect", "xy", "[[flow.negotiate.area]] rect = [x0, y0, x1, y1]"),
+    ("flexboard.origin", "xy", "[flexboard] origin = [x, y]"),
+    ("flexboard.outline", "xy", "[flexboard] outline = [[x, y], ...]"),
+    ("flexboard.at.*", "xy2", "[flexboard.at] REF = [x, y, angle]"),
+    ("flexboard.stiffener.rect", "xy", "[[flexboard.stiffener]] rect"),
+    ("flexboard.bend.rect", "xy", "[[flexboard.bend]] rect"),
+    ("flexboard.cut.line", "xy", "[[flexboard.cut]] line = [x0, y0, x1, y1]"),
+    ("flexboard.cut.text_at", "xy", "[[flexboard.cut]] text_at = [x, y]"),
 )
 
 # key names that mean "a position" when they hold numbers; anything with one of

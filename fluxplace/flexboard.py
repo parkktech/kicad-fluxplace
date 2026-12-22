@@ -1,0 +1,239 @@
+"""flex-board: draw a flex board that has no outline tool: outline with tails, stiffeners, bend areas, cut lines, pours and the first part
+positions, all from the constraints; parts and nets from the schematic.  The board then goes through the normal flow (route-ready, pipeline).
+
+    [flexboard]
+    origin = [120, 80]            # sheet position of the point the project calls 0,0: aux origin (drill, pos, 3D export); all coordinates below are SHEET mm
+    outline = [[x, y], ...]
+    thickness = 0.2 / track = 0.11 / clearance = 0.11 / drill = 0.3 / via = 0.55 / edge = 0.25 / net_track = 0.127 / silk_refs = false
+    layers = { "User.1" = "Stiffener.B" }     # names for user layers
+    [flexboard.at]                # first position of every part: [x, y, angle] or [x, y, angle, "lock"]
+    U1 = [130, 82, 0]
+    [[flexboard.stiffener]]       # drawn on `layer` (User.1)
+    rect = [x0, y0, x1, y1]
+    [[flexboard.bend]]            # drawn on `layer` (User.2) + a rule area `name`: no vias, no pads, no parts
+    name = "bend_1"
+    rect = [...]
+    [[flexboard.cut]]             # a tail that is cut off later: dashed silkscreen line and a text
+    line = [x0, y0, x1, y1]
+    text = "CUT"
+    text_at = [x, y]
+    [[flexboard.pour]]
+    net = "GND"
+    layers = ["F.Cu", "B.Cu"]
+    hatch = [0.2, 0.4]            # line, gap; absent = solid
+"""
+import json
+import os
+import subprocess
+import tempfile
+
+KEYS = {"origin", "outline", "thickness", "track", "clearance", "drill", "via", "edge", "net_track", "layers", "at", "stiffener", "bend", "cut", "pour",
+        "silk_refs", "spokes"}
+
+
+def sexp(text):
+    """s-expression text -> nested lists of strings."""
+    import re
+    out = [[]]
+    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"|([()])|([^\s()"]+)', text):
+        if m.group(2) == "(":
+            out.append([])
+        elif m.group(2) == ")":
+            x = out.pop()
+            out[-1].append(x)
+        else:
+            out[-1].append(re.sub(r"\\(.)", r"\1", m.group(1)) if m.group(1) is not None else m.group(3))
+    return out[0][0]
+
+
+def _kids(node, name):
+    return [x for x in node if isinstance(x, list) and x and x[0] == name]
+
+
+def _val(node, name, d=""):
+    k = _kids(node, name)
+    return k[0][1] if k and len(k[0]) > 1 and isinstance(k[0][1], str) else d
+
+
+def parse_netlist(text):
+    """kicad netlist -> (parts {ref: {fp, value, path, sheet, file, fields, dnp, no_bom}}, nets {name: [(ref, pin)]})."""
+    t = sexp(text)
+    parts, nets = {}, {}
+    for c in _kids(_kids(t, "components")[0], "comp"):
+        sp = (_kids(c, "sheetpath") or [[]])[0]
+        prop = {_val(p, "name"): _val(p, "value") for p in _kids(c, "property")}
+        fields = {}
+        for f in _kids((_kids(c, "fields") or [[]])[0], "field"):
+            v = [x for x in f[1:] if isinstance(x, str)]
+            fields[_val(f, "name")] = v[0] if v else ""
+        parts[_val(c, "ref")] = {"fp": _val(c, "footprint"), "value": _val(c, "value"), "path": _val(sp, "tstamps", "/") + _val(c, "tstamps"),
+                                 "sheet": prop.get("Sheetname", ""), "file": prop.get("Sheetfile", ""), "fields": fields,
+                                 "dnp": "dnp" in prop, "no_bom": "exclude_from_bom" in prop}
+    for n in _kids(_kids(t, "nets")[0], "net"):
+        nets[_val(n, "name")] = [(_val(x, "ref"), _val(x, "pin")) for x in _kids(n, "node")]
+    return parts, nets
+
+
+def check(fb, parts):
+    """problems that stop the drawing, as text."""
+    bad = [f"unknown key [flexboard] {k}" for k in sorted(set(fb) - KEYS)]
+    if len(fb.get("outline", [])) < 3:
+        bad.append("outline needs 3 points or more")
+    at = fb.get("at", {})
+    bad += [f"no position for {r}" for r in sorted(set(parts) - set(at))] + [f"position for {r}, which the schematic does not have" for r in sorted(set(at) - set(parts))]
+    bad += [f"{r} has no footprint" for r, p in sorted(parts.items()) if not p["fp"]]
+    for k in ("stiffener", "bend"):
+        for i, a in enumerate(fb.get(k, [])):
+            q = a.get("rect", [])
+            if len(q) != 4 or q[0] >= q[2] or q[1] >= q[3]:
+                bad.append(f"{k} {i + 1}: rect must be [x0, y0, x1, y1] with x0 < x1, y0 < y1")
+    st = [a["rect"] for a in fb.get("stiffener", []) if len(a.get("rect", [])) == 4]
+    for a in fb.get("bend", []):
+        q = a.get("rect", [0, 0, 0, 0])
+        if any(q[0] < s[2] - 1e-6 and s[0] < q[2] - 1e-6 and q[1] < s[3] - 1e-6 and s[1] < q[3] - 1e-6 for s in st):
+            bad.append(f"bend {a.get('name', '?')} lies under a stiffener: it cannot bend there")
+    return bad
+
+
+def netlist(sch):
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "n.net")
+        r = subprocess.run(["kicad-cli", "sch", "export", "netlist", "--format", "kicadsexpr", "-o", out, sch], capture_output=True, text=True)
+        if not os.path.isfile(out):
+            raise RuntimeError("netlist export failed: " + (r.stderr or r.stdout).strip()[-300:])
+        with open(out, encoding="utf-8") as f:
+            return parse_netlist(f.read())
+
+
+def fp_dirs(folder):
+    """library name -> .pretty folder: the project's fp-lib-table, then the KiCad libraries."""
+    lib = {}
+    p = os.path.join(folder, "fp-lib-table")
+    if os.path.isfile(p):
+        with open(p, encoding="utf-8") as f:
+            for r in _kids(sexp(f.read()), "lib"):
+                lib[_val(r, "name")] = _val(r, "uri").replace("${KIPRJMOD}", folder)
+    std = os.environ.get("KICAD10_FOOTPRINT_DIR", "/usr/share/kicad/footprints")
+    return lambda n: lib.get(n) or os.path.join(std, n + ".pretty")
+
+
+def draw(sch, cons, out):
+    """-> {"parts": n, "nets": n}; raises ValueError with every problem at once."""
+    import pcbnew
+    fb = cons.get("flexboard") or {}
+    parts, nets = netlist(sch)
+    bad = check(fb, parts)
+    if bad:
+        raise ValueError("; ".join(bad))
+    mm = pcbnew.FromMM
+    V = lambda x, y: pcbnew.VECTOR2I(mm(float(x)), mm(float(y)))                                   # noqa: E731
+    b = pcbnew.BOARD()
+    b.SetCopperLayerCount(2)
+    ds = b.GetDesignSettings()
+    g = lambda k, d: mm(float(fb.get(k, d)))                                                       # noqa: E731
+    ds.SetBoardThickness(g("thickness", 0.2))
+    ds.m_TrackMinWidth, ds.m_MinClearance, ds.m_MinThroughDrill = g("track", 0.11), g("clearance", 0.11), g("drill", 0.3)
+    ds.m_ViasMinSize, ds.m_CopperEdgeClearance = g("via", 0.55), g("edge", 0.25)
+    ds.m_ViasMinAnnularWidth = (ds.m_ViasMinSize - ds.m_MinThroughDrill) // 2
+    ds.m_MinResolvedSpokes = int(fb.get("spokes", 1))
+    nc = ds.m_NetSettings.GetDefaultNetclass()
+    nc.SetClearance(g("clearance", 0.11)), nc.SetTrackWidth(g("net_track", 0.127)), nc.SetViaDiameter(g("via", 0.55)), nc.SetViaDrill(g("drill", 0.3))
+    lid = lambda n: {"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu}.get(n) if n.endswith(".Cu") else getattr(pcbnew, n.replace(".", "_"))   # noqa: E731
+    ls = b.GetEnabledLayers()
+    names = {"User.1": "Stiffener", "User.2": "Bend", **fb.get("layers", {})}
+    for n in names:
+        ls.addLayer(lid(n))
+    b.SetEnabledLayers(ls)
+    for n, t in names.items():
+        b.SetLayerName(lid(n), t)
+
+    def lines(layer, pts, w, close=True):
+        for p, q in zip(pts, pts[1:] + pts[:1] if close else pts[1:]):
+            s = pcbnew.PCB_SHAPE(b)
+            s.SetShape(pcbnew.SHAPE_T_SEGMENT), s.SetStart(V(*p)), s.SetEnd(V(*q)), s.SetLayer(layer), s.SetWidth(mm(w))
+            b.Add(s)
+
+    def box(q):
+        return [(q[0], q[1]), (q[2], q[1]), (q[2], q[3]), (q[0], q[3])]
+
+    def area(pts):
+        z = pcbnew.ZONE(b)
+        ol = z.Outline()
+        ol.NewOutline()
+        for x, y in pts:
+            ol.Append(mm(float(x)), mm(float(y)))
+        return z
+
+    lines(pcbnew.Edge_Cuts, fb["outline"], 0.05)
+    for a in fb.get("stiffener", []):
+        lines(lid(a.get("layer", "User.1")), box(a["rect"]), 0.05)
+    for a in fb.get("bend", []):
+        lines(lid(a.get("layer", "User.2")), box(a["rect"]), 0.05)
+        z = area(box(a["rect"]))
+        z.SetIsRuleArea(True), z.SetZoneName(a["name"]), z.SetLayerSet(pcbnew.LSET.AllCuMask())
+        z.SetDoNotAllowVias(True), z.SetDoNotAllowPads(True), z.SetDoNotAllowFootprints(True), z.SetDoNotAllowTracks(False), z.SetDoNotAllowZoneFills(False)
+        b.Add(z)
+    for a in fb.get("cut", []):
+        x0, y0, x1, y1 = map(float, a["line"])
+        n = max(3, int(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5 / 0.5) | 1)                          # dash 0.5, gap 0.5, a dash at both ends
+        for i in range(0, n, 2):
+            lines(pcbnew.F_SilkS, [(x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n) for t in (i, i + 1)], 0.15, False)
+        if a.get("text"):
+            t = pcbnew.PCB_TEXT(b)
+            h = float(a.get("height", 0.8))
+            t.SetText(a["text"]), t.SetPosition(V(*a["text_at"])), t.SetLayer(pcbnew.F_SilkS), t.SetTextSize(V(h, h)), t.SetTextThickness(mm(h * 0.15))
+            b.Add(t)
+    net = {}
+    for n in nets:
+        net[n] = pcbnew.NETINFO_ITEM(b, n)
+        b.Add(net[n])
+    pin = {(r, p): n for n, rows in nets.items() for r, p in rows}
+    where = fp_dirs(os.path.dirname(os.path.abspath(sch)))
+    for ref, p in parts.items():
+        lib, name = p["fp"].split(":", 1)
+        f = pcbnew.FootprintLoad(where(lib), name)
+        if f is None:
+            raise ValueError(f"footprint not found: {p['fp']} for {ref}")
+        f.SetReference(ref), f.SetValue(p["value"]), f.SetFPIDAsString(p["fp"]), f.SetPath(pcbnew.KIID_PATH(p["path"]))
+        f.SetSheetname(p["sheet"]), f.SetSheetfile(p["file"])
+        for k, v in p["fields"].items():
+            if k not in ("Footprint", "Reference", "Value", "Datasheet", "Description") or v:
+                f.SetField(k, v)
+        f.SetDNP(p["dnp"])
+        f.SetExcludedFromBOM(p["no_bom"])
+        b.Add(f)
+        x, y, rot = fb["at"][ref][:3]
+        f.SetPosition(V(x, y)), f.SetOrientationDegrees(float(rot)), f.SetLocked("lock" in fb["at"][ref][3:])
+        for pad in f.Pads():
+            n = net.get(pin.get((ref, pad.GetNumber())))
+            if n:
+                pad.SetNet(n)
+        for t in f.GetFields():
+            if not t.IsReference() or not fb.get("silk_refs", False):
+                t.SetVisible(False)
+    for a in fb.get("pour", []):
+        for layer in a.get("layers", ["F.Cu", "B.Cu"]):
+            z = area(a.get("outline") or fb["outline"])
+            c = float(a.get("clearance", 0.15))
+            z.SetLayer(lid(layer)), z.SetNet(net[a["net"]]), z.SetZoneName(f"{a['net']}_{layer[0]}"), z.SetLocalClearance(mm(c)), z.SetMinThickness(mm(0.15))
+            z.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL), z.SetThermalReliefGap(mm(0.15)), z.SetThermalReliefSpokeWidth(mm(0.2))
+            if a.get("hatch"):
+                z.SetFillMode(pcbnew.ZONE_FILL_MODE_HATCH_PATTERN), z.SetHatchThickness(mm(a["hatch"][0])), z.SetHatchGap(mm(a["hatch"][1]))
+                z.SetHatchOrientation(pcbnew.EDA_ANGLE(45, pcbnew.DEGREES_T))
+            b.Add(z)
+    if fb.get("origin"):
+        ds.SetAuxOrigin(V(*fb["origin"]))
+    b.Save(out)
+    return {"parts": len(parts), "nets": len(net)}
+
+
+def main(sch, cons_path, out):
+    import tomllib
+    with open(cons_path, "rb") as f:
+        cons = tomllib.load(f)
+    try:
+        r = draw(sch, cons, out)
+    except (ValueError, RuntimeError) as e:
+        raise SystemExit(f"flex-board: NOTHING WRITTEN: {e}")
+    print(f"flex-board: {r['parts']} parts, {r['nets']} nets -> {out}")
+    return json.dumps(r)
