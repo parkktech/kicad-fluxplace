@@ -146,7 +146,9 @@ def previous_picks(prev_bom):
     if prev_bom and os.path.isfile(prev_bom):
         for r in csv.DictReader(open(prev_bom, newline="", encoding="utf-8", errors="replace")):
             m = _LCSC_NOTE.search(r.get("Notes") or "")
-            if m and r.get("MPN"):
+            if r.get("Supplier") == "JLCPCB" and r.get("MPN") and r.get("Supplier PN"):
+                picks[r["MPN"].strip()] = r["Supplier PN"].strip()
+            elif m and r.get("MPN"):
                 picks[r["MPN"].strip()] = m.group(1)
     return picks
 
@@ -158,7 +160,7 @@ def pick_lcsc(parts, cons=None, prev_bom=None, check=None, log=print):
     prev = previous_picks(prev_bom)
     consign = [re.compile(p) for p in src.get("consign", [])]
     alias = src.get("cn_alias", {})
-    need = src.get("cn_need", 100)
+    need = src.get("cn_need", 1)
 
     def consigned(ref):
         return any(rx.search(ref) for rx in consign)
@@ -180,7 +182,7 @@ def pick_lcsc(parts, cons=None, prev_bom=None, check=None, log=print):
         else:
             r = live.get(alias.get(m, m))
             row = (r or {}).get("row")
-            if row and row.get("lcsc") and row.get("stock", 0) > 0:
+            if row and row.get("lcsc") and (row.get("stock", 0) > 0 or hasattr(check, "found")):
                 thin = "thin: " if row["stock"] < need else ""      # picked, but under [sourcing] cn_need: flagged in CONSIGNED.txt
                 out[ref] = (row["lcsc"], "%slive LCSC stock %d (need %d)" % (thin, row["stock"], need))
             elif r:
@@ -305,7 +307,7 @@ def write_gerber_zip(gdir, ddir, out_zip, cons=None):
     return names
 
 
-def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, rotations=None):
+def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, rotations=None, distributors=None):
     """Write <out>/jlcpcb/ from an emit() package (gerbers/, drill/ already written). Returns a summary dict; never raises."""
     import shutil
     jdir = os.path.join(out, SECTION)
@@ -321,6 +323,9 @@ def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, r
                           (cons or {}).get("jlcpcb", {}).get("fix", [])})
         if s["negative"]:
             log("WARN negative placement coordinates: " + ", ".join(s["negative"]))
+        from . import lcsc
+        if lcsc.selected(cons) or prev_bom:
+            s["order"], _ = lcsc.order(parts, picks, cons or {}, check, distributors)
         s.update(files=sorted(os.listdir(jdir)), gerber_files=names)
         log("jlcpcb set -> %s  (%d BOM refs, %d consigned, %d thin, %d CPL rows)" % (jdir, s["bom_refs"], len(s["consigned"]), len(s["thin"]), s["cpl_rows"]))
         if s["rot_warn"]:

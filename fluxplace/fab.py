@@ -75,13 +75,13 @@ def _listfiles(d):
     return sorted(f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f)))
 
 
-def jlc_lookup(cons, prev_bom, log=print, live=True):
+def jlc_lookup(cons, prev_bom, log=print, live=True, refresh=False):
     """The `check(mpns, need)` the JLC set uses for LCSC picks: live lookup whenever the run has constraints or a previous BOM (picks come
     from [sourcing.lcsc], the previous BOM's LCSC notes, then the live lookup), a China build always. None + a clear line when the run has
     no source at all (every part would be consigned 'not looked up')."""
     if live and (cons or prev_bom):
         from . import lcsc
-        return lambda mpns, need: lcsc.check(mpns, need=need, log=log)
+        return lcsc.Batch(log, refresh)
     log("WARN JLC_NO_LCSC_SOURCE: " + ("live LCSC lookup is off (--no-api): picks come only from [sourcing.lcsc] and the previous BOM's LCSC notes"
         if not live else "no constraints and no previous BOM, so no LCSC source: every JLC part is consigned 'not looked up' "
         "(pass --constraints / --prev-bom)"))

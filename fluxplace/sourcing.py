@@ -608,8 +608,11 @@ def price_lines(report, qty):
             prices[name] = {"unit": unit, "moq": moq, "ext": ext,
                             "stock": row[0] if row else None,
                             "note": "" if unit is not None else "no price"}
+        if r.get("lcsc"):
+            from . import lcsc
+            prices["lcsc"] = lcsc.price(r["lcsc"], r.get("cn_need", req))
         options = [(v["ext"], n) for n, v in prices.items()
-                   if v["ext"] is not None and (v["stock"] or 0) >= req]
+                   if v["ext"] is not None and (v["stock"] or 0) >= max(req, v.get("buy", req))]
         chosen = min(options)[1] if options else None
         r["prices"] = prices
         r["chosen"] = chosen
@@ -624,14 +627,14 @@ def totals(report):
     for r in report.values():
         if r.get("why"):                    # not a turnkey line: in no total
             continue
-        for name in ("digikey", "mouser"):
-            pr = r["prices"][name]
+        for name, pr in r["prices"].items():
+            out.setdefault(name, {"lines": 0, "ext": 0.0, "unpriced": 0, "short": 0})
             if pr["ext"] is None:
                 out[name]["unpriced"] += 1
                 continue
             out[name]["lines"] += 1
             out[name]["ext"] = round(out[name]["ext"] + pr["ext"], 2)
-            if (pr["stock"] or 0) < r["required"]:
+            if (pr["stock"] or 0) < pr.get("buy", r["required"]):
                 out[name]["short"] += 1
         if r.get("chosen"):
             out["best"]["lines"] += 1

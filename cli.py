@@ -75,6 +75,33 @@ def cmd_sourcing(a):
                              cache_dir=os.path.dirname(path),
                              refresh=a.sourcing_refresh, both=a.sourcing_both,
                              qty=qty, skip=S.not_bought(getattr(a, "spec", None), a.board))
+    from fluxplace import lcsc as L, constraints as C, jlcset
+    cons = C.load(a.constraints) if a.constraints else {}
+    cn_bad = []
+    if a.china or L.selected(cons):
+        src = cons.setdefault("sourcing", {})
+        if a.cn_need is not None:
+            src["cn_need"] = a.cn_need
+        cons.setdefault("bom", {})["quantity_target"] = qty or 1
+        skip = S.not_bought(getattr(a, "spec", None), a.board)
+        parts = {ref: dict(mpn=m, dnp=False, excl_bom=False)
+                 for m, refs in by_mpn.items() for ref in refs if ref not in skip}
+        batch = L.Batch(refresh=a.sourcing_refresh, cache_path=os.path.join(os.path.dirname(path), L.CACHE_NAME))
+        picks = jlcset.pick_lcsc(parts, cons, check=batch)
+        rows, hits = L.order(parts, picks, cons, batch, report)
+        for line in L.describe(rows, qty or 1, src):
+            print(line)
+        for line in rows:
+            m = line["mpn"]
+            r = report.setdefault(m, dict(refs=line["refs"], required=len(line["refs"])*(qty or 1),
+                                          digikey=None, mouser=None, verdict="INFO"))
+            r.setdefault("china", []).append(line)
+            if line["result"] != "OK":
+                cn_bad.append(m)
+            if line["result"] in ("OK", "short") and line["code"]:
+                r.update(lcsc=hits[line["code"]]["row"], cn_need=line["need"])
+        S.price_lines(report, qty or 1)
+        print("JLCPCB NOT READY" if cn_bad else "JLCPCB stock checked")
     totals = None
     if qty is not None:
         totals = S.quantity_table(report, qty)
@@ -83,24 +110,7 @@ def cmd_sourcing(a):
             print("    SOURCING BLOCKERS (not buyable / EOL): " + ", ".join(blockers))
     else:
         blockers = S.summary(report, counts, a.sourcing_need, show_ok=a.show_ok)
-    if a.china:
-        from fluxplace import lcsc as L
-        res = L.check(list(by_mpn), need=a.cn_need,
-                      cache_path=os.path.join(os.path.dirname(path), ".lcsc_cache.json"),
-                      refresh=a.sourcing_refresh)
-        order = {"CN_ABSENT": 0, "CN_NONE": 1, "CN_LOW": 2, "ERR": 3, "CN_OK": 4}
-        for mpn, r in sorted(res.items(), key=lambda kv: (order.get(kv[1]["grade"], 9), kv[0])):
-            row = r["row"] or {}
-            if r["grade"] == "CN_OK" and not a.show_ok:
-                continue
-            print(f"    {r['grade']:9s} {mpn:26s} {str(row.get('lcsc') or '-'):10s} "
-                  f"stock={row.get('stock', '-')!s:>7} "
-                  f"{'basic' if row.get('basic') else 'ext':5s}   [{' '.join(by_mpn[mpn])}]")
-        from collections import Counter
-        c = Counter(r["grade"] for r in res.values())
-        print("    china: " + "  ".join(f"{k}={v}" for k, v in sorted(c.items()))
-              + f"  (need >= {a.cn_need} at LCSC)")
-        blockers += [m for m, r in res.items() if r["grade"] in ("CN_ABSENT", "CN_NONE")]
+    blockers += cn_bad
     if a.json:
         json_mod = __import__("json")
         # quantity mode wraps the lines so the totals travel with them;
@@ -3497,7 +3507,7 @@ def build_parser():
                     help="list every part, not just the problems")
     ps.add_argument("--china", action="store_true",
                     help="also grade every MPN on LCSC/JLCPCB stock (China assembly)")
-    ps.add_argument("--cn-need", type=int, default=100,
+    ps.add_argument("--cn-need", type=int, default=None,
                     help="LCSC units required for CN_OK (default 100)")
     ps.add_argument("--qty", type=int, default=None,
                     help="boards to build: grade stock at refs x N, price each "
