@@ -142,3 +142,12 @@ room for lower corridor pressure and fewer crossings when those improve
 on the cheapest start. A missing forecast no longer discards successful
 forecasts. With none available the original cost ranking decides. The
 winner records placement_forecast when the comparison ran.
+
+## Local repair comparison (0.25)
+
+Scoped repairs reject worsening measured skew on a still-failing pair.
+Set guard_returns = true in [repair_scope] to also reject increases in
+return-path warnings or failures per code and net, including after cleanup.
+This reuses review's controlled nets, plane, edge and return-via thresholds.
+It costs two extra board analyses per comparison and cannot establish
+signal integrity. Rejected candidates leave the previous board in place.

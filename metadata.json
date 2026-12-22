@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.25.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Reject scoped repairs that worsen pair skew or controlled return paths."
+    },
+    {
       "version": "0.24.0",
       "status": "development",
       "kicad_version": "10.0",

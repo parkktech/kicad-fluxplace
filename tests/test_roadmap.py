@@ -189,3 +189,24 @@ def test_shared_demand_and_basket():
     assert Q.basket(specs, records, policy, {"d": "hash"})["components_usd"] == 32
     offer["manufacturer"] = "wrong"
     assert Q.basket(specs, records, policy, {"d": "hash"})["components_usd"] is None
+
+
+def test_repair_returns_and_pair_budget(tmp_path, monkeypatch):
+    from collections import Counter
+    from fluxplace import gaps
+    import pytest
+    old = [dict(kind="pair-skew", nets=["P", "N"], skew=.5)]
+    assert gaps.skew_refusal(old, [dict(old[0], nets=["N", "P"], skew=.6)])
+    assert gaps.skew_refusal(old, [dict(old[0], skew=None)])
+    assert not gaps.skew_refusal(old, [dict(old[0], skew=.4)])
+    a, b = tmp_path / "start", tmp_path / "end"
+    for path in (a, b):
+        path.write_text("(kicad_pcb)")
+    cons = dict(repair_scope=dict(guard_returns=True))
+    def counts(path, actual):
+        assert actual is cons
+        return Counter({("REF_PLANE_GAP", ("P" if path == a else "N",)): 1})
+    monkeypatch.setattr(gaps, "_return_counts", counts)
+    assert "REF_PLANE_GAP on N" in gaps.scope_refusal(a, b, gaps._repair_policy(cons))
+    with pytest.raises(ValueError):
+        gaps.scope_refusal(a, b, dict(max_added_vias=-1))

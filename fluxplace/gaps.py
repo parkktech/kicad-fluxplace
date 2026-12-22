@@ -593,6 +593,41 @@ def priority_nets(gaps, cons):
     return sorted(names, key=lambda name: (ranks.get(name, len(ranks)), -burden[name], name))
 
 
+def _repair_policy(cons):
+    scope = cons.get("repair_scope")
+    if scope and scope.get("guard_returns"):
+        return dict(scope, _constraints=cons)
+    return scope
+
+
+def _return_counts(path, cons):
+    from . import boardfile, returnpath
+    facts = boardfile.facts_from_file(str(path))
+    facts["board_path"] = str(path)
+    rows = returnpath.check_return_path(facts, cons)
+    return Counter((r["code"], tuple(r["refs"])) for r in rows if r["level"] in ("FAIL", "WARN"))
+
+
+def skew_refusal(before, after):
+    """Severity alone cannot distinguish two already out-of-budget skews."""
+    def worst(gaps):
+        result = {}
+        for g in gaps:
+            if g.get("kind") != "pair-skew":
+                continue
+            key = tuple(sorted(g["nets"]))
+            value = g.get("skew")
+            if type(value) not in (float, int) or not math.isfinite(value):
+                value = math.inf
+            result[key] = max(result.get(key, 0), abs(value))
+        return result
+    old, new = worst(before), worst(after)
+    for pair in sorted(old.keys() & new.keys()):
+        if new[pair] > old[pair] + 1e-9:
+            return f"pair skew worse {'/'.join(pair)} {old[pair]:g}->{new[pair]:g}"
+    return ""
+
+
 def scope_refusal(before, after, scope):
     """Enforce an explicit repair boundary, including tracks, arcs, zones and vias."""
     from pathlib import Path
@@ -627,13 +662,23 @@ def scope_refusal(before, after, scope):
     if a != b:
         changed = sorted({net for net, _ in (a-b) + (b-a)})
         return "outside repair scope: " + ", ".join(changed[:5])
+    if "max_added_vias" in scope and (type(scope["max_added_vias"]) is not int or scope["max_added_vias"] < 0):
+        raise ValueError("Expected a nonnegative via allowance")
     if "max_added_vias" in scope and v1-v0 > scope["max_added_vias"]:
         return "repair via allowance exceeded"
     if "max_added_mm" in scope:
         from .project_review import routing_geometry
         limit = scope["max_added_mm"]
-        if not math.isfinite(limit) or routing_geometry(after)["length_mm"] - routing_geometry(before)["length_mm"] > limit:
+        if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0:
+            raise ValueError("Expected a nonnegative length allowance")
+        if routing_geometry(after)["length_mm"] - routing_geometry(before)["length_mm"] > limit:
             return "repair length allowance exceeded"
+    if scope.get("guard_returns"):
+        cons = scope["_constraints"]
+        added = _return_counts(after, cons) - _return_counts(before, cons)
+        if added:
+            code, nets = min(added)
+            return f"new return-path finding {code} on {','.join(nets)}"
     return ""
 
 
@@ -667,7 +712,8 @@ def _accept(base_m, base_board, cand_m, cand_board, target_ids, cand_gaps, kind=
     if scope:
         def boundary():
             try:
-                return scope_refusal(base_board, cand_board, scope)
+                return (skew_refusal(base_m.get("gaps") or [], cand_gaps)
+                        or scope_refusal(base_board, cand_board, scope))
             except Exception as exc:
                 return f"repair boundary unchecked: {exc}"[:160]
         pre.append(("repair_scope", boundary))
@@ -3619,7 +3665,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     trace = []
                     try:
                         _accept(m, best, cand_m, cand_board, rctx["targets"], cand_m["gaps"], kind,
-                                _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), trace=trace, scope=cons.get("repair_scope"))
+                                _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), trace=trace, scope=_repair_policy(cons))
                     except Exception as e:
                         trace.append({"rule": "guard", "status": "UNKNOWN", "detail": f"{type(e).__name__}: {e}"[:120]})
                     if all(t["status"] == "pass" for t in trace):      # refused after the guard (manifest / commit point)
@@ -3699,7 +3745,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     cand = score(cm, cm["gaps"])          # PHASE3F A2: what the candidate cost, accepted or not
                     final = out
                     ok, why = _accept(m, best, cm, out, [g["id"] for g in targets], cm["gaps"], kind,
-                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, cons.get("repair_scope"))
+                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, _repair_policy(cons))
                     names = _cleanup_rungs(m, cm, kind) if (not ok and why.startswith("R2 ")) else []
                     if names:
                         # cleanup: one pass per rung on the candidate; a rung that writes nothing keeps the file
@@ -3723,7 +3769,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                         clock.switch("refill_drc")
                         cand = score(cm, cm["gaps"])
                         ok, why = _accept(m, best, cm, final, [g["id"] for g in targets], cm["gaps"], kind,
-                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, cons.get("repair_scope"))
+                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, _repair_policy(cons))
                     clock.switch("commit")
                     if ok and man0["nets"]:                 # A3: protected copper (boardwrite manifest) stays; a pair rung releases its target pairs
                         # least release: only the target pair nets this candidate re-laid (an untouched target pair is not released)
