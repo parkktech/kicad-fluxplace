@@ -86,3 +86,40 @@ def test_a_board_is_drawn(tmp_path, monkeypatch):
     assert len(silk) >= 4 and any(getattr(d, "GetText", str)() == "CUT" for d in silk)
     assert pcbnew.ToMM(b.GetDesignSettings().GetAuxOrigin().x) == 100
     assert C.COORD_KEYS
+
+
+def test_the_shared_copper_of_a_family_is_taken_over_locked(tmp_path, monkeypatch):
+    pcbnew = pytest.importorskip("pcbnew")
+    if not os.path.isdir("/usr/share/kicad/footprints") or not shutil.which("kicad-cli"):
+        pytest.skip("needs KiCad")
+    monkeypatch.setattr(FX, "netlist", lambda sch: FX.parse_netlist(NET))
+    sch, one, two = str(tmp_path / "x.kicad_sch"), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    FX.draw(sch, cons(), one)
+    b, P = pcbnew.LoadBoard(one), lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    for net, y in (("GND", 83), ('A "x"', 85)):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(P(104, y)), t.SetEnd(P(110, y)), t.SetWidth(pcbnew.FromMM(0.15)), t.SetLayer(pcbnew.B_Cu), t.SetNet(b.FindNet(net))
+        b.Add(t)
+    v = pcbnew.PCB_VIA(b)
+    v.SetPosition(P(110, 83)), v.SetWidth(pcbnew.FromMM(0.55)), v.SetDrill(pcbnew.FromMM(0.3)), v.SetNet(b.FindNet("GND"))
+    b.Add(v)
+    assert len(b.GetTracks()) == 3 and b.Save(str(tmp_path / "done.kicad_pcb"))
+    c = cons()                                                          # the same board, 20 mm further right and 5 mm down
+    fb = c["flexboard"]
+    fb["origin"], fb["outline"] = [120, 85], [[x + 20, y + 5] for x, y in fb["outline"]]
+    fb["at"], fb["stiffener"], fb["bend"], fb["cut"] = {"R1": [124, 88, 0, "lock"], "R2": [144, 88, 90]}, [], [], []
+    fb["copper"] = {"from": "done.kicad_pcb", "skip": ["A*"]}
+    assert FX.draw(sch, c, two, str(tmp_path))["copper"] == 2
+    got = {t.Type(): t for t in pcbnew.LoadBoard(two).GetTracks()}
+    tr, via = got[pcbnew.PCB_TRACE_T], got[pcbnew.PCB_VIA_T]
+    assert len(got) == 2 and all(t.GetNetname() == "GND" and t.IsLocked() for t in got.values())
+    assert [pcbnew.ToMM(x) for x in (tr.GetStart().x, tr.GetStart().y, tr.GetEnd().x, tr.GetWidth())] == [124, 88, 130, 0.15] and tr.GetLayer() == pcbnew.B_Cu
+    assert pcbnew.ToMM(via.GetPosition().x) == 130 and pcbnew.ToMM(via.GetDrillValue()) == 0.3
+    fb["at"]["R2"] = [145, 88, 90]                                      # a part of a copied net stands elsewhere: refuse
+    with pytest.raises(ValueError, match="GND: R2 not at the same place"):
+        FX.draw(sch, c, two, str(tmp_path))
+    fb["copper"] = {"from": "gone.kicad_pcb"}
+    with pytest.raises(ValueError, match="no board"):
+        FX.draw(sch, c, two, str(tmp_path))
+    fb["copper"] = {"skip": ["A*"]}
+    assert any("copper needs `from`" in x for x in FX.check(fb, FX.parse_netlist(NET)[0]))

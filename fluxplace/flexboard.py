@@ -21,6 +21,9 @@ positions, all from the constraints; parts and nets from the schematic.  The boa
     net = "GND"
     layers = ["F.Cu", "B.Cu"]
     hatch = [0.2, 0.4]            # line, gap; absent = solid
+    [flexboard.copper]            # a family of boards that share a section: take its tracks and vias from the finished member, locked
+    from = "../size8/b.kicad_pcb" # beside this constraints file; measured from both boards' `origin`
+    skip = ["LED*"]               # nets that differ between the members: the router lays those
 """
 import json
 import os
@@ -28,7 +31,7 @@ import subprocess
 import tempfile
 
 KEYS = {"origin", "outline", "thickness", "track", "clearance", "drill", "via", "edge", "net_track", "layers", "at", "stiffener", "bend", "cut", "pour",
-        "silk_refs", "spokes"}
+        "silk_refs", "spokes", "copper"}
 
 
 def sexp(text):
@@ -116,7 +119,53 @@ def check(fb, parts):
         q = a.get("rect", [0, 0, 0, 0])
         if len(q) == 4 and any(_overlap(p, q) for p in st):
             bad.append(f"bend {a.get('name', '?')} lies under a stiffener: it cannot bend there")
+    cu = fb.get("copper", {})
+    if cu and (not cu.get("from") or set(cu) - {"from", "skip"}):
+        bad.append("copper needs `from`, and knows only `from` and `skip`")
     return bad
+
+
+def take_copper(b, origin, src, skip=()):
+    """Copy the tracks and vias of the finished board `src` onto `b`, locked, moved by the difference of the two origins.  Every pad of a copied
+    net must stand at the same place on both boards, else ValueError: copper that misses its pad must never be laid.  -> number of items"""
+    import fnmatch
+    import pcbnew
+    s = pcbnew.LoadBoard(src)
+    o, mm = s.GetDesignSettings().GetAuxOrigin(), pcbnew.FromMM
+    d = pcbnew.VECTOR2I(mm(float(origin[0])) - o.x, mm(float(origin[1])) - o.y)
+    left = lambda n: not n or any(fnmatch.fnmatchcase(n, g) for g in skip)                         # noqa: E731
+
+    def pads(board, x=0, y=0):
+        out = {}
+        for f in board.GetFootprints():
+            for p in f.Pads():
+                if not left(p.GetNetname()):
+                    q = p.GetPosition()
+                    out.setdefault(p.GetNetname(), []).append((f.GetReference(), p.GetNumber(), q.x + x, q.y + y, p.IsOnLayer(pcbnew.F_Cu), p.IsOnLayer(pcbnew.B_Cu)))
+        return {n: sorted(v) for n, v in out.items()}
+    here, there = pads(b), pads(s, d.x, d.y)
+    name = os.path.basename(src)
+    bad = [f"net {n} is not on both boards" for n in sorted(set(here) ^ set(there))]
+    for n in sorted(set(here) & set(there)):
+        off = {p[0] for p, q in zip(here[n], there[n]) if p[:2] != q[:2] or p[4:] != q[4:] or abs(p[2] - q[2]) > 1000 or abs(p[3] - q[3]) > 1000}
+        if off or len(here[n]) != len(there[n]):
+            bad.append(f"net {n}: {', '.join(sorted(off)) or 'its pads'} not at the same place as on {name}")
+    if bad:
+        raise ValueError("; ".join(bad))
+    n = 0
+    for t in s.GetTracks():
+        if left(t.GetNetname()):
+            continue
+        if t.Type() == pcbnew.PCB_VIA_T:
+            k = pcbnew.PCB_VIA(b)
+            k.SetPosition(t.GetPosition() + d), k.SetWidth(t.GetWidth(pcbnew.F_Cu)), k.SetDrill(t.GetDrillValue()), k.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+        else:
+            k = pcbnew.PCB_TRACK(b)
+            k.SetStart(t.GetStart() + d), k.SetEnd(t.GetEnd() + d), k.SetWidth(t.GetWidth()), k.SetLayer(t.GetLayer())
+        k.SetNet(b.FindNet(t.GetNetname())), k.SetLocked(True)
+        b.Add(k)
+        n += 1
+    return n
 
 
 def netlist(sch):
@@ -141,8 +190,8 @@ def fp_dirs(folder):
     return lambda n: lib.get(n) or os.path.join(std, n + ".pretty")
 
 
-def draw(sch, cons, out):
-    """-> {"parts": n, "nets": n}; raises ValueError with every problem at once."""
+def draw(sch, cons, out, base="."):
+    """-> {"parts": n, "nets": n}, and "copper": n with [flexboard.copper] (`from` counts from `base`); raises ValueError with every problem at once."""
     import pcbnew
     fb = cons.get("flexboard") or {}
     parts, nets = netlist(sch)
@@ -246,8 +295,14 @@ def draw(sch, cons, out):
             b.Add(z)
     if fb.get("origin"):
         ds.SetAuxOrigin(V(*fb["origin"]))
+    r = {"parts": len(parts), "nets": len(net)}
+    if fb.get("copper"):
+        src = os.path.join(base, fb["copper"]["from"])
+        if not os.path.isfile(src):
+            raise ValueError(f"copper: no board {src}")
+        r["copper"] = take_copper(b, fb.get("origin", [0, 0]), src, fb["copper"].get("skip", []))
     b.Save(out)
-    return {"parts": len(parts), "nets": len(net)}
+    return r
 
 
 def main(sch, cons_path, out):
@@ -255,8 +310,8 @@ def main(sch, cons_path, out):
     with open(cons_path, "rb") as f:
         cons = tomllib.load(f)
     try:
-        r = draw(sch, cons, out)
+        r = draw(sch, cons, out, os.path.dirname(os.path.abspath(cons_path)))
     except (ValueError, RuntimeError) as e:
         raise SystemExit(f"flex-board: NOTHING WRITTEN: {e}")
-    print(f"flex-board: {r['parts']} parts, {r['nets']} nets -> {out}")
+    print(f"flex-board: {r['parts']} parts, {r['nets']} nets" + (f", {r['copper']} tracks and vias taken over, locked" if "copper" in r else "") + f" -> {out}")
     return json.dumps(r)
