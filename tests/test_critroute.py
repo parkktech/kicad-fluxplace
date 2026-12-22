@@ -432,3 +432,16 @@ def test_search_takes_a_plain_layer_list_as_its_other_callers_pass_it():
     list(CR.search(HRf, "b", "N", None, None, ["F.Cu", "B.Cu"], None, None, {}, None, 2.0))
     assert seen == [["F.Cu", "B.Cu"]] * len(CR.SEARCH)
 
+
+
+def test_rf_first_takes_the_one_outer_layer_every_pad_of_the_net_shares():
+    from fluxplace.critroute import rf_first_nets
+    pad = lambda net, *layers: {"net": net, "layers": set(layers)}
+    th = ("F.Cu", "In1.Cu", "B.Cu")
+    B = {"pads": [pad("A", "F.Cu"), pad("A", "F.Cu"),                  # SMD both on top: F.Cu
+                  pad("B", "F.Cu"), pad("B", *th),                     # an SMD pad and a through feed: F.Cu
+                  pad("C", "F.Cu"), pad("C", "B.Cu"),                  # opposite sides: needs a via, left to critroute
+                  pad("D", *th), pad("D", *th),                        # through pads only: no layer is fixed
+                  pad("E", "B.Cu"), pad("E", "B.Cu"), pad("F", "F.Cu"), pad("G", "F.Cu"), pad("G", "F.Cu")]}
+    crit = [{"net": n, "class": "rf"} for n in "ABCDEF"] + [{"net": "G", "class": "clock"}]
+    assert rf_first_nets(B, crit, ["F.Cu", "B.Cu"]) == {"A": "F.Cu", "B": "F.Cu", "E": "B.Cu"}

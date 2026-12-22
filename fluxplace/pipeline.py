@@ -1310,8 +1310,20 @@ def st_tune(c, n, board):
 
 def st_trace_finish(c, n, board):
     """Trace finishing (TRACE-FINISH-SPEC): one flow, switched by [finish] enabled; absent = board handed on unchanged."""
-    from . import tracefinish as TF
-    return TF.stage(c, n, board)
+    from . import netisland as NI, tracefinish as TF
+    res = TF.stage(c, n, board)
+    if not NI.wanted(c.cons) or res.get("verdict") == "fail":
+        return res
+    out = os.path.join(c.dir(n, "trace-finish"), "islands.kicad_pcb")
+    try:
+        rec = NI.run(res["board"], out, c.cons)
+    except Exception as e:                                     # noqa: BLE001 - the routed board stands without them
+        return dict(res, verdict="warn", line=f"{res['line']}; islands not laid: {type(e).__name__}: {str(e)[:100]}")
+    say = f"{res['line']}; copper islands: {len(rec['laid'])} laid" + (f", {len(rec['refused'])} refused by DRC" if rec["refused"] else "")
+    if not rec["laid"]:
+        return dict(res, line=say, verdict="warn")
+    _sidecar(res["board"], out)
+    return dict(res, board=out, line=say)
 
 
 def st_silk(c, n, board):
@@ -1552,6 +1564,9 @@ def st_fanout(c, n, board):
     if q:
         return q
     line = next((l for l in text.splitlines() if l.startswith("fanout:")), _last_line(text))
+    if os.path.exists(out):
+        from . import boardwrite as BW
+        BW.drop_new_duplicates(board, out)          # twin pads of one net get the same escape twice; before the copper is sealed
     # the gate line decides too: `fanout` returns its verdict code without exiting, so rc alone reads 0 on FANOUT_FAIL
     bad = rc != 0 or any(l.startswith(("fanout: FANOUT_FAIL", "fanout: FANOUT_DRC")) for l in text.splitlines())
     warn = any(l.startswith("fanout: FANOUT_WARN") for l in text.splitlines())      # waived / surface-only pins: left for the router
@@ -1999,8 +2014,16 @@ def _set_aside_evidence(c, stages, i0, board):
 
 def st_pairs(c, n, board):
     """differential pairs laid by construction and locked (pairs.py); never blocks: an unlaid pair stays with the router."""
-    from . import pairs as PR
-    return PR.stage(c, n, board)
+    from . import pairs as PR, critroute as CR, calllog
+    rf = None
+    if PR.params(c.cons)["enabled"]:                    # RF nets fixed to one outer layer claim their path before the pairs
+        rf = CR.rf_first(board, os.path.join(c.dir(n, "pairs"), "rf-first.kicad_pcb"), c.cons_path, c.cons, c.spec,
+                         calllog.attempts_path(board))
+    res = PR.stage(c, n, rf["board"] if rf else board)
+    if rf and rf["kept"]:
+        res.setdefault("board", rf["board"])
+        res["line"] = f"rf first: {', '.join(sorted({k['net'] for k in rf['kept']}))} on one layer; " + str(res.get("line") or "")
+    return res
 
 
 def st_placetour(c, n, board):
@@ -2431,6 +2454,22 @@ def _renet_entry(c, work, board, st, near=(), open_pads=False):
     return out
 
 
+def _from_on_original_input(from_stage, board, st, stages):
+    """--from a later stage given the run's original input board while the workdir already holds later stage output:
+    the stage would start over on the unrouted input. Returns the refusal text, or None."""
+    if not (from_stage and board and st and st.get("board0") and st.get("board")):
+        return None
+    if os.path.abspath(board) != os.path.abspath(st["board0"]) or os.path.abspath(st["board"]) == os.path.abspath(st["board0"]):
+        return None
+    i = stages.index(from_stage) if from_stage in stages else 0
+    done = [n for n in (st.get("stages") or {}) if n in stages and stages.index(n) < i]
+    if not done:
+        return None
+    return (f"pipeline: --from {from_stage} would start from the run's original input {st['board0']}, "
+            f"but this workdir already ran {', '.join(done)}; its last output is {st['board']} (stage {st.get('stage')}). "
+            f"Omit --from to resume, or give that board as the input.")
+
+
 def _classify_update(a, stages):
     """A BOARD that already carries routed copper and no explicit --from is an update (new schematic/BOM on a shipped board): classify it
     against its own copper and pads and pick the entry stage.  New parts off the outline -> incremental floorplan (the re-net and swap
@@ -2592,6 +2631,9 @@ def _run(a):
                 STAGES_.insert(STAGES_.index("fanout"), "relieve")
             else:
                 STAGES_.insert(STAGES_.index("plan-route") + 1, "relieve")
+    stale = _from_on_original_input(a.from_stage, a.board, st, STAGES_)
+    if stale:
+        raise SystemExit(stale)
     rp = None if a.from_stage or getattr(a, "status", False) else SG.resume_point(work, st, STAGES_, os.path.abspath(a.board) if a.board else (st or {}).get("board0"))
     if rp and rp[0] < len(STAGES_):
         a.from_stage = STAGES_[rp[0]]

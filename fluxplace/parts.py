@@ -374,7 +374,7 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
         # ---- 5. footprint, package
         if not fp:
             out.append(_f(FAIL, "PART_FOOTPRINT_MISSING", f"{ref} ({value}): no footprint", refs=[ref]))
-        elif ref in parts and (parts[ref].get("footprint") or "") != fp:
+        elif ref in parts and (parts[ref].get("footprint") or "") not in (fp, f"{c.get('lib')}:{fp}"):
             out.append(_f(WARN, "PART_FOOTPRINT_MISMATCH", f"{ref}: spec footprint {fp} but the board has {parts[ref].get('footprint')}",
                           refs=[ref]))
         pkg = c.get("package") or (d or {}).get("package")

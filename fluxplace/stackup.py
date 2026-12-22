@@ -226,6 +226,17 @@ def strip_stackup(src):
     return src[:k] + src[j:], True
 
 
+def type_planes(text, planes):
+    """the board text with `planes` typed `power` and every other copper layer `signal`: KiCad's own record of what a layer is for.
+    The router chain and the gap loop read it (kicad_io.plane_layers), so a pour on a signal layer does not take the layer away."""
+    i = text.find("(layers")
+    if i < 0 or not planes:
+        return text
+    j = text.index("\n", text.rindex('.Cu"', i, text.index("(setup", i))) if "(setup" in text[i:] else len(text)
+    block = re.sub(r'("([^"]+\.Cu)"\s+)(signal|power|mixed)\b', lambda m: m.group(1) + ("power" if m.group(2) in planes else "signal"), text[i:j])
+    return text[:i] + block + text[j:]
+
+
 def apply_to_board(board_path, profile, backup=True, replace=False, log=print):
     """Write the stackup into the .kicad_pcb `(setup ...)` block.
 
@@ -262,7 +273,7 @@ def apply_to_board(board_path, profile, backup=True, replace=False, log=print):
             fh.write(src)
         log("backup: %s" % bak)
 
-    out = src[:insert_at] + block + src[insert_at:]
+    out = type_planes(src[:insert_at] + block + src[insert_at:], PROFILES[profile].get("reference_layers") or [])
     with open(board_path, "w") as fh:
         fh.write(out)
 

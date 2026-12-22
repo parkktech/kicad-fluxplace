@@ -150,6 +150,8 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
                                "or the board has no footprints or tracks)")
         if dtext is not None:                                                  # our canary is a probe, never a finding
             d["violations"] = [v for v in d.get("violations", []) if "rule 'fxcanary'" not in str(v.get("description", ""))]
+        if isinstance(d.get("violations"), list):                              # the copy has no library table beside it: these two checks say nothing about the board
+            d["violations"] = [v for v in d["violations"] if v.get("type") not in ("lib_footprint_issues", "lib_footprint_mismatch")]
         if complete:
             from . import drcfull as DF
             d = DF.complete(b, d, fill=True)

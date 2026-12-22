@@ -161,6 +161,11 @@ def _drop_illegal_claims(board, job, claimed, wd, log):
     return out
 
 
+def _single_pad_nets(B):
+    from . import netclass as NC
+    return {n for n, ps in NC.net_pads(B).items() if len(ps) < 2} | {"", None}
+
+
 def lay_breakout(board, cons, spec, wd, log=print):
     """The breakout templates of the dense parts (breakout.py), solved on the whole board and laid as locked lanes + vias BEFORE any
     other escape: -> (board path, report dict)."""
@@ -170,6 +175,9 @@ def lay_breakout(board, cons, spec, wd, log=print):
         return board, None
     pr = BO.params(cons, B)
     res = BO.solve(B, cons, spec, pr=pr)
+    dead = _single_pad_nets(B)                            # nothing to escape to: a locked lane + via there only walls its neighbours in
+    res["pins"] = {k: p for k, p in res["pins"].items() if p["net"] not in dead}
+    res["failed"] = [f for f in res["failed"] if f["net"] not in dead]
     for p in res["pins"].values():
         p["pts"] = [p["pad"]] + p["pts"]                  # the lane starts inside its pad
     if not res["pins"]:

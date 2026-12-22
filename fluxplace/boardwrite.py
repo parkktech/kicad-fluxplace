@@ -72,6 +72,19 @@ def _rot_at(text, s, e, delta):
     return None
 
 
+_XY = re.compile(r"\(xy\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s*\)")
+
+
+def _zone_moved(zone, old, new, delta):
+    """a rule area inside a footprint: the board file holds its outline in BOARD coordinates, so it has to be carried along."""
+    from .boardfile import _rot
+
+    def at(m):
+        dx, dy = _rot(float(m.group(1)) - old[0], float(m.group(2)) - old[1], delta)
+        return f"(xy {_num(new[0] + dx)} {_num(new[1] + dy)})"
+    return _XY.sub(at, zone)
+
+
 def apply_moves(text, moves):
     """`moves` = {ref: (x, y, angle_deg)} -> new board text. Unknown refs are
     ignored; returns (text, [refs moved])."""
@@ -91,6 +104,10 @@ def apply_moves(text, moves):
             continue
         delta = _norm(ang - float(old.group(3) or 0.0))
         edits.append((own[0], own[1], f"(at {_num(x)} {_num(y)} {_num(_norm(ang))})"))
+        p0 = (float(old.group(1)), float(old.group(2)))
+        for cs, ce in kids:
+            if text.startswith("(zone", cs) and text[cs + 5].isspace():
+                edits.append((cs, ce, _zone_moved(text[cs:ce], p0, (x, y), delta)))
         if abs(delta) > 1e-9:
             for cs, ce in kids:
                 tag = text[cs + 1:cs + 12].split()[0].rstrip(")")
@@ -560,6 +577,32 @@ def _dups(path):
     return len(dedupe.duplicates(open(path, errors="surrogateescape").read()))
 
 
+def drop_new_duplicates(base, cand):
+    """`cand` loses the exact copies (net, layer, geometry) it has beyond those of `base`: twin pads of one net (USB-C) get the same
+    escape laid twice. The copies `base` already has are counted in its manifest and stay. -> copies dropped"""
+    import collections
+    from . import boardtext as BT, dedupe
+    read = lambda p: open(p, errors="surrogateescape").read()
+    text = read(cand)
+    spans = dedupe.duplicates(text)
+    if not spans:
+        return 0
+    had = collections.Counter(k for _i, _j, k, _b in BT.scan(read(base))) if os.path.isfile(base) else {}
+    key = {(i, j): k for i, j, k, _b in BT.scan(text)}
+    spare = {k: max(0, had.get(k, 0) - 1) for k in {key[s] for s in spans}}
+    kill = []
+    for s in spans:
+        if spare[key[s]]:
+            spare[key[s]] -= 1
+        else:
+            kill.append(s)
+    if kill:
+        with open(cand + ".tmp", "w", errors="surrogateescape") as fh:
+            fh.write(dedupe.remove_spans(text, kill))
+        os.replace(cand + ".tmp", cand)
+    return len(kill)
+
+
 def verify(base, cand, release=(), manifest=None, cons=None, spec=None, allow=None):
     """Read-only check of `cand` against the manifest of `base` (or `manifest`).
     -> {"ok", "why", "changed": [nets], "duplicates": n, "uuid_collisions": n}.  A duplicate or id collision already in `base` does not
@@ -616,6 +659,10 @@ def commit(base, cand, dst, release=(), complete=None, reason="", log=None, lock
     kw = {} if cons is None else {"cons": cons, "spec": spec}
     if allow:
         kw["allow"] = allow
+    if os.path.abspath(base) != os.path.abspath(cand):
+        n = drop_new_duplicates(base, cand)
+        if n and log:
+            log(f"commit: {n} exact duplicate(s) of new copper dropped")
     r = verify(base, cand, release, manifest=man if manifest is not None else None, **kw)
     r["written"] = False
     if not r["ok"]:

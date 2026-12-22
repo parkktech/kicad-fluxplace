@@ -18,6 +18,22 @@ per edge; fixed parts within 1.5 mm of a grown edge ride with it; plane-size zon
 the first failing reason; the last line is the minimal passing size. `<out>.floorplan.json` has every size.
 Channel overflow (plan-route) is reported by `plan-route` on the result, not searched. Metrics printed: RF_EXT length, pair spans.
 
+## Block-first placement (`[placement] use_blocks = true`; `fluxplace/blockplan.py`)
+The annealing accepts legal moves only, and on a half-full board nearly no large move is legal (measured: 101 of 1500 tries on a
+300-part board), so the order of the first pass used to stand. With functional blocks on, the constructive start now:
+1. **sorts with overlaps allowed**: each module in turn goes to the best of all positions and turns on a grid (wire length, net budgets,
+   crossings, pull of its block, overlap at a price that rises every sweep). Courtyards carry a lane margin taken from the free area;
+   the escape room of fine-pitch parts counts as partly occupied;
+2. **seats in tiers**, largest modules first (30 / 55 / 75 / 90 / 100 % of the area), and re-plans the rest round them each time;
+3. **polishes** with legal jumps anywhere on the board, then slides single parts into line with their block (`tidy`);
+4. does this for 16 seeds, the same number on every machine, and keeps the cheapest complete one. Deterministic for `--seed`.
+`[floorplan] block_weight` (1.0) sets the pull; 3 keeps the circuits of a mixed board together.
+
+**Pairs.** Two cost terms keep differential pairs routable: a *twist* (the legs cross each other between two parts, so one needs a
+via or a detour) and the *pair way* (parts standing in the straight lane between the ends of a pair). Both also count when a part is seated.
+**Crossings** use one rule everywhere (`fluxplace/ratsnest.py`: spanning tree over the pads), so turning the board changes nothing.
+**The winner** of the 16 seeds is the cheapest complete one by the total cost. The input's own poses are tried only when block-first fails a gate.
+
 ## Pinned-part conflicts (runs first; `fluxplace/pins.py`)
 Two parts the placer may not move (`[lock.at]`, locked, `[placement] fixed` / `anchors`, mounting hardware, group centres; minus
 `[floorplan] movable`) can collide with each other (a `fixed` part keeps its input position, a `[lock.at]` row puts another part

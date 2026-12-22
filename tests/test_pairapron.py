@@ -104,3 +104,17 @@ def test_legaliser_keeps_a_body_out_of_the_apron_and_leaves_the_pairs_own_part(t
     assert not any(GM.overlap(court, r["rect"]) for r in ap)
     usb2 = next(r for r in ap if "USB2" in r["why"])
     assert GM.overlap(GM.moved(B["parts"]["R1"], *res["R1"])[1], usb2["rect"])     # allowed: it stays in its pair's apron
+
+
+def test_a_pair_with_its_copper_did_leave_its_pins(tmp_path, monkeypatch):
+    """The review of a routed board with 0 opens failed two parts whose pairs "cannot leave their pins"."""
+    from fluxplace import review as RV
+    from fluxplace import routeconn as CN
+    B, _f = findings(tmp_path, hub(PAIRS2) + xtal(D2 - 0.6))
+    level = lambda: [x["level"] for x in RV.check_preroute({"board_path": B["file"]}, None, {}) if x["code"] == "PAIR_ESCAPE_BLOCKED"]  # noqa: E731
+    assert level() == ["FAIL"]                                      # not routed
+    monkeypatch.setattr(PR, "is_routed", lambda b: True)
+    monkeypatch.setattr(CN, "open_by_net", lambda *a, **k: {"USB2_DM": 1})
+    assert level() == ["FAIL"]                                      # one of its pairs is still open
+    monkeypatch.setattr(CN, "open_by_net", lambda *a, **k: {"S4": 1})
+    assert level() == ["INFO"]

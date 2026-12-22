@@ -1075,6 +1075,11 @@ def cmd_syncnets(a):
     xml, err = _export_netlist_xml(a.kicad_cli, a.sch)
     if not xml:
         raise SystemExit(f"netlist export failed: {err}")
+    if a.parts:
+        from fluxplace import schsync as SS
+        pr = SS.update_parts(board, xml, os.path.dirname(os.path.abspath(a.sch)))
+        for k in ("added", "replaced", "removed"):
+            print(f"sync-nets: parts {k} {len(pr[k])}: {' '.join(sorted(pr[k])[:40])}")
     rep = IO.sync_pad_nets(board, xml)
     os.unlink(xml)
     IO.save(board, a.out or a.board)
@@ -3741,6 +3746,7 @@ def build_parser():
                               "netlist (headless update-from-schematic, nets only)")
     psn.add_argument("--board", required=True)
     psn.add_argument("--sch", required=True)
+    psn.add_argument("--parts", action="store_true", help="also add, replace and remove footprints as the schematic says (new parts land beside the board)")
     psn.add_argument("--out", default=None, help="output board (default: in place)")
     psn.add_argument("--kicad-cli", default="kicad-cli")
     psn.set_defaults(fn=cmd_syncnets)
@@ -4665,7 +4671,7 @@ def _guard_end(g, a, raised=False):
         _gp(f"guard: UNCHECKED - {reason}")
         _write_ledger(g, {"command": a.cmd, "unchecked": reason, "ok": False}) if _guard_ledger_on(a) else None
         return False
-    d = AU.connectivity_diff(g["snap"], after, AU.EXPECT.get(a.cmd, ()))
+    d = AU.connectivity_diff(g["snap"], after, AU.EXPECT.get(a.cmd, ()) + (("footprints",) if getattr(a, "parts", False) is True else ()))
     rec, line = AU.ledger(a.cmd, g["snap"], after, d)
     lp = _write_ledger(g, rec) if _guard_ledger_on(a) else None
     _gp("guard: " + line + (f"  ledger {lp}" if lp else ""))

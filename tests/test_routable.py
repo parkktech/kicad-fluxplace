@@ -117,7 +117,7 @@ def test_refine_is_local_legal_deterministic_and_improves(tmp_path):
     from fluxplace import refine as RF, legality as LGL
     p = mk(tmp_path)
     cons = {"placement": {"fixed": ["J1", "J2"], "refine_max_evals": REFINE_EVALS}}
-    out = []
+    out, hit = [], []
     for i in range(2):
         B = RD.load(p)
         sc0 = PR.run(B, cons)[1]["score"]
@@ -128,7 +128,9 @@ def test_refine_is_local_legal_deterministic_and_improves(tmp_path):
         assert "J1" not in mv and "J2" not in mv                  # fixed parts never move
         assert LGL.count(LGL.Legal(B, cons).issues()) == 0
         out.append(sorted(mv.items()))
-    assert out[0] == out[1]
+        hit.append(st["budget"] == "wallclock")
+    if not any(hit):                                              # same evals, same moves; a loaded machine that stops on the clock first
+        assert out[0] == out[1]                                   # stops at another eval (full suite 2026-12-20: one flake)
 
 
 def test_refine_identical_across_hash_seeds(tmp_path):

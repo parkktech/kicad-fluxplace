@@ -34,7 +34,7 @@ import numpy as np
 
 from . import geom as GM
 from . import modules as MD
-
+from . import ratsnest as RN
 from . import blockdef as _BD
 THETA = (0, 90, 180, 270)
 COS4, SIN4 = np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
@@ -50,6 +50,29 @@ def block_spread(X, Y, fixed, groups):
         if (~np.asarray(fixed)[idx]).any():
             t += float(np.ptp(X[idx]) + np.ptp(Y[idx]))
     return t
+
+
+TWIST_COST = 40.0                      # a differential pair whose legs cross each other: ten plain crossings. Untwisting costs a via pair or a loop of skew
+PAIRWAY_MM = 25.0                      # a pair section up to this long is expected to run straight: what stands on the straight lane is in its way
+PAIRWAY_COST = 3.0                     # per mm of such a lane under another part's courtyard
+SUPPORT_PULL = 1.5                     # weight of the wire between a support part and the pin it serves
+
+
+def support_links(B, cons, spec):
+    """every support part with a known pin as a two-pin net to that pin, budget = its distance limit: ({name: [pad, pad]}, {name: info})."""
+    from . import clusters as CL
+    pads, info = {}, {}
+    pad = lambda ref, num: next((q for q in B["parts"][ref]["pads"] if q["num"] == num), None)
+    for c in CL.build(B, cons, spec)[0]:
+        for s in c["supports"]:
+            if not s["sure"]:
+                continue
+            a, b = pad(s["ref"], s["via"]), pad(c["ic"], s["pad"])
+            if a and b:
+                name = f"support/{s['ref']}"
+                pads[name] = [dict(a, ref=s["ref"]), dict(b, ref=c["ic"])]
+                info[name] = {"weight": SUPPORT_PULL, "budget": s["limit"], "class": "support"}
+    return pads, info
 
 
 class Plan:
@@ -107,6 +130,10 @@ class Plan:
         pads = dict(NC.net_pads(self.B))
         links, link_info = IT.plan_links(self.B, self.cons)   # --- intent: `near` items as two-pin nets with a budget
         pads.update(links)
+        if self.blk_w:                                        # blocks on: supports are often units of their own, and rails carry no wire cost
+            sl, si = support_links(self.B, self.cons, self.spec)
+            pads.update(sl)
+            link_info.update(si)
         # a supply on a plane has no length; a wide connection without a plane is copper, loss and room in proportion to its width
         from . import corridor as CO, power as PW
         wide = {n: 1.0 + min(3.0, PW.track_width_mm(self.cons, n, 0.0) or 0.0) for n in CO.power_lanes(self.B, self.cons, self.plane_info)}
@@ -152,10 +179,11 @@ class Plan:
         self.tn, self.tm, self.tx, self.ty = (np.array(v) for v in (pt_n, pt_m, pt_x, pt_y))
         self.tstarts = np.searchsorted(self.tn, np.arange(len(self.net_name)))
         self._ratsnest(NC)
+        self._pair_slots()
 
     def _ratsnest(self, NC):
         """the board's ratsnest (ratsnest.py, the one the pre-route gate counts) riding on the modules, and the lanes it needs (corridor.py)."""
-        from . import corridor as CO, preroute as PR, ratsnest as RN
+        from . import corridor as CO, preroute as PR
         sig = RN.signal_pads(self.B, self.cls)
         f = self.cons.get("floorplan") or {}
         self.cor_w = float(f.get("corridor_weight", 1.0))
@@ -175,6 +203,8 @@ class Plan:
                 ids.append(i)
         self.rats = RN.Net(body, rx, ry, net, ids, self.n, mute=[n in wide for n in names])
         self.rats_names = names
+        at = {n: k for k, n in enumerate(names)}
+        self.rats_at = {i: at[n] for i, n in enumerate(self.net_name) if n in at}      # net of the wire model -> net of the ratsnest
         self.cor = None
         if self.cor_w > 0 and names:
             cell = float(f.get("corridor_cell_mm", CO.CELL))
@@ -234,7 +264,7 @@ class Plan:
             bx = 0.0
         blk = block_spread(self.X, self.Y, self.fixed, self.blk)
         out = {"wl": wl, "over": over, "cross": cr, "compact": bx, "block": self.blk_w * blk,
-               "intent": self.intent.penalty() if self.intent.items else 0.0}
+               "intent": self.intent.penalty() if self.intent.items else 0.0, "twist": self.twists(), "pairway": self.pairway()}
         if self.bo_reg and self.bo_w:
             out["breakout"] = self.bo_w * self.breakout_pen()
         if self.cor is not None:
@@ -243,8 +273,90 @@ class Plan:
             out["stay"] = float((self.stay * (np.abs(self.X - self.src[0]) + np.abs(self.Y - self.src[1]) + 2.0 * (self.T != 0))).sum())
         return out
 
-    def total(self, p, w_cross=4.0):
-        return p["wl"] + 4.0 * p["over"] + w_cross * p["cross"] + 0.2 * p["compact"] + p.get("block", 0.0) + p.get("intent", 0.0) + p.get("stay", 0.0) + p.get("breakout", 0.0) + p.get("corridor", 0.0)
+    @staticmethod
+    def total(p, w_cross=4.0):
+        return p["wl"] + 4.0 * p["over"] + w_cross * p["cross"] + 0.2 * p["compact"] + p.get("block", 0.0) + p.get("intent", 0.0) + p.get("stay", 0.0) + p.get("breakout", 0.0) + p.get("corridor", 0.0) \
+            + TWIST_COST * p.get("twist", 0) + PAIRWAY_COST * p.get("pairway", 0.0)
+
+    def _pair_slots(self):
+        """ratsnest slots (edge of one leg, edge of its partner) of every differential pair, and the parts' courtyards relative to their module."""
+        at = {n: k for k, n in enumerate(self.rats_names)}
+        mates = sorted({tuple(sorted((k, at[q]))) for n, k in at.items() for q in ((self.cls.get(n) or {}).get("partner"),) if q in at})
+        slots = lambda k: range(self.rats.e0[k], self.rats.e0[k + 1])                                  # noqa: E731
+        both = [(a, b) for p, n in mates for a in slots(p) for b in slots(n)]
+        self.pa, self.pb = (np.array(v, int) for v in (zip(*both) if both else ((), ())))
+        num = {}
+        self.pad_part = np.array([num.setdefault(i[0], len(num)) for i in self.rats.ids], int)
+        rows = []
+        for i, m in enumerate(self.mods):
+            for r, (x, y, a) in MD.pose(m, 0.0, 0.0, 0).items():
+                p = self.B["parts"][r]
+                c = GM.moved(p, x, y, a)[1]
+                rows.append((i, *c[:4], p["tht"] or p["side"] == "F.Cu", p["tht"] or p["side"] == "B.Cu"))
+        self.court = None
+        if rows and both:                                       # the box of every courtyard at each of the four turns: [part, turn]
+            m, x0, y0, x1, y1, f, k = (np.array(v) for v in zip(*rows))
+            ax, ay = np.outer(x0, COS4) + np.outer(y0, SIN4), -np.outer(x0, SIN4) + np.outer(y0, COS4)
+            bx, by = np.outer(x1, COS4) + np.outer(y1, SIN4), -np.outer(x1, SIN4) + np.outer(y1, COS4)
+            self.court = (m, np.minimum(ax, bx), np.minimum(ay, by), np.maximum(ax, bx), np.maximum(ay, by), f, k)
+
+    def twists(self, nets=None):
+        """how often the two legs of a differential pair cross each other in the ratsnest, over all pairs or those of `nets`."""
+        pa, pb, r = self.pa, self.pb, self.rats
+        self._spans(r.update(self.X, self.Y, self.T))
+        if nets is not None and len(pa):
+            on = [self.rats_at[n] for n in nets if n in self.rats_at]
+            on = np.isin(r.en[pa], on) | np.isin(r.en[pb], on)
+            pa, pb = pa[on], pb[on]
+        return int(RN.cross_pairs(r.a[pa], r.b[pa], r.a[pb], r.b[pb]).sum()) if len(pa) else 0
+
+    def pairway(self):
+        """mm of the straight lanes of the short pair sections that lie under the courtyard of a part that is not at either end (the same
+        side, or any side for a through-hole part; a pair that changes side takes either)."""
+        if self.court is None or not len(self.pa):
+            return 0.0
+        r = self.rats
+        self._spans(r.update(self.X, self.Y, self.T))
+        ends = lambda e: np.sort(np.stack([self.pad_part[r.ia[e]], self.pad_part[r.ib[e]]], 1), 1)                  # noqa: E731
+        ep, en = ends(self.pa), ends(self.pb)
+        lane = (ep == en).all(1) & (ep[:, 0] != ep[:, 1]) & (r.ia[self.pa] >= 0) & (r.ia[self.pb] >= 0)              # both legs join the same two parts
+        if not lane.any():
+            return 0.0
+        la, lb = self.pa[lane], self.pb[lane]
+        p0, p1, n0, n1 = r.a[la], r.b[la], r.a[lb], r.b[lb]
+        cross = self.pad_part[r.ia[la]] != self.pad_part[r.ia[lb]]                                                  # legs listed end for end
+        n0, n1 = np.where(cross[:, None], n1, n0), np.where(cross[:, None], n0, n1)
+        a, b = (p0 + n0) / 2, (p1 + n1) / 2
+        L = np.hypot(*(b - a).T)
+        use = (L > 1.0) & (L <= PAIRWAY_MM)
+        if not use.any():
+            return 0.0
+        a, b, L = a[use], b[use], L[use]
+        m, rx0, ry0, rx1, ry1, f, k = self.court
+        at = (np.arange(len(m)), (self.T[m] // 90) % 4)
+        X, Y = self.X[m], self.Y[m]
+        x0, y0, x1, y1 = X + rx0[at], Y + ry0[at], X + rx1[at], Y + ry1[at]
+        # only the courtyards that reach the box round a lane can touch it
+        j, i = np.nonzero((x0 <= np.maximum(a[:, 0], b[:, 0])[:, None]) & (x1 >= np.minimum(a[:, 0], b[:, 0])[:, None])
+                          & (y0 <= np.maximum(a[:, 1], b[:, 1])[:, None]) & (y1 >= np.minimum(a[:, 1], b[:, 1])[:, None]))
+        if not len(j):
+            return 0.0
+        lo, hi, p, d = np.stack([x0[i], y0[i]], 1), np.stack([x1[i], y1[i]], 1), a[j], (b - a)[j]
+        inside = lambda q: ((q >= lo) & (q <= hi)).all(1)                                             # noqa: E731
+        ia, ib = inside(p), inside(b[j])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u, v = (lo - p) / d, (hi - p) / d
+        t0 = np.where(d == 0, -np.inf, np.minimum(u, v)).max(1)
+        t1 = np.where(d == 0, np.inf, np.maximum(u, v)).min(1)
+        run = np.clip(np.minimum(t1, 1.0) - np.maximum(t0, 0.0), 0.0, None) * L[j] * ~(ia | ib)
+        f, k, n = f[i].astype(bool), k[i].astype(bool), len(a)
+        some = lambda w: np.bincount(j, weights=w, minlength=n)                                       # noqa: E731
+        sf, sb = (some(ia & f) > 0) & (some(ib & f) > 0), (some(ia & k) > 0) & (some(ib & k) > 0)
+        of, ob = some(run * f), some(run * k)
+        return float(np.where(sf & ~sb, of, np.where(sb & ~sf, ob, np.minimum(of, ob))).sum())
+
+    def pair_cost(self, nets=None):
+        return TWIST_COST * self.twists(nets) + PAIRWAY_COST * self.pairway()
 
     def _spans(self, changed):
         """half-perimeter per net, only the nets of the changed modules afresh."""
@@ -268,10 +380,11 @@ class Plan:
         self._hp[nets] = ((np.maximum.reduceat(wx, at) - np.minimum.reduceat(wx, at))
                           + (np.maximum.reduceat(wy, at) - np.minimum.reduceat(wy, at)))
 
-    def crossings(self):
-        """crossing count of the board's ratsnest (ratsnest.py): the same topology and the same pads as the pre-route gate."""
+    def crossings(self, nets=None):
+        """crossing count of the board's ratsnest (ratsnest.py): the same topology and the same pads as the pre-route gate.
+        `nets`: only the crossings these nets take part in (what moving one module can change)."""
         self._spans(self.rats.update(self.X, self.Y, self.T))
-        return self.rats.count()
+        return self.rats.count() if nets is None else self.rats.count_of([self.rats_at[n] for n in nets if n in self.rats_at])
 
     # -- occupancy raster (prefilter only: Legal decides)
     RES = 0.25
@@ -808,7 +921,75 @@ def claims_from(mods, clr=0.10, lane=0.0):
 CONSTRUCT_TRIES = 3                 # passes of the constructive placement: the modules that found no pose go to the front of the next order
 
 
+BLOCK_STARTS = 16
+START_MAX_S = 3600.0                  # a start that hangs does not hold the stage
+SEAT_TOP = 16                          # seating: candidates whose crossings and pair twists are counted
+AIM_MM, AIM_TURN = 6.0, 8.0            # seating at a planned pose: cost per mm away from it, and of another turn than planned
+
+
+def _starts(P, seeds, jobs, step):
+    """_construct with every seed, `jobs` at a time, each in a fork of P -> [(failed count, cost, seed, failed, poses, log lines)] of the
+    starts that came back. Without fork: one after the other in this process."""
+    def run(s, put):
+        lines = []
+        failed = _construct(P, s, lines.append, step)
+        put((len(failed), P.total(P.cost_parts()), s, failed, [(float(P.X[i]), float(P.Y[i]), int(P.T[i])) for i in range(P.n)], lines))
+    got = []
+    if not hasattr(os, "fork"):
+        for s in seeds:
+            run(s, got.append)
+        return got
+    import multiprocessing as MP
+    import queue
+    ctx = MP.get_context("fork")
+    q, todo, live, t0 = ctx.Queue(), list(seeds), {}, time.time()
+    while todo or live:
+        while todo and len(live) < jobs:
+            s = todo.pop(0)
+            live[s] = ctx.Process(target=run, args=(s, q.put), daemon=True)
+            live[s].start()
+        try:
+            got.append(q.get(timeout=2))
+            live.pop(got[-1][2]).join()
+            continue
+        except queue.Empty:
+            pass
+        for s, p in list(live.items()):                         # killed (memory) or broken: the others stand
+            if not p.is_alive() and q.empty():
+                print(f"  block-first: start {s} was lost (exit {p.exitcode})", flush=True)
+                live.pop(s)
+        if time.time() - t0 > START_MAX_S and got:
+            print(f"  block-first: {len(live) + len(todo)} start(s) given up after {START_MAX_S:.0f} s", flush=True)
+            for p in live.values():
+                p.terminate()
+            break
+    return got
+
+
 def construct(P, seed=1, log=print, step=1.0, goal=None):
+    """with functional blocks: BLOCK_STARTS seeds, the cheapest complete one stands; else one pass (see _construct). The number of seeds is
+    fixed, only how many run side by side follows the machine: the same board gives the same placement everywhere."""
+    if not P.blk:
+        return _construct(P, seed, log, step, goal)
+    got = _starts(P, [seed + k for k in range(BLOCK_STARTS)], max(1, min(BLOCK_STARTS, (os.cpu_count() or 1) // 2)), step)
+    if not got:
+        return _construct(P, seed, log, step, goal)
+    got.sort(key=lambda g: g[:3])
+    _nf, cost, s, failed, poses, lines = got[0]
+    for ln in lines:
+        log(ln)
+    log(f"  block-first: start {s} of {len(got)} kept, cost {cost:.0f} (others " + ", ".join(f"{g[1]:.0f}" for g in got[1:]) + ")")
+    mov = [i for i in range(P.n) if not P.fixed[i]]
+    for i in mov:
+        P.unplace(i)
+    for i in mov:
+        if P.mods[i]["name"] not in failed:
+            P.X[i], P.Y[i], P.T[i] = poses[i]
+            P.apply(i, *poses[i])
+    return failed
+
+
+def _construct(P, seed=1, log=print, step=1.0, goal=None):
     """place the movable modules, the largest first, each at the legal pose nearest the modules it connects to. A module that finds no
     pose in a pass goes to the front of the next order (CONSTRUCT_TRIES passes, deterministic; the pass with the fewest failures
     stands). A module with no legal pose is left UNPLACED (P.unplaced(i)): the source pose is taken only when it is itself legal there.
@@ -822,9 +1003,11 @@ def construct(P, seed=1, log=print, step=1.0, goal=None):
             for b in ms:
                 if a != b:
                     conn[a, b] += P.net_w[ni] / max(1, len(ms) - 1)
+    if P.blk:                              # functional blocks known: sort the board out with overlaps allowed first (blockplan.py), then seat
+        return _construct_blocks(P, conn, seed, log, step)
     best, last = None, None
     for _try in range(CONSTRUCT_TRIES):
-        failed = _construct_pass(P, order, conn, step, goal)
+        failed = _construct_pass(P, order, conn, step, goal=goal)
         last = list(order)
         if best is None or len(failed) < len(best[0]):
             best = (list(failed), list(order))
@@ -832,12 +1015,67 @@ def construct(P, seed=1, log=print, step=1.0, goal=None):
             break
         order = sorted(failed, key=lambda i: (-P.mods[i]["area"], P.mods[i]["name"])) + [i for i in order if i not in failed]
     if best[1] != last:                    # the last pass was not the best one: place it again, same order
-        failed = _construct_pass(P, best[1], conn, step, goal)
+        failed = _construct_pass(P, best[1], conn, step, goal=goal)
     for i in failed:                                             # the arranged source pose, only when it is legal where it stands
         ok, _ = P.try_pose(i, float(P.src[0][i]), float(P.src[1][i]), 0)
         if ok:
             P.X[i], P.Y[i], P.T[i] = P.src[0][i], P.src[1][i], 0
     return [P.mods[i]["name"] for i in failed if P.unplaced(i)]
+
+
+def _construct_blocks(P, conn, seed, log, step):
+    """plan with overlaps, seat the largest modules, plan the rest again round them, ... then the legal polish. A module with no legal pose
+    goes to the front of a second try over the whole tier order."""
+    from . import blockplan as BP
+    mov = [i for i in range(P.n) if not P.fixed[i]]
+    start = (P.X.copy(), P.Y.copy(), P.T.copy())
+    first = []
+    for _try in range(2):                  # what two passes cannot seat, refine does
+        P.X[:], P.Y[:], P.T[:] = start
+        for i in mov:
+            P.unplace(i)
+        seated, failed = set(), []
+        for k, tier in enumerate([first] * bool(first) + [[i for i in q if i not in first] for q in BP.tiers(P)]):
+            aim = BP.targets(P, seed=seed + k, log=log if k == 0 else (lambda t: None), hold=seated,
+                             sweeps=None if k == 0 else BP.SWEEPS // 3, start=0.0 if k == 0 else 0.6)
+            for i in mov:
+                if i not in seated:
+                    P.X[i], P.Y[i], P.T[i] = aim[0][i], aim[1][i], aim[2][i]
+            bad = _construct_pass(P, tier, conn, step, aim, seated)
+            failed += bad
+            seated |= set(tier) - set(bad)
+        if not failed:
+            break
+        first = failed + [i for i in first if i not in failed]
+    for i in sorted(failed, key=lambda i: -P.mods[i]["area"]):
+        if not _make_room(P, i, conn, step):
+            P.X[i], P.Y[i], P.T[i] = start[0][i], start[1][i], start[2][i]
+            reseat_module(P, i, step=step / 2)
+    BP.polish(P, seed=seed, log=log)
+    BP.refine(P, lambda order, aim, seated: _construct_pass(P, order, conn, step / 2, aim, seated), seed=seed, log=log)
+    BP.polish(P, seed=seed, log=log)
+    BP.tidy(P, log=log)
+    return [P.mods[i]["name"] for i in mov if P.unplaced(i)]
+
+
+def _make_room(P, i, conn, step):
+    """module i has no legal pose: the smaller movable modules round its planned spot step out, i is seated, they are seated again at the
+    nearest legal poses. Wider and wider; undone when one of them finds none. -> True when i stands"""
+    aim = (P.X.copy(), P.Y.copy(), P.T.copy())
+    mov = [j for j in range(P.n) if not P.fixed[j] and j != i and not P.unplaced(j) and P.mods[j]["area"] < P.mods[i]["area"]]
+    for reach in (6.0, 10.0, 16.0):
+        out = sorted((j for j in mov if math.hypot(aim[0][j] - aim[0][i], aim[1][j] - aim[1][i]) <= reach), key=lambda j: -P.mods[j]["area"])
+        held = set(j for j in range(P.n) if not P.unplaced(j) and j not in out)
+        for j in out:
+            P.unplace(j)
+        if not _construct_pass(P, [i], conn, step / 2, aim, held) and not _construct_pass(P, out, conn, step / 2, aim, held | {i}):
+            return True
+        for j in [i] + out:
+            P.unplace(j)
+        P.X[:], P.Y[:], P.T[:] = aim
+        for j in out:
+            P.apply(j, float(aim[0][j]), float(aim[1][j]), int(aim[2][j]))
+    return False
 
 
 def flow_goal(P):
@@ -861,16 +1099,18 @@ def flow_goal(P):
     return {int(i): (float(a), float(b), max(0.05, 0.25 * float(W[i].sum()))) for i, a, b in zip(mov, gx, gy)}
 
 
-def _construct_pass(P, order, conn, step, goal=None):
+def _construct_pass(P, order, conn, step, aim=None, seated=(), goal=None):
     for i in order:
         P.unplace(i)
-    placed = set(i for i in range(P.n) if P.fixed[i])
+    placed = set(i for i in range(P.n) if P.fixed[i]) | set(seated)
     x0, y0, x1, y1 = P.B["bbox"]
     failed = []
     for i in order:
         w = conn[i]
         pl = [j for j in placed if w[j] > 0]
-        if pl:
+        if aim is not None:
+            tx, ty = float(aim[0][i]), float(aim[1][i])
+        elif pl:
             tx = sum(w[j] * P.X[j] for j in pl) / sum(w[j] for j in pl)
             ty = sum(w[j] * P.Y[j] for j in pl) / sum(w[j] for j in pl)
         else:
@@ -882,12 +1122,25 @@ def _construct_pass(P, order, conn, step, goal=None):
         edge_mod = any(r in P.L.edge for r in P.mods[i]["members"])
         occ = P.raster(skip=P.mods[i]["members"], edge=edge_mod, skip_mod=i)
         P._ints = {}
-        for R in (6.0, 12.0, 24.0, 60.0, 200.0):
-            cands = _grid(P, i, tx, ty, R, step, placed, x0, y0, x1, y1, occ, pull)
+        mine = set(P.pn[P.pm == i].tolist()) if aim is not None else ()
+        done = 0.0
+        for R in (6.0, 12.0, 24.0, 60.0, 200.0) if aim is None else (1.0, 2.0, 4.0, 8.0, 16.0, 40.0, 200.0):
+            cands = _grid(P, i, tx, ty, R, step if R > 4.0 else step / 2, placed, x0, y0, x1, y1, occ, pull)
+            if aim is not None:            # the planned pose first: distance and a turn cost more than the wire of a half-placed board
+                cands = sorted(((c + AIM_MM * math.hypot(X - tx, Y - ty) + (0.0 if th == aim[2][i] else AIM_TURN), X, Y, th) for c, X, Y, th in cands
+                                if max(abs(X - tx), abs(Y - ty)) > done),          # the inner rings were tried and refused
+                               key=lambda q: (round(q[0], 6), q[3], q[1], q[2]))
+                done = R
+                was, top = (P.X[i], P.Y[i], P.T[i]), []
+                for c, X, Y, th in cands[:SEAT_TOP]:          # what is not seated yet stands at its planned pose
+                    P.X[i], P.Y[i], P.T[i] = X, Y, th
+                    top.append((c + 4.0 * P.crossings(mine) + P.pair_cost(mine), X, Y, th))
+                P.X[i], P.Y[i], P.T[i] = was
+                cands = sorted(top, key=lambda q: (round(q[0], 6), q[3], q[1], q[2])) + cands[SEAT_TOP:]
             n_try = 0
             for c, X, Y, th in cands:
                 n_try += 1
-                if n_try > (600 if edge_mod else 60):
+                if n_try > (600 if edge_mod or (aim is not None and R >= 40.0) else 60):      # the last rings look at the whole board: the nearest 60 all fail for one reason there
                     break
                 good, _ = P.try_pose(i, X, Y, th)
                 if good:
@@ -1337,7 +1590,13 @@ def floorplan_once(board, cons, spec, grow, args, text_in, workdir, tag, log=pri
     """one size: every start (constructive, constructive toward the signal flow, source poses), each annealed and fan-out repaired, side by
     side; then the winner's in-line parts are put in lane order (lanes.py). -> (result, Plan, board model)."""
     starts = list(STARTS) if args.start == "both" else [args.start]
-    runs = _run_starts([(board, cons, spec, grow, args, text_in, workdir, f"{tag}_{s}", s) for s in starts], log)
+    job = lambda s: (board, cons, spec, grow, args, text_in, workdir, f"{tag}_{s}", s)                      # noqa: E731
+    if len(starts) > 1 and (cons.get("placement") or {}).get("use_blocks"):      # block-first compares BLOCK_STARTS starts of its own and takes no flow goal:
+        starts, runs = ["construct"], [_one(*job("construct"))]                  # the input's poses only serve when it failed
+        if not passes(runs[0][0]):
+            starts, runs = starts + ["source"], runs + [_one(*job("source"))]
+    else:
+        runs = _run_starts([job(s) for s in starts], log)
     cands = []
     for start, r in zip(starts, runs):
         if r is None:
@@ -1434,7 +1693,7 @@ def lane_pass(win, cons, spec, args, workdir, tag, log=print):
     if P.total(ann) > P.total(res["annealed"]) + (g0 - lp.crowding()) + 1e-6 and ann["cross"] >= res["annealed"]["cross"]:
         log(say + ": refused, the written board is no better")
         return win
-    from . import placereport as PREP, ratsnest as RN
+    from . import placereport as PREP
     tw = [len(PREP.twisted_pairs(RN.board_edges(m, cls), cls)) for m in (B, RD.load(out))]
     if tw[1] > tw[0]:
         log(say + f": refused, pairs with crossing legs {tw[0]} -> {tw[1]}")
@@ -1595,7 +1854,8 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     LV.candidate("floorplan", f"{tag}-construct", P.B, {"modules": P.mods, "of": P.of}, [["cost", round(float(P.total(init)), 3)]], None, cons,
                  lane="trial", phase="construct", verdict="running", full=True)
     cap = None if start == "construct" else {"wl": init["wl"], "cross": init["cross"]}      # the source start never keeps a state worse than the one it starts the search from
-    acc, best = anneal(P, iters=args.iters, seed=args.seed, watch=LV.watcher("floorplan", tag, P, cons), cap=cap)
+    iters = 0 if start == "construct" and P.blk else args.iters      # block-first ends in its own polish: random legal moves find nothing after it
+    acc, best = anneal(P, iters=iters, seed=args.seed, watch=LV.watcher("floorplan", tag, P, cons), cap=cap)
     if True:                                     # supports the search left beyond their limit go home, from every start: the starts are compared in one state
         c0 = P.cost_parts()
         hd, hl = home_supports(P, cons, spec)
@@ -1676,9 +1936,10 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     res["legality_new"] = LG.new_issues(iss, base_in)
     res["construct_failed"] = sorted(P.noseat)
     try:                                         # crossings and wire length of the board that is written (and of the input), not of the search's model
-        res["source"] = measured(path_g, cons, spec)
-        res["annealed"] = measured(out_path, cons, spec)
+        res["source"], res["annealed"] = measured(path_g, cons, spec), measured(out_path, cons, spec)
+        res["measured"] = True
     except Exception as e:                       # noqa: BLE001 - the report must never fail the floorplan
+        res["measured"] = False
         print(f"  [{tag}] written-board metrics unavailable: {type(e).__name__}: {e}", flush=True)
     res["reverted"] = {r: w for r, w in sorted(reverted.items())}
     res["moved_modules"] = int(sum(1 for i in range(P.n) if not P.fixed[i] and (abs(P.X[i] - P.src[0][i]) > 0.05 or abs(P.Y[i] - P.src[1][i]) > 0.05 or P.T[i])))
@@ -1728,6 +1989,16 @@ def measured(path, cons, spec):
     from . import routediag as RD0
     B = RD0.load(path)
     return Plan(B, cons, spec, MD.build(B, cons, spec, arrange=False), log=lambda *a, **k: None).cost_parts()
+
+
+def undone(before, after, cons, spec):
+    """why a step after the search may not stand: it twists a pair the search had straight, or the placement costs more than what the search
+    left (its own objective, measured on both boards); "" = keep it. The never-worse gate compares with the INPUT and cannot see this."""
+    a, b = measured(before, cons, spec), measured(after, cons, spec)
+    if b["twist"] > a["twist"]:
+        return f"pair twists {a['twist']} -> {b['twist']}"
+    ca, cb = Plan.total(a), Plan.total(b)
+    return f"placement cost {ca:.0f} -> {cb:.0f} (crossings {a['cross']} -> {b['cross']})" if cb > ca + 1e-6 else ""
 
 
 NEVER_WORSE_WL_PCT = 10.0        # [floorplan] max_wl_growth_pct: written wire length over the input's, percent
@@ -1916,7 +2187,7 @@ def cmd_floorplan(a):
         print(f"floorplan: crowding unavailable: {type(e).__name__}: {e}", flush=True)
     S.mark(out)
     from . import wlrefine as WL                    # --- wire length: shorter where the fan-out, the plan and the intent allow it
-    wl = WL.stage_step(out, cons, spec, check=lambda p: fanout_blocked(p, cons, spec))
+    wl = WL.stage_step(out, cons, spec, check=lambda p: fanout_blocked(p, cons, spec), refuse=lambda b0, b1: undone(b0, b1, cons, spec))
     if wl and wl["moved"]:
         Bn = RD.load(out)
     rp = os.path.splitext(out)[0] + ".floorplan.json"
@@ -1999,7 +2270,7 @@ def cmd_floorplan(a):
         best["why_not"] = why
     try:
         w = measured(out, cons, spec)
-        print(f"  written board: crossings {w['cross']}, weighted wire length {w['wl']:.0f} (input {best['source']['cross']}, {best['source']['wl']:.0f})")
+        print(f"  written board: crossings {w['cross']}, pair twists {w['twist']}, pair lanes covered {w['pairway']:.1f} mm, weighted wire length {w['wl']:.0f} (input {best['source']['cross']}, {best['source']['wl']:.0f})")
         nw_ok, nw_why = never_worse(best["source"], w, cons)
         if not nw_ok:
             print(f"floorplan: WORSE - legal but worse than the input: {nw_why}")

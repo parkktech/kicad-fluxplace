@@ -172,21 +172,24 @@ def _via_keys(board):
 REACH_MM = 1.4                     # the farthest tie site from its pad (_ring_sites)
 
 
-def _near(board, pad, layer):
-    """the pads (any net) and the other-net tracks on `layer` a tie site of `pad` can meet."""
+def _near(board, pad):
+    """the pads (any net) and the other-net tracks (any layer: the via goes through all of them) a tie site of `pad` can meet."""
     box = pad.GetBoundingBox()
     box.Inflate(pcbnew.FromMM(REACH_MM + 1.0) + min(box.GetWidth(), box.GetHeight()) // 2)
     pads = [p for f in board.GetFootprints() if f.GetBoundingBox(False, False).Intersects(box) for p in f.Pads() if p.GetBoundingBox().Intersects(box)]
-    trks = [t for t in board.GetTracks() if t.GetNetCode() != pad.GetNetCode() and t.IsOnLayer(layer) and t.GetBoundingBox().Intersects(box)]
+    trks = [t for t in board.GetTracks() if t.GetNetCode() != pad.GetNetCode() and t.GetBoundingBox().Intersects(box)]
     return pads, trks
 
 
 def _site_free(pad, layer, x, y, cx, cy, rules, avoid, near):
-    """durable-tie site rules: the via barrel in no pad (unless `via_in_pad`), outside every keep-free rect (mm), and its stub
-    `clearance` off other-net pads and tracks on the pad's layer."""
+    """durable-tie site rules: the via in no pad (unless `via_in_pad`), `clearance` off other-net copper of every layer and outside
+    every keep-free rect (mm); its stub `clearance` off other-net pads and tracks on the pad's layer."""
     pads, trks = near
+    at = pcbnew.VECTOR2I(int(cx), int(cy))
+    far = pcbnew.FromMM(rules["via"] / 2 + rules.get("clearance", 0.2))
+    if any(o.HitTest(at, far) for o in [p for p in pads if p.GetNetCode() != pad.GetNetCode()] + trks):
+        return False
     if not rules.get("via_in_pad"):
-        at = pcbnew.VECTOR2I(int(cx), int(cy))
         if any(p.HitTest(at, pcbnew.FromMM(rules["via"]) // 2) for p in pads):
             return False
     mx, my = pcbnew.ToMM(int(cx)), pcbnew.ToMM(int(cy))
@@ -196,7 +199,7 @@ def _site_free(pad, layer, x, y, cx, cy, rules, avoid, near):
     acc = pcbnew.FromMM(rules["track"] / 2 + rules.get("clearance", 0.2))
     n = max(1, int(math.hypot(cx - x, cy - y) / pcbnew.FromMM(0.05)))
     pts = [pcbnew.VECTOR2I(int(x + (cx - x) * k / n), int(y + (cy - y) * k / n)) for k in range(n + 1)]
-    other = [o for o in pads if o.GetNetCode() != pad.GetNetCode() and o.IsOnLayer(layer)] + trks
+    other = [o for o in pads if o.GetNetCode() != pad.GetNetCode() and o.IsOnLayer(layer)] + [t for t in trks if t.IsOnLayer(layer)]
     return not any(o.HitTest(q, acc) for o in other for q in pts)
 
 
@@ -207,7 +210,7 @@ def _add_tie(board, net, pad, pours, made, rules=None, avoid=None):
     nc = board.FindNet(net)
     layer = pad_copper_lids(pad)[0]
     rules = rules or {"via": 0.6, "drill": 0.3, "track": 0.15}
-    near = _near(board, pad, layer) if avoid is not None else None
+    near = _near(board, pad) if avoid is not None else None
     radii = (0.0, 0.8, 1.1, 1.4)
     if avoid is not None and not rules.get("via_in_pad"):   # the rings start outside the pad's own copper, whatever its size
         sz = pad.GetSize(layer)

@@ -866,10 +866,10 @@ def short(rec):
             f"blocked {b['blocked_pins']}>{a['blocked_pins']} ovf {b['overflow']:.1f}>{a['overflow']:.1f}")
 
 
-def stage_step(board, cons, spec, log=None, check=None):
+def stage_step(board, cons, spec, log=None, check=None, refuse=None):
     """the placement-stage hook (`place --strategy routable`, `floorplan`): refine `board` in place unless
     `[placement.wl] enabled = false`. `check(path) -> blocked pins` (the flow's own fan-out) is run before and after; more
-    blocked pins after = the refined board is thrown away. Never fails the stage: on an error the board stays as it was.
+    blocked pins after = the refined board is thrown away; so it is when `refuse(before, after)` names a reason. Never fails the stage: on an error the board stays as it was.
     -> the record (with "line") or None."""
     import shutil
     if not enabled(cons):
@@ -882,9 +882,10 @@ def stage_step(board, cons, spec, log=None, check=None):
         if check and rec["moved"]:
             b0, b1 = check(keep), check(board)
             rec["fanout_blocked"] = [b0, b1]
-            if b1 > b0:
+            why = f"the fan-out blocks {b1} pin(s) after, {b0} before" if b1 > b0 else refuse(keep, board) if refuse else ""
+            if why:
                 shutil.copyfile(keep, board)
-                rec.update(after=rec["before"], moved=0, discarded=f"the fan-out blocks {b1} pin(s) after, {b0} before")
+                rec.update(after=rec["before"], moved=0, discarded=why)
                 rec["line"] = f"wl-refine: discarded ({rec['discarded']}); the placement is unchanged"
             json.dump(rec, open(os.path.splitext(board)[0] + ".wl-refine.json", "w"), indent=1, default=str)
     except Exception as e:

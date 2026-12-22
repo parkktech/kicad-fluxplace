@@ -168,7 +168,7 @@ def cleanup_work(work):
     base = os.path.splitext(work)[0]
     tries = work + ".try.kicad_pcb"
     tb = os.path.splitext(tries)[0]
-    for q in (work, tries, work + ".drc.json", tries + ".drc.json", _lock_of(work), _lock_of(tries),
+    for q in (work, tries, work + ".prev", work + ".drc.json", tries + ".drc.json", _lock_of(work), _lock_of(tries),
               *(b_ + e for b_ in (base, tb) for e in (".kicad_pro", ".kicad_dru", ".kicad_prl"))):
         try:
             os.unlink(q)
@@ -198,6 +198,8 @@ def measure_pair(path, B, master, slave, cons=None, limit_mm=None, kicad_cli="ki
       skew, unit     signed P - N in the budget's unit: "ps" (delay skew, when the budget is in ps) or "mm"
       limit          the target in that unit (limit_mm(master) for mm budgets, the ps target for ps budgets); None = not graded
       eq_mm, lim_eq  the same skew and limit as mm of the shorter side's copper, which is what a meander adds (ps / mean ps per mm)
+      c_eq, h_eq     centre and half-spread (mm eq) of the signed skews of all graded paths: a meander on the shared trunk shifts
+                     them together, so it aims at the centre; one path: c_eq = eq_mm, h_eq = 0
       src            basis: kicad | path"""
     from . import netlen, pairaudit as PA
     B = dict(B, file=path)
@@ -213,9 +215,15 @@ def measure_pair(path, B, master, slave, cons=None, limit_mm=None, kicad_cli="ki
         if not k:                                              # no delay per mm from the stackup: no built-in constant, the pair is unmeasured
             return dict(out, ok=False, why="PAIR_DELAY_UNKNOWN (no ps per mm from the stackup)")
         out.update(skew=ps["skew_ps"], unit="ps", limit=psb[0], eq_mm=ps["skew_ps"] / k, lim_eq=psb[0] / k)
+        ds = [x["d_ps"] / k for x in ps.get("paths") or [] if x.get("d_ps") is not None]
     else:
         lim = limit_mm(master) if callable(limit_mm) else limit_mm
         out.update(skew=ps["skew_mm"], unit="mm", limit=lim, eq_mm=ps["skew_mm"], lim_eq=lim)
+        ds = [x["d"] for x in ps.get("paths") or [] if x.get("d") is not None]
+    if len(ds) > 1:
+        out.update(c_eq=(max(ds) + min(ds)) / 2, h_eq=(max(ds) - min(ds)) / 2)
+    else:
+        out.update(c_eq=out["eq_mm"], h_eq=0.0)
     return out
 
 
@@ -528,6 +536,7 @@ def tune_pairs(board_path, out_path, pairs, limit_mm, kicad_cli="kicad-cli",
                     continue
                 tries = [0]
                 reached.add(master)
+                prev = None                                          # (graded |skew|, board copy, DRC base) before the last step
                 try:
                     for rnd in range(max_rounds):
                         B = _load_routediag(work)
@@ -540,11 +549,25 @@ def tune_pairs(board_path, out_path, pairs, limit_mm, kicad_cli="kicad-cli",
                             break
                         skew = m["skew"]
                         first.setdefault(master, abs(skew))
+                        if prev and abs(skew) >= prev[0] - 1e-6:     # the last step did not lower the graded skew: undo it, stop
+                            shutil.copy(prev[1], work)
+                            base = prev[2]
+                            log(f"    {master}/{slave}: step left the skew at {skew:+.2f} {m['unit']} (was {prev[0]:.2f}): undone")
+                            break
                         if abs(skew) <= m["limit"]:
                             break
-                        longer, shorter = (master, slave) if skew > 0 else (slave, master)
+                        # paths of a joined pair (a tap, a flow-through part) shift together: aim at the centre of their skews
+                        longer, shorter = (master, slave) if m["c_eq"] > 0 else (slave, master)
                         on_path = path_segs(B, shorter)
-                        log(f"  {master}/{slave}: skew {skew:+.2f} {m['unit']} (limit {m['limit']:.3g}) round {rnd + 1}")
+                        log(f"  {master}/{slave}: skew {skew:+.2f} {m['unit']} (limit {m['limit']:.3g}) round {rnd + 1}"
+                            + (f", paths {m['c_eq'] - m['h_eq']:+.2f}..{m['c_eq'] + m['h_eq']:+.2f} mm" if m["h_eq"] else ""))
+                        need_mm = abs(m["c_eq"]) - 0.5 * max(0.0, m["lim_eq"] - m["h_eq"])
+                        if need_mm < 0.01:
+                            log(f"    {master}/{slave}: its paths differ by {2 * m['h_eq']:.2f} mm: no shift of the trunk lowers the skew")
+                            break
+                        snap = work + ".prev"
+                        shutil.copy(work, snap)
+                        prev = (abs(skew), snap, base)
                         ok = False
                         for gap in (1.5, 3.0):                      # 1. shorten the long side
                             ok = attempt(lambda bd, g=gap: shortcut(bd, longer, max_gap_mm=g, log=log) > 0, tries)
@@ -552,7 +575,7 @@ def tune_pairs(board_path, out_path, pairs, limit_mm, kicad_cli="kicad-cli",
                                 break
                         if ok:
                             continue
-                        need_mm = abs(m["eq_mm"]) - 0.5 * m["lim_eq"]   # 2. lengthen the short side: land inside the tolerance
+                        # 2. lengthen the short side: land inside the tolerance (need_mm above, from the centre of the paths)
                         for cand in range(6):
                             for amp, pitch in ((amp_mm, 0.7), (amp_mm * 0.6, 0.5), (0.35, 0.45)):
                                 ok = attempt(lambda bd, c=cand, a=amp, p=pitch: meander_to(

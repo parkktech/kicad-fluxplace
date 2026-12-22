@@ -1,5 +1,6 @@
 """D71cv: skew target vs maximum, per-path skew and spur length on a pair with more than two terminals, KiCad as length authority."""
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -231,3 +232,22 @@ def test_track_glue_inside_a_via_annulus_is_not_counted_so_the_pair_is_measured_
     r = netlen.pair_skew(RD.load(PB.write(tmp_path, glue)), "ETH_P", "ETH_N", {})
     assert r["status"] == "ok", r
     assert abs(r["recon"]["p"]) <= netlen.RECON_TOL_MM and abs(r["recon"]["n"]) <= netlen.RECON_TOL_MM, r["recon"]
+
+
+def test_a_detour_inside_the_pad_a_leg_ends_on_is_not_counted(tmp_path):
+    """A leg ending on a transformer pad: KiCad counts the straight line from the pad centre to the exit, our sum read +0.11 mm and the
+    pair went MEASURE_DISAGREE."""
+    import pcbnew
+    from fluxplace import channel as CH
+    body = PB.fp("U1", 0, 0, [re.sub(r"\(size [\d. ]+\)", "(size 0.8 1.6)", PB.pad("1", 0, 0, "ETH_P"))])
+    f = PB.write(tmp_path, body + _seg("ETH_P", (0, 0), (0, 0.4)) + _seg("ETH_P", (0, 0.4), (3, 0.4)))
+    b = pcbnew.LoadBoard(f)
+    p = [q for q in b.GetPads()][0]
+    w = p.GetSize().x / 2e6
+    assert w > 0.2 and p.GetSize().y / 2e6 > 0.4, "the test pad must hold the bend"
+    segs = list(b.GetTracks())
+    got = sum(CH.pad_glue_saving(segs, [p]).values())
+    assert abs(got - (0.4 + w - (0.4 ** 2 + w ** 2) ** 0.5)) < 0.01
+    through = PB.write(tmp_path, body + _seg("ETH_P", (0, 0), (0, 0.4)) + _seg("ETH_P", (0, 0.4), (3, 0.4)) + _seg("ETH_P", (0, 0), (-3, 0)))
+    b = pcbnew.LoadBoard(through)
+    assert not CH.pad_glue_saving(list(b.GetTracks()), list(b.GetPads()))                              # two exits: no leg end

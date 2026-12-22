@@ -579,6 +579,14 @@ def test_landpattern_geometry_and_gate(tmp_path):
     assert not any(r == "C1" for _, r, _ in codes)
 
 
+def test_landpattern_rows_closer_together_than_the_pins():
+    """A 0603-size 6-pin part: pins 0.5 apart, its two rows 0.45 apart; turned a quarter it measures the same."""
+    g = [(str(i + 1 + 3 * r), (i - 1) * 0.5, 0.225 - 0.45 * r, 0.3, 0.25) for r in (0, 1) for i in range(3)]
+    for pads in (g, [(n, y, x, h, w) for n, x, y, w, h in g]):
+        geo = R.landpattern_geometry(pads)
+        assert (geo["pitch"], geo["rows"], geo["pins"]) == (0.5, 0.45, 6)
+
+
 def _valid_step_text(n=60):
     """A trivial STEP with >=50 CARTESIAN_POINTs — enough for
     model_file_readable() to consider it a real, parseable body (same

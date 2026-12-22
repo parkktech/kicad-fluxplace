@@ -85,6 +85,16 @@ class TestRoundTrip(unittest.TestCase):
         self.assertEqual(src.count('(type "copper")'), 6)
         self.assertIsNotNone(pcbnew.LoadBoard(self.path))
 
+    def test_the_reference_layers_are_typed_as_planes_and_the_router_reads_that(self):
+        from fluxplace import gaps, kicad_io, krtchain
+        b = pcbnew.LoadBoard(self.path)
+        b.SetCopperLayerCount(6)
+        b.Save(self.path)
+        ST.apply_to_board(self.path, "pcbway-6l-1.6-2116", backup=False)
+        self.assertEqual(kicad_io.plane_layers(pcbnew.LoadBoard(self.path)), ["In1.Cu", "In4.Cu"])
+        self.assertEqual(gaps.signal_layers(self.path), ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"])
+        self.assertEqual(krtchain.plane_plan(self.path)[0], ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"])
+
     def test_refuses_overwrite_without_replace_and_replaces_with_it(self):
         ST.apply_to_board(self.path, "generic-4l-1.6", backup=False)
         again = ST.apply_to_board(self.path, "generic-8l-1.6", backup=False)

@@ -2,6 +2,14 @@
 
 ## 2026-12-20
 
+- floorplan: block-first placement with functional blocks (overlaps allowed while sorting, then seated in tiers), twisted pairs and
+  parts in a pair's lane are costs, a part between two pins of one IC is seated for both ends
+- route / close: every signal layer is used; reference planes are typed in the board file (`stackup-define --apply`)
+- pairs: centre-line search in C with a Python fallback, same paths
+- trace-finish: `[power."NET"] island_mm = 0.8` lays copper islands of a local net (chassis, analog ground) round its routed copper, each kept only when DRC is no worse
+- a converter's catch diode is seated with it
+- `sync-nets --parts`: parts follow a changed schematic without the GUI; `[parts] prior`: previous versions are read before the network
+
 Placement and routing quality (details, keys and measurements: `docs/changes/placement-quality.md`):
 - floorplan: one incremental ratsnest for search, gate and report; rails laid as tracks count as crossings; lanes have width (`corridor.py`);
   a third start in signal-flow order; repeated circuits move and swap as one; in-line parts can be put in lane order (`lanes.py`, `[floorplan] lane_iters = 120`); starts are
