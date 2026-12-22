@@ -54,3 +54,18 @@ def test_choose_respects_legal_placement(monkeypatch):
     cons = dict(floorplan=dict(objective=[dict(kind="access", refs=["A"], at=[0,0])]))
     starts = [(dict(board=x), None, None) for x in [0, 3, 1]]
     assert ps.choose(starts, cons, None)[0]["board"] == 1
+
+
+def test_local_repair_limits(tmp_path):
+    from fluxplace.gaps import scope_refusal, priority_nets
+    a, b = tmp_path / "a", tmp_path / "b"
+    base = '(kicad_pcb (net 1 "A") (net 2 "B") (arc (net 2) (width 1)) %s)'
+    a.write_text(base % "")
+    b.write_text(base % "(via (net 1))")
+    assert not scope_refusal(a, b, dict(editable=["A"]))
+    assert "via" in scope_refusal(a, b, dict(editable=["A"], max_added_vias=0))
+    assert "outside" in scope_refusal(a, b, dict(editable=["B"]))
+    b.write_text(base.replace("width 1", "width 2") % "")
+    assert "outside" in scope_refusal(a, b, dict(editable=["A"]))
+    gaps = [dict(nets=["A", "B", "C"]), dict(nets=["B"])]
+    assert priority_nets(gaps, dict(repair_scope=dict(priority=["C"]))) == ["C", "B", "A"]

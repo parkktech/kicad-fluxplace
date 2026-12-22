@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.16.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Prioritize blocked nets and enforce local repair copper and via budgets."
+    },
+    {
       "version": "0.15.0",
       "status": "development",
       "kicad_version": "10.0",

@@ -579,7 +579,65 @@ def _cleanup_rungs(base_m, cand_m, kind):
 R6_TERMS = ("hs_pair", "rf", "power")
 
 
-def _accept(base_m, base_board, cand_m, cand_board, target_ids, cand_gaps, kind=None, protect=(), trace=None):
+
+
+def priority_nets(gaps, cons):
+    """Prioritize the operator's critical nets and repeatedly blocked targets before truncation."""
+    names = _nets(gaps)
+    policy = (cons or {}).get("repair_scope", {})
+    if not policy:
+        return names
+    priority = dict.fromkeys(policy.get("priority", []))
+    ranks = {name: i for i, name in enumerate(priority)}
+    burden = {name: sum(name in gap["nets"] for gap in gaps) for name in names}
+    return sorted(names, key=lambda name: (ranks.get(name, len(ranks)), -burden[name], name))
+
+
+def scope_refusal(before, after, scope):
+    """Enforce an explicit repair boundary, including tracks, arcs, zones and vias."""
+    from pathlib import Path
+    from .boardfile import parse, _first, _atoms
+    from collections import Counter
+    import math
+
+    def read(path):
+        tree = parse(Path(path).read_text())
+        if not tree or tree[0] != "kicad_pcb":
+            raise ValueError("Invalid repair board")
+        names = {n[1]: n[2] for n in tree[1:] if isinstance(n, list) and len(n) >= 3 and n[0] == "net"}
+        protected = Counter()
+        vias = 0
+        for item in tree[1:]:
+            if not isinstance(item, list) or item[0] not in ("via", "segment", "arc", "zone"):
+                continue
+            atoms = _atoms(_first(item, "net"))
+            name = names.get(atoms[0], atoms[0]) if atoms else ""
+            if editable is not None and (not name or name not in editable):
+                protected[(name, repr(item))] += 1
+            vias += item[0] == "via"
+        return protected, vias
+
+    editable = scope.get("editable")
+    if editable is not None:
+        if not isinstance(editable, list) or not all(isinstance(n, str) and n for n in editable):
+            raise ValueError("Expected editable net list")
+        editable = set(editable)
+    a, v0 = read(before)
+    b, v1 = read(after)
+    if a != b:
+        changed = sorted({net for net, _ in (a-b) + (b-a)})
+        return "outside repair scope: " + ", ".join(changed[:5])
+    if "max_added_vias" in scope and v1-v0 > scope["max_added_vias"]:
+        return "repair via allowance exceeded"
+    if "max_added_mm" in scope:
+        from .project_review import routing_geometry
+        limit = scope["max_added_mm"]
+        if not math.isfinite(limit) or routing_geometry(after)["length_mm"] - routing_geometry(before)["length_mm"] > limit:
+            return "repair length allowance exceeded"
+    return ""
+
+
+def _accept(base_m, base_board, cand_m, cand_board, target_ids, cand_gaps, kind=None, protect=(), trace=None, scope=None):
     """Repair guard: drcguard.accept (mode repair). base_m["gaps"] supplies the base score (R4).
     A candidate that failed a review source the base did not is refused; a pair target whose sev dropped counts as
     progress (it is removed from the target list). `trace` (a list): evaluate every rule, record one row each (B6 step 0:
@@ -606,6 +664,13 @@ def _accept(base_m, base_board, cand_m, cand_board, target_ids, cand_gaps, kind=
         bad = next((k for k, v in sorted(pc.items()) if v > pb.get(k, 0)), None)
         return f"R6 hs_pair worse {'/'.join(bad)} {pb.get(bad, 0)}->{pc[bad]}"[:120] if bad else ""
     pre = [("review", review)] + [(f"R6:{t}", r6_pairs if t == "hs_pair" else r6(t)) for t in R6_TERMS] + [("R6:power_mag", r6_mag)]
+    if scope:
+        def boundary():
+            try:
+                return scope_refusal(base_board, cand_board, scope)
+            except Exception as exc:
+                return f"repair boundary unchecked: {exc}"[:160]
+        pre.append(("repair_scope", boundary))
     why = drcguard.run_rules(pre, trace)
     if why and trace is None:
         return False, why
@@ -1061,7 +1126,7 @@ def _r_krt(base, out, gaps, ctx):
     if _krt_cmd(base, out, ["x"], ctx) is None:
         return {"status": "krt not found"}
     fb = _pair_fallback_legs(ctx)           # PHASE3F A5: a refused non-gated pair is routed by KRT, both legs in one call
-    targets = [n for n in dict.fromkeys(_nets(gaps)) if n not in protect or n in fb][:KRT_MAX]   # other pair legs: never alone
+    targets = [n for n in priority_nets(gaps, ctx["cons"]) if n not in protect or n in fb][:KRT_MAX]   # other pair legs: never alone
     if not targets:
         return {"status": "no plain net"}
     rails = set(_rail_widths(base, ctx["cons"], signal_layers(base), 0.0))
@@ -1187,7 +1252,7 @@ def _r_krt_locked(base, out, gaps, ctx):
         names = sorted({n for n in _krt_open(base, cp)} | set(_protect_levels(base, cons)))
     except Exception:                                      # noqa: BLE001
         names = []
-    targets = [n for n in dict.fromkeys(_nets(gaps)) if n not in zones and n not in rails and LP.level(n, cons, names) == LP.FREE][:KRT_LOCK_MAX]
+    targets = [n for n in priority_nets(gaps, ctx["cons"]) if n not in zones and n not in rails and LP.level(n, cons, names) == LP.FREE][:KRT_LOCK_MAX]
     if not targets:
         return {"status": "no plain net"}
     w = out + ".session.kicad_pcb"
@@ -3554,7 +3619,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     trace = []
                     try:
                         _accept(m, best, cand_m, cand_board, rctx["targets"], cand_m["gaps"], kind,
-                                _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), trace=trace)
+                                _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), trace=trace, scope=cons.get("repair_scope"))
                     except Exception as e:
                         trace.append({"rule": "guard", "status": "UNKNOWN", "detail": f"{type(e).__name__}: {e}"[:120]})
                     if all(t["status"] == "pass" for t in trace):      # refused after the guard (manifest / commit point)
@@ -3634,7 +3699,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     cand = score(cm, cm["gaps"])          # PHASE3F A2: what the candidate cost, accepted or not
                     final = out
                     ok, why = _accept(m, best, cm, out, [g["id"] for g in targets], cm["gaps"], kind,
-                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))))
+                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), scope=cons.get("repair_scope"))
                     names = _cleanup_rungs(m, cm, kind) if (not ok and why.startswith("R2 ")) else []
                     if names:
                         # cleanup: one pass per rung on the candidate; a rung that writes nothing keeps the file
@@ -3658,7 +3723,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                         clock.switch("refill_drc")
                         cand = score(cm, cm["gaps"])
                         ok, why = _accept(m, best, cm, final, [g["id"] for g in targets], cm["gaps"], kind,
-                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))))
+                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), scope=cons.get("repair_scope"))
                     clock.switch("commit")
                     if ok and man0["nets"]:                 # A3: protected copper (boardwrite manifest) stays; a pair rung releases its target pairs
                         # least release: only the target pair nets this candidate re-laid (an untouched target pair is not released)

@@ -28,3 +28,14 @@ connector target, repeat with a corresponding template list for relative
 offsets and bend for clearance from flexboard bend rectangles. A bend overlap
 also costs the square root of the overlapping area. These are preferences,
 not thermal simulations or mechanical certification.
+
+## Local repair (0.16)
+
+The optional [repair_scope] table sets priority (ordered net names), editable
+(net names allowed to change), max_added_vias and max_added_mm per repair.
+KRT shortlists order declared priorities first, then nets appearing in more
+gaps. Existing lock and pair exclusions still apply. The close loop checks
+the scope alongside existing DRC, open, high-speed and power guards, including
+after cleanup. The comparison counts native segment, arc, zone and via records,
+so even a rewritten protected zone can cause a conservative refusal. This scope
+applies to repair candidates, not initial whole-board routing.

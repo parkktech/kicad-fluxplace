@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.16.0 - 2026-12-22
+
+- Prioritize blocked nets and enforce local repair copper and via budgets. See [roadmap features](roadmap-features.md).
+
 ## 0.15.0 - 2026-12-22
 
 - Score placement candidates for electrical paths, access, spacing, repeated groups and bends. See [roadmap features](roadmap-features.md).
