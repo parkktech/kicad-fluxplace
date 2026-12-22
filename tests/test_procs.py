@@ -187,8 +187,9 @@ def test_sigint_reaps_children_of_worker_threads():
                 procs.run([sys.executable, "-u", "-c", %r])
             except BaseException:
                 pass
-        t = threading.Thread(target=work); t.start()
+        t = threading.Thread(target=work)
         try:
+            t.start()
             time.sleep(300)
         except KeyboardInterrupt:
             t.join(10)

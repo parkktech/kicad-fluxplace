@@ -139,7 +139,18 @@ def test_failed_tool_run_is_crash_and_traceback_is_recorded(tmp_path):
     assert "seeded" in log.read_text()
 
 
-def test_end_to_end_scorecard_and_baseline_compare(tmp_path):
+def test_end_to_end_scorecard_and_baseline_compare(tmp_path, monkeypatch):
+    # Exercise the actual subprocesses, with repeatable durations for the identity comparison.
+    # test_compare_runtime_needs_factor_and_floor separately checks changed durations.
+    import threading
+    from types import SimpleNamespace
+    ticks = threading.local()
+
+    def clock():
+        ticks.now = getattr(ticks, "now", 0) + 1
+        return ticks.now
+
+    monkeypatch.setattr(C, "time", SimpleNamespace(time=clock))
     ok = _board(tmp_path / "routed.kicad_pcb", routed=True)
     bare = _board(tmp_path / "bare.kicad_pcb", routed=False)
     manifest = tmp_path / "corpus.toml"

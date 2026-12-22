@@ -191,9 +191,9 @@ def test_via_min_raises_all_small_vias_bisecting_on_drc(tmp_path):
     assert w == {1: 0.5, 5: 0.45, 9: 0.6, 13: 0.5}
 
 
-def test_via_min_budget_writes_verified_prefix_and_marks_remainder(tmp_path):
+def test_via_min_budget_writes_verified_prefix_and_marks_remainder(tmp_path, monkeypatch):
     import os
-    import time
+    from types import SimpleNamespace
     from collections import Counter
     from fluxplace import viamin
     B = Brd()
@@ -208,9 +208,10 @@ def test_via_min_budget_writes_verified_prefix_and_marks_remainder(tmp_path):
     out = str(tmp_path / "partial.kicad_pcb")
     calls = []
 
+    monkeypatch.setattr(viamin, "time", SimpleNamespace(monotonic=lambda: len(calls) * .02))
+
     def fake_drc(path, cli):
         calls.append(path)
-        time.sleep(0.02)
         raised = [t for t in pcbnew.LoadBoard(path).GetTracks() if t.GetWidth() >= mm(0.5)]
         return Counter({("clearance", ("all-at-once",)): 1}) if len(raised) == 3 else Counter(), (0, 0)
 
