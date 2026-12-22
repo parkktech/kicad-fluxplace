@@ -1,5 +1,11 @@
 # Change log (moved from the README)
 
+## 0.13.0 - 2026-12-22
+
+- Build review measures planar copper length, vias, DRC findings, opens and candidate runtime.
+- Consignment checks require recent stock and price evidence for the exact distributor model.
+- Router status allows the supervisor to write the final result after the router exits.
+
 ## 0.12.0 - 2026-12-22
 
 - Fab and deliver now report order readiness, verify JLCPCB picks and price build quantities with spares.

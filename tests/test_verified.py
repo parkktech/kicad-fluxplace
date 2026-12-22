@@ -240,6 +240,10 @@ def test_build_metrics(tmp_path):
             revision="rev", recipe="recipe", toolchain="tools")))
     save()
     assert not check()
+    measured = dict(boards=[v.digest(board)] * 2, baseline=dict(vias=0), candidate=dict(vias=1))
+    result = regression(p, work, board, board, "rev", measured)
+    assert "candidate disagrees with measured vias" in result["issues"]
+    assert result["deltas"]["vias"] == 1
     candidate["metrics"].update(drop_mv=None, vias=1)
     candidate["seed"] = 4
     save()

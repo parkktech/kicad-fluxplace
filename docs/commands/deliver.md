@@ -13,3 +13,9 @@ A failed lookup leaves the line unresolved. For explicit consignments provide
 a current [sourcing report](sourcing.md) with distributor stock and price breaks.
 Without a report, a fresh matching distributor cache entry is required.
 A refusal is recorded in the fab folder. Never submit an earlier package after a refusal.
+
+Consigned parts require a DigiKey or Mouser record less than 24 hours old with a
+matching catalog MPN, usable lifecycle, quantity pricing and enough stock for
+the minimum purchase. Old reports without lookup times or exact catalog numbers
+cannot establish readiness. Refresh them with the existing sourcing command.
+ORDER.txt shows the chosen source and its lookup time.

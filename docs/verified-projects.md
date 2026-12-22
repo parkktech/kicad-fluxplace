@@ -96,7 +96,13 @@ review.json in the job directory before verification. Supply revision, toolchain
 recipe and two objects named baseline and candidate. Each contains board (SHA256),
 seed, metrics, and three artifact descriptors named measurements, bom and positions.
 Each descriptor has file (relative to the job) and sha256. Use the same recipe,
-toolchain and seed for both runs. The operator supplies and validates measurements.
+toolchain and seed for both runs. Verification measures opens, DRC findings, planar track length (including arcs)
+and via counts from both boards. For new jobs the worker also records elapsed
+pipeline seconds. The routing field of verify_candidate exposes those values
+even when review.json is absent. Omit these measured keys from the supplied
+metrics or supply matching values. Any discrepancy blocks approval. Provide
+the baseline pipeline time from a comparable run. The review fingerprint binds
+the automatic results to the board hashes and the operator report.
 The comparison cannot confirm the router actually used the specified seed.
 
 Metrics are opens, drc, return_path_breaks, peak_temp_c, drop_mv, pair_skew_ps,

@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.13.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Measured routing regressions, exact distributor evidence for consigned parts and reliable router final status."
+    },
+    {
       "version": "0.12.0",
       "status": "development",
       "kicad_version": "10.0",
