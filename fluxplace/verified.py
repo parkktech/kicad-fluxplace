@@ -89,6 +89,7 @@ def evidence(data):
 TOOLS = {
     "project_changes": ("Compare job inputs to current design, ten changes from offset index.", ("job", "index")),
     "project_status": ("Report the design revision, stage and unresolved evidence.", ()),
+    "component_options": ("Rank qualified distributor offers for one populated MPN.", ("ref",)),
     "component_evidence": ("Read the selected component and its recorded limits.", ("ref",)),
     "explain_finding": ("Read a component evidence issue by zero-based index.", ("index",)),
     "propose_change": ("Preview the fixed pipeline recipe and its input hashes.", ()),
@@ -223,6 +224,11 @@ class Project:
                 issues.append({"ref": ref, "reason": "missing or mismatched MPN"})
             elif part.get("fp") and row["footprint"] != f"{part['lib']}:{part['fp']}":
                 issues.append({"ref": ref, "reason": "footprint changed"})
+            if row:
+                from .qualification import qualify
+                failures, margins = qualify(part, row)
+                if failures:
+                    issues.append(dict(ref=ref, reason=failures, margins=margins))
             if policy is not None and row:
                 from .project_review import selection
                 reasons = selection(row, part, policy, facts)
@@ -236,6 +242,11 @@ class Project:
                   "version": __version__, "issues": len(issues), "first": issues[:3]}
         if name == "project_status":
             return status
+        if name == "component_options":
+            from .qualification import shortlist
+            if policy is None or args["ref"] not in mapped:
+                raise ValueError("Need selection_review and a known component")
+            return shortlist(spec["components"], mapped, args["ref"], policy)
         if name == "component_evidence":
             return [p for p in data["parts"] if p["ref"] == args["ref"]]
         if name == "explain_finding":

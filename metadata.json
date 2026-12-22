@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.14.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Check sourced ratings and rank component offers at aggregate build demand."
+    },
+    {
       "version": "0.13.0",
       "status": "development",
       "kicad_version": "10.0",

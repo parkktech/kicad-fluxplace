@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.14.0 - 2026-12-22
+
+- Check sourced ratings and rank component offers at aggregate build demand. See [roadmap features](roadmap-features.md).
+
 ## 0.13.0 - 2026-12-22
 
 - Build review measures planar copper length, vias, DRC findings, opens and candidate runtime.
