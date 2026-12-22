@@ -560,6 +560,8 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
         layers = fabcaps.board_layer_count(board)
     else:
         match, layers = None, None
+    if not layers or not match:
+        reasons.append("Board layer count or thickness unavailable")
     lines = [f"Boards {qty}, layers {layers}, thickness {match[1] if match else '?'} mm",
              f"DRC {drc}, review {review}", f"Profile {cons.get('fab', {}).get('profile', 'unspecified')}"]
     for kind in ("stiffener", "bend"):
@@ -571,8 +573,17 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
         for section in ("gerbers", "drill", "place"):
             if not inventory.get(section):
                 reasons.append("Missing " + section + " inventory")
-        if not os.path.isfile(os.path.join(directory, "drc.json")):
+        report_path = os.path.join(directory, "drc.json")
+        if not os.path.isfile(report_path):
             reasons.append("Missing drc.json")
+        else:
+            with open(report_path) as stream:
+                report = json.load(stream)
+            for field in ("violations", "unconnected_items"):
+                if not isinstance(report, dict) or not isinstance(report.get(field), list):
+                    reasons.append("Missing DRC section " + field)
+                elif report[field]:
+                    reasons.append(f"DRC {field} {len(report[field])}")
         for section, files in inventory.items():
             for name in files:
                 path = os.path.join(directory, section, name)

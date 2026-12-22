@@ -1,6 +1,6 @@
 """JLCPCB upload set, written beside the PCBWay one (fab.emit -> <out>/jlcpcb/).
 
-    jlcpcb/<stem>-gerbers.zip   copper, mask, silk, paste, outline + PTH/NPTH drills (no fab/courtyard/user layers)
+    jlcpcb/<stem>-gerbers.zip   copper, mask, silk, paste, outline + PTH/NPTH drills (declared flex drawings only)
     jlcpcb/BOM-JLCPCB.csv       Comment, Designator, Footprint, LCSC Part #
     jlcpcb/CPL-JLCPCB.csv       Designator, Mid X, Mid Y, Layer, Rotation (JLC rotation corrections applied)
     jlcpcb/CONSIGNED.txt        parts with no LCSC pick: refs, MPN, reason (JLC marks them customer-supplied)
@@ -146,10 +146,11 @@ def previous_picks(prev_bom):
     if prev_bom and os.path.isfile(prev_bom):
         for r in csv.DictReader(open(prev_bom, newline="", encoding="utf-8", errors="replace")):
             m = _LCSC_NOTE.search(r.get("Notes") or "")
-            if r.get("Supplier") == "JLCPCB" and r.get("MPN") and r.get("Supplier PN"):
-                picks[r["MPN"].strip()] = r["Supplier PN"].strip()
-            elif m and r.get("MPN"):
-                picks[r["MPN"].strip()] = m.group(1)
+            code = r.get("Supplier PN") if r.get("Supplier") == "JLCPCB" else m.group(1) if m else None
+            if code and r.get("MPN"):
+                mpn = r["MPN"].strip()
+                if picks.setdefault(mpn, code.strip()) != code.strip():
+                    raise ValueError("Conflicting previous C-numbers for " + mpn)
     return picks
 
 
@@ -197,7 +198,7 @@ def _bom_groups(parts, picks):
     for ref, p in parts.items():
         if p["dnp"] or p["excl_bom"] or p.get("excl_pos"):     # excl_pos: hand-fitted after assembly (a plugged-in card, a screw), no placement
             continue
-        key = (p["value"], p["fp"], picks[ref][0] or "")
+        key = (p["value"], p["fp"], picks[ref][0] or "", p["mpn"])
         groups.setdefault(key, []).append(ref)
     return groups
 
@@ -214,7 +215,7 @@ def write_bom_cpl(parts, picks, pos_csv, out_dir, rotations=None, fixes=None):
     with open(os.path.join(out_dir, "BOM-JLCPCB.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
-        lines = [(val, sorted(refs, key=_nkey), fp, code) for (val, fp, code), refs in groups.items()]
+        lines = [(val, sorted(refs, key=_nkey), fp, code) for (val, fp, code, _), refs in groups.items()]
         for val, refs, fp, code in sorted(lines, key=lambda line: _nkey(line[1][0])):
             w.writerow([val, ",".join(refs), fp, code])
     rules, warn = rotations if rotations is not None else rotation_rules()
@@ -231,7 +232,7 @@ def write_bom_cpl(parts, picks, pos_csv, out_dir, rotations=None, fixes=None):
                 negative.append(ref)
             if r["Package"] not in (fixes or {}) and not any(rx.match(r["Package"]) for rx, *_ in rules):
                 viewer.setdefault(r["Package"], []).append(ref)
-            if warn and not re.match(r"[RCL]_\d{4}", r["Package"]):
+            if warn and r["Package"] not in (fixes or {}) and not re.match(r"[RCL]_\d{4}", r["Package"]):
                 uncorrected.append(ref)
             rows.append([ref, "%.4fmm" % x, "%.4fmm" % y, "Bottom" if side == "bottom" else "Top", "%.4f" % rot])
             seen.add(ref)
@@ -243,7 +244,7 @@ def write_bom_cpl(parts, picks, pos_csv, out_dir, rotations=None, fixes=None):
     consigned = sorted((r for r in keep if not picks[r][0]), key=_nkey)
     thin = sorted((r for r in keep if picks[r][0] and picks[r][1].startswith("thin")), key=_nkey)
     with open(os.path.join(out_dir, "CONSIGNED.txt"), "w") as f:
-        f.write("CONSIGNED: no LCSC pick. Leave the LCSC Part # blank on JLCPCB's BOM page and mark them customer-supplied.\n")
+        f.write("CONSIGNED: blank LCSC picks. Only explicitly consigned lines are approved for owner supply. Check ORDER.txt.\n")
         for r in consigned:
             f.write("%s\t%s\t%s\n" % (r, parts[r]["mpn"] or parts[r]["value"], picks[r][1]))
         hand = sorted((r for r, p in parts.items() if p.get("excl_pos") and not p["dnp"] and not p["excl_bom"]), key=_nkey)
@@ -276,6 +277,8 @@ def drawings(cons):
                 side = {"top": "t", "bottom": "b", "front": "t", "back": "b"}.get(str(row.get("side", "")).lower())
                 if prefix and side and float(row.get("thickness", 0)) > 0:
                     target = f"{prefix}{side}_{float(row['thickness']):g}"
+            if not re.fullmatch(r"User[.]\d+", layer) or not re.fullmatch(r"[A-Za-z0-9_+.-]+", name):
+                raise ValueError("Invalid flex drawing layer " + layer)
             if name in result and result[name] != target:
                 raise ValueError("Conflicting drawing specifications for " + layer)
             result[name] = target
@@ -317,15 +320,22 @@ def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, r
         parts = board_parts(board)
         _fill_mpns(board, parts)
         picks = pick_lcsc(parts, cons, prev_bom, check, log)
+        from . import lcsc
+        order = None
+        if lcsc.selected(cons) or prev_bom:
+            order, _ = lcsc.order(parts, picks, cons or {}, check, distributors)
+            for line in order:
+                if line["result"] == "short":
+                    for ref in line["refs"]:
+                        picks[ref] = (line["code"], "thin: need %d, stock %d" % (line["need"], line["stock"]))
         stem = os.path.splitext(os.path.basename(board))[0]
         names = write_gerber_zip(os.path.join(out, "gerbers"), os.path.join(out, "drill"), os.path.join(jdir, stem + "-gerbers.zip"), cons)
         s = write_bom_cpl(parts, picks, pos_csv, jdir, rotations, {r["footprint"]: r for r in
                           (cons or {}).get("jlcpcb", {}).get("fix", [])})
         if s["negative"]:
             log("WARN negative placement coordinates: " + ", ".join(s["negative"]))
-        from . import lcsc
-        if lcsc.selected(cons) or prev_bom:
-            s["order"], _ = lcsc.order(parts, picks, cons or {}, check, distributors)
+        if order is not None:
+            s["order"] = order
         s.update(files=sorted(os.listdir(jdir)), gerber_files=names)
         log("jlcpcb set -> %s  (%d BOM refs, %d consigned, %d thin, %d CPL rows)" % (jdir, s["bom_refs"], len(s["consigned"]), len(s["thin"]), s["cpl_rows"]))
         if s["rot_warn"]:

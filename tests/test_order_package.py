@@ -136,3 +136,68 @@ def test_review_and_missing_files_block_order(tmp_path):
     reasons = fab.order_summary(None, tmp_path, dict(fab=dict(profile=["pcbway", "jlcpcb"])), {}, "FAIL", "FAIL")
     assert {"DRC FAIL", "Review FAIL", "Missing drc.json", "JLCPCB sourcing not checked"} <= set(reasons)
     assert (tmp_path / "ORDER.txt").read_text().startswith("NOT READY")
+
+
+def test_fab_ready_then_delivery_rechecks_stock(tmp_path, monkeypatch):
+    import cli
+    from pathlib import Path
+    board = tmp_path / "demo.kicad_pcb"
+    board.write_text('''(kicad_pcb (general (thickness 1.6))
+(layers (0 "F.Cu" signal) (31 "B.Cu" signal)
+  )
+(setup (aux_axis_origin 11 7))
+(footprint "Lib:A" (layer "F.Cu") (at 1 2)
+(property "Reference" "U1") (property "MPN" "MP-1")))''')
+    out = tmp_path / "package"
+    toml = tmp_path / "demo.toml"
+    toml.write_text('[fab]\nprofile="jlcpcb-standard"\n[bom]\nquantity_target=5\n[sourcing.lcsc]\n"MP-1"="C123"\n')
+    from fluxplace import constraints, drcfull
+    def run(args, log):
+        dest = Path(args[args.index("--output") + 1])
+        if "gerbers" in args:
+            assert "--use-drill-file-origin" not in args
+            for ext in ("gtl", "gbl", "gm1"):
+                (dest / ("demo." + ext)).write_text("gerber")
+        elif "drill" in args:
+            assert args[args.index("--drill-origin") + 1] == "absolute"
+            (dest / "demo.drl").write_text("drill")
+        elif "pos" in args:
+            assert "--use-drill-file-origin" not in args
+            dest.write_text("Ref,Package,PosX,PosY,Rot,Side\nU1,A,1,-2,0,top\n")
+        elif "drc" in args:
+            dest.write_text('{"violations": [], "unconnected_items": []}')
+        return True
+    calls = []
+    def fake(code, by_code):
+        assert code == "C123" and by_code
+        calls.append(code)
+        return listing(stock=20 if len(calls) == 1 else 10)
+    monkeypatch.setattr(L, "lookup", fake)
+    monkeypatch.setattr(J, "rotation_rules", lambda: ([], None))
+    monkeypatch.setattr(fab, "_run", run)
+    monkeypatch.setattr(fab.GC, "run_stage", lambda *a, **kw: dict(word="PASS", blocking=False))
+    monkeypatch.setattr(drcfull, "complete", lambda board, data: data)
+    fab.emit(str(board), str(out), formats=[], cons=constraints.load(str(toml)), review="PASS")
+    assert "2 layers, jlcpcb-standard" in (out / "MANIFEST.txt").read_text()
+    assert (out / "ORDER.txt").read_text().startswith("READY")
+    args = SimpleNamespace(board=str(board), fab_dir=str(out), constraints=str(toml), quantity=None,
+                           prev_bom=None, prev_delivery=None, sourcing_json=None)
+    with pytest.raises(SystemExit, match="NOT READY"):
+        cli._deliver_jlc(args)
+    assert calls == ["C123", "C123"]
+    assert "short 1" in (out / "ORDER.txt").read_text()
+
+
+@pytest.mark.parametrize("grade", ["CN_LOW", "ERR", "CN_ABSENT"])
+def test_sourcing_blocks_incomplete_lines(tmp_path, monkeypatch, grade):
+    import cli
+    file = tmp_path / "map.json"
+    file.write_text('{"U1":"MP-1"}')
+    monkeypatch.setattr(S, "check", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(L, "check", lambda terms, **kw: {
+        term: dict(grade=grade, row=listing(stock=1) if grade == "CN_LOW" else None) for term in terms})
+    args = SimpleNamespace(board=None, mpn_map=str(file), qty=1, constraints=None, sourcing_need=1,
+                           sourcing_refresh=False, sourcing_both=False, china=True, cn_need=None, json=None)
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_sourcing(args)
+    assert exc.value.code == 1

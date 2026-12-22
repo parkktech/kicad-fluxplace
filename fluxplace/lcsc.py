@@ -136,7 +136,7 @@ def check(mpns, need=100, cache_path=None, refresh=False, log=print, budget=None
         key = "code:" + mpn if by_code else mpn
         hit = None if refresh else cache.get(key)
         age = time.time() - (hit or {}).get("_t", 0)
-        if hit and hit.get("_neg") and age < NEG_TTL:
+        if hit and hit.get("_neg") and 0 <= age < NEG_TTL:
             out[mpn] = err(hit.get("why") or "cached failure")
             continue
         if hit and not hit.get("_neg") and 0 <= age < CACHE_TTL and (not by_code or "tiers" in (hit.get("row") or {})):
@@ -171,8 +171,9 @@ def check(mpns, need=100, cache_path=None, refresh=False, log=print, budget=None
         log(f"    lcsc: lookup budget {budget:g} s spent, {left} part(s) UNCHECKED (rerun continues from the cache)")
     S.cache_save(CACHE_NAME, cache_dir, cache)
     for part, result in out.items():
-        if not result.get("why") or ("code:" + part if by_code else part) in cache and result.get("why") != "lookup budget spent":
-            result["checked"] = cache["code:" + part if by_code else part]["_t"]
+        saved = cache.get("code:" + part if by_code else part, {})
+        if not result.get("why") or saved.get("why") == result["why"]:
+            result["checked"] = saved.get("_t")
     return out
 
 
@@ -196,7 +197,7 @@ def price(row, need):
 def selected(cons):
     profiles = (cons or {}).get("fab", {}).get("profile", [])
     src = (cons or {}).get("sourcing", {})
-    return bool(src.get("china") or src.get("buy") == "lcsc" or src.get("lcsc")
+    return bool(src.get("consign") or src.get("china") or src.get("buy") == "lcsc" or src.get("lcsc")
                 or any(str(p).lower().startswith("jlcpcb") for p in
                        (profiles if isinstance(profiles, list) else [profiles])))
 
@@ -216,12 +217,20 @@ def evaluate(mpn, code, hit, need, src):
     row = hit.get("row") or {}
     result = dict(mpn=mpn, code=code, need=need, checked=hit.get("checked"), stock=row.get("stock"),
                   unit=None, ext=None, kind="unknown", result="unknown", why=hit.get("why", "not checked"))
+    if not code and not mpn:
+        result.update(result="missing", why="no MPN")
+        return result
+    if hit.get("grade") == "ERR":
+        return result
     if hit.get("grade") == "CN_ABSENT":
         result.update(result="missing", why="not catalogued")
+        return result
     if not row or row.get("lcsc") != code or not re.fullmatch(r"C[0-9]+", code or "") or row.get("pseudo"):
         return result
+
     def norm(s):
         return re.sub(r"\s+", "", s or "").casefold()
+
     model = norm(row.get("mfr"))
     if not mpn or not model or model not in {norm(mpn), norm(src.get("cn_alias", {}).get(mpn))}:
         result.update(result="wrong model", why="listed as " + str(row.get("mfr")))
@@ -234,10 +243,12 @@ def evaluate(mpn, code, hit, need, src):
         result["why"] = "invalid price tiers"
         return result
     result.update(offer, need=offer["buy"], kind=kind)
-    if row.get("stock") is None:
+    if type(row.get("stock")) is not int or row["stock"] < 0:
         result["why"] = "stock unknown"
     elif row["stock"] < result["need"]:
         result.update(result="short", why="insufficient stock")
+    elif not result["checked"]:
+        result["why"] = "no lookup time"
     elif not offer["unit"] or kind == "unknown":
         result["why"] = "price or class unavailable"
     else:
@@ -281,16 +292,27 @@ def order(parts, picks, cons, batch, distributors=None):
         line = evaluate(mpn, code, hits.get(code, {}), need, src)
         line["refs"] = sorted(refs)
         if consign:
-            other = (distributors or {}).get(mpn, {})
+            if distributors is None:
+                saved = sourcing.cache_load(sourcing.CACHE_NAME).get(mpn, {})
+                if saved and not saved.get("_neg") and 0 <= time.time() - saved["_t"] < sourcing.CACHE_TTL:
+                    saved = dict(digikey=saved.get("dk"), mouser=saved.get("mo"), checked=saved["_t"])
+                else:
+                    saved = {}
+                other = saved
+            else:
+                other = distributors.get(mpn, {})
+            line["checked"] = other.get("checked")
             line.update(kind="consigned", why="no confirmed distributor stock")
             options = []
             for name in ("digikey", "mouser"):
                 data = other.get(name)
                 if not data or len(data) < 6 or not data[5] or not isinstance(data[0], int):
                     continue
+                if data[4] and str(data[4]).casefold() != mpn.casefold():
+                    continue
                 unit, minimum = sourcing.unit_price_at(data[5], need)
                 buy = max(need, minimum or 1)
-                if unit and data[0] >= buy and not any(b in str(data[1]).lower() for b in sourcing.BAD):
+                if unit and unit > 0 and data[0] >= buy and not any(b in str(data[1]).lower() for b in sourcing.BAD):
                     options.append((unit * buy, name, unit, buy, data[0]))
             if options:
                 ext, source, unit, buy, stock = min(options)
@@ -309,7 +331,8 @@ def order(parts, picks, cons, batch, distributors=None):
         same = [r for r in rows if r["code"] == code]
         if len(same) > 1:
             for r in same:
-                r.update(result="unknown", why="conflicting MPNs share one C-number")
+                if r["result"] == "OK":
+                    r.update(result="unknown", why="conflicting MPNs share one C-number")
     return sorted(rows, key=lambda r: -(r["ext"] or 0)), hits
 
 

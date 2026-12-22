@@ -1485,7 +1485,7 @@ def _dk_mouser_best(by, qty, cache_path):
 
 def check_china(facts, cons, cache_path=None, log=lambda m: None):
     """[sourcing] china = true -> every MPN must be in the JLCPCB/LCSC
-    library with stock >= cn_need (default 100). A part DigiKey has and LCSC
+    library with stock covering the build and the configured floor. A part DigiKey has and LCSC
     does not is an import on the assembly line. CN_ABSENT/CN_NONE FAIL,
     CN_LOW WARN; waive per part with a consign note.
     A fab that buys by MPN (PCBWay turnkey, see _turnkey_buy) does not draw from LCSC: CN_LOW is then graded on the
@@ -1495,14 +1495,19 @@ def check_china(facts, cons, cache_path=None, log=lambda m: None):
     if not src.get("china"):
         return []
     from . import lcsc as L
-    need = int(src.get("cn_need", 100))
+    need = int(src.get("cn_need", 1))
     alias = src.get("cn_alias", {}) or {}      # our MPN -> the string LCSC lists it under
     mpn_map = facts.get("mpn_map", {})
     by = {}
     for ref, mpn in mpn_map.items():
         by.setdefault(mpn, []).append(ref)
     res0 = L.check([alias.get(m, m) for m in by], need=need, cache_path=cache_path, log=log)
-    res = {m: res0[alias.get(m, m)] for m in by}
+    res = {m: dict(res0[alias.get(m, m)]) for m in by}
+    needs = {}
+    for m, item in res.items():
+        needs[m] = L.need_for(len(by[m]), (cons.get("bom") or {}).get("quantity_target", 1), src)
+        if item.get("row"):
+            item["grade"] = L.grade(item["row"], needs[m])
     low = {m: by[m] for m, r in res.items() if r["grade"] == "CN_LOW"}
     turnkey = bool(low) and _turnkey_buy(cons)
     if turnkey:
@@ -1520,7 +1525,7 @@ def check_china(facts, cons, cache_path=None, log=lambda m: None):
             out.append(_f(FAIL, "CN_NONE", f"{' '.join(refs)} {mpn}: LCSC {row.get('lcsc')} "
                           f"has 0 stock", refs=refs))
         elif r["grade"] == "CN_LOW":
-            lcsc = f"LCSC {row.get('lcsc')} stock {row.get('stock')} < {need}"
+            lcsc = f"LCSC {row.get('lcsc')} stock {row.get('stock')} < {needs[mpn]}"
             if turnkey and mpn in dm:
                 want = len(refs) * qty
                 ok = dm[mpn] >= want
