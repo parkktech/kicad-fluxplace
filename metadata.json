@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.24.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Compare diverse congestion forecasts and retain valid placement predictions."
+    },
+    {
       "version": "0.23.0",
       "status": "development",
       "kicad_version": "10.0",

@@ -228,3 +228,21 @@ def test_a_try_that_squeezes_through_is_refused(monkeypatch):
     assert PL._more_violations("clean", "worse", 3) and not PL._more_violations("clean", "worse", 4)      # worth it for four nets, not for three
     assert not PL._more_violations("old", "worse", 1)                                                    # a dirty board is the gate's business
     assert not PL._more_violations("old", "no such report")
+
+
+def test_forecast_diversity_and_partial_failure(monkeypatch):
+    starts = [cand(str(i), 5-i, 10, i) for i in range(5)]
+    starts[3][0]["annealed"]["corridor"] = 0
+    for i in (0, 1, 2, 4):
+        starts[i][0]["annealed"]["corridor"] = 2
+    seen = []
+    def plan(name, *_):
+        seen.append(name)
+        if name == "0":
+            raise ValueError("incomplete")
+        return (0, 0, .1 if name == "3" else .9, 15)
+    monkeypatch.setattr(PS, "plan_key", plan)
+    winner = PS.choose(starts, {}, None)
+    assert seen == ["0", "3", "4"]
+    assert winner is starts[3]
+    assert winner[0]["placement_forecast"]["compared"] == 2

@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.24.0 - 2026-12-22
+
+- Compare diverse congestion forecasts and retain valid placement predictions. See [roadmap features](roadmap-features.md).
+
 ## 0.23.0 - 2026-12-22
 
 - Track replicated block dependencies and reuse verified MCP expansions. See [roadmap features](roadmap-features.md).

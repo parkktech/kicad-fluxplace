@@ -133,3 +133,12 @@ the templates even when omitted from inputs. Absolute paths and symlink
 aliases are refused. Repeated reads reuse an expansion only while all source
 hashes match. session_usage reports expanded and block_hits. A new session
 can use recent_jobs to detect stale results after template edits.
+
+## Placement forecasts (0.24)
+
+After legality, support distance, pair twists and configured objectives,
+the planner compares up to three nondominated placements. It reserves
+room for lower corridor pressure and fewer crossings when those improve
+on the cheapest start. A missing forecast no longer discards successful
+forecasts. With none available the original cost ranking decides. The
+winner records placement_forecast when the comparison ran.

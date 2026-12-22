@@ -3,6 +3,7 @@ single number decides: the candidates that none other beats on every measure (cr
 are put through the planner's global router (plan-route, the predictor the route stage trusts) and the best plan wins; the
 floorplan cost decides between equal plans.  `[floorplan] route_judge = true` routes the best two for real (lookahead.lean_krt, the
 throw-away copy placetour judges with) and fewer opens, then vias, then copper wins; off by default: it costs two routing runs."""
+import math
 import os
 
 TOP = 3
@@ -36,6 +37,21 @@ def front(rows):
         if not any((all(x <= y for x, y in zip(b, a)) and (b != a or j < i)) for j, b in enumerate(rows) if j != i):
             out.append(i)
     return out
+
+
+def shortlist(rows):
+    """Preserve cost, free-lane and low-crossing alternatives for the planner."""
+    candidates = sorted(front(rows), key=lambda i: (rows[i][2], i))
+    if len(candidates) <= TOP:
+        return candidates
+    kept = [candidates[0]]
+    for metric in (3, 0, 1):
+        if len(kept) >= TOP:
+            break
+        best = min(candidates, key=lambda i: rows[i][metric])
+        if rows[best][metric] < min(rows[i][metric] for i in kept):
+            kept.append(best)
+    return (kept + [i for i in candidates if i not in kept])[:TOP]
 
 
 def plan_key(path, cons, spec):
@@ -88,31 +104,42 @@ def choose(cands, cons, spec, log=print):
     if len(ok) == 1:
         return ok[0]
     rows = [measures(r) for r in ok]
-    keep = sorted(front(rows), key=lambda i: rows[i][2])[:TOP]
+    keep = shortlist(rows)
     if len(keep) > 1:
         keys = {}
         for i in keep:
             try:
                 k = plan_key(ok[i][0]["board"], cons, spec)
-            except Exception as e:                           # noqa: BLE001 - the predictor is advice: without it the cost decides
+                if len(k) != 4 or not all(math.isfinite(x) for x in k):
+                    raise ValueError("invalid plan metrics")
+            except Exception as e:
                 log(f"plan of start {ok[i][0]['start']} unavailable: {type(e).__name__}: {e}")
-                keys = {j: (0, 0, 0.0, 0.0) for j in keep}
-                break
+                continue
             keys[i] = k
-        keep.sort(key=lambda i: (keys[i][:3], round(keys[i][3] / max(1.0, min(v[3] for v in keys.values())), 2), rows[i][2], rows[i][0], rows[i][1]))
-        log("choice between " + "; ".join(f"{ok[i][0]['start']}: plan {keys[i][3]:.0f} (failures {keys[i][1]}, risk {keys[i][2]:g}), crossings {rows[i][0]}, cost {rows[i][2]:.0f}" for i in keep))
+        if keys:
+            scale = max(1.0, min(v[3] for v in keys.values()))
+            keep = sorted(keys, key=lambda i: (keys[i][:3], round(keys[i][3] / scale, 2),
+                                                rows[i][2], rows[i][0], rows[i][1]))
+            log("choice between " + "; ".join(
+                f"{ok[i][0]['start']}: plan {keys[i][3]:.0f} (failures {keys[i][1]}, risk {keys[i][2]:g}), "
+                f"crossings {rows[i][0]}, cost {rows[i][2]:.0f}" for i in keep))
+        else:
+            keep.sort(key=lambda i: (rows[i][2], rows[i][0], rows[i][1]))
+        for i in keep:
+            ok[i][0]["placement_forecast"] = dict(plan=keys.get(i), measures=rows[i],
+                                                    compared=len(keys), candidates=len(rows))
     if len(keep) > 1 and (cons.get("floorplan") or {}).get("route_judge") is True:
         real = {i: route_key(ok[i][0]["board"], cons, spec, ok[i][0]["board"][:-len(".kicad_pcb")] + ".judge") for i in keep[:2]}
         if all(v is not None for v in real.values()):
             keep = sorted(real, key=lambda i: real[i])
+            for i in keep:
+                ok[i][0]["placement_forecast"]["routed"] = real[i]
             log("routed: " + "; ".join(f"{ok[i][0]['start']}: {real[i][0]} open, {real[i][1]} vias, {real[i][2]:.0f} mm" for i in keep))
     return ok[keep[0]]
 
 
 def placement_penalties(parts, settings):
     """Score declared placement objectives in mm, using transformed pads and courtyards."""
-    import math
-
     def point(node):
         ref, _, number = node.partition(":")
         part = parts[ref]
