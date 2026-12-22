@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.28.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Preflight candidate resource budgets and guide recovery after interruption."
+    },
+    {
       "version": "0.27.0",
       "status": "development",
       "kicad_version": "10.0",

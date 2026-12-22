@@ -74,21 +74,31 @@ def placement(project, original, candidate):
     return issues
 
 
-def attempt_limit(project, revision):
-    """Called under the exclusive launch lease. Count interrupted attempts too."""
+def launch_budget(project, revision, hashes):
+    """Preflight only. Running board routes are never stopped on a timer."""
     import json
-    maximum = project.config.get("max_attempts")
-    if maximum is None:
-        return
-    if type(maximum) is not int or maximum < 1:
-        raise ValueError("Invalid max_attempts")
+    import shutil
+    config = project.config
+    for key in ("max_attempts", "max_input_bytes", "min_free_bytes"):
+        if key in config and (type(config[key]) is not int or config[key] < 1):
+            raise ValueError("Invalid " + key)
+    size = sum(project.file(rel).stat().st_size for rel in hashes)
+    remaining = shutil.disk_usage(project.root).free - size
     count = 0
     for path in project.root.glob("candidate-*/job.json"):
+        if path.parent.is_symlink() or path.is_symlink():
+            continue
         record = json.loads(project.file(path).read_text())
         if record["manifest"] == project.path.name and record["revision"] == revision:
             count += 1
-    if count >= maximum:
-        raise ValueError("Candidate attempt limit reached for this revision")
+    blockers = []
+    if count >= config.get("max_attempts", math.inf):
+        blockers.append("Candidate attempt limit reached for this revision")
+    if size > config.get("max_input_bytes", math.inf):
+        blockers.append("Project exceeds max_input_bytes")
+    if remaining < config.get("min_free_bytes", 0):
+        blockers.append("Insufficient workspace for isolated copy")
+    return dict(attempts=count, input_bytes=size, free_after_copy=remaining, blockers=blockers)
 
 
 METRICS = ("opens", "drc", "return_path_breaks", "peak_temp_c", "drop_mv",

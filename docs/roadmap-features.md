@@ -172,3 +172,16 @@ inspection. JLCPCB sourcing documents can refresh. Each Gerber archive
 entry must match its source bytes, including renamed flex drawings. Extra,
 duplicate and missing entries block release. This checks local consistency,
 without authenticating the origin of an externally supplied package.
+
+## Candidate budgets and recovery (0.28)
+
+propose_change previews the attempt count, snapshot bytes, estimated free
+space after copying and blockers. Set positive integers max_attempts,
+max_input_bytes or min_free_bytes in the verified manifest. The launch
+lease protects the second budget check. Each job saves its recipe, input
+hashes and budget. These controls cover local launches and snapshot space.
+
+After reconnecting use recent_jobs then job_status. next_operation suggests
+polling an active job, verifying a current successful review, or preparing a
+fresh candidate after interruption. A broken checkpoint cannot authorize a
+promotion. Retries use new isolated inputs and count against the same limit.

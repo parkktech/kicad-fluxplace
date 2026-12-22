@@ -284,9 +284,23 @@ class Project:
                     cancelled.touch()
                     os.killpg(proc.pid, signal.SIGTERM)
                 state = work / "state.json"
+                phase = "cancelled" if cancelled.exists() else phase
+                try:
+                    checkpoint = json.loads(self.file(state).read_text()) if state.exists() else {}
+                    if not isinstance(checkpoint, dict):
+                        raise ValueError("invalid checkpoint")
+                except (OSError, ValueError):
+                    checkpoint = {"error": "Unreadable checkpoint"}
+                if phase in ("running", "unconfirmed"):
+                    action = "job_status"
+                elif (code == 0 and phase == "finished" and checkpoint.get("stage") == "review"
+                      and checkpoint.get("verdict") == "pass" and not checkpoint.get("not_ready")
+                      and fingerprint([self.manifest_hash, self.inputs(), __version__]) == job["revision"]):
+                    action = "verify_candidate"
+                else:
+                    action = "propose_change"
                 return {"job": work.name, "exit": code, "cancelled": cancelled.exists(),
-                        "phase": "cancelled" if cancelled.exists() else phase,
-                        "state": json.loads(self.file(state).read_text()) if state.exists() else {},
+                        "phase": phase, "state": checkpoint, "next_operation": action,
                         "log": str(work / "job.log")}
         hashes = self.inputs()
         if name == "project_changes":
@@ -370,7 +384,9 @@ class Project:
                 raise ValueError("Finding index out of range")
             return issues[index]
         if name == "propose_change":
-            return dict(status, inputs=hashes, flow="constructive", through="review")
+            from .project_review import launch_budget
+            return dict(status, inputs=hashes, flow="constructive", through="review",
+                        budget=launch_budget(self, revision, hashes))
         if name == "run_candidate":
             if args["revision"] != revision or c["stage"] != "layout" or issues:
                 raise ValueError("Stale revision, stage restriction or unresolved evidence")
@@ -378,8 +394,10 @@ class Project:
                 raise ValueError("A job is already active")
             boardlock.guard(board)
             with self.lease() as lease:
-                from .project_review import attempt_limit
-                attempt_limit(self, revision)
+                from .project_review import launch_budget
+                budget = launch_budget(self, revision, hashes)
+                if budget["blockers"]:
+                    raise ValueError(", ".join(budget["blockers"]))
                 work = Path(tempfile.mkdtemp(prefix="candidate-", dir=self.root))
                 for rel, expected in hashes.items():
                     target = work / "inputs" / rel
@@ -395,7 +413,8 @@ class Project:
                        "--flow", "constructive", "--to", "review"]
                 with (work / "job.log").open("wb") as log:
                     jobrunner.publish(work / "job.json", {"revision": revision, "manifest": self.path.name,
-                                                        "job": work.name, "inputs": hashes})
+                                                        "job": work.name, "inputs": hashes,
+                                                        "budget": budget, "flow": "constructive", "through": "review"})
                     wrapper = [sys.executable, jobrunner.__file__, str(lease.fileno())]
                     proc = subprocess.Popen(wrapper + cmd, cwd=work, start_new_session=True,
                                             pass_fds=(lease.fileno(),), stdin=subprocess.DEVNULL,
@@ -405,7 +424,7 @@ class Project:
             return dict(status, job=work.name)
         if job["revision"] != revision or cancelled.exists() or code != 0:
             raise ValueError("Candidate stale, cancelled, incomplete or failed")
-        state = json.loads((work / "state.json").read_text())
+        state = json.loads(self.file(work / "state.json").read_text())
         candidate = Path(state["board"]).resolve(strict=True)
         if not candidate.is_relative_to(work) or candidate.suffix != ".kicad_pcb":
             raise ValueError("Unexpected output path")

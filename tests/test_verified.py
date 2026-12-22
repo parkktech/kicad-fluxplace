@@ -320,3 +320,20 @@ def test_block_changes_invalidate_only_expansion(tmp_path):
     block.unlink()
     with pytest.raises(FileNotFoundError):
         p.call("project_status", {})
+
+
+def test_candidate_preflight_and_restart(tmp_path):
+    p = project(tmp_path)
+    p.config.update(max_input_bytes=1, min_free_bytes=2**60)
+    preview = p.call("propose_change", {})
+    assert len(preview["budget"]["blockers"]) == 2
+    with pytest.raises(ValueError, match="max_input_bytes"):
+        p.call("run_candidate", dict(revision=preview["revision"]))
+    assert not list(tmp_path.glob("candidate-*"))
+    work = tmp_path / "candidate-stopped"
+    work.mkdir()
+    v.jobrunner.publish(work/"job.json", dict(job=work.name, manifest=p.path.name, revision=preview["revision"]))
+    (work/"state.json").write_text("{")
+    result = v.Project(p.path).call("job_status", dict(job=work.name))
+    assert result["phase"] == "interrupted"
+    assert result["state"]["error"] and result["next_operation"] == "propose_change"

@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.28.0 - 2026-12-22
+
+- Preflight candidate resource budgets and guide recovery after interruption. See [roadmap features](roadmap-features.md).
+
 ## 0.27.0 - 2026-12-22
 
 - Bind delivery to exported CAM inputs and verify every JLCPCB archive entry. See [roadmap features](roadmap-features.md).
