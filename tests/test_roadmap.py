@@ -23,3 +23,12 @@ def test_aggregate_before_price_and_exclude_stale():
     assert result["required"] == 10
     assert result["offers"][0]["usd"] == 12 and not result["offers"][0]["issues"]
     assert result["offers"][1]["issues"] == ["insufficient stock"]
+
+
+def test_unverified_alternative_is_never_clean():
+    spec = dict(ref="U1", mpn="X", qualification=dict(package="P"))
+    alt = dict(mpn="Y", offers=[dict(usd=[[1]])])
+    rows = Q.shortlist([spec], {"U1": dict(mpn="X", alternatives=[alt])}, "U1",
+                       dict(quantity=1, max_age_days=2), {})["offers"]
+    reasons = next(r["issues"] for r in rows if r["mpn"] == "Y")
+    assert {"unpriced", "unverified datasheet or land pattern", "incomplete substitution contract"} <= set(reasons)

@@ -215,6 +215,8 @@ class Project:
                    for k, minimum in (("quantity", 1), ("max_age_days", 0))):
                 raise ValueError("Invalid stock policy")
             facts = board_facts(board)
+        from collections import Counter
+        populated = Counter(s.get("mpn") for s in spec["components"] if not s.get("dnp"))
         for part in spec["components"]:
             ref = part["ref"]
             if part.get("dnp"):
@@ -231,7 +233,7 @@ class Project:
                     issues.append(dict(ref=ref, reason=failures, margins=margins))
             if policy is not None and row:
                 from .project_review import selection
-                reasons = selection(row, part, policy, facts)
+                reasons = selection(row, part, dict(policy, quantity=policy["quantity"] * populated[part["mpn"]]), facts)
                 if reasons:
                     issues.append(dict(ref=ref, reason=reasons))
         for row in mapped.values():
@@ -246,7 +248,7 @@ class Project:
             from .qualification import shortlist
             if policy is None or args["ref"] not in mapped:
                 raise ValueError("Need selection_review and a known component")
-            return shortlist(spec["components"], mapped, args["ref"], policy)
+            return shortlist(spec["components"], mapped, args["ref"], policy, hashes)
         if name == "component_evidence":
             return [p for p in data["parts"] if p["ref"] == args["ref"]]
         if name == "explain_finding":

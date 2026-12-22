@@ -40,7 +40,7 @@ def qualify(spec, part):
     return issues, margins
 
 
-def shortlist(specs, parts, ref, policy):
+def shortlist(specs, parts, ref, policy, hashes=None):
     from .sourcing import unit_price_at
     selected = parts[ref]
     group = [s for s in specs if not s.get("dnp") and s.get("mpn") == selected["mpn"]]
@@ -50,9 +50,17 @@ def shortlist(specs, parts, ref, policy):
     rows = []
     for candidate in [selected, *selected.get("alternatives", [])]:
         failures = set()
+        ds = candidate.get("datasheet") or {}
+        if hashes is not None and (not ds.get("file") or not ds.get("sha256") or
+                                   hashes.get(ds["file"]) != ds["sha256"] or
+                                   not ds.get("pin_check_by") or not ds.get("land_check_by")):
+            failures.add("unverified datasheet or land pattern")
         for spec in group:
             if not spec.get("qualification"):
                 failures.add("no qualification contract")
+            if candidate is not selected and not all((spec.get("qualification") or {}).get(k)
+                                                    for k in ("pinout", "polarity", "limits")):
+                failures.add("incomplete substitution contract")
             failures.update(qualify(spec, candidate)[0])
             for key in ("package", "footprint"):
                 if not candidate.get(key) or candidate[key] != parts.get(spec["ref"], {}).get(key):
@@ -70,7 +78,7 @@ def shortlist(specs, parts, ref, policy):
             buy = need
             tiers = offer.get("usd", [])
             fee = offer.get("assembly_usd")
-            if (not tiers or not number(fee) or fee < 0 or not all(
+            if (not isinstance(tiers, list) or not tiers or not all(isinstance(t, list) and len(t) == 2 for t in tiers) or not number(fee) or fee < 0 or not all(
                     type(q) is int and q > 0 and number(u) and u > 0 for q, u in tiers)):
                 reasons.add("unpriced")
             else:
