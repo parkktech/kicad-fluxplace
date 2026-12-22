@@ -154,3 +154,19 @@ def test_worker_records_exit_and_excludes_second_writer(tmp_path):
                                   pass_fds=(lease.fileno(),), cwd=tmp_path)
     assert proc.wait(timeout=10) == 7
     assert json.loads((tmp_path / "exit.json").read_text()) == {"exit": 7}
+
+
+def test_input_changes(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    rev = p.call("project_status", {})["revision"]
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: Mock())
+    job = p.call("run_candidate", dict(revision=rev))["job"]
+    spec = dict(components=[dict(ref="U1", mpn="Y", sheet="power")],
+                requirements=[dict(id=str(i)) for i in range(12)])
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    result = p.call("project_changes", dict(job=job, index=0))
+    assert result["changes"][1]["sheet"] == "power"
+    assert result["next"] == 10 and "routing" in result["affected"]
+    assert len(p.call("project_changes", dict(job=job, index=10))["changes"]) == 4
+    with pytest.raises(ValueError, match="stale"):
+        p.call("verify_candidate", dict(job=job))

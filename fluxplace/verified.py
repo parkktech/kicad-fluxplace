@@ -87,6 +87,7 @@ def evidence(data):
 
 
 TOOLS = {
+    "project_changes": ("Compare job inputs to current design, ten changes from offset index.", ("job", "index")),
     "project_status": ("Report the design revision, stage and unresolved evidence.", ()),
     "component_evidence": ("Read the selected component and its recorded limits.", ("ref",)),
     "explain_finding": ("Read a component evidence issue by zero-based index.", ("index",)),
@@ -195,6 +196,9 @@ class Project:
                         "state": json.loads(self.file(state).read_text()) if state.exists() else {},
                         "log": str(work / "job.log")}
         hashes = self.inputs()
+        if name == "project_changes":
+            from .impact import changes
+            return changes(self, work, hashes, args["index"])
         revision = fingerprint([self.manifest_hash, hashes, __version__])
         data = json.loads(self.file(c["components"]).read_text())
         issues = evidence(data)
@@ -248,7 +252,7 @@ class Project:
                    "--flow", "constructive", "--to", "review"]
             with self.lease() as lease, (work / "job.log").open("wb") as log:
                 jobrunner.publish(work / "job.json", {"revision": revision, "manifest": self.path.name,
-                                                    "job": work.name})
+                                                    "job": work.name, "inputs": hashes})
                 wrapper = [sys.executable, jobrunner.__file__, str(lease.fileno())]
                 proc = subprocess.Popen(wrapper + cmd, cwd=work, start_new_session=True,
                                         pass_fds=(lease.fileno(),), stdin=subprocess.DEVNULL,

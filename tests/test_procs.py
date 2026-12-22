@@ -222,6 +222,11 @@ def test_install_leaves_an_ignored_sigint_alone():
 
 def test_forked_worker_does_not_own_the_parents_children():
     """a fork pool worker inherits the handler; Pool.terminate() SIGTERMs it; the parent's router must survive"""
+    # Fork from a single-threaded interpreter, never an xdist worker.
+    subprocess.run([sys.executable, "-c", textwrap.dedent("""
+    import os, sys
+    from fluxplace import procs
+    SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
     p = procs.popen(SLEEP)
     try:
         r, w = os.pipe()
@@ -238,6 +243,7 @@ def test_forked_worker_does_not_own_the_parents_children():
         assert p.poll() is None and p.pid in procs._LIVE
     finally:
         procs.reap_all(grace=1.0)
+    """)], timeout=15, check=True)
 
 
 def test_a_recycled_pid_is_not_killed():
