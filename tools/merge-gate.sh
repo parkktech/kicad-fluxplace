@@ -72,7 +72,9 @@ done
 rm -f "$wfile"; wfile=
 echo "$branch $(git -C "$WT" rev-parse --short HEAD) pid $$ started $(date +%H:%M:%S) load $(cut -d' ' -f1 /proc/loadavg)" > "$LOCKDIR/slot$got.info"
 echo "merge-gate: slot $got ($(cut -d' ' -f1 /proc/loadavg) load)" >&2
-head0=$(git -C "$WT" rev-parse HEAD); dirty0=$(git -C "$WT" status --porcelain --untracked-files=no | wc -l)
+head0=$(git -C "$WT" rev-parse HEAD) || exit 2
+git -C "$WT" diff --quiet HEAD -- || { echo "merge-gate: commit tracked changes before testing"; exit 2; }
+dirty0=$(git -C "$WT" status --porcelain --untracked-files=no | wc -l)
 echo "merge-gate: queue: testing HEAD $head0 ($WT, $dirty0 modified tracked files) - merge exactly this sha" >&2
 echo "merge-gate: testing sha ${head0:0:12} branch $branch started $(date '+%F %T')"
 W=${GATE_WORKERS:-8}; PT=("$PY" -m pytest -q -p no:cacheprovider -rfE --continue-on-collection-errors)
@@ -97,10 +99,14 @@ case $rc in 0|1) ;; *) echo "merge-gate: suite did not complete (pytest rc=$rc)"
 grep -qE '^=*.*[0-9]+ (passed|failed).* in [0-9.]+s' "$out" || { echo "merge-gate: no completed summary line"; tail -5 "$out"; exit 2; }
 grep -qE '[0-9]+ errors? during collection|Interrupted' "$out" && { echo "merge-gate: collection errors / interrupted"; grep -E 'ERROR collecting|Interrupted' "$out" | head; exit 2; }
 [ $rc -eq 1 ] && ! grep -qE '^(FAILED|ERROR) ' "$out" && { echo "merge-gate: rc=1 without failure rows"; exit 2; }
-rep=; if [ "${GATE_REPLAY:-0}" = 1 ] && [ -d "$WT/tests/replay" ]; then   # slow tier: serial, own timeout, same baseline
+rep=; if [ "${GATE_REPLAY:-0}" = 1 ]; then
+  [ -d "$WT/tests/replay" ] || { echo "merge-gate: requested replay suite missing"; exit 2; }   # slow tier: serial, own timeout, same baseline
   rout=$(mktemp); GATE_REPLAY=1 run_group "$rout" 7200 -s tests/replay; rrc=$?
   echo "merge-gate: replay $(grep -E '^(REPLAY|CANARY) ' "$rout" | tr '\n' ';')"; echo "merge-gate: replay $(tail -1 "$rout")"
   case $rrc in 0|1) ;; *) echo "merge-gate: replay did not complete (pytest rc=$rrc)"; tail -5 "$rout"; rm -f "$rout"; exit 2;; esac
+  if { [ "$rrc" = 1 ] && ! grep -qE '^(FAILED|ERROR) ' "$rout"; } || tail -1 "$rout" | grep -Eq '[1-9][0-9]* skipped'; then
+    echo "merge-gate: incomplete replay or skipped cases"; tail -8 "$rout"; rm -f "$rout"; exit 2
+  fi
   rep=$(grep -E '^(FAILED|ERROR) ' "$rout"); rm -f "$rout"
 fi
 head1=$(git -C "$WT" rev-parse HEAD); dirty1=$(git -C "$WT" status --porcelain --untracked-files=no | wc -l)

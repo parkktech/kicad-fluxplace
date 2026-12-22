@@ -7,6 +7,13 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 PY = os.environ.get("PY", "/usr/bin/python3")
 ROUTER_DIR = os.environ.get("REPLAY_ROUTER_DIR", "")
 ROUTER_PY = os.environ.get("REPLAY_ROUTER_PY", "")
+if not ROUTER_PY or not ROUTER_DIR:
+    from fluxplace import routerloc
+    try:
+        resolved = routerloc.resolve(ROUTER_DIR, ROUTER_PY)
+        ROUTER_DIR, ROUTER_PY = resolved["dir"], resolved["py"]
+    except RuntimeError:
+        pass
 JAR = os.environ.get("REPLAY_FREEROUTING_JAR", os.path.expanduser("~/tools/freerouting-2.5.0.jar"))
 ROUTER_OK = all(os.path.exists(p) for p in (ROUTER_DIR, ROUTER_PY, JAR))
 FLAGS = ["--flow", "constructive", "--router", "krt-whole", "--router-dir", ROUTER_DIR, "--router-py", ROUTER_PY,

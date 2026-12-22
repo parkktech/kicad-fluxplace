@@ -29,7 +29,7 @@ def write_board(d, body, name="in.kicad_pcb", outline=(0, 0, 40, 30), pro=True):
     txt = open(p).read().replace('(31 "B.Cu" signal)', '(6 "In2.Cu" signal) (31 "B.Cu" signal)')
     plane = (f'(zone (net 1) (net_name "GND") (layer "In2.Cu") (hatch edge 0.5) (polygon (pts (xy {x0 + 1} {y0 + 1}) (xy {x1 - 1} {y0 + 1}) '
              f'(xy {x1 - 1} {y1 - 1}) (xy {x0 + 1} {y1 - 1}))))\n')
-    open(p, "w").write(txt.rstrip().rstrip(")") + plane + ")\n")
+    open(p, "w").write(txt.rstrip().removesuffix(")") + plane + ")\n")
     if pro:
         with open(os.path.splitext(p)[0] + ".kicad_pro", "w") as fh:
             json.dump(PRO, fh)

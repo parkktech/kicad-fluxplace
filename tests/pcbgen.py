@@ -54,7 +54,7 @@ def four_layers(path):
     layers stay F / In1 / B; apply it to a fixture whose pairs are audited."""
     txt = open(path).read().replace('(31 "B.Cu" signal)', '(6 "In2.Cu" signal) (31 "B.Cu" signal)')
     plane = '(zone (net 1) (net_name "GND") (layer "In2.Cu") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 100 0) (xy 100 80) (xy 0 80))))\n'
-    open(path, "w").write(txt.rstrip().rstrip(")") + plane + ")\n")
+    open(path, "w").write(txt.rstrip().removesuffix(")") + plane + ")\n")
     return path
 
 

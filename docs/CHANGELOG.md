@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.29.0 - 2026-12-22
+
+- Expand seeded board coverage and reject incomplete release checks. See [roadmap features](roadmap-features.md).
+
 ## 0.28.0 - 2026-12-22
 
 - Preflight candidate resource budgets and guide recovery after interruption. See [roadmap features](roadmap-features.md).

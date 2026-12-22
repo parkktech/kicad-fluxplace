@@ -185,3 +185,13 @@ After reconnecting use recent_jobs then job_status. next_operation suggests
 polling an active job, verifying a current successful review, or preparing a
 fresh candidate after interruption. A broken checkpoint cannot authorize a
 promotion. Retries use new isolated inputs and count against the same limit.
+
+## Release regression coverage (0.29)
+
+The mandatory golden suite includes seeded four-layer boards with shuffled
+footprints and copper, mixed sides, rotations, placement loop scores and
+voltage-drop estimates, plus 200 purchasing scenarios. The merge gate
+requires a committed tracked tree. For batch releases request the slow
+replay suite with GATE_REPLAY=1. Missing or skipped replay cases block that
+gate. The replay harness uses the normal router locator with explicit
+REPLAY_ROUTER_DIR and REPLAY_ROUTER_PY taking precedence.

@@ -148,3 +148,24 @@ def test_unset_replay_keeps_normal_baseline(tmp_path, monkeypatch):
     gate = _gate(tmp_path, _wt(tmp_path), {"GATE_RESULTS": str(tmp_path / "results")})
     output, _ = gate.communicate(timeout=60)
     assert gate.returncode == 0 and "unbound variable" not in output, output
+
+
+def test_gate_rejects_dirty_tree_and_absent_or_skipped_replay(tmp_path):
+    wt = _wt(tmp_path)
+    env = dict(GATE_RESULTS=str(tmp_path/"results"), GATE_REPLAY="1")
+    tracked = wt/"tests/test_ok.py"
+    original = tracked.read_text()
+    tracked.write_text(original + "\n")
+    gate = _gate(tmp_path, wt, env)
+    output, _ = gate.communicate(timeout=60)
+    assert gate.returncode == 2 and "commit tracked changes" in output
+    tracked.write_text(original)
+    gate = _gate(tmp_path, wt, env)
+    output, _ = gate.communicate(timeout=60)
+    assert gate.returncode == 2 and "requested replay suite missing" in output
+    replay = wt/"tests/replay"
+    replay.mkdir()
+    (replay/"test_skip.py").write_text("import pytest\ndef test_skip(): pytest.skip('fixture')\n")
+    gate = _gate(tmp_path, wt, env)
+    output, _ = gate.communicate(timeout=60)
+    assert gate.returncode == 2 and "incomplete replay" in output
