@@ -105,7 +105,7 @@ def manifest_problems(fab_dir):
     return out
 
 
-def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None, cons=None, jlc_prev_bom=None):
+def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None, cons=None, jlc_prev_bom=None, review="not confirmed", live=True):
     """Write the full fab package for `board` under `out/`. Returns a dict summary
     (drc verdict, files written). Never raises on a single stage failing — it records
     the failure in the manifest so the engineer sees exactly what did and didn't emit."""
@@ -150,9 +150,12 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
         log("FAIL " + m)
 
     # JLCPCB upload set beside the PCBWay one (jlcset.py)
-    jlc = jlcset.emit(board, out, pos_path, cons, jlc_prev_bom, jlc_lookup(cons, jlc_prev_bom, log), log)
+    jlc = jlcset.emit(board, out, pos_path, cons, jlc_prev_bom, jlc_lookup(cons, jlc_prev_bom, log, live=live), log)
     if "error" not in jlc:
-        xcheck.extend(fabxcheck.check(board, bom=os.path.join(out, "jlcpcb", "BOM-JLCPCB.csv"), assembly=True))
+        try:
+            xcheck.extend(fabxcheck.check(board, bom=os.path.join(out, "jlcpcb", "BOM-JLCPCB.csv"), assembly=True))
+        except (OSError, ValueError) as exc:
+            xcheck.append(f"{fabxcheck.CODE}: {exc}")
         if xcheck:
             done["xcheck"] = "FAIL"
     done["jlcpcb"] = "FAIL" if "error" in jlc or jlc.get("cpl_missing") else True
@@ -262,7 +265,11 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
                 f.write(f"FILE         : {sdir}/{name}  ({size} bytes)\n")
     log(f"fab package -> {out}  (DRC {verdict})")
     files.update(fmt_files)
-    return {"out": out, "drc": verdict, "violations": nviol,
+    problems = manifest_problems(out) + xcheck
+    if gerber["blocking"]:
+        problems.append("Gerber check failed")
+    reasons = order_summary(board, out, cons, jlc, verdict, review, problems, log=log)
+    return {"order_problems": reasons, "out": out, "drc": verdict, "violations": nviol,
             "unconnected": nunc, "stages": done, "files": files,
             "xcheck": xcheck, "gerber": gerber, "gerber_blocking": gerber["blocking"]}
 
@@ -332,6 +339,10 @@ def deliver(fab_dir, out_dir, name, docs=(), extras=(), centroid_name=None,
     os.makedirs(out_dir, exist_ok=True)
     zip_path = os.path.join(out_dir, name + ".zip")
     manifest = _manifest_files(fab_dir)
+    for section, names in manifest.items():
+        for filename in names:
+            if not os.path.isfile(os.path.join(fab_dir, section, filename)):
+                raise ValueError("Missing manifest file " + section + "/" + filename)
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.join(tmp, name)
         os.makedirs(root)
@@ -525,3 +536,103 @@ def upload_package(board, out, project_dir=None, log=print):
             log(f"  removed stale {f} from package")
     log(f"upload package: {len(written)} files -> {out}")
     return written
+
+
+def order_summary(board, directory, cons, jlc, drc, review, problems=(), destination=None, log=print):
+    """Write the purchasing decision independently of the CAM inventory."""
+    from . import fabcaps, lcsc
+    import zipfile
+    cons = cons or {}
+    flex = cons.get("flexboard", {})
+    qty = cons.get("bom", {}).get("quantity_target", 1)
+    reasons = list(problems)
+    if not drc.startswith("PASS"):
+        reasons.append("DRC " + drc)
+    if review != "PASS":
+        reasons.append("Review " + review)
+    if jlc.get("error"):
+        reasons.append(jlc["error"])
+    if jlc.get("cpl_missing"):
+        reasons.append("Missing placements " + ", ".join(jlc["cpl_missing"]))
+    if board and os.path.isfile(board):
+        with open(board, errors="replace") as f:
+            match = re.search(r"\(thickness\s+([\d.]+)\)", f.read())
+        layers = fabcaps.board_layer_count(board)
+    else:
+        match, layers = None, None
+    lines = [f"Boards {qty}, layers {layers}, thickness {match[1] if match else '?'} mm",
+             f"DRC {drc}, review {review}", f"Profile {cons.get('fab', {}).get('profile', 'unspecified')}"]
+    for kind in ("stiffener", "bend"):
+        entries = flex.get(kind, [])
+        lines.append(f"{kind} drawings ({len(entries)})")
+        lines.extend(str(r) for r in entries)
+    try:
+        inventory = _manifest_files(directory)
+        for section in ("gerbers", "drill", "place"):
+            if not inventory.get(section):
+                reasons.append("Missing " + section + " inventory")
+        if not os.path.isfile(os.path.join(directory, "drc.json")):
+            reasons.append("Missing drc.json")
+        for section, files in inventory.items():
+            for name in files:
+                path = os.path.join(directory, section, name)
+                if not os.path.isfile(path) or not os.path.getsize(path):
+                    reasons.append("Missing or empty " + section + "/" + name)
+        drawings = jlcset.flex_files(os.path.join(directory, "gerbers"), cons)
+        for filename in drawings.values():
+            if filename not in inventory.get("gerbers", []):
+                reasons.append("Missing CAM drawing " + filename)
+        if flex.get("stiffener"):
+            for row in flex["stiffener"]:
+                mapped = jlcset.drawings({"flexboard": dict(flex, stiffener=[row], bend=[])})
+                if any(k == v for k, v in mapped.items()):
+                    reasons.append("Stiffener material, side or thickness unresolved")
+        if lcsc.selected(cons) or "order" in jlc or drawings:
+            reasons.extend(jlcset.check(directory, [], []))
+            if set(jlc.get("files", [])) != set(inventory.get("jlcpcb", [])):
+                reasons.append("JLCPCB inventory changed, rerun fab")
+            for name in ("BOM-JLCPCB.csv", "CPL-JLCPCB.csv"):
+                if not os.path.isfile(os.path.join(directory, "jlcpcb", name)):
+                    reasons.append("Missing " + name)
+            archive = next((f for f in jlc.get("files", []) if f.endswith("-gerbers.zip")), None)
+            if not archive:
+                reasons.append("Missing JLCPCB Gerber archive")
+            else:
+                with zipfile.ZipFile(os.path.join(directory, "jlcpcb", archive)) as z:
+                    for section, rx in (("gerbers", jlcset.GERBER_EXT), ("drill", jlcset.DRILL_EXT)):
+                        for name in inventory.get(section, []):
+                            if rx.search(name) and name not in z.namelist():
+                                reasons.append("Missing JLCPCB file " + name)
+                    names = z.namelist()
+                    for ext in (".gtl", ".gbl", ".drl"):
+                        if not any(n.lower().endswith(ext) for n in names):
+                            reasons.append("Missing JLCPCB " + ext)
+                    if not any(n.lower().endswith((".gm1", ".gko")) for n in names):
+                        reasons.append("Missing JLCPCB outline")
+                    for target in drawings:
+                        if target not in names:
+                            reasons.append("Missing JLCPCB drawing " + target)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        reasons.append(str(exc))
+    rows = jlc.get("order", [])
+    if "order" in jlc and not rows and jlc.get("bom_refs"):
+        reasons.append("No confirmed order lines")
+    if lcsc.selected(cons) and "order" not in jlc:
+        reasons.append("JLCPCB sourcing not checked")
+    if "order" in jlc:
+        lines.extend(lcsc.describe(rows, qty, cons.get("sourcing", {})))
+        reasons.extend(",".join(r["refs"]) + " " + r["result"] + " " + r["why"]
+                       for r in rows if r["result"] != "OK")
+    else:
+        lines.append("JLCPCB sourcing not selected. Component pricing unknown.")
+    lines.extend(["Consigned: " + ", ".join(r for row in rows if row["kind"] == "consigned" for r in row["refs"]),
+                  "Hand-fitted: " + ", ".join(jlc.get("hand", [])), "Check in placement viewer:"])
+    lines.extend(fp + " " + " ".join(refs) for fp, refs in jlc.get("viewer", {}).items())
+    if jlc.get("negative"):
+        lines.append("WARN negative placements: " + ", ".join(jlc["negative"]))
+    verdict = "NOT READY" if reasons else "READY"
+    path = os.path.join(destination or directory, "ORDER.txt")
+    with open(path, "w") as f:
+        print(verdict, *lines, *dict.fromkeys(reasons), sep="\n", file=f)
+    log(f"{verdict} - {path}")
+    return reasons

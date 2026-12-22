@@ -139,7 +139,7 @@ def check(mpns, need=100, cache_path=None, refresh=False, log=print, budget=None
         if hit and hit.get("_neg") and age < NEG_TTL:
             out[mpn] = err(hit.get("why") or "cached failure")
             continue
-        if hit and not hit.get("_neg") and age < CACHE_TTL:
+        if hit and not hit.get("_neg") and 0 <= age < CACHE_TTL and (not by_code or "tiers" in (hit.get("row") or {})):
             out[mpn] = {"grade": grade(hit.get("row"), need), "row": hit.get("row")}
             continue
         if fatal:
@@ -171,7 +171,7 @@ def check(mpns, need=100, cache_path=None, refresh=False, log=print, budget=None
         log(f"    lcsc: lookup budget {budget:g} s spent, {left} part(s) UNCHECKED (rerun continues from the cache)")
     S.cache_save(CACHE_NAME, cache_dir, cache)
     for part, result in out.items():
-        if not result.get("why"):
+        if not result.get("why") or ("code:" + part if by_code else part) in cache and result.get("why") != "lookup budget spent":
             result["checked"] = cache["code:" + part if by_code else part]["_t"]
     return out
 
@@ -228,7 +228,11 @@ def evaluate(mpn, code, hit, need, src):
         return result
     kind = ("basic" if row.get("basic") else "preferred" if row.get("preferred") else
             "extended" if row.get("library") == "expand" else "unknown")
-    offer = price(row, need)
+    try:
+        offer = price(row, need)
+    except (TypeError, KeyError, ValueError, OverflowError):
+        result["why"] = "invalid price tiers"
+        return result
     result.update(offer, need=offer["buy"], kind=kind)
     if row.get("stock") is None:
         result["why"] = "stock unknown"

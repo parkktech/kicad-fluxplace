@@ -182,13 +182,67 @@ def _deliver_jlc(a):
     cons = C.load(a.constraints)
     pos = os.path.join(a.fab_dir, "place", "pos.csv")
     if not a.board or not os.path.isfile(pos):
-        return
+        raise SystemExit("deliver: missing board or placement file")
+    if a.quantity is not None:
+        cons.setdefault("bom", {})["quantity_target"] = a.quantity
     prev_bom = a.prev_bom or (DV.prev_files(a.prev_delivery).get("bom") if a.prev_delivery else None)
     log = lambda m: print(m, flush=True)
-    jlcset.emit(a.board, a.fab_dir, pos, cons, prev_bom, F.jlc_lookup(cons, prev_bom, log, live=not getattr(a, "no_api", False)), log)
+    import json
+    distributors = None
+    if a.sourcing_json:
+        with open(a.sourcing_json) as f:
+            report = json.load(f)
+        distributors = report.get("lines", report)
+    batch = F.jlc_lookup(cons, prev_bom, log, live=not getattr(a, "no_api", False), refresh=True)
+    jlc = jlcset.emit(a.board, a.fab_dir, pos, cons, prev_bom, batch, log, distributors=distributors)
+    from fluxplace import fabxcheck
+    problems = []
+    if not jlc.get("error"):
+        problems = fabxcheck.check(a.board, bom=os.path.join(a.fab_dir, "jlcpcb", "BOM-JLCPCB.csv"), assembly=True)
+    with open(os.path.join(a.fab_dir, "MANIFEST.txt")) as f:
+        drc = next((line.partition(":")[2].strip() for line in f if line.startswith("DRC verdict")), "unknown")
+    review = "skipped" if getattr(a, "no_review", False) else "PASS"
+    reasons = F.order_summary(a.board, a.fab_dir, cons, jlc, drc, review, problems)
+    if reasons:
+        raise SystemExit("deliver: NOT READY - " + "; ".join(reasons))
+
+
+def _package_command(a, command):
+    from pathlib import Path
+    import shutil
+    delivery = command is _deliver
+    root = Path(a.fab_dir if delivery else a.out)
+    report = root / "ORDER.txt"
+    old = report.stat().st_mtime_ns if report.exists() else None
+    try:
+        command(a)
+    except (SystemExit, Exception) as exc:
+        if isinstance(exc, SystemExit) and not exc.code:
+            raise
+        if root.is_dir() or not delivery:
+            root.mkdir(parents=True, exist_ok=True)
+            if not report.exists() or report.stat().st_mtime_ns == old:
+                from fluxplace import constraints, fab
+                try:
+                    cons = constraints.load(getattr(a, "constraints", None))
+                    details = [str(exc), *getattr(a, "_order_failures", [])]
+                    fab.order_summary(a.board, root, cons, {}, "not confirmed", "not passed", details)
+                except Exception:
+                    report.write_text("NOT READY\n" + str(exc) + "\n")
+            else:
+                report.write_text("NOT READY\n" + report.read_text().removeprefix("READY\n").removeprefix("NOT READY\n") + str(exc) + "\n")
+            print("NOT READY -", report)
+        raise
+    finally:
+        if delivery and report.exists() and Path(a.out).is_dir() and root.resolve() != Path(a.out).resolve():
+            shutil.copyfile(report, Path(a.out) / "ORDER.txt")
 
 
 def cmd_deliver(a):
+    return _package_command(a, _deliver)
+
+
+def _deliver(a):
     """Split a fab package for its two audiences: a CAM-only zip for the
     fab's engineer, plus loose readable docs for whoever places the order."""
     from fluxplace import fab as F, fabdoc, questions as QS
@@ -761,6 +815,12 @@ def cmd_tournament(a):
 
 
 def cmd_fab(a):
+    if a.check_only or not a.out or not a.board:
+        return _fab(a)
+    return _package_command(a, _fab)
+
+
+def _fab(a):
     """Emit a build-quality manufacturing package (gerbers/drill/place/DRC) for review."""
     from fluxplace import fab, questions as QS, constraints as C, gerbercheck as GC
     if a.check_only:
@@ -774,7 +834,8 @@ def cmd_fab(a):
     _open_gate(a)
     from fluxplace import constraints as C
     cons = C.load(a.constraints)
-    res = fab.emit(a.board, a.out, kicad_cli=a.kicad_cli, formats=cons.get("fab", {}).get("formats"), cons=cons)
+    res = fab.emit(a.board, a.out, kicad_cli=a.kicad_cli, formats=cons.get("fab", {}).get("formats"), cons=cons,
+                   review="skipped" if getattr(a, "no_review", False) else "PASS", live=not getattr(a, "no_api", False))
     print(f"DRC {res['drc']}; package at {res['out']}")
     if res["xcheck"]:
         raise SystemExit(1)
@@ -785,6 +846,8 @@ def cmd_fab(a):
     if bad:
         print("fab: FAIL - the package is not deliverable: " + "; ".join(bad) + " (DRC runs on the stored zone fills, the copper the Gerbers plot)")
         raise SystemExit(1)
+    if res.get("order_problems"):
+        raise SystemExit("fab: NOT READY - " + "; ".join(res["order_problems"]))
     if a.upload_out:
         fab.upload_package(a.board, a.upload_out, project_dir=a.project_dir)
 
@@ -1786,6 +1849,7 @@ def _review_gate(a, stage="review", hard=True):
         print(f"review: wrote {a.json}, {PV.sidecar(a.json, prov)}")
         print(PV.line(prov))
     if hard and n["fail"]:
+        a._order_failures = [f["code"] + " " + f["msg"] for f in findings if f["level"] == "FAIL"]
         raise SystemExit(f"ABORT before {stage}: {n['fail']} review FAIL(s). "
                          f"Fix them, waive them (--waive CODE:REGEX) or pass "
                          f"--no-review to ship anyway.")
@@ -3508,7 +3572,7 @@ def build_parser():
     ps.add_argument("--china", action="store_true",
                     help="also grade every MPN on LCSC/JLCPCB stock (China assembly)")
     ps.add_argument("--cn-need", type=int, default=None,
-                    help="LCSC units required for CN_OK (default 100)")
+                    help="Minimum LCSC units per line, in addition to calculated build demand")
     ps.add_argument("--qty", type=int, default=None,
                     help="boards to build: grade stock at refs x N, price each "
                          "line at N, pick the cheapest in-stock source "
