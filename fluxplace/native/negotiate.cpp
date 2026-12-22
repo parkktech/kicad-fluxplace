@@ -65,7 +65,7 @@ struct Board {
             else if (t == "AREA") { Area a; s >> a.novia >> a.notrack >> a.nofp >> a.cross >> a.hw >> a.layers; a.poly = poly(s); areas.push_back(a); }
             else if (t == "FP") { FP p; double r; s >> p.ref >> p.x >> p.y >> r >> p.mov; for (double& c : p.cb) s >> c; p.rot = ((int)lround(r) % 360 + 360) % 360; p.ox = p.x; p.oy = p.y; fid[p.ref] = fps.size(); fps.push_back(p); }
             else if (t == "PAD") { Pad p; string a; s >> p.num >> a >> p.layers >> p.hole >> p.viaok; p.net = net(a); p.poly = poly(s); if (fps.empty()) return false; fps.back().pads.push_back(p); }
-            else if (t == "COPPER") { Pad p; string a; s >> a >> p.layers >> p.hole; p.net = net(a); p.viaok = 1; p.poly = poly(s); copper.push_back(p); }
+            else if (t == "COPPER") { Pad p; string a; s >> a >> p.layers >> p.hole; p.net = net(a); p.viaok = p.hole <= 0; p.poly = poly(s); copper.push_back(p); }   // no second via beside the hole of a fixed one
             else if (t == "STITCH") { string a; double d; s >> a >> d; stitch.push_back({a, d}); }
             else if (t == "KEEP") { K k; s >> k.a >> k.pa >> k.b >> k.pb >> k.f >> k.w; ks.push_back(k); }
             else if (t == "PLACE") { string r; double x, y; int o; s >> r >> x >> y >> o; int i = fp(r); if (i >= 0) fps[i].x = x, fps[i].y = y, fps[i].rot = o; }
@@ -125,7 +125,8 @@ struct Router {
     static void merge(int16_t& o, int net) { if (net < 0) o = -2; else if (o == -1) o = net; else if (o != net) o = -2; }
     void raster(const Pad& p, const vector<P2>& q, vector<Cell>& out, vector<int>& pin) {
         int a, c, d, e; double m = max((double)RVT, CLR + .2) + .15, best = 1e9; int bi = -1, pl = (p.layers & 1) ? 0 : 1; bool npth = p.net < 0 && p.hole > 0; if (!Board::bbox(q, m, a, c, d, e)) return;
-        for (int y = d; y <= e; y++) for (int x = a; x <= c; x++) { int i = y * NX + x; double s = sdist({X0 + x * G, Y0 + y * G}, q); Cell k{i, 0, 0}; double cl = npth ? max(CLR, HCLR) : CLR;
+        double ring = 1e9; if (p.hole > 0 && q.size()) { P2 o{0, 0}; for (auto& v : q) o.x += v.x / q.size(), o.y += v.y / q.size(); ring = max(0., -sdist(o, q) - p.hole / 2); }   // copper round the hole: a thin ring leaves the hole distance to keep
+        for (int y = d; y <= e; y++) for (int x = a; x <= c; x++) { int i = y * NX + x; double s = sdist({X0 + x * G, Y0 + y * G}, q); Cell k{i, 0, 0}; double cl = npth ? max(CLR, HCLR) : max(CLR, HCLR - ring);
             for (int l = 0; l < 2; l++) if ((p.layers >> l & 1 || p.hole > 0) && s < cl + b.hwn[i] + EPS) k.t |= (s < cl + b.hwn[i] + .0002 ? 5 : 4) << l;   // bit 0/1 blocked, bit 2/3 too near for a diagonal step (nodes hide the closest point)
             if (s < RVT) k.v = 1; if (!p.viaok && s < VR + .055) k.v = 2;
             if (k.t || k.v) out.push_back(k); for (int l = 0; l < 2; l++) if ((p.layers >> l & 1) && s < -G * .9) pin.push_back(l * NN + i); if (s < best) best = s, bi = pl * NN + i; }
@@ -270,6 +271,7 @@ int main(int c, char** v) {
     if (!tot && !best.bad) for (auto& sp : b.stitch) {   // farthest free site first, until none is `pitch` from the vias of the net
         auto it = b.nid.find(sp.first); if (it == b.nid.end()) continue; int n = it->second; vector<int> site; vector<float> d; vector<P2> all, own;
         for (int m = 0; m < nn; m++) for (auto& p : k.r.sol[m]) for (size_t a = 0; a < p.size(); a++) if (k.r.isVia(p, a)) { P2 q{X0 + (p[a] % NN % NX) * G, Y0 + (p[a] % NN / NX) * G}; all.push_back(q); if (m == n) own.push_back(q); }
+        for (auto& c : b.copper) if (c.hole > 0 && c.net == n && c.poly.size()) { P2 q{0, 0}; for (auto& v : c.poly) q.x += v.x / c.poly.size(), q.y += v.y / c.poly.size(); own.push_back(q); }   // fixed vias tie the pours too
         auto may = [&](int o) { return o == -1 || o == n; }; vector<char> mine(NN, 0); for (int q : k.r.cV[n]) mine[q] = 1;
         for (int i = 0; i < NN; i++) if (may(k.r.oV[i]) && may(k.r.oT[i]) && may(k.r.oT[NN + i]) && k.r.uV[i] == mine[i]) { P2 q{X0 + (i % NX) * G, Y0 + (i / NX) * G}; float e = 1e9; bool h = true; for (auto& v : all) if (hypot(v.x - q.x, v.y - q.y) < 2 * HOLE + HCLR + .01) h = false; for (auto& v : own) e = min(e, (float)hypot(v.x - q.x, v.y - q.y)); if (h) site.push_back(i), d.push_back(e); }
         while (site.size()) { size_t j = max_element(d.begin(), d.end()) - d.begin(); if (d[j] < sp.second) break; P2 q{X0 + (site[j] % NX) * G, Y0 + (site[j] / NX) * G}; fprintf(f, "STITCH %s %.4f %.4f\n", sp.first.c_str(), q.x, q.y); for (size_t a = 0; a < site.size(); a++) d[a] = min(d[a], (float)hypot(X0 + (site[a] % NX) * G - q.x, Y0 + (site[a] / NX) * G - q.y)); }

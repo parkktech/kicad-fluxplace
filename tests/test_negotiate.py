@@ -128,6 +128,15 @@ def test_only_named_and_unlocked_parts_may_move(tmp_path):
     assert NG.export(p, str(tmp_path / "i.txt"), cfg(move=["C*"]))["movable"] == ["C1"]
 
 
+def test_a_part_with_locked_copper_on_a_pad_stays(tmp_path):
+    body = PG.two("C1", 3, 2, "A", "B", court=COURT) + PG.two("C2", 3, 8, "A", "B", court=COURT)
+    x, y = next((pcbnew.ToMM(q.GetPosition().x), pcbnew.ToMM(q.GetPosition().y)) for f in pcbnew.LoadBoard(make(tmp_path, body)).GetFootprints()
+                if f.GetReference() == "C1" for q in f.Pads() if q.GetNetname() == "A")
+    for lock, free in (("(locked yes)", ["C2"]), ("", ["C1", "C2"])):
+        p = make(tmp_path, body + f'(segment (start {x} {y}) (end {x} {y - 1}) (width 0.2) (layer "F.Cu") (net "A") {lock})\n')
+        assert NG.export(p, str(tmp_path / "i.txt"), cfg(move=["C*"]))["movable"] == free
+
+
 @needs_cxx
 def test_a_part_that_blocks_every_path_is_moved(tmp_path):
     """A strip board with a through-hole part across it: no path for A until C1 moves."""
@@ -173,6 +182,13 @@ def test_stitching_ties_the_pours_and_respects_a_no_via_area(tmp_path):
     assert r["status"] == "ran" and r["stitched"] >= 4 and opens(out) == 0
     xs = [t.GetPosition().x / 1e6 for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() == pcbnew.PCB_VIA_T]
     assert len(xs) >= 4 and not any(5.0 <= x <= 8.0 for x in xs)
+    b = pcbnew.LoadBoard(out)                                     # vias that are already there and locked count: none beside their holes, none nearer than the pitch
+    for t in b.GetTracks():
+        t.SetLocked(True)
+    b.Save(p)
+    r, out = run(p, tmp_path, cfg(stitch=[["GND", 1.2]], area=[area]))
+    v = [(t.GetPosition().x / 1e6, t.GetPosition().y / 1e6) for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() == pcbnew.PCB_VIA_T]
+    assert r["status"] == "ran" and len(v) > len(xs) and min(math.dist(i, j) for i in v for j in v if i != j) >= 1.19
 
 
 def test_the_whole_board_rung_goes_first_and_once_per_round():

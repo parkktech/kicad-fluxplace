@@ -8,7 +8,7 @@ The search is native/negotiate.cpp, compiled once per source version into the us
 Opt-in per board, constraints TOML (nothing here runs without `enable`):
   [flow.negotiate]
   enable = true
-  move = ["C*", "R7"]              # parts it may move (glob); default none.  KiCad-locked parts never move
+  move = ["C*", "R7"]              # parts it may move (glob); default none.  KiCad-locked parts and parts with locked copper on a pad never move
   swap = ["TP*"]                   # parts that may only trade places with an equal one
   near = [["C3.1", "U2.5", 1.5, 3.0]]   # pad to pad: free mm, then cost per mm.  Keeps supports at their pin
   stitch = [["GND", 1.5]]          # after a clean result: vias that tie the pours of a net together, at least so many mm apart
@@ -131,6 +131,11 @@ def export(board, txt, cons, moves=True):
         item.TransformShapeToPolygon(ps, layer, 0, 2000, pcbnew.ERROR_OUTSIDE)
         return ring(ps.Outline(0)) if ps.OutlineCount() else None
     movable, refs = [], set()
+    ends = {}                                           # net -> where copper that is never re-laid ends: a part standing on it stays
+    for t in b.GetTracks():
+        if t.IsLocked() or t.GetNetname() in fixed:
+            ends.setdefault(t.GetNetname(), []).extend((q, t) for q in (t.GetStart(), t.GetEnd()))
+    held_by = lambda p: any(p.HitTest(q) and any(p.IsOnLayer(y) and t.IsOnLayer(y) for y in (pcbnew.F_Cu, pcbnew.B_Cu)) for q, t in ends.get(p.GetNetname(), ()))     # noqa: E731
     for f in sorted(b.GetFootprints(), key=lambda f: (f.GetReference(), f.GetPosition().x, f.GetPosition().y)):     # KiCad's order follows the ids
         ref = f.GetReference().replace(" ", "_") or "?"
         if ref in refs:
@@ -144,7 +149,8 @@ def export(board, txt, cons, moves=True):
         pts = [loc(q) for k in range(cy.OutlineCount()) for q in ring(cy.Outline(k))]
         box = [min(q[0] for q in pts), min(q[1] for q in pts), max(q[0] for q in pts), max(q[1] for q in pts)] if pts else [0, 0, 0, 0]
         ok = moves and bool(pts) and bool(front.OutlineCount()) and not f.IsLocked() and not f.IsFlipped() and abs(rot / 90 - round(rot / 90)) < 1e-6 \
-            and any(fnmatch.fnmatchcase(ref, g) for g in (cfg.get("move") or []) + (cfg.get("swap") or []))
+            and any(fnmatch.fnmatchcase(ref, g) for g in (cfg.get("move") or []) + (cfg.get("swap") or [])) \
+            and not any(held_by(p) for p in f.Pads())
         if ok:
             movable.append(ref)
         swap = ok and any(fnmatch.fnmatchcase(ref, g) for g in cfg.get("swap") or [])
