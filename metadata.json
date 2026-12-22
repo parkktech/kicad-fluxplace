@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.17.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Review routed electrical margins, thermal via coverage and nominal bend strain."
+    },
+    {
       "version": "0.16.0",
       "status": "development",
       "kicad_version": "10.0",

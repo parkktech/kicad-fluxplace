@@ -69,3 +69,20 @@ def test_local_repair_limits(tmp_path):
     assert "outside" in scope_refusal(a, b, dict(editable=["A"]))
     gaps = [dict(nets=["A", "B", "C"]), dict(nets=["B"])]
     assert priority_nets(gaps, dict(repair_scope=dict(priority=["C"]))) == ["C", "B", "A"]
+
+
+def test_engineering_screen():
+    from fluxplace import engineering as e
+    facts = dict(track_geom=[dict(net="A", layer="F.Cu", width=.1, len=5)] * 2,
+                 vias=[dict(net="A", x=0, y=0, drill_mm=.2, layers="F.Cu-B.Cu")])
+    rail = dict(net="A", amps=1, oz=1)
+    drop = e.estimate(facts, dict(rail, kind="drop"))[0]
+    assert drop > 0 and e.estimate(facts, dict(rail, kind="density"))[0] > 0
+    assert e.estimate(facts, dict(rail, kind="rise"))[0] > 0
+    rules = [dict(rail, kind="drop", max=drop/2),
+             dict(kind="bend", neutral_offset_mm=.05, radius_mm=5, max=1),
+             dict(kind="thermal_vias", net="A", rect=[-1,-1,1,1], min_drill_mm=.2, span="F.Cu-B.Cu", min=2),
+             dict(kind="impedance", net="A", target_ohm=50, max=5)]
+    rows = e.check(facts, dict(engineering=dict(screen=rules)))
+    assert [r["level"] for r in rows] == ["FAIL", "INFO", "FAIL", "FAIL"]
+    assert rows[-1]["code"] == "ENGINEERING_UNRESOLVED"

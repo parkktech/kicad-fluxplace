@@ -39,3 +39,21 @@ the scope alongside existing DRC, open, high-speed and power guards, including
 after cleanup. The comparison counts native segment, arc, zone and via records,
 so even a rewritten protected zone can cause a conservative refusal. This scope
 applies to repair candidates, not initial whole-board routing.
+
+## Engineering review (0.17)
+
+Add [[engineering.screen]] entries to constraints. Each has kind and a project
+limit max, except thermal_vias uses min. A missing input fails the requested check.
+
+- drop (mV), density (A/mm²) and rise (°C) take net, amps, oz and optional layer.
+  Drop sums full-current track and arc segments. Density uses minimum width.
+  Rise models the entire length at minimum width between ideal heat sinks.
+  Branches, pours, vias and real cooling can materially change actual results.
+- impedance takes net, optional layer and target_ohm. The limit is maximum
+  absolute deviation of the single-ended estimate on any segment.
+- thermal_vias counts matching net and span (e.g. F.Cu-B.Cu) within rect
+  [left, top, right, bottom] meeting min_drill_mm. Count alone cannot establish cooling.
+- bend takes neutral_offset_mm and radius_mm. The limit is nominal strain in percent.
+
+These screens complement existing return-path and power-flow review. They do not
+replace simulation, stackup confirmation, fatigue testing or bench measurements.

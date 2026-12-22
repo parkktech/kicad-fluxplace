@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.17.0 - 2026-12-22
+
+- Review routed electrical margins, thermal via coverage and nominal bend strain. See [roadmap features](roadmap-features.md).
+
 ## 0.16.0 - 2026-12-22
 
 - Prioritize blocked nets and enforce local repair copper and via budgets. See [roadmap features](roadmap-features.md).
