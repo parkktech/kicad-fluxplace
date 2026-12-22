@@ -1804,11 +1804,15 @@ def _gate_watched(d, name, fn, poll=None):
 
     def watch():
         last = ""
-        while not stop.wait(GATE_POLL_S if poll is None else poll):
+        while True:
+            # Sample once on shutdown too. A short final attempt can end between polls.
+            finished = stop.wait(GATE_POLL_S if poll is None else poll)
             s = _gate_state(d)
             if s and s != last:
                 last = s
                 EV.emit("progress", name, step=f"gate {name}: gap loop {s}", state="running")
+            if finished:
+                return
     EV.emit("progress", name, step=f"gate {name}: gap loop start", state="running")
     t = threading.Thread(target=watch, daemon=True)
     t.start()
@@ -1817,7 +1821,8 @@ def _gate_watched(d, name, fn, poll=None):
     finally:
         stop.set()
         t.join(timeout=2)
-        EV.emit("progress", name, step=f"gate {name}: gap loop end" + (f", last {_gate_state(d)}" if _gate_state(d) else ""), state="running")
+        final = _gate_state(d)
+        EV.emit("progress", name, step=f"gate {name}: gap loop end" + (f", last {final}" if final else ""), state="running")
 
 
 def _gate_check(c, n, name, board, kinds, src=None, later=()):
