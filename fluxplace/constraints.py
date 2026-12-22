@@ -671,7 +671,9 @@ COORD_KEYS = (
     ("flexboard.outline", "xy", "[flexboard] outline = [[x, y], ...]"),
     ("flexboard.at.*", "xy2", "[flexboard.at] REF = [x, y, angle]"),
     ("flexboard.stiffener.rect", "xy", "[[flexboard.stiffener]] rect"),
+    ("flexboard.stiffener.outline", "xy", "[[flexboard.stiffener]] outline = [[x, y], ...]"),
     ("flexboard.bend.rect", "xy", "[[flexboard.bend]] rect"),
+    ("flexboard.pour.outline", "xy", "[[flexboard.pour]] outline = [[x, y], ...]"),
     ("flexboard.cut.line", "xy", "[[flexboard.cut]] line = [x0, y0, x1, y1]"),
     ("flexboard.cut.text_at", "xy", "[[flexboard.cut]] text_at = [x, y]"),
 )

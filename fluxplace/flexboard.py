@@ -6,10 +6,10 @@ positions, all from the constraints; parts and nets from the schematic.  The boa
     outline = [[x, y], ...]
     thickness = 0.2 / track = 0.11 / clearance = 0.11 / drill = 0.3 / via = 0.55 / edge = 0.25 / net_track = 0.127 / silk_refs = false
     layers = { "User.1" = "Stiffener.B" }     # names for user layers
-    [flexboard.at]                # first position of every part: [x, y, angle] or [x, y, angle, "lock"]
+    [flexboard.at]                # first position of every part: [x, y, angle], then "lock" and/or "back" (on the bottom side; angle as KiCad shows it there)
     U1 = [130, 82, 0]
     [[flexboard.stiffener]]       # drawn on `layer` (User.1)
-    rect = [x0, y0, x1, y1]
+    rect = [x0, y0, x1, y1]       # or outline = [[x, y], ...] for any other shape
     [[flexboard.bend]]            # drawn on `layer` (User.2) + a rule area `name`: no vias, no pads, no parts
     name = "bend_1"
     rect = [...]
@@ -74,6 +74,25 @@ def parse_netlist(text):
     return parts, nets
 
 
+def _box(q):
+    return [(q[0], q[1]), (q[2], q[1]), (q[2], q[3]), (q[0], q[3])]
+
+
+def _overlap(poly, q, eps=1e-6):
+    """does the polygon cover any area of the rectangle q?  (clip it to the rectangle, look at what is left)"""
+    for ax, lim, sign in ((0, q[0], 1), (0, q[2], -1), (1, q[1], 1), (1, q[3], -1)):
+        out = []
+        for a, b in zip(poly, poly[1:] + poly[:1]):
+            da, db = sign * (a[ax] - lim), sign * (b[ax] - lim)
+            if da >= 0:
+                out.append(a)
+            if (da > 0 > db) or (da < 0 < db):
+                t = da / (da - db)
+                out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+        poly = out
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1]))) / 2 > eps
+
+
 def check(fb, parts):
     """problems that stop the drawing, as text."""
     bad = [f"unknown key [flexboard] {k}" for k in sorted(set(fb) - KEYS)]
@@ -82,15 +101,20 @@ def check(fb, parts):
     at = fb.get("at", {})
     bad += [f"no position for {r}" for r in sorted(set(parts) - set(at))] + [f"position for {r}, which the schematic does not have" for r in sorted(set(at) - set(parts))]
     bad += [f"{r} has no footprint" for r, p in sorted(parts.items()) if not p["fp"]]
+    bad += [f"{r}: {w!r} is not \"lock\" or \"back\"" for r, a in sorted(at.items()) for w in a[3:] if w not in ("lock", "back")]
     for k in ("stiffener", "bend"):
         for i, a in enumerate(fb.get(k, [])):
+            if k == "stiffener" and "outline" in a:
+                if len(a["outline"]) < 3 or "rect" in a:
+                    bad.append(f"{k} {i + 1}: outline needs 3 points or more, and no rect beside it")
+                continue
             q = a.get("rect", [])
             if len(q) != 4 or q[0] >= q[2] or q[1] >= q[3]:
                 bad.append(f"{k} {i + 1}: rect must be [x0, y0, x1, y1] with x0 < x1, y0 < y1")
-    st = [a["rect"] for a in fb.get("stiffener", []) if len(a.get("rect", [])) == 4]
+    st = [_box(a["rect"]) if len(a.get("rect", [])) == 4 else a.get("outline", []) for a in fb.get("stiffener", [])]
     for a in fb.get("bend", []):
         q = a.get("rect", [0, 0, 0, 0])
-        if any(q[0] < s[2] - 1e-6 and s[0] < q[2] - 1e-6 and q[1] < s[3] - 1e-6 and s[1] < q[3] - 1e-6 for s in st):
+        if len(q) == 4 and any(_overlap(p, q) for p in st):
             bad.append(f"bend {a.get('name', '?')} lies under a stiffener: it cannot bend there")
     return bad
 
@@ -153,9 +177,6 @@ def draw(sch, cons, out):
             s.SetShape(pcbnew.SHAPE_T_SEGMENT), s.SetStart(V(*p)), s.SetEnd(V(*q)), s.SetLayer(layer), s.SetWidth(mm(w))
             b.Add(s)
 
-    def box(q):
-        return [(q[0], q[1]), (q[2], q[1]), (q[2], q[3]), (q[0], q[3])]
-
     def area(pts):
         z = pcbnew.ZONE(b)
         ol = z.Outline()
@@ -166,10 +187,10 @@ def draw(sch, cons, out):
 
     lines(pcbnew.Edge_Cuts, fb["outline"], 0.05)
     for a in fb.get("stiffener", []):
-        lines(lid(a.get("layer", "User.1")), box(a["rect"]), 0.05)
+        lines(lid(a.get("layer", "User.1")), a["outline"] if "outline" in a else _box(a["rect"]), 0.05)
     for a in fb.get("bend", []):
-        lines(lid(a.get("layer", "User.2")), box(a["rect"]), 0.05)
-        z = area(box(a["rect"]))
+        lines(lid(a.get("layer", "User.2")), _box(a["rect"]), 0.05)
+        z = area(_box(a["rect"]))
         z.SetIsRuleArea(True), z.SetZoneName(a["name"]), z.SetLayerSet(pcbnew.LSET.AllCuMask())
         z.SetDoNotAllowVias(True), z.SetDoNotAllowPads(True), z.SetDoNotAllowFootprints(True), z.SetDoNotAllowTracks(False), z.SetDoNotAllowZoneFills(False)
         b.Add(z)
@@ -203,6 +224,8 @@ def draw(sch, cons, out):
         f.SetExcludedFromBOM(p["no_bom"])
         b.Add(f)
         x, y, rot = fb["at"][ref][:3]
+        if "back" in fb["at"][ref][3:]:
+            f.Flip(f.GetPosition(), pcbnew.FLIP_DIRECTION_TOP_BOTTOM)
         f.SetPosition(V(x, y)), f.SetOrientationDegrees(float(rot)), f.SetLocked("lock" in fb["at"][ref][3:])
         for pad in f.Pads():
             n = net.get(pin.get((ref, pad.GetNumber())))

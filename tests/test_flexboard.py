@@ -36,14 +36,27 @@ def test_every_problem_is_named_at_once():
         assert want in msg
 
 
+def test_a_stiffener_of_any_shape_and_a_part_on_the_back():
+    c, (parts, _) = cons()["flexboard"], FX.parse_netlist(NET)
+    c["stiffener"][0] = {"outline": [[100, 80], [110, 80], [110, 82], [114, 82], [114, 86], [100, 86]]}          # an L that reaches under bend_1
+    assert any("bend_1 lies under a stiffener" in x for x in FX.check(c, parts))
+    c["bend"][0]["rect"] = [111, 80, 117, 82]                                                                    # in the notch of the L: free
+    c["at"]["R1"] = [104, 83, 0, "lock", "back"]
+    assert FX.check(c, parts) == []
+    c["at"]["R1"], c["stiffener"][1] = [104, 83, 0, "botom"], {"outline": [[0, 0], [1, 1]]}
+    msg = " | ".join(FX.check(c, parts))
+    assert "botom" in msg and "3 points" in msg
+
+
 def test_fit_sheet_shifts_every_flexboard_coordinate():
     text = ('[flexboard]\norigin = [0, 0]\noutline = [[0, 0], [9, 0], [9, 5]]\n[flexboard.at]\nR1 = [1, 2, 90, "lock"]\n[[flexboard.bend]]\nname = "b"\nrect = [1, 0, 2, 5]\n'
-            '[[flexboard.cut]]\nline = [1, 1, 2, 1]\ntext_at = [1, 1]\n[[flow.negotiate.area]]\nrect = [0, 0, 1, 1]\n')
+            '[[flexboard.stiffener]]\noutline = [[0, 0], [1, 0], [1, 2]]\n[[flexboard.pour]]\nnet = "GND"\noutline = [[0, 0], [1, 0], [1, 2]]\n[[flexboard.cut]]\nline = [1, 1, 2, 1]\ntext_at = [1, 1]\n[[flow.negotiate.area]]\nrect = [0, 0, 1, 1]\n')
     new, _ = SH.rewrite_constraints(text, 100, 50)
     import tomllib
     t = tomllib.loads(new)
     assert t["flexboard"]["outline"][2] == [109, 55] and t["flexboard"]["at"]["R1"] == [101, 52, 90, "lock"] and t["flexboard"]["origin"] == [100, 50]
     assert t["flexboard"]["bend"][0]["rect"] == [101, 50, 102, 55] and t["flow"]["negotiate"]["area"][0]["rect"] == [100, 50, 101, 51]
+    assert t["flexboard"]["stiffener"][0]["outline"] == t["flexboard"]["pour"][0]["outline"] == [[100, 50], [101, 50], [101, 52]]
     assert t["flexboard"]["cut"][0] == {"line": [101, 51, 102, 51], "text_at": [101, 51]}
 
 
@@ -57,6 +70,15 @@ def test_a_board_is_drawn(tmp_path, monkeypatch):
     b = pcbnew.LoadBoard(out)
     r1 = b.FindFootprintByReference("R1")
     assert pcbnew.ToMM(r1.GetPosition().x) == 104 and r1.IsLocked() and r1.IsDNP() and r1.FindPadByNumber("1").GetNetname() == "GND"
+    assert r1.GetLayer() == pcbnew.F_Cu
+    c = cons()
+    c["flexboard"]["at"]["R1"], c["flexboard"]["stiffener"][0] = [104, 83, 90, "back"], {"outline": [[100, 80], [110, 80], [110, 84], [105, 86], [100, 86]], "layer": "User.1"}
+    back = str(tmp_path / "back.kicad_pcb")
+    FX.draw(str(tmp_path / "x.kicad_sch"), c, back)
+    b2 = pcbnew.LoadBoard(back)
+    f = b2.FindFootprintByReference("R1")
+    assert f.IsFlipped() and f.GetOrientationDegrees() == 90 and pcbnew.ToMM(f.GetPosition().x) == 104 and f.FindPadByNumber("1").IsOnLayer(pcbnew.B_Cu)
+    assert sum(1 for d in b2.GetDrawings() if d.GetLayer() == pcbnew.User_1) == 5 + 4
     z = [z for z in b.Zones() if z.GetIsRuleArea()]
     assert [x.GetZoneName() for x in z] == ["bend_1"] and z[0].GetDoNotAllowVias() and not z[0].GetDoNotAllowTracks()
     assert sum(1 for x in b.Zones() if not x.GetIsRuleArea()) == 2
