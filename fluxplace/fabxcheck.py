@@ -60,7 +60,7 @@ def board_footprints(board_path):
             continue
         if ref in fps:
             dupes.append(ref)
-        fps[ref] = {"layer": layer, "rot": rot,
+        fps[ref] = {"layer": layer, "rot": rot, "fp": node[1],
                     "dnp": "dnp" in attr,
                     "excl_pos": "exclude_from_pos_files" in attr,
                     "excl_bom": "exclude_from_bom" in attr}
@@ -107,7 +107,7 @@ def _expand_ref(tok):
     return [f"{pre}{i}" for i in range(a, b + 1)]
 
 
-def bom_refs(bom_path):
+def bom_refs(bom_path, packages=None):
     """All reference designators listed in a BOM CSV (KiCad/JLCPCB/generic). The header row is searched in the
     first 10 rows; `R1-R4` ranges expand to R1..R4 (same prefix only)."""
     with open(bom_path, newline="", encoding="utf-8", errors="replace") as f:
@@ -126,12 +126,16 @@ def bom_refs(bom_path):
     col = next((head.index(c) for c in _BOM_REF_COLS if c in head), None)
     if col is None:
         col = next((i for i, h in enumerate(head) if "ref" in h or "designator" in h), None)
+    fp = head.index("footprint") if "footprint" in head else None
     refs = []
     for r in rows[hdr + 1:]:
         if len(r) > col:
             for x in re.split(r"[,\s;]+", r[col]):
                 if x:
-                    refs += _expand_ref(x)
+                    group = _expand_ref(x)
+                    refs += group
+                    if packages is not None and fp is not None:
+                        packages.update(dict.fromkeys(group, r[fp].strip() if fp < len(r) else ""))
     return refs
 
 
@@ -153,7 +157,7 @@ def _angle_diff(a, b):
     return min(d, 360.0 - d)
 
 
-def check(board, pos=None, bom=None):
+def check(board, pos=None, bom=None, assembly=False):
     """List of FAIL messages (each prefixed with the code). Empty list = pass.
     board: .kicad_pcb. pos: position CSV or None (skipped). bom: BOM CSV or None (skipped)."""
     fps, board_dupes = board_footprints(board)
@@ -183,10 +187,14 @@ def check(board, pos=None, bom=None):
 
     if bom:
         try:
-            refs = bom_refs(bom)
+            packages = {}
+            refs = bom_refs(bom, packages)
+            for ref, name in packages.items():
+                if ref in fps and name != fps[ref]["fp"] and name != fps[ref]["fp"].split(":")[-1]:
+                    msgs.append(f"footprint mismatch {ref}: BOM={name} board={fps[ref]['fp']}")
         except (OSError, ValueError) as e:
             return msgs + [f"cannot read BOM {bom}: {e}"]
-        expected = {r for r, f in fps.items() if not f["dnp"] and not f["excl_bom"]}
+        expected = {r for r, f in fps.items() if not f["dnp"] and not f["excl_bom"] and not (assembly and f["excl_pos"])}
         _cross(msgs, "BOM", refs, expected, fps, excluded={
             r for r, f in fps.items() if f["excl_bom"] and not f["dnp"]})      # a DNP part may carry its DO-NOT-POPULATE line
     return [f"{CODE}: {m}" for m in msgs]

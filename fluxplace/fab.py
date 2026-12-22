@@ -122,7 +122,7 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
     # drill: Excellon, PTH+NPTH merged off (separate), map for review
     done["drill"] = _run([kicad_cli, "pcb", "export", "drill",
                          "--output", ddir + os.sep, "--format", "excellon",
-                         "--drill-origin", "plot", "--excellon-separate-th",
+                         "--drill-origin", "absolute", "--excellon-separate-th",
                          "--generate-map", "--map-format", "gerberx2", board], log)
     # independent re-read of the exported copper + drill (gerbercheck.py)
     gerber = GC.run_stage(out, board, cons=cons, log=log)
@@ -151,6 +151,10 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
 
     # JLCPCB upload set beside the PCBWay one (jlcset.py)
     jlc = jlcset.emit(board, out, pos_path, cons, jlc_prev_bom, jlc_lookup(cons, jlc_prev_bom, log), log)
+    if "error" not in jlc:
+        xcheck.extend(fabxcheck.check(board, bom=os.path.join(out, "jlcpcb", "BOM-JLCPCB.csv"), assembly=True))
+        if xcheck:
+            done["xcheck"] = "FAIL"
     done["jlcpcb"] = "FAIL" if "error" in jlc or jlc.get("cpl_missing") else True
 
     # extra formats (ODB++, IPC-2581, IPC-D-356). formats=None -> every format
@@ -239,7 +243,9 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
                 f"{fabxcheck.CODE}=FAIL ({len(xcheck)})\n"))
         for m in xcheck:
             f.write(f"              - {m}\n")
-        f.write("fab target   : JLCPCB 4/6-layer standard (0.09mm min trace/space)\n")
+        from . import fabcaps
+        profile = (cons or {}).get("fab", {}).get("profile") or "unspecified profile"
+        f.write(f"fab target   : {fabcaps.board_layer_count(board)} layers, {profile}\n")
         f.write("NOTE         : engineer review pass expected before release — "
                 "check DRC, silk legibility, and any fine-pitch escape zones.\n")
         # Machine-readable file list — deliver() parses these "FILE" lines
