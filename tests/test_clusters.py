@@ -523,3 +523,28 @@ def test_rehome_serves_the_supply_pin_from_a_tie_off_and_gives_a_sole_bulk_part_
     assert (at("C101")["pad"], at("C101")["how"], at("C101")["limit"]) == ("1", "pin-demand", 5.0)
     assert at("C412")["limit"] == 5.0 and at("C412")["pad"] == "1"
     assert {r["ref"] for r in CL.unseated(cl)} == {"C101", "C412"}           # both are now far parts the seater works on
+
+
+def test_a_part_between_two_pins_of_one_ic_is_seated_for_both(tmp_path):
+    b = g.ic("U410", 20, 20, ["BST", "VDD", "A1", "A2", "GND", "SW"], pitch=1.27)
+    b += g.fp("U420", 60, 20, [g.pad(str(k), k, 0, n) for k, n in enumerate(["B1", "B2", "B3", "B4", "B5"], 1)])
+    b += g.two("C411", 45, 20, "BST", "SW", side="B")
+    B = RD.load(g.board(tmp_path, b))
+    s = next(s for c in CL.build(B)[0] for s in c["supports"] if s["ref"] == "C411")
+    assert s["via"]
+    CL.reseat(B, CL.build(B)[0], everything=True, bounds=(0, 0, 100, 80))
+    pads, ic = B["parts"]["C411"]["pads"], B["parts"]["U410"]["pads"]
+    for p in pads:
+        q = next(q for q in ic if q["net"] == p["net"])
+        assert abs(p["x"] - q["x"]) + abs(p["y"] - q["y"]) < 4.0, p["net"]
+
+
+def test_the_catch_diode_belongs_to_its_converter(tmp_path):
+    b = g.ic("U1", 20, 20, ["BOOT", "VIN", "EN", "FB", "GND", "SW"], pitch=1.27)
+    b += g.two("L1", 24, 14, "SW", "+5V") + g.two("D3", 45, 40, "GND", "SW") + g.two("D4", 50, 40, "GND", "EN")
+    spec = {"components": [{"ref": "U1", "pins": {"1": "BOOT", "2": "VIN", "3": "EN", "4": "FB", "5": "GND", "6": "SW"}}]}
+    B = RD.load(g.board(tmp_path, b))
+    cls = {n: {"class": "switch_node" if n == "SW" else "signal", "weight": 10.0 if n == "SW" else 1.0} for n in ("SW", "EN", "BOOT", "FB", "VIN", "+5V")}
+    own, _ = CL.ownership(B, cls, {}, spec)
+    assert own["D3"]["ic"] == "U1" and own["D3"]["net"] == "SW"
+    assert "D4" not in own                                  # a clamp on another pin is not the converter's

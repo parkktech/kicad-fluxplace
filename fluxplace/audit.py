@@ -466,12 +466,13 @@ def connectivity_diff(before, after, expect=()):
         touched |= set(x or ()) | set(y or ())
         if ref in new or ref in gone:                    # the footprint line above says it
             continue
+        kind = "footprints" if fa[ref][1] != fb[ref][1] else "pads"      # another footprint has other pads: part of the same change
         if x is None:
-            put("pads", f"pad added: {k} [{','.join(y)}]")
+            put(kind, f"pad added: {k} [{','.join(y)}]")
         elif y is None:
-            put("pads", f"pad removed: {k} [{','.join(x)}]")
+            put(kind, f"pad removed: {k} [{','.join(x)}]")
         elif len(x) != len(y):
-            put("pads", f"pad pieces changed: {k} {len(x)} -> {len(y)} ({','.join(x)} -> {','.join(y)})")
+            put(kind, f"pad pieces changed: {k} {len(x)} -> {len(y)} ({','.join(x)} -> {','.join(y)})")
         else:
             put("nets", f"net changed: {k} {','.join(n or '(none)' for n in x)} -> {','.join(n or '(none)' for n in y)}")
     ca, cb = before.get("copper", {}), after.get("copper", {})

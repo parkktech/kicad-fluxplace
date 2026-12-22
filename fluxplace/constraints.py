@@ -80,6 +80,7 @@ optional; anything not stated keeps the heuristic default. Schema:
     [parts]                 # part-entry gate (docs/commands/parts.md)
     generic_passives = false  # true: passives by value/tolerance/package are acceptable
     pinmap_exempt = ["J*"]; passive_datasheet = "warn"; package = "required"; enforce = true; waive = ["CODE:REGEX"]
+    prior = ["old-spec.json", {spec = "v2.json", board = "v2.kicad_pcb"}, "BOM.csv"]  # previous versions: read before any lookup
 
     [stackup]               # readiness gate (docs/commands/ready.md): impedance is COMPUTED from this
     planes = ["In1.Cu"]     # reference layers; [[stackup.layers]] name/type/thickness/epsilon_r, or profile = "name"
@@ -159,6 +160,9 @@ def load(path, project=None):
     kn = (d.get("ai") or {}).get("knowledge")
     if isinstance(kn, (list, tuple)):               # [ai] knowledge: relative to the project root = the nearest folder above the constraints file that has the path
         d["ai"]["knowledge"] = [_up(path, str(k)) for k in kn]
+    if (d.get("parts") or {}).get("prior"):          # previous versions, read before the network
+        from . import prior as PRI
+        PRI.resolve(d, path)
     if isinstance(d.get("enclosure"), dict):        # model files named there are the constraints file's, not the cwd's
         d["enclosure"]["_dir"] = os.path.dirname(os.path.abspath(path))
     sch = (d.get("happy") or {}).get("schematic")

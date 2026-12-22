@@ -126,8 +126,8 @@ def classify(orig, cand, fp=None, required=1, temp=(None, None), ds=None):
     if packaging_equivalent(orig.get("mpn"), cand.get("mpn")):
         put("part", True, "same part, packaging variant")
     put("stock", (cand.get("stock") or 0) >= required, f"{cand.get('stock') or 0} on hand vs {required} needed")
-    life = (cand.get("lifecycle") or "Active").lower()
-    put("lifecycle", life in ("active", "in production", "new product", ""), cand.get("lifecycle") or "not stated")
+    life = (cand.get("lifecycle") or "").strip().lower()
+    put("lifecycle", life in ("active", "in production", "new product") if life else None, cand.get("lifecycle") or "not stated")
     cp, op = cand.get("package"), orig.get("package")
     if fp and cp:
         v, d = R.packages_agree(cp, fp)
@@ -161,7 +161,7 @@ def classify(orig, cand, fp=None, required=1, temp=(None, None), ds=None):
             f"{cmin:g}..{cmax:g} C vs required {need_lo}..{need_hi} C")
     qo, qc = _qual(orig.get("params")), _qual(cand.get("params"))
     if qo:
-        put("qualification", bool(qc) and int(qc) <= int(qo) or bool(qc) and qc == qo, (f"AEC-Q{qc} vs original AEC-Q{qo}" if qc else f"no AEC-Q listed vs original AEC-Q{qo}"))
+        put("qualification", qc == qo, (f"AEC-Q{qc} vs original AEC-Q{qo}" if qc else f"no AEC-Q listed vs original AEC-Q{qo}"))
     else:
         put("qualification", True, "original has no AEC-Q qualification")
     pc_ = compare_params(orig.get("params"), cand.get("params"))
@@ -169,6 +169,8 @@ def classify(orig, cand, fp=None, required=1, temp=(None, None), ds=None):
     unver += [f"parameter {x}" for x in pc_["unverified"]]
     if pc_["differs"]:
         chk["parameters"] = (False, "; ".join(pc_["differs"]))
+    elif pc_["unverified"]:
+        chk["parameters"] = (None, "; ".join(pc_["unverified"]))
     elif pc_["verified"]:
         chk["parameters"] = (True, f"{len(pc_['verified'])} verified: " + "; ".join(pc_["verified"][:4]))
     else:

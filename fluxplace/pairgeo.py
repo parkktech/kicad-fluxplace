@@ -138,6 +138,7 @@ class Items:
     def _add(self, it, x0, y0, x1, y1):
         k = len(self.it)
         c = self.cell
+        it["bb"] = (x0, y0, x1, y1)
         it["bk"] = [(i, j) for i in range(int(math.floor(x0 / c)), int(math.floor(x1 / c)) + 1)
                     for j in range(int(math.floor(y0 / c)), int(math.floor(y1 / c)) + 1)]
         self.it.append(it)
@@ -236,15 +237,23 @@ class Items:
         `mate` = (partner net, slack): the partner leg's NEW copper is judged against the pair gap, which may sit below
         the routing clearance (gap 0.127 against clearance 0.130), so `slack` (clearance - gap) is added to its gap."""
         r = w / 2 + need + 0.6
-        best, who = 1e9, None
-        for it in self._near(min(a[0], b[0]) - r, min(a[1], b[1]) - r, max(a[0], b[0]) + r, max(a[1], b[1]) + r):
+        ax0, ax1, ay0, ay1 = min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]), max(a[1], b[1])
+        cand = []
+        for n, it in enumerate(self._near(ax0 - r, ay0 - r, ax1 + r, ay1 + r)):
             if layer not in it["layers"] or (it["net"] and it["net"] == net) or (it["old"] and (it["net"] in skip_old or it.get("dead"))):
+                continue
+            x0, y0, x1, y1 = it["bb"]
+            cand.append((max(x0 - ax1, ax0 - x1, y0 - ay1, ay0 - y1, 0.0) - it.get("extra", 0.0) - w / 2, n, it))
+        cand.sort(key=lambda q: q[0])                           # nearest boxes first: the exact distance of the rest is not needed
+        best, who, at = 1e9, None, -1
+        for far, n, it in cand:
+            if far > best and far > -w / 2 - it.get("extra", 0.0):      # boxes apart by more than the best gap (overlapping boxes say nothing)
                 continue
             g = self._dist(it, a, b) - w / 2
             if mate and it["net"] == mate[0] and not it["old"] and it["k"] != "pad":
                 g += mate[1]
-            if g < best:
-                best, who = g, it
+            if g < best or (g == best and n < at):
+                best, who, at = g, it, n
         return best, who
 
     def gap_via(self, x, y, d, net, need, skip_old=()):

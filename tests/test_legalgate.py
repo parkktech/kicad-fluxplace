@@ -123,8 +123,7 @@ def test_anneal_cap_never_keeps_a_best_state_above_the_start(tmp_path):
     assert F2._within({"wl": 5.0, "cross": 2}, {"wl": 5.0, "cross": 2}) and not F2._within({"wl": 5.1, "cross": 2}, {"wl": 5.0, "cross": 2})
 
 
-def test_selection_prefers_fewer_crossings_then_wire_among_passing_starts(monkeypatch, tmp_path):
-    """D: both starts pass: the written board with fewer crossings wins, wire length breaks the tie."""
+def test_selection_uses_the_whole_cost_behind_the_gates_and_never_ranks_an_estimate_above_a_measurement(monkeypatch):
     import argparse
     from fluxplace import floorplan2 as F2
 

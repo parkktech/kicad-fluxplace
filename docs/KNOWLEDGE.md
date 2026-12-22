@@ -52,3 +52,9 @@ in `<datasheets>/vision/` (`fluxplace/partdocs.py`, commit c4afa77). **Source.**
 **Why.** OCR misses dimension text routinely; a FAIL on missing evidence sends people to waive real gates. **Check.**
 `LANDPATTERN_PAGE_UNREADABLE` (WARN) vs `LANDPATTERN_NOT_ON_PAGE` (FAIL, text pages only), `fluxplace/review.py` (commit 6825c99).
 **Source.** ledger 2026-11-28 (imp-ocrfail).
+
+## 8. Plan blocks first, with overlaps allowed, then make it legal
+**Rule.** On a dense board decide where each circuit block goes while parts may still overlap at a rising price; seat the parts
+afterwards, large ones first. **Why.** With legal moves only, blocks cannot pass each other and the first order stays; crossings
+on a 300-part board fell from 1179 to 576 and the step took 9 s instead of 28 s. **Check.** `[placement] use_blocks = true` with a
+`[blocks]` table; `blocks --check` counts scattered blocks. **Source.** ledger 2026-12-20 (blockplan.py).

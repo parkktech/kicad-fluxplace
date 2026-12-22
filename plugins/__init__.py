@@ -1,6 +1,4 @@
-"""fluxplace KiCad Action Plugin — registers 'Signal-flow placement' in the PCB editor
-(Tools -> External Plugins). Reads the open board, re-places by communication topology,
-shrink-wraps the outline, and refreshes. The heavy lifting lives in the pcbnew-free core."""
+"""Preview placement on a separate copy of the last saved board."""
 import os
 import sys
 
@@ -86,7 +84,7 @@ def _preflight_gate():
 
 class FluxPlaceAction(pcbnew.ActionPlugin):
     def defaults(self):
-        self.name = "fluxplace — signal-flow placement"
+        self.name = "fluxplace — signal-flow placement preview"
         self.category = "Placement"
         self.description = ("Route-aware placement: quadratic global solve (hub central), "
                             "constructive route-as-you-place builder, global-router gate.")
@@ -103,36 +101,41 @@ class FluxPlaceAction(pcbnew.ActionPlugin):
             return
         if not _preflight_gate():
             return
-        board = pcbnew.GetBoard()
-        parts, nets = IO.read_board(board)
-        cg = G.build(parts, nets)
-        topo = T.analyze(cg)
-        center = IO.board_center(board)
-        from fluxplace import route as R
-        pos, rot, rep = P.place_routed(parts, cg, topo, center=center)
-        before = P.hpwl(parts, cg, {r: (parts[r]["x"], parts[r]["y"]) for r in parts})
-        after = P.hpwl(parts, cg, pos)
-        IO.apply_orientations(board, rot)                 # rotate first
-        nmoved = IO.apply_positions(board, pos, parts)    # then center
-        xs0 = []; ys0 = []; xs1 = []; ys1 = []
-        for r, (x, y) in pos.items():
-            w, h = P.eff_size(parts, r, rot.get(r, 0.0), 0.0)
-            xs0.append(x - w / 2); ys0.append(y - h / 2)
-            xs1.append(x + w / 2); ys1.append(y + h / 2)
-        dims = IO.shrinkwrap_outline(board, min(xs0), min(ys0), max(xs1), max(ys1))
-        pcbnew.Refresh()
-        pct = 100 * (before - after) / before if before else 0
-        routable = ("ROUTABLE — global router closed every net within capacity"
-                    if rep["overflow"] == 0 else
-                    f"WARNING: {rep['overflow']} congestion overflow(s) — review hotspots")
-        wx.MessageBox(
-            f"Placed {nmoved} components (route-aware: quad + builder + global route).\n\n"
-            f"Weighted wirelength: {before:.0f} → {after:.0f} mm ({pct:+.0f}%)\n"
-            f"Board: {dims[0]:.0f} × {dims[1]:.0f} mm\n"
-            f"Hub: {topo.hub}   forks: {', '.join(topo.forks) or '—'}\n"
-            f"{routable}\n\n"
-            "Review, then route. Undo (Ctrl-Z) reverts everything.",
-            "fluxplace", wx.ICON_INFORMATION)
+        from pathlib import Path
+        import tempfile
+        import shutil
+        source = Path(pcbnew.GetBoard().GetFileName())
+        if not source.is_file():
+            wx.MessageBox("Save the board before creating a placement preview.", "fluxplace")
+            return
+        if wx.MessageBox("Create a preview from the last saved board? Unsaved edits are excluded.",
+                         "fluxplace", wx.YES_NO | wx.NO_DEFAULT) != wx.YES:
+            return
+        try:
+            board = pcbnew.LoadBoard(str(source))
+            if len(board.GetTracks()):
+                raise ValueError("Placement preview requires an unrouted board. Existing tracks and vias cannot follow moves.")
+            parts, nets = IO.read_board(board)
+            graph = G.build(parts, nets)
+            topo = T.analyze(graph)
+            pos, rot, rep = P.place_routed(parts, graph, topo, center=IO.board_center(board),
+                                           layers=len(IO.signal_layers(board)))
+            P.check_extent(parts, {r: v for r, v in pos.items() if not parts[r].get("locked")},
+                           rot, IO.outline_bbox(board), redraw=False)
+            IO.apply_orientations(board, rot, skip_locked=True)
+            moved = IO.apply_positions(board, pos, parts, skip_locked=True)
+            dest = Path(tempfile.mkdtemp(prefix="placement-", dir=source.parent)) / source.name
+            for file in (source.with_suffix(".kicad_pro"), source.with_suffix(".kicad_dru"),
+                         source.parent / "fp-lib-table"):
+                if file.is_file():
+                    shutil.copy2(file, dest.parent / file.name)
+            if not pcbnew.SaveBoard(str(dest), board):
+                raise OSError("Could not save the placement preview")
+            wx.MessageBox(f"Preview of {moved} moves saved to {dest}\n"
+                          f"Estimated congestion overflows: {rep['overflow']}\n"
+                          "Verify clearances, edge geometry and routing before use.", "fluxplace")
+        except Exception as exc:
+            wx.MessageBox(str(exc), "Placement preview failed", wx.ICON_ERROR)
 
 
 FluxPlaceAction().register()

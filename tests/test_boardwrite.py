@@ -61,6 +61,19 @@ def test_an_added_duplicate_is_refused_but_a_repair_that_removes_one_passes(tmp_
     assert BW.verify(base_dup, base_dup)["ok"]                  # and one that adds none is not blocked
 
 
+def test_commit_drops_the_copies_a_stage_added_and_keeps_those_the_base_had(tmp_path):
+    had = seg("GND", (1, 1), (2, 1), True)
+    base = board(tmp_path, "base.kicad_pcb", BASE() + had + had)
+    BW.seed(base)
+    new = seg("USB", (20, 30), (30, 30), True)
+    cand = board(tmp_path, "cand.kicad_pcb", BASE() + had + had + new + new)
+    dst = str(tmp_path / "dst.kicad_pcb")
+    said = []
+    r = BW.commit(base, cand, dst, log=said.append)
+    assert r["written"] and r["duplicates"] == 1 and "1 exact duplicate" in said[0]
+    assert open(dst).read().count('(net "USB")') == 1 and open(dst).read().count('(net "GND")') == 2
+
+
 def test_only_an_identical_item_id_collides_kicad_keys_items_by_the_whole_uuid(tmp_path):
     import pcbnew
     base = board(tmp_path, "base.kicad_pcb", BASE())

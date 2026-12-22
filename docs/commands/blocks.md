@@ -26,6 +26,7 @@ runs as for every board write (pads, nets, footprints, poses must not change).
 - `modules` attaches supports only to anchors of their own block; a support whose block has no anchor stands alone. Module records carry `block`.
 - `floorplan` adds a cohesion term to its objective: for each block with 2+ modules, the x + y extent of its modules, weight
   `[floorplan] block_weight` (1.0). It pulls a block together; it is not a hard region. Blocks of fixed modules only are not pulled.
+- `floorplan` places block-first (see floorplan.md): modules sort themselves out with overlaps allowed, then are seated in tiers.
 `place` (the routable placer) does not read the inventory yet.
 
 **One block concept**: `[placement.blocks]` (the cohesion list used by `placechecks.block_mm`, `fluxmap`, `floorplan` checks) and

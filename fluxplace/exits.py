@@ -21,27 +21,45 @@ SHUT = 1e9               # mm: a choice that is off the table
 REACH = 4                # gaps on offer to either side of a pad (and both ends)
 
 
+def _banks(pads, min_pads):
+    """Detect one or two parallel banks, including rotated headers."""
+    if len(pads) < min_pads:
+        return
+    points = np.array([(p["x"], p["y"]) for p in pads])
+    _, sizes, axes = np.linalg.svd(points - points.mean(0), full_matrices=False)
+    if sizes[0] <= 1e-9:
+        return
+    across = points @ axes[1]
+    if np.ptp(across) <= 0.02:
+        yield pads, points, axes[0]
+    elif len(pads) >= 2 * min_pads:
+        # Split before the line tolerance test so long narrow headers stay two rows.
+        mask = across < (across.max() + across.min()) / 2
+        if all(m.sum() >= min_pads and np.ptp(across[m]) <= 0.02 for m in (mask, ~mask)):
+            for m in (mask, ~mask):
+                yield [p for p, keep in zip(pads, m) if keep], points[m], axes[0]
+        elif sizes[1] <= 0.05 * sizes[0]:
+            yield pads, points, axes[0]
+    elif sizes[1] <= 0.05 * sizes[0]:
+        yield pads, points, axes[0]
+
+
 def rows(B, min_pads=4):
-    """parts whose copper pads stand in ONE line: {ref: {"o": first pad, "u": unit along, "n": unit across, "s": {pad number: place},
-    "half": half pad depth across, "len": length}}"""
+    """Build row geometry once per placement, keyed by reference and bank."""
     out = {}
-    for r, p in sorted(B["parts"].items()):
-        q = [x for x in p["pads"] if x.get("net")]
-        if len(q) < min_pads:
-            continue
-        v = np.array([(x["x"], x["y"]) for x in q])
-        c = v - v.mean(0)
-        _, s, vt = np.linalg.svd(c, full_matrices=False)
-        if s[1] > 0.05 * s[0]:
-            continue
-        u = vt[0] if (vt[0][0], vt[0][1]) > (0, 0) else -vt[0]
-        n = np.array((-u[1], u[0]))
-        t = v @ u
-        k = int(t.argmin())
-        e = [abs(n[0]) * x["ex"] + abs(n[1]) * x["ey"] for x in q]
-        el = [abs(u[0]) * x["ex"] + abs(u[1]) * x["ey"] for x in q]
-        out[r] = {"o": v[k], "u": u, "n": n, "at": {(round(x["x"], 3), round(x["y"], 3)): float(a - t.min()) for x, a in zip(q, t)},
-                  "half": max(e), "end": max(el), "len": float(t.max() - t.min())}
+    for ref, part in sorted(B["parts"].items()):
+        pads = [p for p in part["pads"] if p.get("net")]
+        for bank, (q, v, axis) in enumerate(_banks(pads, min_pads)):
+            r = ref if not bank else ref + "#2"
+            u = axis if tuple(axis) > (0, 0) else -axis
+            n = np.array((-u[1], u[0]))
+            t = v @ u
+            k = int(t.argmin())
+            e = [abs(n[0]) * x["ex"] + abs(n[1]) * x["ey"] for x in q]
+            el = [abs(u[0]) * x["ex"] + abs(u[1]) * x["ey"] for x in q]
+            out[r] = {"o": v[k], "u": u, "n": n, "at": {(round(x["x"], 3), round(x["y"], 3)): float(a - t.min()) for x, a in zip(q, t)},
+                      "half": max(e), "end": max(el), "len": float(t.max() - t.min())}
+            out[r]["ref"] = ref
     return out
 
 
@@ -67,17 +85,19 @@ def way(row, p, q, out, lane):
     return [f(s, d), f(e, d), f(e, -d)]
 
 
-def options(B, edges, fixed=None, only=None):
+def options(B, edges, fixed=None, only=None, geometry=None):
     """per ratsnest edge: the list of (polyline, extra mm, choice) it can take. choice = ((ref, pad point, way out) ...).
     only: the nets that may choose (None = all)."""
-    R = rows(B)
+    R = rows(B) if geometry is None else geometry
     at = {}
     for r, row in R.items():
-        if fixed is not None and r not in fixed:
+        if fixed is not None and row["ref"] not in fixed:
             continue
         pl = sorted(row["at"].items(), key=lambda t: t[1])
+        gaps = [(w, (0 if w[1] == 0 else len(pl)) - 1 if w[0] is None else
+                    sum(x < w[0] for _, x in pl) - 1) for w in outs(row)]
         for k, (pt, s) in enumerate(pl):
-            at[pt] = (r, row, k, len(pl))
+            at[pt] = (r, row, k, gaps)
     out = []
     front = {(round(q["x"], 3), round(q["y"], 3)) for q in B["pads"] if "F.Cu" in q["layers"] or "*.Cu" in q["layers"]}
     for net, a, b in ((e[0], e[1], e[2]) for e in edges):
@@ -88,10 +108,8 @@ def options(B, edges, fixed=None, only=None):
             hit = at.get(key) if key in front and (only is None or net in only) else None
             v = [([], None)]
             if hit and abs(np.dot(np.asarray(q) - hit[1]["o"], hit[1]["n"])) > hit[1]["half"]:
-                r, row, k, m = hit
-                t = sorted(row["at"].values())
-                for w in outs(row):
-                    i = {0: -1, 1: m - 1}[w[1]] if w[0] is None else sum(x < w[0] for x in t) - 1        # the way out is behind pad i
+                r, row, k, gaps = hit
+                for w, i in gaps:
                     lane = i - k if i >= k else k - i - 1                                                # pads it passes: the nearest has the inner lane
                     if w[0] is None or lane < REACH:
                         v.append((way(row, p, q, w, lane), (r, p, w)))
@@ -173,11 +191,12 @@ def choose(B, edges, fixed=None, sweeps=30, seed=0, starts=6, shut=(), made=None
                                   "round": int((p != base).sum()), "can": len(free)}
 
 
-def plan(M, B, edges, pick, opts, width, layer="F.Cu"):
+def plan(M, B, edges, pick, opts, width, layer="F.Cu", geometry=None):
     """the escape copper of the chosen exits, lanes packed from the pads outwards: [{"net", "pts", "w"}], and the choices that found no room.
     M: hrgeom.Model. width(net) -> mm."""
     from .tracesmooth import Smooth
-    R, S = rows(B), Smooth(M)
+    R = rows(B) if geometry is None else geometry
+    S = Smooth(M)
     want = []
     for (net, *_), k, o in zip(edges, pick, opts):
         for ref, p, w in o[k][2]:
@@ -232,12 +251,13 @@ def lay(src, dst, cons_path=None):
         shutil.copyfile(src, dst)
         return {"before": 0, "after": 0, "laid": 0, "no_room": 0}
     laid = {s["net"] for s in B["segs"]} | {v["net"] for v in B["vias"]}              # a net with copper keeps the way out it has
-    opts = options(B, edges, only={e[0] for e in edges} - laid)
+    geometry = rows(B)
+    opts = options(B, edges, geometry=geometry, only={e[0] for e in edges} - laid)
     made = [opts, *table(edges, opts)]
     M, shut, best = G.Model(src, cons_path, refill=False), set(), None
     for _ in range(ROUNDS):                                        # what has no room is off the table and everybody chooses again
         pick, opts, rec = choose(B, edges, shut=shut, made=made)
-        todo, left = plan(M, B, edges, pick, opts, lambda n: M.net_rule(n)["width"])
+        todo, left = plan(M, B, edges, pick, opts, lambda n: M.net_rule(n)["width"], geometry=geometry)
         if not left:
             best = (todo, rec)
             break

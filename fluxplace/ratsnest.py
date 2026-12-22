@@ -55,13 +55,11 @@ def pad_ids(pads):
     return out
 
 
-def cross_matrix(a0, a1, b0, b1):
-    """bool (len(a), len(b)): edge a0-a1 properly intersects b0-b1 (arrays n x 2)."""
-    da, db = a1 - a0, b1 - b0
-    la = np.hypot(da[:, 0], da[:, 1])[:, None]
-    lb = np.hypot(db[:, 0], db[:, 1])[None, :]
-    rx, ry = b0[None, :, 0] - a0[:, None, 0], b0[None, :, 1] - a0[:, None, 1]
-    ax, ay, bx, by = da[:, None, 0], da[:, None, 1], db[None, :, 0], db[None, :, 1]
+def cross_pairs(a0, a1, b0, b1):
+    """bool: edge a0-a1 properly intersects b0-b1 (arrays (..., 2) that broadcast against each other)."""
+    da, db, r = a1 - a0, b1 - b0, b0 - a0
+    la, lb = np.hypot(da[..., 0], da[..., 1]), np.hypot(db[..., 0], db[..., 1])
+    rx, ry, ax, ay, bx, by = r[..., 0], r[..., 1], da[..., 0], da[..., 1], db[..., 0], db[..., 1]
     den = ax * by - ay * bx                       # a0 + t da = b0 + u db
     t, u = rx * by - ry * bx, rx * ay - ry * ax
     par = np.abs(den) <= EPS * la * lb
@@ -70,6 +68,11 @@ def cross_matrix(a0, a1, b0, b1):
     with np.errstate(invalid="ignore", divide="ignore"):
         ta, tb = 1e-7 * d / np.maximum(la, 1e-12), 1e-7 * d / np.maximum(lb, 1e-12)       # a tenth of a nanometre along each edge
     return ~par & (t > ta) & (t < d - ta) & (u > tb) & (u < d - tb)
+
+
+def cross_matrix(a0, a1, b0, b1):
+    """bool (len(a), len(b)): every edge a0-a1 against every b0-b1 (arrays n x 2)."""
+    return cross_pairs(a0[:, None], a1[:, None], b0[None], b1[None])
 
 
 def crossings(edges):
@@ -235,6 +238,10 @@ class Net:
 
     def count(self):
         return self.tot
+
+    def count_of(self, nets):
+        """the crossings the nets (numbers) take part in, a crossing between two of them once."""
+        return self._against(np.concatenate([np.arange(self.e0[k], self.e0[k + 1]) for k in nets])) if len(nets) else 0
 
 
 def board_edges(B, cls, also=()):

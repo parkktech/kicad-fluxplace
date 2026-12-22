@@ -113,22 +113,21 @@ def _placement_prcs(board, parts, pos, angles, meta):
 
 def _materialize(board, parts, pos, angles, workdir, idx, meta, plane_nets,
                  profile=DEFAULT_PROFILE):
-    """Shared tail: apply placement, shrinkwrap, pour planes, save, DSN."""
+    """Shared tail: apply placement, preserve existing outline, pour planes, save, DSN."""
     import pcbnew
     from fluxplace import kicad_io as IO, placement as P
 
     IO.apply_orientations(board, angles)
     IO.apply_positions(board, pos, parts)
-    xs0 = []; ys0 = []; xs1 = []; ys1 = []
-    for ref, (x, y) in pos.items():
-        w, h = P.eff_size(parts, ref, angles.get(ref, 0.0), 0.0)
-        xs0.append(x - w / 2); ys0.append(y - h / 2)
-        xs1.append(x + w / 2); ys1.append(y + h / 2)
-    bx0, by0, bx1, by1 = min(xs0), min(ys0), max(xs1), max(ys1)
-    IO.shrinkwrap_outline(board, bx0, by0, bx1, by1)
+    outline = IO.outline_bbox(board)
+    if outline:
+        P.check_extent(parts, pos, angles, outline, redraw=False)
+        x0, y0, x1, y1 = outline
+        bx0, by0, bx1, by1 = x0 + 2, y0 + 2, x1 - 2, y1 - 2
+    else:
+        bx0, by0, bx1, by1 = P.placed_bounds(parts, pos, angles)
+        IO.shrinkwrap_outline(board, bx0, by0, bx1, by1)
 
-    # pour planes on the SAME live board — bounds from the shrinkwrap numbers we
-    # already hold in mm (no fragile bbox round-trip through SWIG)
     mm = pcbnew.FromMM
     pts = [(mm(bx0 - 1.5), mm(by0 - 1.5)), (mm(bx1 + 1.5), mm(by0 - 1.5)),
            (mm(bx1 + 1.5), mm(by1 + 1.5)), (mm(bx0 - 1.5), mm(by1 + 1.5))]

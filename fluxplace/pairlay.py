@@ -15,6 +15,7 @@ import math
 import numpy as np
 
 from . import pairgeo as G
+from . import pairpath as PP
 from . import pocket as PK
 from . import routeconn as RC
 
@@ -136,6 +137,11 @@ def coarse_dist(free, viaok, goals, f, step, via_cost):
     C = np.stack([a[:cj * f, :ci * f].reshape(cj, f, ci, f).any(axis=(1, 3)) for a in free])
     Vc = viaok[:cj * f, :ci * f].reshape(cj, f, ci, f).any(axis=(1, 3)) if viaok is not None and nl > 1 else None
     gl = [(li, j // f, i // f) for li, j, i in goals if j // f < cj and i // f < ci]
+    L = PP.lib()
+    if L is not None:
+        d = PP.coarse(L, C, Vc, gl, np.float32(step * f), np.float32(step * f * math.sqrt(2)), np.float32(via_cost), PK.INF)
+        if d is not None:
+            return d
     gi = tuple(np.array(x) for x in zip(*gl)) if gl else None
     P = np.full((nl, cj + 2, ci + 2), PK.INF, np.float32)       # the field inside an INF border: the 8 neighbours are plain views
     d = P[:, 1:-1, 1:-1]
@@ -170,6 +176,17 @@ def astar(nx, ny, layers, allowed, vmask, seeds, goals, H, f, K, step, turn_cost
     Moves: one cell straight; a 45 degree turn followed by K cells straight; a via pair followed by K cells straight; the
     first move from a gate is K cells straight.  A state is (li, j, i, d); the path lists them from seed to goal."""
     nl = len(layers)
+    L = PP.lib()
+    if L is not None and H and all(pol in H for *_s, pol in seeds):
+        lc = list(lcost) if lcost else [1.0] * nl
+        why, pops, near, cost, keys = PP.search(L, nx, ny, [allowed[l] for l in layers], vmask, seeds, goals, H, f, K, step, turn_cost, via_cost, budget, lc,
+                                                ccost, cunit, DIRS, DLEN)
+        if why == 0:
+            par = {k: (keys[n + 1][0] if n + 1 < len(keys) else None, via) for n, (k, via) in enumerate(keys)}
+            return _finish((cost, keys[0][0]), par, nl, nx, pops)
+        if why < 3:                                       # 3: out of memory there
+            c, li = divmod(near, nl)
+            return None, {"reason": "no path" if why == 1 else "search budget", "near": (li, c // nx, c % nx) if near >= 0 else None, "pops": pops}
     A = [allowed[l].tobytes() for l in layers]
     V = {ax: m.tobytes() for ax, m in vmask.items()} if vmask and nl > 1 else None
     w = 1.2

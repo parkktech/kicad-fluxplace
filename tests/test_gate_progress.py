@@ -28,13 +28,19 @@ def test_the_gate_emits_one_progress_event_per_change_and_none_while_nothing_mov
     os.makedirs(d)
     monkeypatch.setenv("FLUXPLACE_EVENTS", ev)
 
+    def wait_for(text):
+        deadline = time.monotonic() + 10
+        while text not in (tmp_path / "events.jsonl").read_text():
+            assert time.monotonic() < deadline, text
+            time.sleep(0.01)
+
     def loop():
         phase(d, 1, "launch")
-        time.sleep(0.15)
+        wait_for("attempt-001 launch")
         phase(d, 1, "router")
-        time.sleep(0.15)
-        phase(d, 2, "launch")
-        time.sleep(0.3)                                    # nothing moves: no event
+        wait_for("attempt-001 router")
+        time.sleep(0.1)  # repeated polls must not duplicate a phase
+        phase(d, 2, "launch")  # no sleep, shutdown must report the final state
         return "r"
     assert PL._gate_watched(d, "pairs", loop, poll=0.02) == "r"
     steps = [json.loads(x)["step"] for x in open(ev) if '"progress"' in x]

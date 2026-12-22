@@ -329,7 +329,7 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
         json.dump(man, open(mpath, "w"), indent=1, sort_keys=True)
         return {"mpn": mpn, "ok": True, "level": "part", "file": hit, "source": "local", "url": hit, "cached": False, "tried": tried}
     cands = [("given", u) for u in extra_urls]
-    for name, fn in (sources or SOURCES):
+    for name, fn in (SOURCES if sources is None else sources):
         try:
             got = fn(mpn, creds)
         except LookupError as e:

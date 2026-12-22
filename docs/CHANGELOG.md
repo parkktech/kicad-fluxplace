@@ -1,6 +1,20 @@
 # Change log (moved from the README)
 
-## 2026-12-20
+## 0.11.0 - 2026-12-21
+
+- The editor creates a saved-board preview. Place and auto preserve existing edges by default.
+  Pass --redraw-outline to explicitly replace edges in basic placement or auto. Compact is an explicit resize.
+- The default MCP surface is limited to analysis. Project mode adds isolated jobs and verified promotion.
+- Two-row connector banks share cached escape geometry. Flex outlines and whole-board negotiation are available.
+- Earlier revisions can supply component records. Manufacturer and MPN travel with schematic symbols.
+
+- floorplan: block-first placement with functional blocks (overlaps allowed while sorting, then seated in tiers), twisted pairs and
+  parts in a pair's lane are costs, a part between two pins of one IC is seated for both ends
+- route / close: every signal layer is used; reference planes are typed in the board file (`stackup-define --apply`)
+- pairs: centre-line search in C with a Python fallback, same paths
+- trace-finish: `[power."NET"] island_mm = 0.8` lays copper islands of a local net (chassis, analog ground) round its routed copper, each kept only when DRC is no worse
+- a converter's catch diode is seated with it
+- `sync-nets --parts`: parts follow a changed schematic without the GUI; `[parts] prior`: previous versions are read before the network
 
 Placement and routing quality (details, keys and measurements: `docs/changes/placement-quality.md`):
 - floorplan: one incremental ratsnest for search, gate and report; rails laid as tracks count as crossings; lanes have width (`corridor.py`);

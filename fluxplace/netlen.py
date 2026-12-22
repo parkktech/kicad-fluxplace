@@ -105,7 +105,7 @@ def _default_rows(board_file, copper_mm=0.035):
 
 
 def leg_decomposition(board, net, rows, planes, tol=0.005):
-    """All copper of `net` (what KiCad's length rule sums): {layer_mm: {layer: raw mm incl. copper inside pads}, via_mm, total_mm,
+    """All copper of `net` (what KiCad's length rule sums): {layer_mm: {layer: mm as KiCad counts them}, via_mm, total_mm,
     delay_ps, ps_per_mm: {layer: ps/mm}, unknown: [layers without a reference plane]}.  `board` is a pcbnew BOARD.
     A via counts its barrel between the outermost and innermost layer the net's copper uses at it (stackup thickness top copper to bottom copper, lengthmatch.via_mm, less half the top copper: matches KiCad's length within 0.01 mm per via on W15);
     the barrel's delay is the mean delay per mm of the net's copper (channel.path_metrics rule)."""
@@ -118,6 +118,9 @@ def leg_decomposition(board, net, rows, planes, tol=0.005):
     segs = [t for t in mine if t.GetClass() in ("PCB_TRACK", "PCB_ARC")]
     vias = [t for t in mine if t.GetClass() == "PCB_VIA"]
     glue = CH.via_glue_saving(segs, vias)                              # KiCad does not count track glue inside a via's annulus
+    mypads = [p for p in board.GetPads() if str(p.GetNetname()) == net]
+    for k, v in CH.pad_glue_saving(segs, mypads).items():              # nor a detour inside the pad a leg ends on
+        glue[k] = glue.get(k, 0.0) + v
     for k, t in enumerate(segs):
         lyr = board.GetLayerName(t.GetLayer())
         mm = max(0.0, t.GetLength() / 1e6 - glue.get(k, 0.0))
@@ -143,8 +146,7 @@ def leg_decomposition(board, net, rows, planes, tol=0.005):
         delay += mm * d
     if tot > 0 and via_mm and not unknown:
         delay += via_mm * delay / tot
-    npads = sum(1 for p in board.GetPads() if str(p.GetNetname()) == net)
-    return {"n_vias": len(vias), "n_pads": npads, "layer_mm": {k: round(v, 4) for k, v in lmm.items()}, "via_mm": round(via_mm, 4), "total_mm": round(tot + via_mm, 4),
+    return {"n_vias": len(vias), "n_pads": len(mypads), "layer_mm": {k: round(v, 4) for k, v in lmm.items()}, "via_mm": round(via_mm, 4), "total_mm": round(tot + via_mm, 4),
             "delay_ps": None if unknown else round(delay, 3), "ps_per_mm": psmm, "unknown": unknown}
 
 

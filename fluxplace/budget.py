@@ -107,17 +107,12 @@ def _centres(B, net):
 
 
 def mst_edges(pts):
-    """Prim MST over {key: (x, y)} -> [(key_a, key_b, mm)], deterministic (keys sorted)."""
+    """ratsnest.mst over {key: (x, y)} -> [(key_a, key_b, mm)], terminals in key order."""
     import math
+    from . import ratsnest as RN
     keys = sorted(pts)
-    if len(keys) < 2:
-        return []
-    done, out = [keys[0]], []
-    while len(done) < len(keys):
-        d, a, b = min((math.hypot(pts[a][0] - pts[b][0], pts[a][1] - pts[b][1]), a, b) for a in done for b in keys if b not in done)
-        out.append((a, b, d))
-        done.append(b)
-    return out
+    return [(keys[i], keys[j], math.hypot(pts[keys[i]][0] - pts[keys[j]][0], pts[keys[i]][1] - pts[keys[j]][1]))
+            for i, j in RN.mst([pts[k] for k in keys])] if len(keys) > 1 else []
 
 
 def pair_rows(B, cons, stack=None):
@@ -445,6 +440,8 @@ def table(B, cons, spec=None, stack=None, plan=None, fixed=()):
     out = []
     for net, rail in sorted(((plan or {}).get("rails") or {}).items()):
         src = (rail.get("source") or {}).get("spec") or "?"
+        if not rail.get("drop"):            # no drop limit given: the power plan says so itself; there is no reach to grade here
+            continue
         for e in rail.get("edges") or []:
             out.append(row("rail", f"{net} {src}->{e['load']}", "reach", "mm", e["dist_mm"], e["reach_mm"]["target"], e["reach_mm"]["max"],
                            rail["drop"]["source"], rail["drop"].get("klass", "INF"), True, refs=[src, e["load"]], nets=[net],

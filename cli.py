@@ -406,7 +406,7 @@ def cmd_place(a):
     board, parts, nets, IO = _load(a.board)
     cg = G.build(parts, nets, a.big_fanout)
     topo = T.analyze(cg, prefer_hub=a.hub)
-    center = IO.board_center(board) if a.center_board else (0.0, 0.0)
+    center = IO.board_center(board) if a.center_board or a.no_outline else (0.0, 0.0)
     if not a.center_board and any(p.get("locked") for p in parts.values()):
         # locked parts keep their real coordinates, so a strategy seeded at (0, 0)
         # was assembling the rest of the board far from them
@@ -432,13 +432,7 @@ def cmd_place(a):
     IO.apply_positions(board, pos, parts, skip_locked=not a.move_locked)  # then center
     dims = None
     if not a.no_outline:
-        xs0 = []; ys0 = []; xs1 = []; ys1 = []
-        for r, (x, y) in pos.items():
-            w, h = P.eff_size(parts, r, rot.get(r, 0.0), 0.0)
-            xs0.append(x - w / 2); ys0.append(y - h / 2)
-            xs1.append(x + w / 2); ys1.append(y + h / 2)
-        dims = IO.shrinkwrap_outline(board, min(xs0), min(ys0), max(xs1), max(ys1),
-                                     margin=a.margin)
+        dims = IO.shrinkwrap_outline(board, *P.placed_bounds(parts, pos, rot), margin=a.margin)
     if rep is not None and getattr(a, "guides", False):
         n = IO.emit_route_guides(board, rep)
         print(f"route guides: {n} corridor segments on Eco1.User (group 'fluxplace-guides')")
@@ -1075,6 +1069,11 @@ def cmd_syncnets(a):
     xml, err = _export_netlist_xml(a.kicad_cli, a.sch)
     if not xml:
         raise SystemExit(f"netlist export failed: {err}")
+    if a.parts:
+        from fluxplace import schsync as SS
+        pr = SS.update_parts(board, xml, os.path.dirname(os.path.abspath(a.sch)))
+        for k in ("added", "replaced", "removed"):
+            print(f"sync-nets: parts {k} {len(pr[k])}: {' '.join(sorted(pr[k])[:40])}")
     rep = IO.sync_pad_nets(board, xml)
     os.unlink(xml)
     IO.save(board, a.out or a.board)
@@ -1276,16 +1275,13 @@ def _stages_outline_to_fab(a, board, parts, nets, IO, pos, rot, label="AUTO"):
     finald = os.path.join(a.out, "final.kicad_pcb")
     NSTAGE = 6
 
-    # ---- [2] OUTLINE — the board follows the parts. Skipping this strands the ------
-    # placement outside Edge.Cuts and the router sees every pad as OFF-BOARD.
-    xs0 = []; ys0 = []; xs1 = []; ys1 = []
-    for r, (x, y) in pos.items():
-        w, h = P.eff_size(parts, r, rot.get(r, 0.0), 0.0)
-        xs0.append(x - w / 2); ys0.append(y - h / 2)
-        xs1.append(x + w / 2); ys1.append(y + h / 2)
-    dims = IO.shrinkwrap_outline(board, min(xs0), min(ys0), max(xs1), max(ys1),
-                                 margin=a.margin)
-    print(f"[2/{NSTAGE}] outline shrink-wrapped: {dims[0]:.1f} x {dims[1]:.1f} mm")
+    outline = IO.outline_bbox(board)
+    if outline and label == "AUTO" and not getattr(a, "redraw_outline", False):
+        P.check_extent(parts, pos, rot, outline, redraw=False)
+        print(f"[2/{NSTAGE}] existing outline preserved")
+    else:
+        dims = IO.shrinkwrap_outline(board, *P.placed_bounds(parts, pos, rot), margin=a.margin)
+        print(f"[2/{NSTAGE}] outline shrink-wrapped: {dims[0]:.1f} x {dims[1]:.1f} mm")
     frep = _fit_sheet(a, board, cons_path=getattr(a, "constraints", None))
 
     # ---- [3] PLANES — pour plane nets on all routing layers + stitch grid ----------
@@ -2760,7 +2756,8 @@ def cmd_models(a):
         lib_dir = _models_lib_dir(a)
         mpn_map, mpn_map_path = _models_mpn_map(a, S, _json)
         sources_json = _models_sources_json(a, mpn_map_path, lib_dir)
-        rep = M.fetch_missing(a.board, mpn_map, lib_dir, sources_json)
+        from fluxplace import constraints as C, prior as PRI
+        rep = M.fetch_missing(a.board, mpn_map, lib_dir, sources_json, prior=PRI.models(C.load(getattr(a, "constraints", None))))
         for ref, mpn, fname in rep["attached"]:
             print(f"  {ref:6s} attached   {mpn} -> {fname}")
         for ref, reason in rep["unresolved"]:
@@ -3537,7 +3534,10 @@ def build_parser():
     pp.add_argument("--iters", type=int, default=260)
     pp.add_argument("--pad", type=float, default=0.8, help="courtyard margin mm")
     pp.add_argument("--margin", type=float, default=2.0, help="board edge margin mm")
-    pp.add_argument("--no-outline", action="store_true", help="don't redraw Edge.Cuts")
+    outline = pp.add_mutually_exclusive_group()
+    outline.add_argument("--no-outline", action="store_true", default=True, help="preserve Edge.Cuts (default)")
+    outline.add_argument("--redraw-outline", dest="no_outline", action="store_false",
+                         help="replace Edge.Cuts with a bounding rectangle")
     pp.add_argument("--max-growth", type=float, default=4.0,
                     help="refuse a result whose redrawn outline is more than this many times the "
                          "original board area (the pack > 1 m fault)")
@@ -3740,6 +3740,7 @@ def build_parser():
                               "netlist (headless update-from-schematic, nets only)")
     psn.add_argument("--board", required=True)
     psn.add_argument("--sch", required=True)
+    psn.add_argument("--parts", action="store_true", help="also add, replace and remove footprints as the schematic says (new parts land beside the board)")
     psn.add_argument("--out", default=None, help="output board (default: in place)")
     psn.add_argument("--kicad-cli", default="kicad-cli")
     psn.set_defaults(fn=cmd_syncnets)
@@ -3801,6 +3802,7 @@ def build_parser():
     pau.add_argument("--no-finisher", action="store_true",
                      help="skip the freerouting last-mile finisher")
     pau.add_argument("--kicad-cli", default="kicad-cli")
+    pau.add_argument("--redraw-outline", action="store_true", help="allow replacing an existing outline")
     pau.add_argument("--margin", type=float, default=2.0,
                      help="Edge.Cuts margin around the shrink-wrapped placement (mm)")
     pau.add_argument("--plane-nets", nargs="+", default=["GND"],
@@ -4276,6 +4278,7 @@ def build_parser():
     pmo.add_argument("--path-prefix", default=None,
                      help="write model paths as PREFIX/name.step (e.g. "
                           "'${KIPRJMOD}/../lib/3dmodels') instead of absolute")
+    pmo.add_argument("--constraints", default=None, help="constraints TOML; its [parts] prior boards are used before any lookup (--fetch)")
     pmo.add_argument("--audit-only", action="store_true",
                      help="just list footprints with missing/broken models")
     pmo.add_argument("--force", action="store_true",
@@ -4663,7 +4666,7 @@ def _guard_end(g, a, raised=False):
         _gp(f"guard: UNCHECKED - {reason}")
         _write_ledger(g, {"command": a.cmd, "unchecked": reason, "ok": False}) if _guard_ledger_on(a) else None
         return False
-    d = AU.connectivity_diff(g["snap"], after, AU.EXPECT.get(a.cmd, ()))
+    d = AU.connectivity_diff(g["snap"], after, AU.EXPECT.get(a.cmd, ()) + (("footprints",) if getattr(a, "parts", False) is True else ()))
     rec, line = AU.ledger(a.cmd, g["snap"], after, d)
     lp = _write_ledger(g, rec) if _guard_ledger_on(a) else None
     _gp("guard: " + line + (f"  ledger {lp}" if lp else ""))

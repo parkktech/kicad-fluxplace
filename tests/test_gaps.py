@@ -352,7 +352,8 @@ def test_next_kind_tried_after_accept(monkeypatch, tmp_path, guard):
     assert lines[1]["gap"]["kind"] == "clearance" and lines[1]["method"] == "drcfix"
 
 
-def _fake_layers(monkeypatch, layers, lens):
+def _fake_layers(monkeypatch, layers, lens, typed=()):
+    monkeypatch.setattr(GP, "_typed_planes", lambda board, b=None: list(typed))
     monkeypatch.setattr(GP, "copper_layers", lambda board, b=None: list(layers))
     monkeypatch.setattr(GP, "_track_len_by_layer", lambda board, b=None: dict(lens))
 
@@ -364,6 +365,11 @@ def test_signal_layers_drops_tiny_planes(monkeypatch):
     assert sig == ["F.Cu", "B.Cu"]
     planes = set(GP.copper_layers("x")) - set(sig)
     assert planes == {"In1.Cu", "In2.Cu"}
+
+
+def test_a_signal_layer_nobody_used_yet_is_offered_when_the_board_types_its_planes(monkeypatch):
+    _fake_layers(monkeypatch, ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"], {"F.Cu": 100.0, "B.Cu": 90.0}, typed=["In1.Cu", "In4.Cu"])
+    assert GP.signal_layers("x") == ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"]
 
 
 def test_signal_layers_all_tiny_returns_all(monkeypatch):

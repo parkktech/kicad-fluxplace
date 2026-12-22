@@ -184,7 +184,7 @@ def test_unverified_is_not_drop_in():
 
 
 def test_pin_count_and_resistance_direction():
-    o = {"mpn": "U-A", "package": "SOT-23-5", "pins": 5, "temp_min": -40, "temp_max": 125, "params": {"Rds On (Max)": "2 Ohm"}}
+    o = {"mpn": "U-A", "lifecycle": "Active", "package": "SOT-23-5", "pins": 5, "temp_min": -40, "temp_max": 125, "params": {"Rds On (Max)": "2 Ohm"}}
     ok = DI.classify(o, {**o, "mpn": "U-B", "stock": 900, "params": {"Rds On (Max)": "1.5 Ohm"}}, "SOT-23-5", 100, (None, None),
                      {"level": "part", "text": "SOT-23-5 package"})
     assert ok["drop_in"], ok
@@ -373,3 +373,10 @@ def test_a_catalog_already_on_disk_covers_other_parts(web, tmp_path):
     r = D.fetch_datasheet("ABC5678QQQD", str(ds), creds={}, sources=[("lcsc", lambda m, c: [("lcsc", "https://never.pdf")])])
     assert r["ok"] and r["source"] == "local" and r["file"] == "ABC1234XYZ.pdf" and not calls
     assert not D.fetch_datasheet("ZZZ9999QQQ", str(ds), creds={}, sources=[])["ok"]                 # other manufacturer prefix: not scanned
+
+
+def test_incomplete_or_different_qualification_is_not_a_drop_in():
+    for substitute in (cand(lifecycle=None), cand(params={"Capacitance": "0.1 µF", "Ratings": "AEC-Q200"}),
+                       cand(params=dict(ORIG["params"], Ratings="AEC-Q100"))):
+        result = DI.classify(ORIG, substitute, FP, 400, (-40, 85), DS_OK)
+        assert not result["drop_in"] and (result["unverified"] or result["differs"])

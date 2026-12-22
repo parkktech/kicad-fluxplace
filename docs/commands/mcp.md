@@ -1,24 +1,12 @@
 # MCP server
 
-> **Footprint (2026-11-11).** `tools/list` is now ~8 KB (was ~26 KB) with 19 tools: one-sentence
-> descriptions, parameter descriptions <= 80 chars, only the parameters agents use. Commands without their own
-> tool run through `fluxplace_run {command, args}` (analyze, gather, plan, comprehend, comprehend-intent,
-> preflight, netlist, stackup, stackup-define, schematic, datasheets, models, intake, pcbway, drc-fix,
-> verify-models, repair, route; plus the long ones under `--all`). Flags: `fluxplace_help_brief`. Unlisted flags
-> still work when passed. `fluxplace doctor --context` (or `fluxplace_doctor context=true`) prints the measured
-> footprint against budgets; `tests/test_context.py` fails if one is exceeded. Original long descriptions are
-> at the end of this file.
-
-## MCP server
-
-fluxplace exposes its commands as Model Context Protocol tools, so an agent can
-analyse boards, audit DRC scope, check part availability and build fab packages
-directly.
+The default server offers a limited set of analysis tools. Use the project mode
+for operator-defined inputs and candidate jobs. See [verified projects](../verified-projects.md).
+Only use --all for trusted local clients. It permits direct writes, long jobs and manufacturing commands.
 
 ```
-python3 -m fluxplace.mcp_server            # 20 tools (read + write)
-python3 -m fluxplace.mcp_server --all      # + the long-running pipelines
-python3 -m fluxplace.mcp_server --list     # show the tools and exit
+python3 -m fluxplace.mcp_server --list
+python3 -m fluxplace.mcp_server --project project.json
 ```
 
 Register it alongside your other KiCad servers:
@@ -40,16 +28,6 @@ or your system python. The server has **no third-party dependencies**: it speaks
 JSON-RPC 2.0 over stdio directly, so it runs anywhere the CLI runs, including on
 a PEP 668 distro python where installing an SDK is the exact friction `doctor`
 exists to remove.
-
-**Tool schemas are derived from the CLI parser**, not hand-written. Add a flag to
-a subcommand and the MCP tool gains it on the next start; there is no second
-description of the commands to drift.
-
-Commands are classified by what they cost you. `read` (analysis, never touches
-the board) and `write` (produces files) are exposed by default. `long` — `auto`,
-`tournament`, `compact`, `place`, `patch`, `launder` — are minute-scale pipelines
-that rewrite the board, which is the wrong shape for a synchronous tool call, so
-they are behind `--all`.
 
 ### Token budget
 

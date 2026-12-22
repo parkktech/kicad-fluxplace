@@ -1112,12 +1112,15 @@ def landpattern_geometry(pad_geom):
     if len(pads) < 2:
         return None
     best = None
+    lines = {}
     for axis in (1, 2):
-        other = 2 if axis == 1 else 1
-        groups = {}
+        lines[axis] = {}
         for g in pads:
-            groups.setdefault(round(g[other], 2), []).append(round(g[axis], 3))
-        for coords in groups.values():
+            lines[axis].setdefault(round(g[3 - axis], 2), []).append(round(g[axis], 3))
+    # two rows of three or more pins are two rows even when they stand closer together than the pins do (a 0603-size 6-pin diplexer)
+    rowed = [a for a in (1, 2) if len(lines[a]) == 2 and min(len(set(v)) for v in lines[a].values()) > 2]
+    for axis in rowed if len(rowed) == 1 else (1, 2):
+        for coords in lines[axis].values():
             cs = sorted(set(coords))
             for i in range(len(cs) - 1):
                 gap = round(cs[i + 1] - cs[i], 3)
@@ -2022,21 +2025,25 @@ def check_preroute(facts, spec, cons):
         found, _ = PR.run(RD.load(path), cons, spec, waivers=(), collide=True, surface=PR.surface_pins(path))
     except Exception as e:           # a gate that cannot run must say so, not crash the review
         return [_f(WARN, "PREROUTE_UNAVAILABLE", f"pre-route checks could not run: {e}")]
-    out = [dict(_f(x["level"], x["code"], x["msg"], refs=x["refs"]), **({"relevance": x["relevance"]} if x.get("relevance") else {}))
+    out = [dict(_f(x["level"], x["code"], x["msg"], refs=x["refs"]), **{k: x[k] for k in ("relevance", "pair_nets") if x.get(k)})
            for x in found]
     codes = {f["code"] for f in out}
     try:                                                 # the coarse-route estimate predicts routing: on a routed board it is information
         B = RD.load(path)
         from . import routeconn as RC
-        info = set()
+        info, escaped = set(), set()
         if "CONGESTION" in codes and PR.is_routed(B):
             info.add("CONGESTION")
         if "RATSNEST_CROSSINGS" in codes and not any(v > 0 for v in RC.open_by_net(path).values()):      # a placement metric: meaningless once nothing is open
             info.add("RATSNEST_CROSSINGS")
+        blocked = [f for f in out if f.get("pair_nets")]
+        if blocked and PR.is_routed(B):                  # the apron is room to route in: a pair that has its copper did leave its pins
+            opens = RC.open_by_net(path)
+            escaped = {id(f) for f in blocked if not any(opens.get(n, 0) for n in f["pair_nets"])}
     except Exception:                                    # noqa: BLE001
-        info = set()
+        info, escaped = set(), set()
     for f in out:
-        if f["code"] in info:
+        if f["code"] in info or id(f) in escaped:
             f["level"], f["msg"] = INFO, "(routed board: information) " + f["msg"]
     return out
 

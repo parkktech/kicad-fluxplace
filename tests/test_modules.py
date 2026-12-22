@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import planboards as PB
-from fluxplace import modules as MD, routediag as RD, floorplan2 as FP
+from fluxplace import geom as GM, modules as MD, routediag as RD, floorplan2 as FP
 
 
 def board(tmp, far_cap=False):
@@ -182,3 +182,35 @@ def test_a_tie_off_pin_on_the_rail_is_not_a_bared_supply_pin(tmp_path):
     assert [b["pad"] for b in MD._bared(B, left("1"), spec, facts, mp)] == ["1"]     # the supply pin: bare
     assert MD._bared(B, left("3"), spec, facts, mp) == []                            # EN tied to the rail: no bypass wanted
     assert [b["pad"] for b in MD._bared(B, left("3"), spec, {}, {})] == ["3"]        # no supply_pins fact: every pad counts
+
+
+def test_a_part_on_top_of_another_of_its_module_becomes_its_own_module(tmp_path):
+    """the input board already has the overlap: no pose of a rigid unit can cure it, so the passenger leaves the unit"""
+    sig = [f"S{i}" for i in range(8)]
+    body = PB.column_ic("U1", 40, 40, ["VX"] + sig[1:])
+    body += PB.fp("C1", 44, 40, [PB.pad("1", -0.5, 0, "VX", 0.5, 0.5), PB.pad("2", 0.5, 0, "GND", 0.5, 0.5)])
+    body += PB.fp("D1", 44, 40.3, [PB.pad("1", -0.6, 0, "VX", 0.8, 0.8), PB.pad("2", 0.6, 0, "S7", 0.8, 0.8)])
+    M = MD.build(RD.load(PB.write(tmp_path, body)), {}, None, arrange=True)
+    assert M["of"]["C1"] == "U1" and M["of"]["D1"] == "D1"
+
+
+def test_with_blocks_a_part_across_the_board_is_not_welded_to_the_unit(tmp_path):
+    """no shared net and no IC that owns it: the nearest anchor of its block took it, 12 mm away, and the unit fitted nowhere"""
+    sig = [f"S{i}" for i in range(8)]
+    body = PB.column_ic("U1", 40, 40, ["VX"] + sig[1:])
+    body += PB.fp("C9", 52, 40, [PB.pad("1", -0.5, 0, "VY", 0.5, 0.5), PB.pad("2", 0.5, 0, "GND", 0.5, 0.5)])
+    cons = {"placement": {"use_blocks": True}, "blocks": {"a": ["U1", "C9"]}}
+    M = MD.build(RD.load(PB.write(tmp_path, body)), cons, None, arrange=False)
+    assert M["of"]["C9"] == "C9"
+
+
+def test_two_supports_that_stand_in_each_other_on_the_input_are_pulled_apart(tmp_path):
+    """neither was moved by this build, so nobody looked: the unit was illegal against itself and had no legal pose on any board"""
+    sig = [f"S{i}" for i in range(8)]
+    body = PB.column_ic("U1", 40, 40, ["VX"] + sig[1:])
+    two = [PB.pad("1", -0.5, 0, "VX", 0.5, 0.5), PB.pad("2", 0.5, 0, "GND", 0.5, 0.5)]
+    body += PB.fp("C1", 36.0, 36.5, two) + PB.fp("C2", 36.3, 36.5, two)
+    B = RD.load(PB.write(tmp_path, body))
+    assert GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])
+    M = MD.build(B, {}, None, arrange=True)
+    assert M["of"]["C1"] != M["of"]["C2"] or not GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])
