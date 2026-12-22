@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.30.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Consolidate revision and baseline checks, profile MCP operations and reconcile purchasing codes."
+    },
+    {
       "version": "0.29.0",
       "status": "development",
       "kicad_version": "10.0",

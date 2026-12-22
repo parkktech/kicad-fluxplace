@@ -249,3 +249,13 @@ def test_cam_archive_and_record(tmp_path):
         errors = ins.archive_issues(z, tmp_path, inventory, {})
         assert len(errors) == 2 and "content mismatch" in errors[-1]
     assert before != ins.export_record(board, tmp_path, inventory)
+
+
+def test_incomplete_corpus_and_route_findings():
+    from fluxplace import corpus
+    row = dict(inputs_unchanged=True, family="flex", blocks=[], metrics={"rr.verdict": "NOT READY"})
+    sc = dict(generated="now", tool={"git_sha": "x"}, boards=dict(a=row))
+    assert not corpus._incomplete(sc)
+    assert corpus._history(sc, [])["families"]["flex"]["affected"] == 1
+    row["metrics"]["error.parse.drc"] = 1
+    assert corpus._incomplete(sc)

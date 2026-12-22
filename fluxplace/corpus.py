@@ -498,9 +498,15 @@ def compare_md(cmp):
     return "\n".join(lines) + "\n"
 
 
+def _incomplete(sc):
+    return any(not b["inputs_unchanged"] or any(k.startswith(("error.", "crash.")) and v
+               for k, v in b["metrics"].items()) for b in sc["boards"].values())
+
+
 def _history(sc, runs):
     """Compare each board with its last observation, even after partial runs."""
     families, blocks, observations = {}, {}, {}
+    drc_keys = REQUIRED.difference(COPPER_LIMITS)
     for name, board in sc["boards"].items():
         family = board["family"]
         for digest in board["blocks"]:
@@ -508,8 +514,8 @@ def _history(sc, runs):
         metrics = board["metrics"]
         failures = {k for k, v in metrics.items() if v and (
             k.startswith(("crash.", "error.", "review.FAIL.", "rr.FAIL.", "lint.FAIL.",
-                          "drc.error.", "routed.drc.error.")) or k in REQUIRED - set(COPPER_LIMITS)
-            or ((k.endswith(".verdict") or k in VERDICT_KEYS) and v == "FAIL"))}
+                          "drc.error.", "routed.drc.error.")) or k in drc_keys
+            or ((k.endswith(".verdict") or k in VERDICT_KEYS) and v in ("FAIL", "NOT READY")))}
         previous = next((r["boards"][name] for r in reversed(runs) if name in r["boards"]), {})
         prior = set(previous.get("failures", []))
         incomplete = any(k.startswith(("crash.", "error.")) for k in failures)
@@ -556,24 +562,23 @@ def _baseline_ref(a, ref, out, work):
     """Run the same manifest against `ref`'s fluxplace code in a temporary worktree and return its scorecard.
     The ref may predate this runner, so the current corpus.py is overlaid into the worktree; the steps
     (cli.py and the analysis modules) are the ref's own."""
-    tree = os.path.join(out, "baseline-tree")
-    shutil.rmtree(tree, ignore_errors=True)
+    out, work = os.path.abspath(out), os.path.abspath(work)
+    tree = tempfile.mkdtemp(prefix="baseline-tree-", dir=out)
     subprocess.run(["git", "-C", ROOT, "worktree", "add", "--detach", tree, ref], check=True,
                    capture_output=True, text=True)
     try:
         shutil.copy2(os.path.join(ROOT, "fluxplace", "corpus.py"), os.path.join(tree, "fluxplace", "corpus.py"))
-        cmd = [sys.executable, "-c", _SHIM, tree, "--manifest", a.manifest, "--tier", a.tier,
+        cmd = [sys.executable, "-c", _SHIM, tree, "--manifest", os.path.abspath(os.path.expanduser(a.manifest)), "--tier", a.tier,
                "--work", os.path.join(work, "baseline-ref"), "--out", os.path.join(out, "baseline-ref"),
                "--jobs", str(a.jobs)]
         for n in a.board or []:
             cmd += ["--board", n]
         p = _procs.run(cmd, capture_output=True, text=True, cwd=tree)
-        if p.returncode not in (0, 1):
+        if p.returncode != 0:
             raise RuntimeError(f"baseline run at {ref} failed ({p.returncode}):\n{p.stdout[-800:]}{p.stderr[-800:]}")
         return _load_sc(os.path.join(out, "baseline-ref", a.tier, "scorecard.json"))
     finally:
         subprocess.run(["git", "-C", ROOT, "worktree", "remove", "--force", tree], capture_output=True)
-        subprocess.run(["git", "-C", ROOT, "worktree", "prune"], capture_output=True)
 
 
 def main(a):
@@ -607,9 +612,7 @@ def main(a):
         n = sum(len(v) for v in diffs.values())
         print(f"corpus repeat: {a.repeat} runs x {len(sel)} board(s): "
               f"{'DETERMINISTIC' if not n else f'{n} metric(s) differ between runs'} -> {out}/repeat.json")
-        incomplete = any(not b["inputs_unchanged"] or any(k.startswith(("crash.", "error."))
-                         for k in b["metrics"]) for run in runs for b in run["boards"].values())
-        return 1 if n or incomplete else 0
+        return int(bool(n) or any(_incomplete(run) for run in runs))
 
     tdir = os.path.join(out, a.tier)
     os.makedirs(tdir, exist_ok=True)
@@ -633,12 +636,11 @@ def main(a):
         base = _baseline_ref(a, a.baseline_ref, out, work)
     elif baseline and baseline.exists():
         base = _load_sc(a.baseline)
-        if not isinstance(base, dict) or base.get("tool", {}).get("tier") != a.tier:
-            print("corpus: invalid baseline or wrong tier")
+        if (not isinstance(base, dict) or base.get("tool", {}).get("tier") != a.tier
+                or not base.get("boards") or _incomplete(base)):
+            print("corpus: invalid or incomplete baseline or wrong tier")
             return 2
-    incomplete = any(not b["inputs_unchanged"] or any(k.startswith(("error.", "crash."))
-                     for k in b["metrics"]) for b in sc["boards"].values())
-    rc = int(incomplete)
+    rc = int(_incomplete(sc))
     if base is not None:
         cmp = compare(sc, base, rules)
         _write(os.path.join(tdir, "compare.json"), json.dumps(cmp, indent=1, default=str))

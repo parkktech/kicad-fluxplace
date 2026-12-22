@@ -113,7 +113,7 @@ class Project:
         self.manifest_hash = digest(self.path)
         self.jobs = {}
         self.views = {}
-        self.stats = dict(block_hits=0, expanded=0, cache_hits=0, parsed=0, calls=0, errors=0, output_bytes=0, milliseconds=0)
+        self.stats = dict(operations={}, block_hits=0, expanded=0, cache_hits=0, parsed=0, calls=0, errors=0, output_bytes=0, milliseconds=0)
 
     def lease(self):
         import fcntl
@@ -161,6 +161,10 @@ class Project:
         return path
 
     def inputs(self):
+        return self.snapshot()[0]
+
+    def snapshot(self):
+        """Keep the expanded specification with its own source revision."""
         if digest(self.path) != self.manifest_hash:
             raise ValueError("Manifest changed. Restart the project session.")
         names = [self.config[k] for k in ("board", "schematic", "spec", "constraints", "components")]
@@ -171,8 +175,8 @@ class Project:
             if path.exists():
                 names.append(path)
         hashes = {str(p.relative_to(self.root)): digest(p) for p in sorted({self.file(n) for n in names})}
-        self.specification = self._specification(hashes)
-        return hashes
+        spec = self._specification(hashes)
+        return hashes, spec
 
     def _specification(self, hashes):
         """Track every replicated template in the candidate revision and input copy."""
@@ -252,16 +256,23 @@ class Project:
         import time
         from copy import deepcopy
         start = time.monotonic()
+        size = 0
+        failed = True
         try:
             result = self._call(name, args)
-            self.stats["output_bytes"] += len(json.dumps(result, separators=(",", ":")).encode())
-            return deepcopy(result)
-        except Exception:
-            self.stats["errors"] += 1
-            raise
+            size = len(json.dumps(result, separators=(",", ":")).encode())
+            copy = deepcopy(result)
+            failed = False
+            return copy
         finally:
-            self.stats["calls"] += 1
-            self.stats["milliseconds"] += round((time.monotonic()-start)*1000)
+            elapsed = round((time.monotonic()-start)*1000)
+            key = name if isinstance(name, str) and name in TOOLS else "invalid"
+            record = self.stats["operations"].setdefault(key, dict(calls=0, errors=0, output_bytes=0, milliseconds=0))
+            for stats in (record, self.stats):
+                stats["calls"] += 1
+                stats["errors"] += int(failed)
+                stats["output_bytes"] += size
+                stats["milliseconds"] += elapsed
 
     def _call(self, name, args):
         if name not in TOOLS or set(args) != set(TOOLS[name][1]):
@@ -302,7 +313,7 @@ class Project:
                 return {"job": work.name, "exit": code, "cancelled": cancelled.exists(),
                         "phase": phase, "state": checkpoint, "next_operation": action,
                         "log": str(work / "job.log")}
-        hashes = self.inputs()
+        hashes, spec = self.snapshot()
         if name == "project_changes":
             from .impact import changes
             return changes(self, work, hashes, args["index"])
@@ -311,7 +322,6 @@ class Project:
             return self.recent(revision, args["index"])
         data = self.cached("components", hashes, lambda p: json.loads(p.read_text()))
         issues = evidence(data)
-        spec = self.specification
         mapped = {p["ref"]: p for p in data["parts"]}
         if len(mapped) != len(data["parts"]):
             raise ValueError("Duplicate evidence references")
