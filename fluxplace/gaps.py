@@ -3386,7 +3386,7 @@ def _rung_job(job_path):
     cj = j["ctx"]
     if cj.get("protect") is not None:
         cj["protect"] = set(cj["protect"])
-    cons = C.load(cj.get("cons_path")) if cj.get("cons_path") else (cj.get("cons") or {})
+    cons = C.load(cj.get("cons_path"), cj.get("project_ref")) if cj.get("cons_path") else (cj.get("cons") or {})
     ctx = dict(cj, cons=cons, log=lambda m: print(m, file=sys.stderr), inproc=True)
     if ctx.get("deadline") is not None:
         os.environ[CX.ENV_DEADLINE] = repr(float(ctx["deadline"]))     # router descendants inherit the one deadline
@@ -3527,7 +3527,7 @@ def _attempt_doc(n, run_id, kind, rung, rnd, board, bsha, cons_path, cons_hash, 
 
 
 def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_min=None, max_rounds=40,
-          attempts=None, runs=None, log=print, inproc=False, kinds=None, baseline=None, input_board=None):
+          attempts=None, runs=None, log=print, inproc=False, kinds=None, baseline=None, input_board=None, project_ref=None):
     """Gap loop on a copy of `board` in `work`. Returns the stop dict plus "best"; writes work/best.kicad_pcb,
     work/gaps.json, work/stop.json, work/ledger-rows.md.  `baseline`: gap rows of the input board (re-net / incremental run): a gap
     already there (same id, not worse) is reported, never worked or counted as left. `input_board`: the board an update run started
@@ -3697,7 +3697,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 _clean_board(out)
                 _sidecars(best, out)
-                ctx = {"cons": cons, "cons_path": cons_path, "kicad_cli": kicad_cli, "work": work,
+                ctx = {"cons": cons, "cons_path": cons_path, "project_ref": project_ref, "kicad_cli": kicad_cli, "work": work,
                        "budget_s": min(max(0.0, budget_s - (time.time() - t0)), _rung_cap(cons, rung, budget_s)),
                        "log": log, "attempts": attempts,
                        "ai_dir": os.path.join(work, "ai"), "ai_used": ai_used, "ai_mode": ai_mode,
