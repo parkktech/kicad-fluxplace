@@ -3699,7 +3699,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                     cand = score(cm, cm["gaps"])          # PHASE3F A2: what the candidate cost, accepted or not
                     final = out
                     ok, why = _accept(m, best, cm, out, [g["id"] for g in targets], cm["gaps"], kind,
-                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), scope=cons.get("repair_scope"))
+                                      _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, cons.get("repair_scope"))
                     names = _cleanup_rungs(m, cm, kind) if (not ok and why.startswith("R2 ")) else []
                     if names:
                         # cleanup: one pass per rung on the candidate; a rung that writes nothing keeps the file
@@ -3723,7 +3723,7 @@ def close(board, work, cons_path=None, cons=None, kicad_cli="kicad-cli", budget_
                         clock.switch("refill_drc")
                         cand = score(cm, cm["gaps"])
                         ok, why = _accept(m, best, cm, final, [g["id"] for g in targets], cm["gaps"], kind,
-                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), scope=cons.get("repair_scope"))
+                                          _r5_set(kind, targets, protect, relax, set(_pair_fallback_legs(ctx))), None, cons.get("repair_scope"))
                     clock.switch("commit")
                     if ok and man0["nets"]:                 # A3: protected copper (boardwrite manifest) stays; a pair rung releases its target pairs
                         # least release: only the target pair nets this candidate re-laid (an untouched target pair is not released)
