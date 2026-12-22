@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import __version__, boardlock
+from . import __version__, boardlock, jobrunner
 from .boardfile import parse, _kids, _first, _atoms
 
 
@@ -108,6 +108,45 @@ class Project:
         self.manifest_hash = digest(self.path)
         self.jobs = {}
 
+    def lease(self):
+        import fcntl
+        lock = self.file(self.config["board"]).with_suffix(".candidate.lock").open("a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise ValueError("A job is already active") from None
+        return lock
+
+    def recover(self, key):
+        if not isinstance(key, str) or not key.startswith("candidate-") or Path(key).name != key:
+            raise ValueError("Invalid candidate ID")
+        work = self.root / key
+        if work.is_symlink():
+            raise ValueError("Invalid candidate directory")
+        record = json.loads(self.file(work / "job.json").read_text())
+        if record["manifest"] != self.path.name or record["job"] != key:
+            raise ValueError("Candidate belongs to another project")
+        return dict(work=work, revision=record["revision"], process=None)
+
+    def outcome(self, job):
+        work = job["work"]
+        proc = job["process"]
+        if proc is not None:
+            code = proc.poll()
+            return code, "running" if code is None else "finished"
+        result = work / "exit.json"
+        if result.exists():
+            code = json.loads(self.file(result).read_text())["exit"]
+            if type(code) is not int:
+                raise ValueError("Invalid exit record")
+            return code, "finished"
+        try:
+            with self.lease():
+                return None, "interrupted"
+        except ValueError:
+            return None, "unconfirmed"
+
     def file(self, name):
         path = (self.root / name).resolve(strict=True)
         if not path.is_relative_to(self.root) or not path.is_file():
@@ -138,15 +177,23 @@ class Project:
         c = self.config
         board = self.file(c["board"])
         if "job" in args:
-            job = self.jobs[args["job"]]
+            key = args["job"]
+            job = self.jobs.get(key) or self.recover(key)
+            self.jobs[key] = job
             proc, work = job["process"], job["work"]
+            code, phase = self.outcome(job)
+            cancelled = work / "cancelled"
             if name in ("cancel_job", "job_status"):
-                if name == "cancel_job" and proc.poll() is None:
-                    job["cancelled"] = True
+                if name == "cancel_job" and code is None and not cancelled.exists():
+                    if proc is None:
+                        raise ValueError("Cannot signal a job owned by a previous session")
+                    cancelled.touch()
                     os.killpg(proc.pid, signal.SIGTERM)
                 state = work / "state.json"
-                return {"job": work.name, "exit": proc.poll(), "cancelled": job["cancelled"],
-                        "state": json.loads(state.read_text()) if state.exists() else {}, "log": str(work / "job.log")}
+                return {"job": work.name, "exit": code, "cancelled": cancelled.exists(),
+                        "phase": "cancelled" if cancelled.exists() else phase,
+                        "state": json.loads(self.file(state).read_text()) if state.exists() else {},
+                        "log": str(work / "job.log")}
         hashes = self.inputs()
         revision = fingerprint([self.manifest_hash, hashes, __version__])
         data = json.loads(self.file(c["components"]).read_text())
@@ -183,7 +230,7 @@ class Project:
         if name == "run_candidate":
             if args["revision"] != revision or c["stage"] != "layout" or issues:
                 raise ValueError("Stale revision, stage restriction or unresolved evidence")
-            if any(j["process"].poll() is None for j in self.jobs.values()):
+            if any(j["process"] is not None and j["process"].poll() is None for j in self.jobs.values()):
                 raise ValueError("A job is already active")
             boardlock.guard(board)
             work = Path(tempfile.mkdtemp(prefix="candidate-", dir=self.root))
@@ -199,12 +246,17 @@ class Project:
                    "pipeline", copied("board"), "--workdir", str(work),
                    "--spec", copied("spec"), "--constraints", copied("constraints"),
                    "--flow", "constructive", "--to", "review"]
-            with (work / "job.log").open("wb") as log:
-                proc = subprocess.Popen(cmd, cwd=work, start_new_session=True, stdout=log, stderr=subprocess.STDOUT,
+            with self.lease() as lease, (work / "job.log").open("wb") as log:
+                jobrunner.publish(work / "job.json", {"revision": revision, "manifest": self.path.name,
+                                                    "job": work.name})
+                wrapper = [sys.executable, jobrunner.__file__, str(lease.fileno())]
+                proc = subprocess.Popen(wrapper + cmd, cwd=work, start_new_session=True,
+                                        pass_fds=(lease.fileno(),), stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT,
                                         env=dict(os.environ, FLUXPLACE_AI_OFFLINE="1", FLUXPLACE_REPORT_DIR=str(work)))
-            self.jobs[work.name] = dict(process=proc, revision=revision, work=work, cancelled=False)
+            self.jobs[work.name] = dict(process=proc, revision=revision, work=work)
             return dict(status, job=work.name)
-        if job["revision"] != revision or job["cancelled"] or proc.poll() != 0:
+        if job["revision"] != revision or cancelled.exists() or code != 0:
             raise ValueError("Candidate stale, cancelled, incomplete or failed")
         state = json.loads((work / "state.json").read_text())
         candidate = Path(state["board"]).resolve(strict=True)
@@ -220,7 +272,8 @@ class Project:
         if name == "verify_candidate":
             job.pop("verified", None)
             return self.verify(job, board, candidate, revision, hashes)
-        return self.apply(job, board, candidate, revision)
+        with self.lease():
+            return self.apply(job, board, candidate, revision)
 
     def verify(self, job, board, candidate, revision, hashes):
         work = job["work"]

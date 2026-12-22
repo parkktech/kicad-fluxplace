@@ -34,7 +34,11 @@ accuracy and applicability of the underlying calculations.
 1. Read project_status and inspect component_evidence by ref or explain_finding by index.
 2. Read propose_change and pass its revision to run_candidate. Only layout is enabled.
    The constructive pipeline runs from ready through review in a fresh directory.
-   Use job_status or cancel_job with its job ID. Job handles live for one server session.
+   Use job_status or cancel_job with its job ID. Keep the job ID across restarts. The POSIX worker holds an exclusive board lease
+   and writes an atomic exit record. A restarted session can inspect a completed job,
+   but must verify it again before promotion. Missing exit evidence means interrupted
+   or unconfirmed while a writer holds the lease. Only the initiating session can
+   signal its child. An interrupted job requires a new candidate run.
 3. Run compare_artifacts and verify_candidate. Verification runs KiCad with refill and
    schematic parity. Any warning, ignored check, open or parity difference blocks promotion.
    Review the actual placement and route, fabrication requirements and engineering budgets.

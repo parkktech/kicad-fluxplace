@@ -114,3 +114,43 @@ def test_cancel_invalidates_job(tmp_path, monkeypatch):
     proc.poll.return_value = 0
     with pytest.raises(ValueError):
         project_session.call("verify_candidate", {"job": job})
+
+
+def test_recovery_does_not_trust_state_or_prior_approval(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    rev = p.call("project_status", {})["revision"]
+    key = p.call("run_candidate", {"revision": rev})["job"]
+    work = tmp_path / key
+    candidate = work / "result.kicad_pcb"
+    candidate.write_text(BOARD)
+    (work / "state.json").write_text(json.dumps(dict(board=str(candidate), stage="review",
+        verdict="pass", stages={k: {"verdict": "pass"} for k in ("ready", "route", "review")})))
+    args = dict(job=key)
+    restarted = v.Project(p.path)
+    assert restarted.call("job_status", args)["phase"] == "interrupted"
+    with pytest.raises(ValueError):
+        restarted.call("cancel_job", args)
+    with pytest.raises(ValueError):
+        restarted.call("verify_candidate", args)
+    v.jobrunner.publish(work / "exit.json", {"exit": 0})
+    assert restarted.call("compare_artifacts", args)["preserved"]
+    with pytest.raises(ValueError, match="Verified candidate"):
+        restarted.call("apply_candidate", args)
+    (tmp_path / "c.toml").write_text("# changed")
+    with pytest.raises(ValueError, match="stale"):
+        restarted.call("compare_artifacts", args)
+
+
+def test_worker_records_exit_and_excludes_second_writer(tmp_path):
+    p = project(tmp_path)
+    with p.lease() as lease:
+        with pytest.raises(ValueError, match="active"):
+            v.Project(p.path).lease()
+        proc = v.subprocess.Popen([v.sys.executable, v.jobrunner.__file__, str(lease.fileno()),
+                                   v.sys.executable, "-c", "raise SystemExit(7)"],
+                                  pass_fds=(lease.fileno(),), cwd=tmp_path)
+    assert proc.wait(timeout=10) == 7
+    assert json.loads((tmp_path / "exit.json").read_text()) == {"exit": 7}
