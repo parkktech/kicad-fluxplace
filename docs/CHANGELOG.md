@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.22.0 - 2026-12-22
+
+- Unify build allowances and optimize exact-part basket costs across price breaks. See [roadmap features](roadmap-features.md).
+
 ## 0.21.0 - 2026-12-22
 
 - Block incomplete purchasing decisions and regressions on already failing boards. See [roadmap features](roadmap-features.md).

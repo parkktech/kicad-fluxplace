@@ -273,6 +273,9 @@ class Project:
             if any(type(policy[k]) is not int or policy[k] < minimum
                    for k, minimum in (("quantity", 1), ("max_age_days", 0))):
                 raise ValueError("Invalid stock policy")
+            import tomllib
+            from .qualification import demand, purchasing_policy
+            policy = purchasing_policy(policy, self.cached("constraints", hashes, lambda p: tomllib.loads(p.read_text())))
             facts = self.cached("board", hashes, board_facts)
         from collections import Counter
         populated = Counter(s.get("mpn") for s in spec["components"] if not s.get("dnp"))
@@ -292,7 +295,7 @@ class Project:
                     issues.append(dict(ref=ref, reason=failures, margins=margins))
             if policy is not None and row:
                 from .project_review import selection
-                reasons = selection(row, part, dict(policy, quantity=policy["quantity"] * populated[part["mpn"]]), facts)
+                reasons = selection(row, part, dict(policy, quantity=demand(populated[part["mpn"]], policy)), facts)
                 if reasons:
                     issues.append(dict(ref=ref, reason=reasons))
         for row in mapped.values():
@@ -302,6 +305,11 @@ class Project:
         status = {"design": c["id"], "revision": revision, "stage": c["stage"],
                   "version": __version__, "issues": len(issues), "first": issues[:3]}
         if name == "project_status":
+            if policy and any(p.get("offers") for p in mapped.values()):
+                from .qualification import basket
+                status["basket"] = basket(spec["components"], mapped, policy, hashes)
+                if issues:
+                    status["basket"]["components_usd"] = None
             return status
         if name == "component_batch":
             refs = list(dict.fromkeys(r.strip() for r in args["refs"].split(",")))

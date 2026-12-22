@@ -178,6 +178,7 @@ def test_selection_policy(tmp_path):
     p = project(tmp_path)
     board = tmp_path / "a.kicad_pcb"
     board.write_text(BOARD.replace('(at', '(property "MPN" "X") (at'))
+    (tmp_path / "c.toml").write_text("")
     p.config["selection_review"] = dict(quantity=2, max_age_days=7, limits=["voltage"])
     (tmp_path / "spec.json").write_text(json.dumps(dict(components=[dict(ref="U1", mpn="X", package="Q")])) )
     file = tmp_path / "parts.json"
@@ -188,6 +189,10 @@ def test_selection_policy(tmp_path):
                 checks=[dict(parameter=k, page=2, verdict="within") for k in ("temperature", "voltage")])
     file.write_text(json.dumps(data))
     assert not p.call("project_status", {})["issues"]
+    (tmp_path / "c.toml").write_text('[fab]\nprofile="jlcpcb"')
+    assert p.call("component_options", {"ref": "U1"})["required"] == 8
+    assert p.call("project_status", {})["issues"]
+    (tmp_path / "c.toml").write_text("")
     part["stock"]["as_of"] = "2001-01-01"
     part["checks"].pop(0)
     file.write_text(json.dumps(data))

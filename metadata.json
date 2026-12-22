@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.22.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Unify build allowances and optimize exact-part basket costs across price breaks."
+    },
+    {
       "version": "0.21.0",
       "status": "development",
       "kicad_version": "10.0",

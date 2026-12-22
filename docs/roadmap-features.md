@@ -113,3 +113,14 @@ on an already failing board. Tool errors make a run incomplete. CAM export
 can still finish without sourcing, but ORDER.txt stays NOT READY. Confirm
 the per-code extended fee in USD using sourcing.cn_extended_fee, including
 an explicit zero if waived. Order lines must cover the BOM population.
+
+## Purchasing policy (0.22)
+
+For JLCPCB projects the verified MCP uses the same allowance, minimum and
+loss calculation as fab. A conflicting BOM quantity blocks selection. Other
+profiles use populated count times board count. Offer ranking checks stock
+at higher quantity breaks and suggests extra units only for a lower total.
+With offers present, project_status summarizes an exact-MPN basket at the
+cheapest eligible line prices including supplied assembly fees. Incomplete
+evidence suppresses the total. This estimate excludes freight and cross-line
+discounts. Confirm manufacturer and quantities before purchase.

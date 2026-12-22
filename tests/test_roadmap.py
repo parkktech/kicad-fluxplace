@@ -171,3 +171,21 @@ def test_corpus_refuses_regressed_baseline(tmp_path, monkeypatch):
     assert baseline.read_bytes() == saved
     args.baseline = str(tmp_path / "fast/scorecard.json")
     assert c.main(args) == 2
+
+
+def test_shared_demand_and_basket():
+    import pytest
+    c = dict(fab=dict(profile="jlcpcb"), bom=dict(quantity_target=10))
+    with pytest.raises(ValueError):
+        Q.purchasing_policy(dict(quantity=9), c)
+    policy = Q.purchasing_policy(dict(quantity=10, max_age_days=3), c)
+    assert Q.demand(2, policy) == 29
+    specs = [dict(ref=r, mpn="X", qualification=dict(package="P")) for r in ("U1", "U2")]
+    part = dict(mpn="X", package="P", footprint="L:F", manufacturer="M", lifecycle="active", source="sheet",
+                datasheet=dict(file="d", sha256="hash", pin_check_by="a", land_check_by="b"))
+    offer = dict(source="vendor", as_of=date.today().isoformat(), mpn="X", stock=30,
+                 usd=[[1, 2], [30, 1]], assembly_usd=2)
+    records = dict(U1=part, U2=dict(part, offers=[offer]))
+    assert Q.basket(specs, records, policy, {"d": "hash"})["components_usd"] == 32
+    offer["manufacturer"] = "wrong"
+    assert Q.basket(specs, records, policy, {"d": "hash"})["components_usd"] is None
