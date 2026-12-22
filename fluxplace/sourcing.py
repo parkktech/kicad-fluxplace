@@ -204,7 +204,7 @@ def _dk(mpn, creds, tok, retries=3, on_token=None):
         row = [p.get("QuantityAvailable", 0),
                (p.get("ProductStatus") or {}).get("Status", "?"),
                p.get("UnitPrice"), "", ("" if exact else cand),
-               _breaks_dk(p)]
+               _breaks_dk(p), cand]
         if exact:
             return row
         if best is None or row[0] > best[0]:
@@ -270,7 +270,7 @@ def _mouser_once(term, mpn, creds, retries=3):
                 (breaks[0].get("Price") if breaks else None),
                 p.get("LeadTime") or "",
                 ("" if exact else p.get("ManufacturerPartNumber", "")),
-                _breaks_mouser(p)]
+                _breaks_mouser(p), p.get("ManufacturerPartNumber")]
     return None
 
 
@@ -574,6 +574,7 @@ def _check(by_mpn, need=10, cache_dir=None, refresh=False, log=print,
             verdict = "INFO" if verdict == "OK" else "WARN"
         counts[verdict] = counts.get(verdict, 0) + 1
         report[mpn] = {"refs": refs, "verdict": verdict,
+                       "checked": cache.get(mpn, {}).get("_t") if not errs else None,
                        "stock": stock, "digikey": dk, "mouser": mo,
                        "mouser_skipped": mpn in skipped,
                        "required": req, "per_board": len(refs),

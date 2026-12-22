@@ -294,29 +294,11 @@ def order(parts, picks, cons, batch, distributors=None):
         if consign:
             if distributors is None:
                 saved = sourcing.cache_load(sourcing.CACHE_NAME).get(mpn, {})
-                if saved and not saved.get("_neg") and 0 <= time.time() - saved["_t"] < sourcing.CACHE_TTL:
-                    saved = dict(digikey=saved.get("dk"), mouser=saved.get("mo"), checked=saved["_t"])
-                else:
-                    saved = {}
-                other = saved
+                other = {} if saved.get("_neg") else dict(digikey=saved.get("dk"), mouser=saved.get("mo"),
+                                                            checked=saved.get("_t"))
             else:
                 other = distributors.get(mpn, {})
-            line["checked"] = other.get("checked")
-            line.update(kind="consigned", why="no confirmed distributor stock")
-            options = []
-            for name in ("digikey", "mouser"):
-                data = other.get(name)
-                if not data or len(data) < 6 or not data[5] or not isinstance(data[0], int):
-                    continue
-                if data[4] and str(data[4]).casefold() != mpn.casefold():
-                    continue
-                unit, minimum = sourcing.unit_price_at(data[5], need)
-                buy = max(need, minimum or 1)
-                if unit and unit > 0 and data[0] >= buy and not any(b in str(data[1]).lower() for b in sourcing.BAD):
-                    options.append((unit * buy, name, unit, buy, data[0]))
-            if options:
-                ext, source, unit, buy, stock = min(options)
-                line.update(result="OK", why=source, stock=stock, need=buy, unit=unit, ext=ext)
+            line.update(consignment(mpn, need, other))
         elif not code and batch:
             term = src.get("cn_alias", {}).get(mpn, mpn)
             hit = getattr(batch, "found", {}).get(term, {})
@@ -358,3 +340,41 @@ def describe(rows, boards, src):
     if counts["OK"] != len(rows):
         lines.append("Owner options: buy at DigiKey or Mouser and consign, wait, or approve a different part.")
     return lines
+
+
+def consignment(mpn, need, evidence):
+    """Require a fresh distributor row including the actual catalog MPN and quantity breaks."""
+    import math
+    from . import sourcing
+    checked = evidence.get("checked")
+    result = dict(kind="consigned", result="unknown", why="missing or stale distributor timestamp")
+    if (type(checked) not in (float, int) or not math.isfinite(checked)
+            or not 0 <= time.time() - checked < sourcing.CACHE_TTL):
+        return result
+    result.update(checked=checked, why="no exact distributor listing with price breaks")
+    available, short = [], []
+    for name in ("digikey", "mouser"):
+        data = evidence.get(name)
+        if not isinstance(data, (tuple, list)) or len(data) < 7 or not data[5]:
+            continue
+        stock, lifecycle, _, _, variant, tiers, listed = data[:7]
+        if not mpn or not isinstance(listed, str) or listed.strip().casefold() != mpn.strip().casefold() or variant:
+            continue
+        if type(stock) is not int or stock < 0 or not lifecycle or lifecycle == "?":
+            continue
+        if any(b in str(lifecycle).lower() for b in sourcing.BAD):
+            continue
+        try:
+            if not all(type(q) is int and q > 0 and type(u) in (float, int)
+                       and math.isfinite(u) and u > 0 for q, u in tiers):
+                continue
+            unit, minimum = sourcing.unit_price_at(tiers, need)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        buy = max(need, minimum)
+        option = dict(source=name, stock=stock, need=buy, unit=unit, ext=round(unit * buy, 8))
+        (available if stock >= buy else short).append(option)
+    if available or short:
+        best = min(available or short, key=lambda r: r["ext"])
+        result.update(best, result="OK" if available else "short", why=best["source"] + " " + mpn)
+    return result

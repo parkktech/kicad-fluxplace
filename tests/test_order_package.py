@@ -120,7 +120,7 @@ def test_consignment_requires_other_stock():
     parts = {"A": dict(mpn="MP-1", dnp=False, excl_bom=False)}
     picks = J.pick_lcsc(parts, dict(sourcing=dict(consign=["^A$"])))
     for stock in (1, 10):
-        other = {"MP-1": dict(mouser=[stock, "", "", "", "", [[1, .1]]])}
+        other = {"MP-1": dict(checked=time.time(), mouser=[stock, "Active", "", "", "", [[1, .1]], "MP-1"])}
         rows, _ = L.order(parts, picks, {}, None, other)
         assert (rows[0]["result"] == "OK") == (stock == 10)
 
@@ -201,3 +201,17 @@ def test_sourcing_blocks_incomplete_lines(tmp_path, monkeypatch, grade):
     with pytest.raises(SystemExit) as exc:
         cli.cmd_sourcing(args)
     assert exc.value.code == 1
+
+
+def test_consignment_provenance_and_moq():
+    quote = [7, "Active", None, "", "", [[8, .1]], "MP-1"]
+    now = time.time()
+    for timestamp in (None, now - S.CACHE_TTL, now + 60):
+        assert L.consignment("MP-1", 3, dict(checked=timestamp, mouser=quote))["result"] == "unknown"
+    for invalid in (quote[:6], quote[:6] + ["MP-1X"], [100, "Obsolete", *quote[2:]]):
+        assert L.consignment("MP-1", 3, dict(checked=now, mouser=invalid))["result"] == "unknown"
+    report = dict(checked=now, mouser=quote)
+    assert L.consignment("MP-1", 3, report)["result"] == "short"
+    report["digikey"] = [8, *quote[1:]]
+    ready = L.consignment("MP-1", 3, report)
+    assert ready["source"] == "digikey" and ready["need"] == 8 and ready["ext"] == .8
