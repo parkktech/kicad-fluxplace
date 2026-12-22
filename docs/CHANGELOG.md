@@ -1,5 +1,13 @@
 # Change log (moved from the README)
 
+## 0.12.0 - 2026-12-22
+
+- Fab and deliver now report order readiness, verify JLCPCB picks and price build quantities with spares.
+- Flex packages include declared drawings. Local placement corrections override the rotation table.
+- MCP project sessions recover candidate outcomes after restart and show paged changes by reference and requirement.
+- Optional project policies check part evidence, mating geometry, assembly artifacts and routing regressions.
+- Linux pair escape workers have a shutdown fallback for blocked termination.
+
 ## 0.11.0 - 2026-12-21
 
 - The editor creates a saved-board preview. Place and auto preserve existing edges by default.

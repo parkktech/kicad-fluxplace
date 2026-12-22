@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.12.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Checked order packages, quantity-based JLCPCB pricing, flex drawings, restart recovery for MCP jobs and project review policies."
+    },
+    {
       "version": "0.11.0",
       "status": "development",
       "kicad_version": "10.0",
