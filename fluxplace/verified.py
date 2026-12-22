@@ -208,6 +208,12 @@ class Project:
             raise ValueError("Duplicate evidence references")
         if not spec.get("components"):
             raise ValueError("Empty component specification")
+        policy = c.get("selection_review")
+        if policy is not None:
+            if any(type(policy[k]) is not int or policy[k] < minimum
+                   for k, minimum in (("quantity", 1), ("max_age_days", 0))):
+                raise ValueError("Invalid stock policy")
+            facts = board_facts(board)
         for part in spec["components"]:
             ref = part["ref"]
             if part.get("dnp"):
@@ -217,6 +223,11 @@ class Project:
                 issues.append({"ref": ref, "reason": "missing or mismatched MPN"})
             elif part.get("fp") and row["footprint"] != f"{part['lib']}:{part['fp']}":
                 issues.append({"ref": ref, "reason": "footprint changed"})
+            if policy is not None and row:
+                from .project_review import selection
+                reasons = selection(row, part, policy, facts)
+                if reasons:
+                    issues.append(dict(ref=ref, reason=reasons))
         for row in mapped.values():
             ds = row.get("datasheet") or {}
             if ds.get("file") and hashes.get(ds["file"]) != ds.get("sha256"):
@@ -303,6 +314,12 @@ class Project:
                         str(target)], cwd=copy, check=True, capture_output=True)
         counts = drc_summary(json.loads(report.read_text()))
         diff = compare(board, target)
+        if self.config.get("placement_review"):
+            from .project_review import placement
+            violations = placement(self, board_facts(board), board_facts(target))
+            diff.update(placement_issues=violations[:10], placement_count=len(violations))
+            if violations:
+                diff["preserved"] = False
         result = dict(revision=revision, candidate=digest(target), drc=counts, report=str(report),
                       changes=diff, eligible=diff["preserved"] and not any(counts.values()))
         if fingerprint([self.manifest_hash, self.inputs(), __version__]) != revision:

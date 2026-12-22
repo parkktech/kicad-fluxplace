@@ -170,3 +170,38 @@ def test_input_changes(tmp_path, monkeypatch):
     assert len(p.call("project_changes", dict(job=job, index=10))["changes"]) == 4
     with pytest.raises(ValueError, match="stale"):
         p.call("verify_candidate", dict(job=job))
+
+
+def test_selection_policy(tmp_path):
+    from datetime import datetime, timezone
+    p = project(tmp_path)
+    board = tmp_path / "a.kicad_pcb"
+    board.write_text(BOARD.replace('(at', '(property "MPN" "X") (at'))
+    p.config["selection_review"] = dict(quantity=2, max_age_days=7, limits=["voltage"])
+    (tmp_path / "spec.json").write_text(json.dumps(dict(components=[dict(ref="U1", mpn="X", package="Q")])) )
+    file = tmp_path / "parts.json"
+    data = json.loads(file.read_text())
+    part = data["parts"][0]
+    part.update(package="Q", stock=dict(mpn="X", quantity=2, source="vendor",
+                as_of=datetime.now(timezone.utc).date().isoformat()), no_alternative_reason="sole source",
+                checks=[dict(parameter=k, page=2, verdict="within") for k in ("temperature", "voltage")])
+    file.write_text(json.dumps(data))
+    assert not p.call("project_status", {})["issues"]
+    part["stock"]["as_of"] = "2001-01-01"
+    part["checks"].pop(0)
+    file.write_text(json.dumps(data))
+    assert len(p.call("project_status", {})["first"][0]["reason"]) == 2
+
+
+def test_mating_and_edit_scope(tmp_path):
+    from fluxplace.project_review import placement
+    p = project(tmp_path)
+    peer = tmp_path / "other.kicad_pcb"
+    peer.write_text(BOARD.replace('(at', '(layer "F.Cu") (at'))
+    p.config["inputs"].append(peer.name)
+    end = dict(ref="U1", at=[3, 4, 0], side="F.Cu", pins={"1": "A"})
+    p.config["placement_review"] = dict(editable=[], mates=[dict(board=peer.name, local=end, peer=end)])
+    original = v.board_facts(peer)
+    assert not placement(p, original, original)
+    peer.write_text(peer.read_text().replace("3 4", "5 4").replace('"A"', '"B"'))
+    assert len(placement(p, original, v.board_facts(peer))) == 5
