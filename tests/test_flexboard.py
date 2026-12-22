@@ -79,6 +79,13 @@ def test_a_board_is_drawn(tmp_path, monkeypatch):
     f = b2.FindFootprintByReference("R1")
     assert f.IsFlipped() and f.GetOrientationDegrees() == 90 and pcbnew.ToMM(f.GetPosition().x) == 104 and f.FindPadByNumber("1").IsOnLayer(pcbnew.B_Cu)
     assert sum(1 for d in b2.GetDrawings() if d.GetLayer() == pcbnew.User_1) == 5 + 4
+    c["flexboard"]["stiffener"][1].update(fill=True, layer="User.5", openings_of=["R1"])
+    FX.draw(str(tmp_path / "x.kicad_sch"), c, back)
+    b3 = pcbnew.LoadBoard(back)
+    full = [d for d in b3.GetDrawings() if d.GetLayer() == pcbnew.User_5]
+    assert len(full) == 1 and full[0].IsAnyFill() and round(full[0].GetPolyShape().Area() / 1e12) == 12 * 6
+    c["flexboard"]["stiffener"][1]["openings_of"] = ["R9"]
+    assert any("openings_of names R9" in x for x in FX.check(c["flexboard"], FX.parse_netlist(NET)[0]))
     z = [z for z in b.Zones() if z.GetIsRuleArea()]
     assert [x.GetZoneName() for x in z] == ["bend_1"] and z[0].GetDoNotAllowVias() and not z[0].GetDoNotAllowTracks()
     assert sum(1 for x in b.Zones() if not x.GetIsRuleArea()) == 2

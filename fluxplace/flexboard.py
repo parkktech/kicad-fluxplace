@@ -10,6 +10,8 @@ positions, all from the constraints; parts and nets from the schematic.  The boa
     U1 = [130, 82, 0]
     [[flexboard.stiffener]]       # drawn on `layer` (User.1)
     rect = [x0, y0, x1, y1]       # or outline = [[x, y], ...] for any other shape
+    fill = true                   # a filled area, as some fabs want it; absent = the outline as a line
+    openings_of = ["J1"]          # with fill: circles these footprints draw on the same layer are cut out
     [[flexboard.bend]]            # drawn on `layer` (User.2) + a rule area `name`: no vias, no pads, no parts
     name = "bend_1"
     rect = [...]
@@ -26,6 +28,7 @@ positions, all from the constraints; parts and nets from the schematic.  The boa
     skip = ["LED*"]               # nets that differ between the members: the router lays those
 """
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -105,6 +108,7 @@ def check(fb, parts):
     bad += [f"no position for {r}" for r in sorted(set(parts) - set(at))] + [f"position for {r}, which the schematic does not have" for r in sorted(set(at) - set(parts))]
     bad += [f"{r} has no footprint" for r, p in sorted(parts.items()) if not p["fp"]]
     bad += [f"{r}: {w!r} is not \"lock\" or \"back\"" for r, a in sorted(at.items()) for w in a[3:] if w not in ("lock", "back")]
+    bad += [f"stiffener {i + 1}: openings_of names {r}, which the schematic does not have" for i, a in enumerate(fb.get("stiffener", [])) for r in a.get("openings_of", []) if r not in parts]
     for k in ("stiffener", "bend"):
         for i, a in enumerate(fb.get(k, [])):
             if k == "stiffener" and "outline" in a:
@@ -236,7 +240,8 @@ def draw(sch, cons, out, base="."):
 
     lines(pcbnew.Edge_Cuts, fb["outline"], 0.05)
     for a in fb.get("stiffener", []):
-        lines(lid(a.get("layer", "User.1")), a["outline"] if "outline" in a else _box(a["rect"]), 0.05)
+        if not a.get("fill"):
+            lines(lid(a.get("layer", "User.1")), a["outline"] if "outline" in a else _box(a["rect"]), 0.05)
     for a in fb.get("bend", []):
         lines(lid(a.get("layer", "User.2")), _box(a["rect"]), 0.05)
         z = area(_box(a["rect"]))
@@ -283,6 +288,23 @@ def draw(sch, cons, out, base="."):
         for t in f.GetFields():
             if not t.IsReference() or not fb.get("silk_refs", False):
                 t.SetVisible(False)
+    for a in [a for a in fb.get("stiffener", []) if a.get("fill")]:
+        layer, ps = lid(a.get("layer", "User.1")), pcbnew.SHAPE_POLY_SET()
+        ps.NewOutline()
+        for x, y in a["outline"] if "outline" in a else _box(a["rect"]):
+            ps.Append(V(x, y))
+        for ref in a.get("openings_of", []):
+            for s in b.FindFootprintByReference(ref).GraphicalItems():
+                if s.GetLayer() == layer and s.GetClass() == "PCB_SHAPE" and s.GetShape() == pcbnew.SHAPE_T_CIRCLE:
+                    c, o, r = pcbnew.SHAPE_POLY_SET(), s.GetCenter(), s.GetRadius()
+                    c.NewOutline()
+                    for k in range(72):
+                        c.Append(pcbnew.VECTOR2I(int(o.x + r * math.cos(k * math.pi / 36)), int(o.y + r * math.sin(k * math.pi / 36))))
+                    ps.BooleanSubtract(c)
+        ps.Fracture()
+        s = pcbnew.PCB_SHAPE(b)
+        s.SetShape(pcbnew.SHAPE_T_POLY), s.SetPolyShape(ps), s.SetFilled(True), s.SetLayer(layer), s.SetWidth(0)
+        b.Add(s)
     for a in fb.get("pour", []):
         for layer in a.get("layers", ["F.Cu", "B.Cu"]):
             z = area(a.get("outline") or fb["outline"])
