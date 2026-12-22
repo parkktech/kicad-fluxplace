@@ -54,6 +54,8 @@ _X = {
     # routing
     "UNROUTED": ("open-free", "route"),
     "UNROUTED_SUMMARY": ("open-free", "route"),    # B3a: the count row of the UNROUTED detail rows (same owner)
+    "ENGINEERING_UNRESOLVED": (None, OWNER_DATA),
+    "ENGINEERING_LIMIT": (None, OWNER_DATA),
     "POWER_WIDTH": ("power-width", "route"),
     "POWER_VIAS": ("power-vias", "route"),
     "POWER_COPPER_IMPOSSIBLE": (None, OWNER_DATA),
