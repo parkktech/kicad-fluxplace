@@ -75,13 +75,16 @@ def test_emit_bom_cpl_dnp_and_consigned(tmp_path):
     cons = {"sourcing": {"cn_need": 100, "lcsc": {"RC1": "C25804"}, "consign": ["^J1$"]}}
     calls = []
 
-    def check(mpns, need):
+    def check(mpns, need, by_code=False):
         calls.append(sorted(mpns))
+        if by_code:
+            return {}
         return {"Q-MPN": {"grade": "CN_LOW", "row": {"lcsc": "C81464", "stock": 40}}}
 
     s = J.emit(board, str(out), pos, cons, None, check, log=lambda *_: None, rotations=([], None))
     jd = out / "jlcpcb"
-    assert calls == [["Q-MPN"]]                       # explicit, consigned and DNP parts are never looked up
+    assert calls == [["Q-MPN"], ["C25804", "C81464"]]  # confirm fixed and discovered codes
+    assert all(line["result"] == "unknown" for line in s["order"])
     bom = list(csv.reader(open(jd / "BOM-JLCPCB.csv")))
     assert bom[0] == ["Comment", "Designator", "Footprint", "LCSC Part #"]
     assert ["10k", "R1,R2", "R_0603_1608Metric", "C25804"] in bom
