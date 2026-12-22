@@ -155,7 +155,7 @@ def run_logged(cmd, cwd=None, timeout=None, out=None, stage="route", env=None,
     parser = LogParser()
     t0 = time.time()
     last_w = 0.0
-    state = {"stage": stage, "state": "running", "pid": None, "out": out, "log": lpath,
+    state = {"stage": stage, "state": "running", "pid": None, "writer_pid": os.getpid(), "out": out, "log": lpath,
              "started": t0, "cmd": " ".join(map(str, cmd))[:300]}
     ckpt = {"mtime": None, "n": 0, "path": None}
     off = [0]
@@ -286,7 +286,17 @@ def load(spath):
         try:
             os.kill(st["pid"], 0)
         except ProcessLookupError:
-            st["state"] = "dead"            # writer gone without a final write
+            # The router may exit just before its supervisor publishes the last log lines.
+            st["state"] = "dead"
+            if st.get("writer_pid") and 0 <= time.time() - st.get("updated", 0) < 5:
+                try:
+                    os.kill(st["writer_pid"], 0)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    st["state"] = "running"
+                else:
+                    st["state"] = "running"
         except PermissionError:
             pass
     return st

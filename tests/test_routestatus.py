@@ -156,3 +156,12 @@ def test_dead_writer_is_reported(tmp_path):
     sp = tmp_path / "d.status.json"
     sp.write_text(json.dumps({"state": "running", "pid": 2 ** 22 - 3}))
     assert RS.load(str(sp))["state"] == "dead"
+
+
+def test_router_exit_allows_supervisor_to_publish_final_status(tmp_path):
+    sp = tmp_path / "late.status.json"
+    row = dict(state="running", pid=2**22 - 3, writer_pid=os.getpid(), updated=time.time())
+    sp.write_text(json.dumps(row))
+    assert RS.load(str(sp))["state"] == "running"
+    sp.write_text(json.dumps(dict(row, updated=time.time()-10)))
+    assert RS.load(str(sp))["state"] == "dead"
