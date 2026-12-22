@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.26.0 - 2026-12-22
+
+- Measure arc lengths, layer-specific copper losses and via clearance at bends. See [roadmap features](roadmap-features.md).
+
 ## 0.25.0 - 2026-12-22
 
 - Reject scoped repairs that worsen pair skew or controlled return paths. See [roadmap features](roadmap-features.md).

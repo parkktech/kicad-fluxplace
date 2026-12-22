@@ -151,3 +151,14 @@ return-path warnings or failures per code and net, including after cleanup.
 This reuses review's controlled nets, plane, edge and return-via thresholds.
 It costs two extra board analyses per comparison and cannot establish
 signal integrity. Rejected candidates leave the previous board in place.
+
+## Engineering margins (0.26)
+
+The file reader uses copper arc sweep for engineering lengths. Drop, loss,
+rise and density accept a single oz value or an oz table keyed by copper
+layer. Missing weights are unresolved. The loss screen uses a maximum in
+mW and assumes the specified current traverses every selected segment.
+Rise uses the smallest cross section throughout. These are conservative
+series estimates without vias or a current distribution model.
+bend_via_clearance measures minimum clearance in mm from via copper to
+a declared bend rect, using min as the limit. No vias yields unresolved.

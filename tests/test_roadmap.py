@@ -210,3 +210,20 @@ def test_repair_returns_and_pair_budget(tmp_path, monkeypatch):
     assert "REF_PLANE_GAP on N" in gaps.scope_refusal(a, b, gaps._repair_policy(cons))
     with pytest.raises(ValueError):
         gaps.scope_refusal(a, b, dict(max_added_vias=-1))
+
+
+def test_arc_copper_loss_and_bend_margin(tmp_path):
+    import math
+    import pytest
+    from fluxplace import engineering as e, boardfile
+    board = tmp_path / "arc.kicad_pcb"
+    board.write_text('''(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net 1 "A") (arc (start 1 0) (mid -1 0) (end 0 1) (width 0.2) (layer "F.Cu") (net 1)))''')
+    facts = boardfile.facts_from_file(str(board))
+    assert facts["track_geom"][0]["len"] == pytest.approx(1.5*math.pi, abs=.0001)
+    row = dict(net="A", amps=2, oz={"F.Cu": 1}, kind="loss")
+    assert e.estimate(facts, row)[0] == pytest.approx(2*e.estimate(facts, dict(row, kind="drop"))[0])
+    facts["vias"] = [dict(x=3, y=1, dia_mm=.6)]
+    bend = dict(kind="bend_via_clearance", rect=[0,0,2,2], min=.8)
+    assert e.estimate(facts, bend)[0] == pytest.approx(.7)
+    assert e.check(facts, dict(engineering=dict(screen=[bend])))[0]["level"] == "FAIL"

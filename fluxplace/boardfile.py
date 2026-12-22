@@ -117,12 +117,12 @@ def _rot(x, y, deg):
     return x * c + y * s, -x * s + y * c
 
 
-def _arc_pts(s, m, e, steps=24):
-    """Points along the arc through start, mid, end (for a bounding box)."""
+def _arc_geometry(s, m, e):
+    """Centre, radius, start angle and signed sweep through the given midpoint."""
     ax, ay, bx, by, cx, cy = *s, *m, *e
     d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if abs(d) < 1e-12:
-        return [s, m, e]
+        return None
     ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay)
           + (cx * cx + cy * cy) * (ay - by)) / d
     uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx)
@@ -135,6 +135,15 @@ def _arc_pts(s, m, e, steps=24):
     sweep = (a2 - a0) % tau
     if (a1 - a0) % tau > sweep:          # mid is on the other way round
         sweep -= tau
+    return ux, uy, r, a0, sweep
+
+
+def _arc_pts(s, m, e, steps=24):
+    """Points along the arc through start, mid, end (for a bounding box)."""
+    geometry = _arc_geometry(s, m, e)
+    if geometry is None:
+        return [s, m, e]
+    ux, uy, r, a0, sweep = geometry
     return [(ux + r * math.cos(a0 + sweep * t / steps),
              uy + r * math.sin(a0 + sweep * t / steps)) for t in range(steps + 1)]
 
@@ -317,12 +326,17 @@ def facts_from_file(board_path, mpn_map=None, plane_track_max_mm=200.0):
         w = round((_nums(_first(node, "width")) or [0.0])[0], 4)
         s = (_nums(_first(node, "start")) + [0.0, 0.0])[:2]
         e = (_nums(_first(node, "end")) + [0.0, 0.0])[:2]
+        length = math.dist(s, e)
+        if tag == "arc":
+            mid = _nums(_first(node, "mid"))
+            arc = _arc_geometry(s, mid, e) if len(mid) == 2 else None
+            length = abs(arc[2] * arc[4]) if arc else 0.0
         track_geom.append({"net": n, "layer": lname, "width": w,
                            "x": round((s[0] + e[0]) / 2, 4),
                            "y": round((s[1] + e[1]) / 2, 4),
                            "kind": "arc" if tag == "arc" else "track",
                            "x1": round(s[0], 4), "y1": round(s[1], 4), "x2": round(e[0], 4), "y2": round(e[1], 4),
-                           "len": round(math.hypot(e[0] - s[0], e[1] - s[1]), 4)})
+                           "len": round(length, 4)})
         if tag == "segment":
             track_segs.append({"net": n, "layer": lname, "kind": "track", "w": w,
                                "x1": round(s[0], 4), "y1": round(s[1], 4),

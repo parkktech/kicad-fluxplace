@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.26.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Measure arc lengths, layer-specific copper losses and via clearance at bends."
+    },
+    {
       "version": "0.25.0",
       "status": "development",
       "kicad_version": "10.0",
