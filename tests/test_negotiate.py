@@ -203,3 +203,14 @@ def test_a_solved_problem_is_not_searched_again(tmp_path, monkeypatch):
     monkeypatch.setattr(NG, "solve", lambda *a, **k: 3)
     r, out = run(p, tmp_path, cfg(seed=2))                     # another seed is another search; its failure is not kept
     assert r["status"] == "conflicts left"
+
+
+def test_the_same_board_drawn_in_another_order_is_the_same_problem(tmp_path):
+    a, b = PG.two("R1", 3, 2, "A", "B", court=COURT), PG.two("R2", 3, 8, "B", "A", court=COURT)
+    txt = []
+    for i, body in enumerate((a + b, b + a)):
+        d = tmp_path / str(i)
+        d.mkdir()
+        NG.export(make(d, body), str(d / "n.txt"), ON)
+        txt.append(str(d / "n.txt"))
+    assert NG.saved(txt[0], NG.config(ON)) == NG.saved(txt[1], NG.config(ON))

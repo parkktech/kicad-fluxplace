@@ -131,7 +131,7 @@ def export(board, txt, cons, moves=True):
         item.TransformShapeToPolygon(ps, layer, 0, 2000, pcbnew.ERROR_OUTSIDE)
         return ring(ps.Outline(0)) if ps.OutlineCount() else None
     movable, refs = [], set()
-    for f in b.GetFootprints():
+    for f in sorted(b.GetFootprints(), key=lambda f: (f.GetReference(), f.GetPosition().x, f.GetPosition().y)):     # KiCad's order follows the ids
         ref = f.GetReference().replace(" ", "_") or "?"
         if ref in refs:
             ref = f"{ref}~{len(refs)}"                  # duplicate or empty references (logos, holes) stay fixed parts
@@ -162,6 +162,7 @@ def export(board, txt, cons, moves=True):
             return {"refuse": f"{ref} stands at {rot:g} degrees"}
         lines.append(f"FP {ref} {px:.4f} {py:.4f} {rot:.0f} {mov} " + " ".join(f"{v:.4f}" for v in box) + f" {len(rows)}")
         lines += rows
+    held = []
     for t in b.GetTracks():
         if not (t.IsLocked() or t.GetNetname() in fixed):
             continue
@@ -169,7 +170,8 @@ def export(board, txt, cons, moves=True):
         q = shape(t, pcbnew.F_Cu if via else t.GetLayer())
         if q:
             ly = 3 if via else (1 if t.GetLayer() == pcbnew.F_Cu else 2)
-            lines.append(f"COPPER {t.GetNetname().replace(' ', '_') or '-'} {ly} {mm(t.GetDrillValue()) if via else 0:.3f} " + _poly(q))
+            held.append(f"COPPER {t.GetNetname().replace(' ', '_') or '-'} {ly} {mm(t.GetDrillValue()) if via else 0:.3f} " + _poly(q))
+    lines += sorted(held)
     for a, c, free, w in cfg.get("near") or []:
         (ra, pa), (rc, pc) = a.rsplit(".", 1), c.rsplit(".", 1)
         lines.append(f"KEEP {ra} {pa} {rc} {pc} {free} {w}")
