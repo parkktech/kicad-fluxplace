@@ -150,7 +150,7 @@ def test_fab_ready_then_delivery_rechecks_stock(tmp_path, monkeypatch):
 (property "Reference" "U1") (property "MPN" "MP-1")))''')
     out = tmp_path / "package"
     toml = tmp_path / "demo.toml"
-    toml.write_text('[fab]\nprofile="jlcpcb-standard"\n[bom]\nquantity_target=5\n[sourcing.lcsc]\n"MP-1"="C123"\n')
+    toml.write_text('[fab]\nprofile="jlcpcb-standard"\n[bom]\nquantity_target=5\n[sourcing]\ncn_extended_fee=2\n[sourcing.lcsc]\n"MP-1"="C123"\n')
     from fluxplace import constraints, drcfull
     def run(args, log):
         dest = Path(args[args.index("--output") + 1])

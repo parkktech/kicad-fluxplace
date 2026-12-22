@@ -89,13 +89,14 @@ def test_compare_flags_seeded_regressions_and_ignores_drc_noise():
                                    "review.FAIL": 3, "review.FAIL.SILK_TOO_SMALL": 3,
                                    "review.verdict": "FAIL", "lint.total": 2},
                                   {"review": 10.0})})
-    # DRC +3 is noise; a new review code is a new check, not a regression
+    # DRC +3 is noise; a new failure still regresses an already failing board
     noisy = _sc({"b": _board_entry({"drc.errors": 13, "drc.unconnected": 0, "plan.verdict": "PASS",
                                     "review.FAIL": 4, "review.FAIL.SILK_TOO_SMALL": 3,
                                     "review.FAIL.NEW_CHECK": 1, "review.verdict": "FAIL", "lint.total": 2},
                                    {"review": 10.0})})
     cmp = C.compare(noisy, base, RULES)
-    assert cmp["verdict"] == "OK", cmp["regressions"]
+    assert cmp["verdict"] == "REGRESSION"
+    assert cmp["regressions"] == ["b: review.FAIL.NEW_CHECK 0 -> 1"]
     assert any("NEW_CHECK" in x for x in cmp["new_checks"])
     # seeded regressions: DRC beyond the margin, open connections, PASS->FAIL, FAIL-code count up, crash
     seeded = _sc({"b": _board_entry({"drc.errors": 14, "drc.unconnected": 2, "plan.verdict": "FAIL",

@@ -431,11 +431,11 @@ def compare(cur, base, rules):
                 regs.append(f"{name}: {k} {bv or 0} -> {cv}")
             elif k in ("drc.errors", "routed.drc.errors") and (cv or 0) - (bv or 0) > rules["drc_noise"]:
                 regs.append(f"{name}: DRC errors {bv or 0} -> {cv} (noise margin {rules['drc_noise']})")
-            elif k.startswith(("review.FAIL.", "rr.FAIL.")):
+            elif k.startswith(("review.FAIL.", "rr.FAIL.", "lint.FAIL.")) and cv:
                 if bv is None:
                     new.append(f"{name}: {k}={cv}")
-                elif (cv or 0) > bv:
-                    regs.append(f"{name}: {k} {bv} -> {cv}")
+                if cv > (bv or 0):
+                    regs.append(f"{name}: {k} {bv or 0} -> {cv}")
             elif bv is None and cv and _is_new_check_key(k):
                 new.append(f"{name}: {k}={cv}")
         for s in sorted(set(c["runtime"]) & set(b["runtime"])):
@@ -488,7 +488,7 @@ def scorecard_md(sc):
 def compare_md(cmp):
     lines = [f"# corpus compare: {cmp['verdict']}", ""]
     lines += [f"- REGRESSION {x}" for x in cmp["regressions"]] or ["- no regressions"]
-    lines += ["", "## new checks (not in baseline, not regressions)"]
+    lines += ["", "## New checks (failure increases also count as regressions)"]
     lines += [f"- {x}" for x in cmp["new_checks"]] or ["- none"]
     lines += ["", "| board | metric | baseline | current | delta |", "|---|---|---|---|---|"]
     for r in cmp["deltas"]:
@@ -636,7 +636,9 @@ def main(a):
         if not isinstance(base, dict) or base.get("tool", {}).get("tier") != a.tier:
             print("corpus: invalid baseline or wrong tier")
             return 2
-    rc = int(bool(crashes) or any(not b["inputs_unchanged"] for b in sc["boards"].values()))
+    incomplete = any(not b["inputs_unchanged"] or any(k.startswith(("error.", "crash."))
+                     for k in b["metrics"]) for b in sc["boards"].values())
+    rc = int(incomplete)
     if base is not None:
         cmp = compare(sc, base, rules)
         _write(os.path.join(tdir, "compare.json"), json.dumps(cmp, indent=1, default=str))
@@ -645,7 +647,7 @@ def main(a):
               f"{len(cmp['new_checks'])} new check(s) -> {tdir}/compare.md")
         rc = rc or int(bool(cmp["regressions"]))
     if a.update_baseline:
-        if rc or any(k.startswith("error.") for b in sc["boards"].values() for k in b["metrics"]):
+        if rc:
             print("corpus: baseline preserved due to incomplete run or regression")
             return 1
         _write(os.path.expanduser(a.baseline), json.dumps(sc, indent=1, default=str))

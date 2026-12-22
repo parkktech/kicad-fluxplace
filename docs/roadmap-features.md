@@ -105,3 +105,11 @@ Use a separate `--baseline FILE` with `--update-baseline` to initialize or
 advance a reference. A regression, crash, step error or input change blocks
 the update. A baseline measures change and can contain known design failures.
 It does not certify manufacturing readiness.
+
+## Readiness and regressions (0.21)
+
+A new failing review, route-ready or lint code blocks the comparison even
+on an already failing board. Tool errors make a run incomplete. CAM export
+can still finish without sourcing, but ORDER.txt stays NOT READY. Confirm
+the per-code extended fee in USD using sourcing.cn_extended_fee, including
+an explicit zero if waived. Order lines must cover the BOM population.

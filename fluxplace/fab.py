@@ -633,6 +633,11 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
     if lcsc.selected(cons) and "order" not in jlc:
         reasons.append("JLCPCB sourcing not checked")
     if "order" in jlc:
+        fee = cons.get("sourcing", {}).get("cn_extended_fee")
+        if any(r["kind"] == "extended" for r in rows) and fee is None:
+            reasons.append("Confirm sourcing.cn_extended_fee for extended parts")
+        if sum(len(r["refs"]) for r in rows) != jlc.get("bom_refs", 0):
+            reasons.append("Order line count differs from BOM population")
         lines.extend(lcsc.describe(rows, qty, cons.get("sourcing", {})))
         reasons.extend(",".join(r["refs"]) + " " + r["result"] + " " + r["why"]
                        for r in rows if r["result"] != "OK")
@@ -656,7 +661,8 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
             reasons.extend(errors)
     except Exception as exc:
         reasons.append(f"Inspection incomplete: {exc}")
-    verdict = "NOT READY" if reasons else "READY"
+    # Non-assembly CAM exports are valid without a component purchasing decision.
+    verdict = "NOT READY" if reasons or "order" not in jlc else "READY"
     path = os.path.join(destination or directory, "ORDER.txt")
     with open(path, "w") as f:
         print(verdict, *lines, *dict.fromkeys(reasons), sep="\n", file=f)

@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.21.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Block incomplete purchasing decisions and regressions on already failing boards."
+    },
+    {
       "version": "0.20.0",
       "status": "development",
       "kicad_version": "10.0",
