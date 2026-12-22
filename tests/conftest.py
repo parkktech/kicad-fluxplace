@@ -16,6 +16,7 @@ def _isolated(monkeypatch, tmp_path):
     log = tmp_path.parent / (tmp_path.name + ".violations")
     monkeypatch.setenv(fxguard.ENV_LOG, str(log))
     monkeypatch.setenv("MPLCONFIGDIR", str(tmp_path / ".mpl"))    # matplotlib creates its config/cache dirs in HOME otherwise
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / ".cache"))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(x for x in (GUARD, os.environ.get("PYTHONPATH")) if x))
     yield
     if log.exists():
