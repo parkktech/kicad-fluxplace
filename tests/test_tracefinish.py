@@ -451,26 +451,56 @@ def test_stream_f8_labels_pct_hard_ok_and_sites_total(tmp_path, monkeypatch):
     assert set(fj["sites_total"]) == set(fj["sites"])
 
 
+def _heartbeat_seed(monkeypatch):
+    """Synchronize a real heartbeat thread and its caller on twelve simulated waits."""
+    import threading
+    from types import SimpleNamespace
+    finished = threading.Event()
+    elapsed = [0.0]
+
+    class Stop(threading.Event):
+        def wait(self, seconds):
+            if elapsed[0] >= .59:
+                finished.set()
+                return super().wait(10)
+            elapsed[0] += seconds
+            return self.is_set()
+
+    monkeypatch.setattr(TF, "threading", SimpleNamespace(Thread=threading.Thread, Event=Stop))
+    line = events._line
+
+    def timed_line(kind, stage, fields):
+        return line(kind, stage, dict(fields, ts=round(elapsed[0], 3)))
+
+    monkeypatch.setattr(events, "_line", timed_line)
+
+    def seed():
+        assert finished.wait(10), "manifest heartbeat did not run"
+
+    return seed
+
+
 def test_beating_heartbeat_over_a_long_seed(tmp_path, monkeypatch):
-    import time as _t
+    seed = _heartbeat_seed(monkeypatch)
     stream = tmp_path / "events.jsonl"
     monkeypatch.setenv(events.ENV_FILE, str(stream))
     monkeypatch.setattr(TF, "HEARTBEAT_S", 0.05)
-    TF._beating("manifest seed", lambda: _t.sleep(0.6), stage="pipeline")   # stands in for the 12 s seed
+    TF._beating("manifest seed", seed, stage="pipeline")   # stands in for the 12 s seed
     ts = [json.loads(l)["ts"] for l in open(stream) if json.loads(l)["kind"] == "progress"]
     assert len(ts) >= 4 and max(b - a for a, b in zip(ts, ts[1:])) < 0.3
 
 
 def test_pipeline_resume_past_pairs_seeds_manifest_inside_a_heartbeat(tmp_path, monkeypatch):
     """M7 wiring: pipeline._run past `pairs` on a board with no manifest runs BW.seed_from_board inside TF._beating."""
-    import argparse, time as _t
+    import argparse
+    seed = _heartbeat_seed(monkeypatch)
     from fluxplace import pipeline as PL, boardwrite as BW
     stream = tmp_path / "events.jsonl"
     monkeypatch.setenv(events.ENV_FILE, str(stream))
     monkeypatch.setattr(TF, "HEARTBEAT_S", 0.05)
     board = G.board(tmp_path, G.two("R1", 10, 10, "A", "B"))
     monkeypatch.setattr(BW, "load_manifest", lambda b: {"nets": []})
-    monkeypatch.setattr(BW, "seed_from_board", lambda b, cons, log=print: (_t.sleep(0.6), {"nets": ["A"]})[1])   # stands in for the 12 s seed
+    monkeypatch.setattr(BW, "seed_from_board", lambda b, cons, log=print: (seed(), {"nets": ["A"]})[1])   # stands in for the 12 s seed
     monkeypatch.setitem(PL.FUNCS, "tune", lambda c, n, b: {"verdict": "pass", "board": b})
     monkeypatch.setattr(PL, "_commit_point", lambda name, b, res: res)
     a = argparse.Namespace(board=board, workdir=str(tmp_path / "W"), constraints=None, spec=None, from_stage="tune", to_stage="tune",
