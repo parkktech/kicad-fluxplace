@@ -205,3 +205,43 @@ def test_mating_and_edit_scope(tmp_path):
     assert not placement(p, original, original)
     peer.write_text(peer.read_text().replace("3 4", "5 4").replace('"A"', '"B"'))
     assert len(placement(p, original, v.board_facts(peer))) == 5
+
+
+def test_attempt_budget(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    p.config["max_attempts"] = 1
+    proc = Mock()
+    proc.poll.return_value = 1
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    args = dict(revision=p.call("project_status", {})["revision"])
+    p.call("run_candidate", args)
+    with pytest.raises(ValueError, match="attempt limit"):
+        p.call("run_candidate", args)
+
+
+def test_build_metrics(tmp_path):
+    from fluxplace.project_review import regression, METRICS
+    p = project(tmp_path)
+    p.config["build_review"] = dict(seed=9)
+    board = tmp_path / "a.kicad_pcb"
+    work = tmp_path / "candidate-x"
+    work.mkdir()
+    def check():
+        return regression(p, work, board, board, "rev")["issues"]
+    assert check()
+    row = dict(seed=9, board=v.digest(board), metrics=dict.fromkeys(METRICS, 0))
+    for name in ("bom", "positions", "measurements"):
+        (work / name).write_text(name)
+        row[name] = dict(file=name, sha256=v.digest(work / name))
+    candidate = dict(row, metrics=row["metrics"].copy())
+    def save():
+        (work / "review.json").write_text(json.dumps(dict(baseline=row, candidate=candidate,
+            revision="rev", recipe="recipe", toolchain="tools")))
+    save()
+    assert not check()
+    candidate["metrics"].update(drop_mv=None, vias=1)
+    candidate["seed"] = 4
+    save()
+    assert len(check()) == 3
+    (work / "positions").write_text("tamper")
+    assert "unbound positions" in check()

@@ -48,3 +48,61 @@ accuracy and applicability of the underlying calculations.
    A matching approval is an operator assertion under local file permissions, not a digital signature.
    Close the editor first. The original PCB is saved as original.kicad_pcb in the job folder.
    Only the board is promoted. Recheck project settings and regenerate manufacturing data separately.
+
+## Change and release review
+
+Use project_changes with job and index 0, following next until null. The comparison
+uses the job's recorded input hashes and snapshots. It works even after a part
+swap makes the job stale. The affected checks are conservative hints. The full
+revision check still applies. Requirements in the spec may be keyed by ID or
+listed with id and sheet. Older jobs without input hashes need a fresh baseline.
+
+These optional manifest fields enable stricter gates. Omit fields independently
+when migrating an existing project.
+
+```json
+{
+  "max_attempts": 3,
+  "selection_review": {"limits":["voltage"], "quantity":10, "max_age_days":7},
+  "placement_review": {
+    "editable":["R1","C1","R2","C2"],
+    "repeat_groups":[[["R1","C1"],["R2","C2"]]],
+    "mates":[{
+      "board":"peer.kicad_pcb",
+      "local":{"ref":"J1","side":"F.Cu","at":[10,20,0],"pins":{"1":"TX"}},
+      "peer":{"ref":"J2","side":"B.Cu","at":[30,40,180],"pins":{"1":"RX"}}
+    }]
+  },
+  "build_review":{"seed":7}
+}
+```
+
+Selection requires matching package fields on the spec and evidence row and an
+MPN property on the PCB. Supply checks with parameter, page and verdict within
+for temperature and each named limit. Record stock with mpn, source, quantity and
+as_of (UTC calendar date YYYY-MM-DD). Provide alternatives with mpn, package and
+source or a no_alternative_reason. Alternatives require separate qualification.
+
+Track each peer board in inputs. Define mating endpoints in their own local board
+coordinates in mm and degrees, with complete pin-to-net maps. The verifier checks
+the operator's geometry contract, without simulating fit. Repeat groups list
+corresponding parts in order and require identical translated layouts. Use the
+existing placement replicate templates to generate them. Editable limits moves
+to named references. Locked features retain their independent protection.
+
+max_attempts counts launched jobs per revision including interrupted attempts.
+Keep job directories for the lifetime of the revision. For build_review, place
+review.json in the job directory before verification. Supply revision, toolchain,
+recipe and two objects named baseline and candidate. Each contains board (SHA256),
+seed, metrics, and three artifact descriptors named measurements, bom and positions.
+Each descriptor has file (relative to the job) and sha256. Use the same recipe,
+toolchain and seed for both runs. The operator supplies and validates measurements.
+The comparison cannot confirm the router actually used the specified seed.
+
+Metrics are opens, drc, return_path_breaks, peak_temp_c, drop_mv, pair_skew_ps,
+stub_mm, vias, length_mm and runtime_s. Missing or increased values block approval,
+as do nonzero opens or drc. Never substitute zero for an unknown. Document any BOM
+or position file change with assembly_explanation in review.json. Inspect the files
+before approval. Copy build_review.review into the approval file's review field.
+Application rechecks the report and artifact hashes. This is a board promotion
+gate only. It does not order parts or authorize fabrication.
