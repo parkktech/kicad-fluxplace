@@ -501,6 +501,11 @@ def _sheet_hint(path):
         pass
 
 
+def cmd_flex_board(a):
+    from fluxplace import flexboard as FX
+    FX.main(a.sch, a.constraints, a.out)
+
+
 def cmd_fit_sheet(a):
     from fluxplace import sheet as SH
     if a.shift:                                  # constraints only, board untouched
@@ -3570,6 +3575,13 @@ def build_parser():
                     help="draw the corridors on Eco1.User and save the board")
     _add_gate_args(pr)
     pr.set_defaults(fn=cmd_route)
+
+    pfx = sub.add_parser("flex-board", help="draw a flex board from [flexboard] in the constraints: outline with tails, stiffeners, bend areas, "
+                         "cut lines, pours, first positions; parts and nets from the schematic")
+    pfx.add_argument("--sch", required=True, help="root .kicad_sch")
+    pfx.add_argument("--constraints", required=True, help="constraints TOML with [flexboard] (keys: head of fluxplace/flexboard.py)")
+    pfx.add_argument("--out", required=True, help="board to write")
+    pfx.set_defaults(fn=cmd_flex_board)
 
     pfs = sub.add_parser("fit-sheet",
                          help="translate the whole board onto the drawing sheet "

@@ -1,0 +1,66 @@
+"""flex-board: checks without KiCad, and one small board drawn for real."""
+import os
+import shutil
+
+import pytest
+
+from fluxplace import constraints as C, flexboard as FX, sheet as SH
+
+NET = '''(export (version "E") (components
+ (comp (ref "R1") (value "1k") (footprint "Resistor_SMD:R_0402_1005Metric") (fields (field (name "MPN") "ABC 1") (field (name "Note")))
+  (property (name "Sheetname") (value "main")) (property (name "dnp")) (sheetpath (names "/") (tstamps "/")) (tstamps "11111111-1111-1111-1111-111111111111"))
+ (comp (ref "R2") (value "2k") (footprint "Resistor_SMD:R_0402_1005Metric") (sheetpath (names "/") (tstamps "/")) (tstamps "22222222-2222-2222-2222-222222222222")))
+ (nets (net (code "1") (name "GND") (node (ref "R1") (pin "1")) (node (ref "R2") (pin "1"))) (net (code "2") (name "A \\"x\\"") (node (ref "R1") (pin "2")) (node (ref "R2") (pin "2")))))'''
+
+
+def cons():
+    return {"flexboard": {"origin": [100, 80], "outline": [[100, 80], [130, 80], [130, 86], [100, 86]], "at": {"R1": [104, 83, 0, "lock"], "R2": [124, 83, 90]},
+                          "stiffener": [{"rect": [100, 80, 110, 86]}, {"rect": [118, 80, 130, 86]}], "bend": [{"name": "bend_1", "rect": [111, 80, 117, 86]}],
+                          "cut": [{"line": [128, 80.5, 128, 85.5], "text": "CUT", "text_at": [127, 83]}], "pour": [{"net": "GND", "hatch": [0.2, 0.4]}]}}
+
+
+def test_netlist_is_read():
+    parts, nets = FX.parse_netlist(NET)
+    assert parts["R1"]["fields"]["MPN"] == "ABC 1" and parts["R1"]["dnp"] and not parts["R2"]["dnp"]
+    assert parts["R1"]["path"].endswith("11111111-1111-1111-1111-111111111111") and nets['A "x"'] == [("R1", "2"), ("R2", "2")]
+
+
+def test_every_problem_is_named_at_once():
+    c, (parts, _) = cons()["flexboard"], FX.parse_netlist(NET)
+    assert FX.check(c, parts) == []
+    del c["at"]["R2"]
+    c["at"]["R9"], c["typo"] = [0, 0, 0], 1
+    c["bend"][0]["rect"] = [109, 80, 117, 86]
+    msg = " | ".join(FX.check(c, parts))
+    for want in ("typo", "no position for R2", "R9, which the schematic does not have", "bend_1 lies under a stiffener"):
+        assert want in msg
+
+
+def test_fit_sheet_shifts_every_flexboard_coordinate():
+    text = ('[flexboard]\norigin = [0, 0]\noutline = [[0, 0], [9, 0], [9, 5]]\n[flexboard.at]\nR1 = [1, 2, 90, "lock"]\n[[flexboard.bend]]\nname = "b"\nrect = [1, 0, 2, 5]\n'
+            '[[flexboard.cut]]\nline = [1, 1, 2, 1]\ntext_at = [1, 1]\n[[flow.negotiate.area]]\nrect = [0, 0, 1, 1]\n')
+    new, _ = SH.rewrite_constraints(text, 100, 50)
+    import tomllib
+    t = tomllib.loads(new)
+    assert t["flexboard"]["outline"][2] == [109, 55] and t["flexboard"]["at"]["R1"] == [101, 52, 90, "lock"] and t["flexboard"]["origin"] == [100, 50]
+    assert t["flexboard"]["bend"][0]["rect"] == [101, 50, 102, 55] and t["flow"]["negotiate"]["area"][0]["rect"] == [100, 50, 101, 51]
+    assert t["flexboard"]["cut"][0] == {"line": [101, 51, 102, 51], "text_at": [101, 51]}
+
+
+def test_a_board_is_drawn(tmp_path, monkeypatch):
+    pcbnew = pytest.importorskip("pcbnew")
+    if not os.path.isdir("/usr/share/kicad/footprints") or not shutil.which("kicad-cli"):
+        pytest.skip("needs KiCad")
+    monkeypatch.setattr(FX, "netlist", lambda sch: FX.parse_netlist(NET))
+    out = str(tmp_path / "b.kicad_pcb")
+    assert FX.draw(str(tmp_path / "x.kicad_sch"), cons(), out) == {"parts": 2, "nets": 2}
+    b = pcbnew.LoadBoard(out)
+    r1 = b.FindFootprintByReference("R1")
+    assert pcbnew.ToMM(r1.GetPosition().x) == 104 and r1.IsLocked() and r1.IsDNP() and r1.FindPadByNumber("1").GetNetname() == "GND"
+    z = [z for z in b.Zones() if z.GetIsRuleArea()]
+    assert [x.GetZoneName() for x in z] == ["bend_1"] and z[0].GetDoNotAllowVias() and not z[0].GetDoNotAllowTracks()
+    assert sum(1 for x in b.Zones() if not x.GetIsRuleArea()) == 2
+    silk = [d for d in b.GetDrawings() if d.GetLayer() == pcbnew.F_SilkS]
+    assert len(silk) >= 4 and any(getattr(d, "GetText", str)() == "CUT" for d in silk)
+    assert pcbnew.ToMM(b.GetDesignSettings().GetAuxOrigin().x) == 100
+    assert C.COORD_KEYS

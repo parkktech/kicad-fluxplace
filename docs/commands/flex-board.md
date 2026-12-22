@@ -1,0 +1,10 @@
+# `flex-board`
+
+`fluxplace flex-board --sch ROOT.kicad_sch --constraints C.toml --out B.kicad_pcb` draws a flex board: outline with tails, stiffeners,
+bend areas (rule areas: no vias, pads or parts), cut lines on the silkscreen, pours and the first position of every part. Parts and nets
+come from the schematic. All numbers are sheet millimetres in `[flexboard]`; keys: head of `fluxplace/flexboard.py`.
+
+It stops, and writes nothing, when a part has no position, a position has no part, a footprint is missing, or a bend lies under a
+stiffener. `fit-sheet --constraints` shifts every `[flexboard]` coordinate with the board.
+
+Next: `route-ready`, then `pipeline` (`[flow.negotiate]` for dense 2-layer boards), `silk`, `review`.
