@@ -328,8 +328,13 @@ class Project:
         if fingerprint([self.manifest_hash, self.inputs(), __version__]) != revision:
             raise ValueError("Inputs changed during verification")
         if "build_review" in self.config:
-            from .project_review import regression
-            review = regression(self, work, board, target, revision)
+            from .project_review import regression, measure_routes
+            measured = measure_routes(self, work, board, target, counts)
+            if fingerprint([self.manifest_hash, self.inputs(), __version__]) != revision:
+                raise ValueError("Inputs changed during measurement")
+            result["routing"] = measured
+            job["measured"] = measured
+            review = regression(self, work, board, target, revision, measured)
             result["build_review"] = review
             result["eligible"] &= not review["issues"]
             job["review"] = review.get("review")
@@ -348,7 +353,7 @@ class Project:
             raise ValueError("Approval does not match candidate")
         if "build_review" in self.config:
             from .project_review import regression
-            review = regression(self, work, board, candidate, revision)
+            review = regression(self, work, board, candidate, revision, job["measured"])
             if (review["issues"] or review["review"] != job["review"]
                     or approval.get("review") != job["review"]):
                 raise ValueError("Build review changed or not approved")

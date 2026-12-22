@@ -95,7 +95,7 @@ METRICS = ("opens", "drc", "return_path_breaks", "peak_temp_c", "drop_mv",
            "pair_skew_ps", "stub_mm", "vias", "length_mm", "runtime_s")
 
 
-def regression(project, work, board, candidate, revision):
+def regression(project, work, board, candidate, revision, measured=None):
     """Compare operator-supplied, fixed-seed measurements. Never infer simulation results."""
     import json
     from .verified import digest, fingerprint
@@ -121,6 +121,15 @@ def regression(project, work, board, candidate, revision):
             source = project.file(work / entry["file"])
             if not source.is_relative_to(work) or digest(source) != entry.get("sha256"):
                 issues.append("unbound " + artifact)
+    if measured:
+        if measured["boards"] != [digest(board), digest(candidate)]:
+            issues.append("measured boards changed")
+        for index, side in enumerate(("baseline", "candidate")):
+            supplied = rows[index].get("metrics", {})
+            for key, value in measured[side].items():
+                if key in supplied and supplied[key] != value:
+                    issues.append(f"{side} disagrees with measured {key}")
+            rows[index] = dict(rows[index], metrics={**supplied, **measured[side]})
     deltas = {}
     for key in METRICS:
         values = [row.get("metrics", {}).get(key) for row in rows]
@@ -136,4 +145,36 @@ def regression(project, work, board, candidate, revision):
                if rows[0].get(k, {}).get("sha256") != rows[1].get(k, {}).get("sha256")]
     if changed and not str(report.get("assembly_explanation") or "").strip():
         issues.append("unexplained assembly change")
-    return dict(issues=issues, changed=changed, deltas=deltas, review=fingerprint(report))
+    return dict(issues=issues, changed=changed, deltas=deltas, review=fingerprint([report, measured]) if measured else fingerprint(report))
+
+
+def routing_geometry(path):
+    """Planar copper length including arcs. Via barrels are counted separately."""
+    import pcbnew
+    board = pcbnew.LoadBoard(str(path))
+    if board is None:
+        raise ValueError("Cannot read routing geometry")
+    vias = length = 0
+    for item in board.GetTracks():
+        if isinstance(item, pcbnew.PCB_VIA):
+            vias += 1
+        else:
+            length += item.GetLength()
+    return dict(vias=vias, length_mm=round(length / 1e6, 6))
+
+
+def measure_routes(project, work, board, target, counts):
+    """Reuse verification DRC. Only claim measurements available from this run."""
+    import json
+    from . import drcguard
+    from .verified import digest
+    baseline = drcguard.drc_json(str(board))
+    before = dict(routing_geometry(board), opens=len(baseline["unconnected_items"]),
+                  drc=len(baseline["violations"]))
+    after = dict(routing_geometry(target), opens=counts["unconnected_items"], drc=counts["violations"])
+    record = work / "exit.json"
+    if record.exists():
+        seconds = json.loads(project.file(record).read_text()).get("runtime_s")
+        if type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0:
+            after["runtime_s"] = seconds
+    return {"baseline": before, "candidate": after, "boards": [digest(board), digest(target)]}

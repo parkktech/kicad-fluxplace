@@ -153,7 +153,8 @@ def test_worker_records_exit_and_excludes_second_writer(tmp_path):
                                    v.sys.executable, "-c", "raise SystemExit(7)"],
                                   pass_fds=(lease.fileno(),), cwd=tmp_path)
     assert proc.wait(timeout=10) == 7
-    assert json.loads((tmp_path / "exit.json").read_text()) == {"exit": 7}
+    outcome = json.loads((tmp_path / "exit.json").read_text())
+    assert outcome["exit"] == 7 and outcome["runtime_s"] >= 0
 
 
 def test_input_changes(tmp_path, monkeypatch):
@@ -245,3 +246,22 @@ def test_build_metrics(tmp_path):
     assert len(check()) == 3
     (work / "positions").write_text("tamper")
     assert "unbound positions" in check()
+
+
+def test_auto_routes(tmp_path, monkeypatch):
+    from fluxplace import project_review as review, drcguard
+    import pcbnew
+    p = project(tmp_path)
+    board = tmp_path / "test.kicad_pcb"
+    b = pcbnew.BOARD()
+    track = pcbnew.PCB_TRACK(b)
+    track.SetStart(pcbnew.VECTOR2I(0, 0))
+    track.SetEnd(pcbnew.VECTOR2I(3000000, 4000000))
+    b.Add(track)
+    b.Add(pcbnew.PCB_VIA(b))
+    pcbnew.SaveBoard(str(board), b)
+    monkeypatch.setattr(drcguard, "drc_json", lambda path: dict(violations=[], unconnected_items=[{}]))
+    (tmp_path / "exit.json").write_text('{"exit":0, "runtime_s":2.1}')
+    measured = review.measure_routes(p, tmp_path, board, board, dict(unconnected_items=0, violations=0))
+    assert measured["baseline"] == dict(opens=1, drc=0, length_mm=5, vias=1)
+    assert measured["candidate"] == dict(opens=0, drc=0, length_mm=5, vias=1, runtime_s=2.1)

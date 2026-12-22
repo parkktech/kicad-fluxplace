@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def publish(path, data):
@@ -19,8 +20,9 @@ def main():
     work = Path.cwd()
     # The inherited descriptor holds the project lease until the pipeline exits.
     lease = int(sys.argv[1])
+    start = time.monotonic()
     code = subprocess.call(sys.argv[2:], pass_fds=(lease,), stdin=subprocess.DEVNULL)
-    publish(work / "exit.json", {"exit": code})
+    publish(work / "exit.json", {"exit": code, "runtime_s": round(time.monotonic() - start, 6)})
     return code
 
 
