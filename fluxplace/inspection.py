@@ -94,3 +94,49 @@ def review(board, root, policy, inventory, delivering, save=True):
         from .jobrunner import publish
         publish(snapshot, files)
     return lines, issues
+
+
+def export_record(board, root, inventory):
+    """Bind source and immutable CAM inputs. Sourcing documents refresh on delivery."""
+    root = Path(root)
+    paths = {"board": Path(board), "DRC": root/"drc.json", "manifest": root/"MANIFEST.txt"}
+    for ext in (".kicad_pro", ".kicad_dru"):
+        sibling = Path(board).with_suffix(ext)
+        if sibling.exists():
+            paths[ext] = sibling
+    for section, names in inventory.items():
+        if section == "jlcpcb":
+            continue
+        for name in names:
+            paths[f"{section}/{name}"] = root/section/name
+    result = {}
+    for key, path in paths.items():
+        with path.open("rb") as stream:
+            result[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
+def archive_issues(archive, root, inventory, drawings):
+    """Require a one-to-one match between upload entries and original CAM files."""
+    from . import jlcset
+    root = Path(root)
+    expected = {target: root/"gerbers"/name for target, name in drawings.items()}
+    for section, rx in (("gerbers", jlcset.GERBER_EXT), ("drill", jlcset.DRILL_EXT)):
+        for name in inventory.get(section, []):
+            if rx.search(name):
+                expected[name] = root/section/name
+    issues = []
+    names = archive.namelist()
+    if len(names) != len(set(names)):
+        issues.append("Duplicate JLCPCB archive entry")
+    for name in sorted(set(names) ^ expected.keys()):
+        issues.append(("Missing" if name in expected else "Unexpected") + " JLCPCB file " + name)
+    for name in sorted(expected.keys() & set(names)):
+        path = expected[name]
+        if archive.getinfo(name).file_size != path.stat().st_size:
+            issues.append("JLCPCB size mismatch " + name)
+            continue
+        with path.open("rb") as original, archive.open(name) as packed:
+            if hashlib.file_digest(original, "sha256").digest() != hashlib.file_digest(packed, "sha256").digest():
+                issues.append("JLCPCB content mismatch " + name)
+    return issues

@@ -111,7 +111,8 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
     the failure in the manifest so the engineer sees exactly what did and didn't emit."""
     os.makedirs(out, exist_ok=True)
     from pathlib import Path
-    (Path(out) / "inspection.json").unlink(missing_ok=True)
+    for record in ("inspection.json", "export.json"):
+        (Path(out) / record).unlink(missing_ok=True)
     gdir = os.path.join(out, "gerbers"); _reset_dir(gdir)
     ddir = os.path.join(out, "drill"); _reset_dir(ddir)
     pdir = os.path.join(out, "place"); _reset_dir(pdir)
@@ -312,6 +313,12 @@ def _manifest_files(fab_dir):
         rel = rel.split("  (")[0].strip()
         section, sep, name = rel.partition("/")
         if sep:
+            from pathlib import Path
+            path = Path(fab_dir) / section / name
+            if (not section or not name or ".." in Path(rel).parts or Path(name).is_absolute()
+                    or not path.resolve().is_relative_to(Path(fab_dir).resolve())
+                    or name in out.get(section, [])):
+                raise ValueError("Invalid or duplicate manifest entry " + rel)
             out.setdefault(section, []).append(name)
     return out
 
@@ -570,6 +577,9 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
         entries = flex.get(kind, [])
         lines.append(f"{kind} drawings ({len(entries)})")
         lines.extend(str(r) for r in entries)
+    from . import inspection
+    from pathlib import Path
+    inventory = {}
     try:
         inventory = _manifest_files(directory)
         for section in ("gerbers", "drill", "place"):
@@ -612,20 +622,15 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
                 reasons.append("Missing JLCPCB Gerber archive")
             else:
                 with zipfile.ZipFile(os.path.join(directory, "jlcpcb", archive)) as z:
-                    for section, rx in (("gerbers", jlcset.GERBER_EXT), ("drill", jlcset.DRILL_EXT)):
-                        for name in inventory.get(section, []):
-                            if rx.search(name) and name not in z.namelist():
-                                reasons.append("Missing JLCPCB file " + name)
+                    reasons.extend(inspection.archive_issues(z, directory, inventory, drawings))
                     names = z.namelist()
                     for ext in (".gtl", ".gbl", ".drl"):
                         if not any(n.lower().endswith(ext) for n in names):
                             reasons.append("Missing JLCPCB " + ext)
                     if not any(n.lower().endswith((".gm1", ".gko")) for n in names):
                         reasons.append("Missing JLCPCB outline")
-                    for target in drawings:
-                        if target not in names:
-                            reasons.append("Missing JLCPCB drawing " + target)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
         reasons.append(str(exc))
     rows = jlc.get("order", [])
     if "order" in jlc and not rows and jlc.get("bom_refs"):
@@ -648,10 +653,18 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
     lines.extend(fp + " " + " ".join(refs) for fp, refs in jlc.get("viewer", {}).items())
     if jlc.get("negative"):
         lines.append("WARN negative placements: " + ", ".join(jlc["negative"]))
-    from . import inspection
     config = cons.get("fab", {})
     try:
         lines.extend(inspection.quotes(config.get("quote", [])))
+        if board and inventory:
+            from .jobrunner import publish
+            record = Path(directory) / "export.json"
+            current = inspection.export_record(board, directory, inventory)
+            if delivering:
+                if not record.exists() or json.loads(record.read_text()) != current:
+                    reasons.append("Missing or changed fabrication inputs, rerun fab")
+            elif not reasons:
+                publish(record, current)
         if delivering and os.path.isfile(os.path.join(directory, "inspection.json")) and "inspection" not in config:
             reasons.append("Missing original inspection policy")
         if "inspection" in config and board and "files" in jlc:

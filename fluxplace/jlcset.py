@@ -377,10 +377,14 @@ def check(out_dir, bom_rows, dnp_refs):
     bom_refs = set()
     for r in brows:
         refs = [x.strip() for x in r["Designator"].split(",") if x.strip()]
+        if not refs or len(set(refs)) != len(refs) or bom_refs.intersection(refs):
+            probs.append("Empty or duplicate JLC BOM designator")
         bom_refs.update(refs)
         if not r["LCSC Part #"].strip() and not set(refs) <= consigned:
             probs.append("JLC BOM line %s has no LCSC # and no consigned reason" % ",".join(refs[:4]))
     cpl_refs = {r["Designator"].strip() for r in crows}
+    if "" in cpl_refs or len(cpl_refs) != len(crows):
+        probs.append("Empty or duplicate JLC CPL designator")
     for r in sorted((set(dnp_refs) & (bom_refs | cpl_refs)), key=_nkey):
         probs.append("DNP %s is in the JLC %s" % (r, "BOM" if r in bom_refs else "CPL"))
     for r in sorted(bom_refs - cpl_refs, key=_nkey):

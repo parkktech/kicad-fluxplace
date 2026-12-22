@@ -227,3 +227,25 @@ def test_arc_copper_loss_and_bend_margin(tmp_path):
     bend = dict(kind="bend_via_clearance", rect=[0,0,2,2], min=.8)
     assert e.estimate(facts, bend)[0] == pytest.approx(.7)
     assert e.check(facts, dict(engineering=dict(screen=[bend])))[0]["level"] == "FAIL"
+
+
+def test_cam_archive_and_record(tmp_path):
+    import zipfile
+    from fluxplace import inspection as ins
+    cam = tmp_path / "gerbers"
+    cam.mkdir()
+    layer = cam / "board.gtl"
+    layer.write_bytes(b"aaaa")
+    board = tmp_path / "board.kicad_pcb"
+    for path in (board, tmp_path/"drc.json", tmp_path/"MANIFEST.txt"):
+        path.touch()
+    inventory = dict(gerbers=[layer.name])
+    before = ins.export_record(board, tmp_path, inventory)
+    with zipfile.ZipFile(tmp_path/"test.zip", "w") as z:
+        z.write(layer, layer.name)
+        assert not ins.archive_issues(z, tmp_path, inventory, {})
+        layer.write_bytes(b"bbbb")
+        z.writestr("stale.drl", b"x")
+        errors = ins.archive_issues(z, tmp_path, inventory, {})
+        assert len(errors) == 2 and "content mismatch" in errors[-1]
+    assert before != ins.export_record(board, tmp_path, inventory)

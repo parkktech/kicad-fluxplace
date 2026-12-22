@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.27.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Bind delivery to exported CAM inputs and verify every JLCPCB archive entry."
+    },
+    {
       "version": "0.26.0",
       "status": "development",
       "kicad_version": "10.0",

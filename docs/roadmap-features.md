@@ -162,3 +162,13 @@ Rise uses the smallest cross section throughout. These are conservative
 series estimates without vias or a current distribution model.
 bend_via_clearance measures minimum clearance in mm from via copper to
 a declared bend rect, using min as the limit. No vias yields unresolved.
+
+## Fabrication integrity (0.27)
+
+Re-export older packages before delivery. export.json records hashes of
+the board, local project and rules if present, DRC, manifest, placement,
+CAM and extra formats. Delivery checks those hashes even without optional
+inspection. JLCPCB sourcing documents can refresh. Each Gerber archive
+entry must match its source bytes, including renamed flex drawings. Extra,
+duplicate and missing entries block release. This checks local consistency,
+without authenticating the origin of an externally supplied package.
