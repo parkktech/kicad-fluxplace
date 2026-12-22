@@ -439,10 +439,56 @@ def pmap(fn, arglist, workers, timeout=900.0, deadline=None):
         return out
     except Exception:                                    # noqa: BLE001 - a broken / stuck pool: the serial path gives the same answer
         if pool is not None:
-            pool.terminate()
+            _stop_pool(pool)
         return [fn(*a) for a in arglist]
     finally:
         _G.clear()
+
+
+def _stop_pool(pool, grace=2.0):
+    """Escalate a stuck fork worker even when terminate() is itself blocked in join.
+
+    A child can hang before its initializer restores SIGTERM. Pin the worker
+    identities while the pool owns them. Never send a delayed signal by PID.
+    Platforms without Linux process descriptors keep the normal pool cleanup.
+    """
+    import signal
+    import threading
+
+    handles = []
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        for child in list(getattr(pool, "_pool", ())):
+            if child.pid is None or child.exitcode is not None:
+                continue
+            try:
+                fd = os.pidfd_open(child.pid)
+            except OSError:
+                continue
+            # The pool can reap and replace a child while we open its descriptor.
+            if child.exitcode is None:
+                handles.append(fd)
+            else:
+                os.close(fd)
+    if not handles:
+        return pool.terminate()
+
+    def escalate():
+        for fd in handles:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    timer = threading.Timer(grace, escalate)
+    try:
+        timer.start()
+        pool.terminate()
+    finally:
+        timer.cancel()
+        if timer.ident is not None:
+            timer.join()
+        for fd in handles:
+            os.close(fd)
 
 
 def _plain_term():
@@ -476,7 +522,7 @@ def _pmap_deadline(fn, arglist, workers, deadline):
         return out
     finally:
         if pool is not None:
-            pool.terminate()
+            _stop_pool(pool)
         _G.clear()
 
 
