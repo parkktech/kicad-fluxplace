@@ -47,6 +47,10 @@ def question(cmd, cwd=None):
     if not out or not board or not exe:
         return None
     board, out = (os.path.join(cwd or os.getcwd(), p) for p in (board, out))
+    # Library lookups depend on external tables and mutable footprint trees.
+    # A board-content key cannot establish freshness for those results.
+    if os.path.isfile(os.path.join(os.path.dirname(board), "fp-lib-table")):
+        return None
     if os.path.isdir(out):
         return None
     h = hashlib.sha256()

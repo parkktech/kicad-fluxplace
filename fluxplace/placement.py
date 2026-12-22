@@ -1503,6 +1503,19 @@ class PlacementError(RuntimeError):
     board that grew far beyond the one it started from."""
 
 
+def placed_bounds(parts, pos, angles):
+    """Axis-aligned placement bounds in mm, including rotated bodies."""
+    left = top = float("inf")
+    right = bottom = -left
+    if not pos:
+        raise PlacementError("empty placement")
+    for ref, (x, y) in pos.items():
+        w, h = eff_size(parts, ref, angles.get(ref, 0.0), 0.0)
+        left, top = min(left, x - w / 2), min(top, y - h / 2)
+        right, bottom = max(right, x + w / 2), max(bottom, y + h / 2)
+    return left, top, right, bottom
+
+
 def check_extent(parts, pos, angles, outline=None, redraw=False, max_growth=4.0):
     """The hard guarantee behind every strategy: never hand back a placement with
     a part outside the outline. `outline` = (x0, y0, x1, y1) of the board before
