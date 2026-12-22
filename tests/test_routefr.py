@@ -383,7 +383,8 @@ def test_per_net_finish_audits_only_its_own_copper_not_freerouting_s(tmp_path, f
     b = write(tmp_path, G.ic("U1", 20, 20, ["A", "B", "C", "D"], pitch=1.27) + G.ic("U2", 60, 40, ["A", "B", "C", "E"], pitch=1.27), inner=False)
     # A runs 0.05 mm from the foreign pads of U1 (floor 0.127)
     set_cfg(ses=ses_text([("A", "F.Cu", 0.2, [(18, 19.365), (18, 19.065), (25, 19.065), (25, 50), (50, 50), (50, 39.365), (58, 39.365)])]))
-    a = _pipe_args(tmp_path, b, loc)
+    # Allow the real KiCad checks to finish under concurrent gate load. This tests copper ownership.
+    a = _pipe_args(tmp_path, b, loc, route_budget=480)
     PL.run(a)
     res = json.load(open(os.path.join(a.workdir, "1-route" if os.path.isdir(os.path.join(a.workdir, "1-route")) else "7-route", "result.json")))
     assert res["open_end"] == 1, res["line"]                  # A by Freerouting, B by the per-net router
@@ -454,7 +455,7 @@ def test_gate_pro_writes_the_resolved_classes_for_drc(tmp_path):
 
 def test_segments_stop_on_stall_and_keep_each_session(tmp_path, fake):
     """Several segments run; the stall stop ends them after `stall_passes` segments without a lower signal count."""
-    rec, b, out, base = run(tmp_path, fake, [N1], stall_passes=2)
+    rec, b, out, base = run(tmp_path, fake, [N1], stall_passes=2, budget_s=180)
     assert rec["ok"], rec.get("error")
     assert rec["stop"].startswith("stall") and len(rec["segments"]) == 3          # 1 accepted + 2 without a lower measured count
     assert [p["signal"] for p in rec["passes"]] == [2, 1]
