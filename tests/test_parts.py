@@ -70,6 +70,21 @@ def test_distributor_package_and_pincount():
     assert ("PART_PACKAGE_MISMATCH", "U2") not in c and ("PART_PINCOUNT_MISMATCH", "U2") not in c
 
 
+def test_powerpak_number_is_the_body_not_the_pin_count():
+    s = spec(comp("Q1", "x", "Vishay_PowerPAK-SO-8L_Single", mpn="AAA1234"), comp("Q2", "x", "Vishay_PowerPAK_1212-8_Single", mpn="BBB1234"),
+             comp("Q3", "x", "Vishay_PowerPAK_SC70-6L_Single", mpn="CCC1234"), comp("Q4", "x", "SOIC-8_3.9x4.9mm_P1.27mm", mpn="DDD1234"),
+             comp("U1", "x", "SOIC-8_3.9x4.9mm_P1.27mm", mpn="EEE1234"))
+    parts = {r: {"pads_total": n, "pads": n, "footprint": f} for r, n, f in (
+        ("Q1", 5, "Vishay_PowerPAK-SO-8L_Single"), ("Q2", 5, "Vishay_PowerPAK_1212-8_Single"), ("Q3", 3, "Vishay_PowerPAK_SC70-6L_Single"),
+        ("Q4", 8, "SOIC-8_3.9x4.9mm_P1.27mm"), ("U1", 5, "SOIC-8_3.9x4.9mm_P1.27mm"))}
+    data = {m: {"matched": m, "package": k, "manufacturer": "X"} for m, k in (("AAA1234", "PowerPAK\u00ae SO-8"), ("BBB1234", "PowerPAK\u00ae 1212-8"),
+            ("CCC1234", "PowerPAK\u00ae SC-70-6"), ("DDD1234", "PowerPAK\u00ae SO-8"), ("EEE1234", "8-SOIC"))}
+    c = codes(P.run(s, {}, facts={"parts": parts}, data=data, stock={}), "FAIL")
+    assert not [x for x in c if x[0] in ("PART_PINCOUNT_MISMATCH", "PART_PACKAGE_MISMATCH") and x[1] in ("Q1", "Q2", "Q3")]
+    assert ("PART_PACKAGE_MISMATCH", "Q4") in c          # a PowerPAK does not fit a SOIC-8 land
+    assert ("PART_PINCOUNT_MISMATCH", "U1") in c         # a real SOIC-8 on 5 pads still fails
+
+
 def test_exposed_pad_is_tolerated():
     s = spec(comp("U1", "x", "QFN-16-1EP_3x3mm_P0.5mm", mpn="QQQ123"))
     facts = {"parts": {"U1": {"pads_total": 17, "pads": 17, "footprint": "QFN-16-1EP_3x3mm_P0.5mm"}}}
