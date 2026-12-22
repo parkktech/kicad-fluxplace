@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.20.0 - 2026-12-22
+
+- Track board families, shared blocks and recurring regressions in corpus reports. See [roadmap features](roadmap-features.md).
+
 ## 0.19.0 - 2026-12-22
 
 - Compare supplier quotes and verify stencil, orientation and release inventory. See [roadmap features](roadmap-features.md).

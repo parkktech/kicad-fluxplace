@@ -83,3 +83,25 @@ Use [fab.inspection.orientation.U1] with side (Top or Bottom), degrees and
 source to check a corrected CPL row. [fab.inspection.stencil] takes min_paste_mm
 and min_mask_expansion_mm. Pad-face checks use KiCad sizes and effective margins.
 They cannot validate custom stencil window geometry, bridges or actual solder yield.
+
+## Regression tracking (0.20)
+
+Give each corpus manifest board a stable name and optional `family`. The
+scorecard groups results by family and lists shared block templates by SHA-256.
+The tier's `history.json` retains 20 single runs for one manifest path. Each
+board compares failure codes against its last observation in that window.
+Use separate output directories for distinct manifests and concurrent runs.
+A cleared code means the latest checks no longer reported it. Verify the
+underlying design before closing an issue.
+
+Each run keeps private working directories listed in the scorecard, including
+project rules and copies of replicated blocks. Remove old work directories
+when their logs are no longer needed. The full tier measures the board named
+by pipeline state. Optional `[rules]` entries `max_added_vias` and `max_added_mm`
+bound increases from the baseline. Missing DRC and routed copper metrics,
+more opens, more parity findings and DRC errors beyond the margin regress.
+
+Use a separate `--baseline FILE` with `--update-baseline` to initialize or
+advance a reference. A regression, crash, step error or input change blocks
+the update. A baseline measures change and can contain known design failures.
+It does not certify manufacturing readiness.

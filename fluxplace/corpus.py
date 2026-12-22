@@ -16,6 +16,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import threading
+import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "cli.py")
@@ -55,13 +57,17 @@ def load_manifest(path):
     boards, names = [], set()
     for e in m.get("board", []):
         name = e.get("name")
-        if not name or name in names:
+        if (not isinstance(name, str) or not name.strip() or name in names
+                or name in (".", "..") or "/" in name or chr(92) in name):
             raise ValueError(f"manifest: board name missing or duplicate: {name!r}")
         names.add(name)
+        family = e.get("family", "unclassified")
+        if not isinstance(family, str) or not family.strip():
+            raise ValueError(f"manifest: {name}: expected nonempty family")
         tiers = list(e.get("tier", ["fast"]))
         if set(tiers) - {"fast", "full"}:
             raise ValueError(f"manifest: {name}: tier must be fast and/or full, got {tiers}")
-        ent = {"name": name, "tier": tiers, "notes": e.get("notes", ""),
+        ent = {"name": name, "family": family.strip(), "tier": tiers, "notes": e.get("notes", ""),
                "pipeline_args": list(e.get("pipeline_args", [])), "timeout_s": int(e.get("timeout_s", 900))}
         for key in ("board", "spec", "constraints"):
             if key not in e:
@@ -226,22 +232,32 @@ def _kicad_cli():
 
 # ----------------------------------------------------------------------------- per board
 def _stage(ent, work):
-    """Copy the board (+ sibling .kicad_pro, spec, constraints) into work/<name>/; hash the originals."""
-    d = os.path.join(work, ent["name"])
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    src = {"board": ent["board"]}
-    pro = os.path.splitext(ent["board"])[0] + ".kicad_pro"
-    if os.path.exists(pro):
-        src["pro"] = pro
-    for k in ("spec", "constraints"):
-        if k in ent:
-            src[k] = ent[k]
+    """Stage a private copy, including local rules and replicated templates."""
+    from .blockdef import files_of
+    os.makedirs(work, exist_ok=True)
+    d = tempfile.mkdtemp(prefix=ent["name"] + "-", dir=os.path.abspath(work))
+    src = {k: ent[k] for k in ("board", "spec", "constraints") if k in ent}
+    for ext in ("pro", "dru"):
+        sibling = os.path.splitext(ent["board"])[0] + ".kicad_" + ext
+        if os.path.isfile(sibling):
+            src[ext] = sibling
+    blocks = files_of(src["spec"]) if "spec" in src else []
+    aliases = {p: f"block-{i}.json" for i, p in enumerate(blocks)}
+    src.update({alias: p for p, alias in aliases.items()})
     before = {k: sha256(p) for k, p in src.items()}
     paths = {}
     for k, p in src.items():
-        paths[k] = os.path.join(d, os.path.basename(p))
-        shutil.copy2(p, paths[k])
+        paths[k] = os.path.join(d, k if k.startswith("block-") else os.path.basename(p))
+        if os.path.exists(paths[k]):
+            raise ValueError(f"duplicate staged filename: {paths[k]}")
+        shutil.copyfile(p, paths[k])
+    if blocks:
+        spec = _j(paths["spec"])
+        parent = os.path.dirname(os.path.abspath(src["spec"]))
+        for row in spec["replicate"]:
+            key = os.path.normpath(os.path.join(parent, row["block"]))
+            row["block"] = aliases[key]
+        _write(paths["spec"], json.dumps(spec))
     return d, paths, src, before
 
 
@@ -256,6 +272,9 @@ def run_board(ent, work, tier, rules):
     cin = (["--spec", paths["spec"]] if "spec" in paths else []) + \
           (["--constraints", paths["constraints"]] if "constraints" in paths else [])
     res = {"name": name, "tier": tier, "steps": {}, "metrics": {}, "notes": ent.get("notes", "")}
+    res["family"] = ent.get("family", "unclassified")
+    res["blocks"] = sorted({v for k, v in before.items() if k.startswith("block-")})
+    res["workdir"] = d
     to = ent["timeout_s"]
 
     def step(sname, argv, parse=None, ok=OK_EXIT):
@@ -326,13 +345,17 @@ def run_board(ent, work, tier, rules):
         os.makedirs(wd)
         step("pipeline", _fluxplace("pipeline", board, "--workdir", wd, *cin, *ent["pipeline_args"]),
              ok={0, 1, 2, 3})
-        outs = sorted((os.path.join(dp, f) for dp, _, fs in os.walk(wd) for f in fs
-                       if f.endswith(".kicad_pcb")), key=os.path.getmtime)
-        if outs:   # newest board the pipeline wrote: DRC + copper metrics under the routed. prefix
+        state = Path(wd, "state.json")
+        final = _j(state).get("board") if state.exists() else None
+        target = Path(d, final).resolve() if final else None
+        if not target or not target.is_relative_to(Path(wd).resolve()) or not target.is_file():
+            res["metrics"]["error.pipeline_output"] = 1
+        else:
+            output = str(target)
             drc_r = os.path.join(out, "drc-routed.json")
-            step("drc-routed", [_kicad_cli(), "pcb", "drc", "--format", "json", "--output", drc_r, outs[-1]],
-                 lambda r: {f"routed.{k}": v for k, v in _p_drc(r, drc_r, outs[-1]).items()})
-            res["metrics"].update({f"routed.{k}": v for k, v in _pcb_metrics(outs[-1]).items()})
+            step("drc-routed", [_kicad_cli(), "pcb", "drc", "--format", "json", "--output", drc_r, output],
+                 lambda r: {f"routed.{k}": v for k, v in _p_drc(r, drc_r, output).items()})
+            res["metrics"].update({f"routed.{k}": v for k, v in _pcb_metrics(output).items()})
 
     # inputs must be untouched: a changed original is an error, never a silent pass
     after = {k: sha256(p) for k, p in src.items()}
@@ -370,6 +393,11 @@ def _ran_ok(board, step):
     return st.get("exit") in OK_EXIT and not st.get("crashed") and not board["metrics"].get(f"error.{step}")
 
 
+COPPER_LIMITS = {"routed.board.vias": "max_added_vias", "routed.board.track_mm": "max_added_mm"}
+REQUIRED = set(COPPER_LIMITS) | {prefix + "drc." + key for prefix in ("", "routed.")
+                                 for key in ("errors", "unconnected", "parity")}
+
+
 def compare(cur, base, rules):
     """Per-metric deltas plus regressions (judged against rules) and new checks (codes absent in base)."""
     rows, regs, new, notes = [], [], [], []
@@ -387,15 +415,21 @@ def compare(cur, base, rules):
             if cv == bv:
                 continue
             rows.append({"board": name, "metric": k, "base": bv, "cur": cv})
-            if k.startswith("crash."):
+            if k in REQUIRED and cv is None:
+                regs.append(f"{name}: missing {k}")
+            elif k in COPPER_LIMITS and bv is not None and cv - bv > rules.get(COPPER_LIMITS[k], float("inf")):
+                regs.append(f"{name}: {k} {bv} -> {cv}")
+            elif k.startswith("crash.") and cv:
                 regs.append(f"{name}: {k} (traceback)")
             elif k.startswith("error.") and (cv or 0) > (bv or 0):
                 regs.append(f"{name}: {k} {bv or 0} -> {cv}")
             elif (k.endswith(".verdict") or k in VERDICT_KEYS) and bv in PASS_WORDS and cv not in PASS_WORDS:
                 regs.append(f"{name}: {k} {bv} -> {cv}")
-            elif k == "drc.unconnected" and (cv or 0) > (bv or 0):
+            elif k in ("drc.unconnected", "routed.drc.unconnected") and (cv or 0) > (bv or 0):
                 regs.append(f"{name}: open connections {bv or 0} -> {cv}")
-            elif k == "drc.errors" and (cv or 0) - (bv or 0) > rules["drc_noise"]:
+            elif k in ("drc.parity", "routed.drc.parity") and cv > (bv or 0):
+                regs.append(f"{name}: {k} {bv or 0} -> {cv}")
+            elif k in ("drc.errors", "routed.drc.errors") and (cv or 0) - (bv or 0) > rules["drc_noise"]:
                 regs.append(f"{name}: DRC errors {bv or 0} -> {cv} (noise margin {rules['drc_noise']})")
             elif k.startswith(("review.FAIL.", "rr.FAIL.")):
                 if bv is None:
@@ -441,6 +475,9 @@ def scorecard_md(sc):
         crashes = sum(v for k, v in b["metrics"].items() if k.startswith("crash."))
         errs = sum(v for k, v in b["metrics"].items() if k.startswith("error."))
         lines.append(f"| {n} | {b['runtime_s']} | {crashes} | {errs} | {b['inputs_unchanged']} |")
+    for family, counts in sc.get("families", {}).items():
+        lines.append(f"\n- {family} — {counts['affected']} of {counts['boards']} boards with findings, "
+                     f"{counts['recurring']} recurring codes")
     keys = sorted({k for n in names for k in sc["boards"][n]["metrics"]})
     lines += ["", "| metric | " + " | ".join(names) + " |", "|---" * (len(names) + 1) + "|"]
     for k in keys:
@@ -461,9 +498,41 @@ def compare_md(cmp):
     return "\n".join(lines) + "\n"
 
 
+def _history(sc, runs):
+    """Compare each board with its last observation, even after partial runs."""
+    families, blocks, observations = {}, {}, {}
+    for name, board in sc["boards"].items():
+        family = board["family"]
+        for digest in board["blocks"]:
+            blocks.setdefault(digest, []).append(name)
+        metrics = board["metrics"]
+        failures = {k for k, v in metrics.items() if v and (
+            k.startswith(("crash.", "error.", "review.FAIL.", "rr.FAIL.", "lint.FAIL.",
+                          "drc.error.", "routed.drc.error.")) or k in REQUIRED - set(COPPER_LIMITS)
+            or ((k.endswith(".verdict") or k in VERDICT_KEYS) and v == "FAIL"))}
+        previous = next((r["boards"][name] for r in reversed(runs) if name in r["boards"]), {})
+        prior = set(previous.get("failures", []))
+        incomplete = any(k.startswith(("crash.", "error.")) for k in failures)
+        observations[name] = {"family": family, "failures": sorted(failures),
+                              "recurring": sorted(failures & prior), "new": sorted(failures - prior),
+                              "cleared": [] if incomplete else sorted(prior - failures)}
+        totals = families.setdefault(family, {"boards": 0, "affected": 0, "recurring": 0})
+        totals["boards"] += 1
+        totals["affected"] += bool(failures)
+        totals["recurring"] += len(failures & prior)
+    return {"generated": sc["generated"], "sha": sc["tool"]["git_sha"], "boards": observations,
+            "families": families, "shared_blocks": {k: v for k, v in blocks.items() if len(v) > 1}}
+
+
 def _write(path, text):
-    with open(path, "w") as f:
-        f.write(text)
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def _load_sc(path):
@@ -515,6 +584,18 @@ def main(a):
         return 2
     out = os.path.expanduser(a.out)
     work = os.path.expanduser(a.work)
+    baseline = Path(a.baseline).expanduser() if a.baseline else None
+    if (a.update_baseline and not baseline) or (a.baseline_ref and baseline) or (a.repeat > 1 and baseline):
+        print("corpus: use --baseline FILE for updates and choose only one comparison source")
+        return 2
+    if baseline:
+        if baseline.resolve() in {Path(out, a.tier, f).resolve() for f in
+                                  ("scorecard.json", "scorecard.md", "history.json", "compare.json", "compare.md")}:
+            print("corpus: choose a baseline separate from generated reports")
+            return 2
+        if not baseline.exists() and not a.update_baseline:
+            print(f"corpus: baseline missing: {baseline}")
+            return 2
     if a.repeat > 1:
         runs = []
         for i in range(a.repeat):
@@ -526,13 +607,22 @@ def main(a):
         n = sum(len(v) for v in diffs.values())
         print(f"corpus repeat: {a.repeat} runs x {len(sel)} board(s): "
               f"{'DETERMINISTIC' if not n else f'{n} metric(s) differ between runs'} -> {out}/repeat.json")
-        return 1 if n else 0
+        incomplete = any(not b["inputs_unchanged"] or any(k.startswith(("crash.", "error."))
+                         for k in b["metrics"]) for run in runs for b in run["boards"].values())
+        return 1 if n or incomplete else 0
 
     tdir = os.path.join(out, a.tier)
     os.makedirs(tdir, exist_ok=True)
     sc = run_all(sel, a.tier, os.path.join(work, a.tier), tdir, a.jobs, rules)
     sc["tool"]["tier"] = a.tier
     sc["manifest"] = os.path.abspath(os.path.expanduser(a.manifest))
+    history = Path(tdir, "history.json")
+    old = _j(history) if history.exists() else {}
+    runs = old.get("runs", []) if old.get("manifest") == sc["manifest"] else []
+    current = _history(sc, runs)
+    sc["families"] = current["families"]
+    sc["shared_blocks"] = current["shared_blocks"]
+    _write(history, json.dumps({"manifest": sc["manifest"], "runs": runs[-19:] + [current]}, indent=1))
     _write(os.path.join(tdir, "scorecard.json"), json.dumps(sc, indent=1, default=str))
     _write(os.path.join(tdir, "scorecard.md"), scorecard_md(sc))
     crashes = sum(1 for b in sc["boards"].values() for k in b["metrics"] if k.startswith("crash."))
@@ -541,20 +631,23 @@ def main(a):
     base = None
     if a.baseline_ref:
         base = _baseline_ref(a, a.baseline_ref, out, work)
-    elif a.baseline:
+    elif baseline and baseline.exists():
         base = _load_sc(a.baseline)
-    rc = 0
+        if not isinstance(base, dict) or base.get("tool", {}).get("tier") != a.tier:
+            print("corpus: invalid baseline or wrong tier")
+            return 2
+    rc = int(bool(crashes) or any(not b["inputs_unchanged"] for b in sc["boards"].values()))
     if base is not None:
         cmp = compare(sc, base, rules)
         _write(os.path.join(tdir, "compare.json"), json.dumps(cmp, indent=1, default=str))
         _write(os.path.join(tdir, "compare.md"), compare_md(cmp))
         print(f"corpus compare: {cmp['verdict']} - {len(cmp['regressions'])} regression(s), "
               f"{len(cmp['new_checks'])} new check(s) -> {tdir}/compare.md")
-        rc = 1 if cmp["regressions"] else 0
+        rc = rc or int(bool(cmp["regressions"]))
     if a.update_baseline:
-        if not a.baseline:
-            print("corpus: --update-baseline needs --baseline FILE to write to")
-            return 2
+        if rc or any(k.startswith("error.") for b in sc["boards"].values() for k in b["metrics"]):
+            print("corpus: baseline preserved due to incomplete run or regression")
+            return 1
         _write(os.path.expanduser(a.baseline), json.dumps(sc, indent=1, default=str))
         print(f"corpus: baseline written -> {a.baseline}")
     return rc

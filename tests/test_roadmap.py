@@ -114,3 +114,60 @@ def test_stencil_on_rigid_sample():
     path = Path(__file__).resolve().parents[1] / "fluxplace/sample/sample.kicad_pcb"
     checked, failures = inspection.stencil(path, jlcset.board_parts(path), dict(min_paste_mm=100, min_mask_expansion_mm=0))
     assert checked and len(failures) >= checked
+
+
+def test_corpus_blocks_rules_and_history(tmp_path):
+    import json
+    from pathlib import Path
+    import pytest
+    from fluxplace import corpus as c
+    board = tmp_path / "a.kicad_pcb"
+    board.touch()
+    board.with_suffix(".kicad_dru").write_text("rules")
+    block = tmp_path / "shared.json"
+    block.write_text("{}")
+    spec = tmp_path / "a.json"
+    spec.write_text(json.dumps({"replicate": [{"block": str(block)}]}))
+    manifest = tmp_path / "boards.toml"
+    manifest.write_text('[[board]]\nname="a"\nboard="a.kicad_pcb"\nspec="a.json"\nfamily="sensor"')
+    entries, _ = c.load_manifest(manifest)
+    d, paths, _, hashes = c._stage(entries[0], tmp_path / "work")
+    assert Path(paths["dru"]).read_text() == "rules"
+    assert Path(d, c._j(paths["spec"])["replicate"][0]["block"]).read_text() == "{}"
+    assert c.sha256(spec) == hashes["spec"]
+    row = dict(family=entries[0]["family"], blocks=[hashes["block-0.json"]], metrics={"rr.FAIL.X": 1})
+    sc = dict(tool={"git_sha": "a"}, generated="t", boards={"a": row, "b": row})
+    first = c._history(sc, [])
+    assert first["shared_blocks"][c.sha256(block)] == ["a", "b"]
+    assert c._history(sc, [first])["families"]["sensor"]["recurring"] == 2
+    row["metrics"] = {}
+    assert c._history(sc, [first])["boards"]["a"]["cleared"] == ["rr.FAIL.X"]
+    manifest.write_text(manifest.read_text().replace('name="a"', 'name=".."'))
+    with pytest.raises(ValueError):
+        c.load_manifest(manifest)
+
+
+def test_corpus_refuses_regressed_baseline(tmp_path, monkeypatch):
+    import argparse
+    from fluxplace import corpus as c
+    (tmp_path / "a.kicad_pcb").touch()
+    manifest = tmp_path / "boards.toml"
+    manifest.write_text('[rules]\nmax_added_vias=0\nmax_added_mm=1\n[[board]]\nname="a"\nboard="a.kicad_pcb"')
+    baseline = tmp_path / "base.json"
+    p = argparse.ArgumentParser()
+    c.add_parsers(p.add_subparsers())
+    args = p.parse_args(["corpus", "--manifest", str(manifest), "--baseline", str(baseline),
+                         "--update-baseline", "--out", str(tmp_path)])
+    metrics = {"routed.drc.errors": 0, "routed.drc.unconnected": 0, "routed.board.vias": 2,
+               "routed.board.track_mm": 15}
+    row = dict(metrics=metrics, runtime={}, runtime_s=1, family="x", blocks=[], inputs_unchanged=True)
+    monkeypatch.setattr(c, "run_all", lambda *a: dict(tool={"git_sha": "t"}, generated="t", boards={"a": row}))
+    assert c.main(args) == 0
+    saved = baseline.read_bytes()
+    del metrics["routed.drc.errors"]
+    metrics.update({"routed.drc.unconnected": 1, "routed.board.vias": 3, "routed.board.track_mm": 17})
+    assert c.main(args) == 1
+    assert len(c._j(tmp_path / "fast/compare.json")["regressions"]) == 4
+    assert baseline.read_bytes() == saved
+    args.baseline = str(tmp_path / "fast/scorecard.json")
+    assert c.main(args) == 2
