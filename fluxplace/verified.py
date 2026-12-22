@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import __version__, boardlock
+from . import __version__, boardlock, jobrunner
 from .boardfile import parse, _kids, _first, _atoms
 
 
@@ -87,6 +87,7 @@ def evidence(data):
 
 
 TOOLS = {
+    "project_changes": ("Compare job inputs to current design, ten changes from offset index.", ("job", "index")),
     "project_status": ("Report the design revision, stage and unresolved evidence.", ()),
     "component_evidence": ("Read the selected component and its recorded limits.", ("ref",)),
     "explain_finding": ("Read a component evidence issue by zero-based index.", ("index",)),
@@ -107,6 +108,45 @@ class Project:
         self.config = json.loads(self.path.read_text())
         self.manifest_hash = digest(self.path)
         self.jobs = {}
+
+    def lease(self):
+        import fcntl
+        lock = self.file(self.config["board"]).with_suffix(".candidate.lock").open("a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise ValueError("A job is already active") from None
+        return lock
+
+    def recover(self, key):
+        if not isinstance(key, str) or not key.startswith("candidate-") or Path(key).name != key:
+            raise ValueError("Invalid candidate ID")
+        work = self.root / key
+        if work.is_symlink():
+            raise ValueError("Invalid candidate directory")
+        record = json.loads(self.file(work / "job.json").read_text())
+        if record["manifest"] != self.path.name or record["job"] != key:
+            raise ValueError("Candidate belongs to another project")
+        return dict(work=work, revision=record["revision"], process=None)
+
+    def outcome(self, job):
+        work = job["work"]
+        proc = job["process"]
+        if proc is not None:
+            code = proc.poll()
+            return code, "running" if code is None else "finished"
+        result = work / "exit.json"
+        if result.exists():
+            code = json.loads(self.file(result).read_text())["exit"]
+            if type(code) is not int:
+                raise ValueError("Invalid exit record")
+            return code, "finished"
+        try:
+            with self.lease():
+                return None, "interrupted"
+        except ValueError:
+            return None, "unconfirmed"
 
     def file(self, name):
         path = (self.root / name).resolve(strict=True)
@@ -138,16 +178,27 @@ class Project:
         c = self.config
         board = self.file(c["board"])
         if "job" in args:
-            job = self.jobs[args["job"]]
+            key = args["job"]
+            job = self.jobs.get(key) or self.recover(key)
+            self.jobs[key] = job
             proc, work = job["process"], job["work"]
+            code, phase = self.outcome(job)
+            cancelled = work / "cancelled"
             if name in ("cancel_job", "job_status"):
-                if name == "cancel_job" and proc.poll() is None:
-                    job["cancelled"] = True
+                if name == "cancel_job" and code is None and not cancelled.exists():
+                    if proc is None:
+                        raise ValueError("Cannot signal a job owned by a previous session")
+                    cancelled.touch()
                     os.killpg(proc.pid, signal.SIGTERM)
                 state = work / "state.json"
-                return {"job": work.name, "exit": proc.poll(), "cancelled": job["cancelled"],
-                        "state": json.loads(state.read_text()) if state.exists() else {}, "log": str(work / "job.log")}
+                return {"job": work.name, "exit": code, "cancelled": cancelled.exists(),
+                        "phase": "cancelled" if cancelled.exists() else phase,
+                        "state": json.loads(self.file(state).read_text()) if state.exists() else {},
+                        "log": str(work / "job.log")}
         hashes = self.inputs()
+        if name == "project_changes":
+            from .impact import changes
+            return changes(self, work, hashes, args["index"])
         revision = fingerprint([self.manifest_hash, hashes, __version__])
         data = json.loads(self.file(c["components"]).read_text())
         issues = evidence(data)
@@ -157,6 +208,12 @@ class Project:
             raise ValueError("Duplicate evidence references")
         if not spec.get("components"):
             raise ValueError("Empty component specification")
+        policy = c.get("selection_review")
+        if policy is not None:
+            if any(type(policy[k]) is not int or policy[k] < minimum
+                   for k, minimum in (("quantity", 1), ("max_age_days", 0))):
+                raise ValueError("Invalid stock policy")
+            facts = board_facts(board)
         for part in spec["components"]:
             ref = part["ref"]
             if part.get("dnp"):
@@ -166,6 +223,11 @@ class Project:
                 issues.append({"ref": ref, "reason": "missing or mismatched MPN"})
             elif part.get("fp") and row["footprint"] != f"{part['lib']}:{part['fp']}":
                 issues.append({"ref": ref, "reason": "footprint changed"})
+            if policy is not None and row:
+                from .project_review import selection
+                reasons = selection(row, part, policy, facts)
+                if reasons:
+                    issues.append(dict(ref=ref, reason=reasons))
         for row in mapped.values():
             ds = row.get("datasheet") or {}
             if ds.get("file") and hashes.get(ds["file"]) != ds.get("sha256"):
@@ -183,28 +245,36 @@ class Project:
         if name == "run_candidate":
             if args["revision"] != revision or c["stage"] != "layout" or issues:
                 raise ValueError("Stale revision, stage restriction or unresolved evidence")
-            if any(j["process"].poll() is None for j in self.jobs.values()):
+            if any(j["process"] is not None and j["process"].poll() is None for j in self.jobs.values()):
                 raise ValueError("A job is already active")
             boardlock.guard(board)
-            work = Path(tempfile.mkdtemp(prefix="candidate-", dir=self.root))
-            for rel, expected in hashes.items():
-                target = work / "inputs" / rel
-                target.parent.mkdir(exist_ok=True, parents=True)
-                shutil.copyfile(self.file(rel), target)
-                if digest(target) != expected:
-                    raise ValueError("Source changed during copy")
-            def copied(key):
-                return str(work / "inputs" / self.file(c[key]).relative_to(self.root))
-            cmd = [sys.executable, str(Path(__file__).resolve().parents[1] / "cli.py"),
-                   "pipeline", copied("board"), "--workdir", str(work),
-                   "--spec", copied("spec"), "--constraints", copied("constraints"),
-                   "--flow", "constructive", "--to", "review"]
-            with (work / "job.log").open("wb") as log:
-                proc = subprocess.Popen(cmd, cwd=work, start_new_session=True, stdout=log, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, FLUXPLACE_AI_OFFLINE="1", FLUXPLACE_REPORT_DIR=str(work)))
-            self.jobs[work.name] = dict(process=proc, revision=revision, work=work, cancelled=False)
+            with self.lease() as lease:
+                from .project_review import attempt_limit
+                attempt_limit(self, revision)
+                work = Path(tempfile.mkdtemp(prefix="candidate-", dir=self.root))
+                for rel, expected in hashes.items():
+                    target = work / "inputs" / rel
+                    target.parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copyfile(self.file(rel), target)
+                    if digest(target) != expected:
+                        raise ValueError("Source changed during copy")
+                def copied(key):
+                    return str(work / "inputs" / self.file(c[key]).relative_to(self.root))
+                cmd = [sys.executable, str(Path(__file__).resolve().parents[1] / "cli.py"),
+                       "pipeline", copied("board"), "--workdir", str(work),
+                       "--spec", copied("spec"), "--constraints", copied("constraints"),
+                       "--flow", "constructive", "--to", "review"]
+                with (work / "job.log").open("wb") as log:
+                    jobrunner.publish(work / "job.json", {"revision": revision, "manifest": self.path.name,
+                                                        "job": work.name, "inputs": hashes})
+                    wrapper = [sys.executable, jobrunner.__file__, str(lease.fileno())]
+                    proc = subprocess.Popen(wrapper + cmd, cwd=work, start_new_session=True,
+                                            pass_fds=(lease.fileno(),), stdin=subprocess.DEVNULL,
+                                            stdout=log, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, FLUXPLACE_AI_OFFLINE="1", FLUXPLACE_REPORT_DIR=str(work)))
+            self.jobs[work.name] = dict(process=proc, revision=revision, work=work)
             return dict(status, job=work.name)
-        if job["revision"] != revision or job["cancelled"] or proc.poll() != 0:
+        if job["revision"] != revision or cancelled.exists() or code != 0:
             raise ValueError("Candidate stale, cancelled, incomplete or failed")
         state = json.loads((work / "state.json").read_text())
         candidate = Path(state["board"]).resolve(strict=True)
@@ -220,7 +290,8 @@ class Project:
         if name == "verify_candidate":
             job.pop("verified", None)
             return self.verify(job, board, candidate, revision, hashes)
-        return self.apply(job, board, candidate, revision)
+        with self.lease():
+            return self.apply(job, board, candidate, revision)
 
     def verify(self, job, board, candidate, revision, hashes):
         work = job["work"]
@@ -246,10 +317,22 @@ class Project:
                         str(target)], cwd=copy, check=True, capture_output=True)
         counts = drc_summary(json.loads(report.read_text()))
         diff = compare(board, target)
+        if self.config.get("placement_review"):
+            from .project_review import placement
+            violations = placement(self, board_facts(board), board_facts(target))
+            diff.update(placement_issues=violations[:10], placement_count=len(violations))
+            if violations:
+                diff["preserved"] = False
         result = dict(revision=revision, candidate=digest(target), drc=counts, report=str(report),
                       changes=diff, eligible=diff["preserved"] and not any(counts.values()))
         if fingerprint([self.manifest_hash, self.inputs(), __version__]) != revision:
             raise ValueError("Inputs changed during verification")
+        if "build_review" in self.config:
+            from .project_review import regression
+            review = regression(self, work, board, target, revision)
+            result["build_review"] = review
+            result["eligible"] &= not review["issues"]
+            job["review"] = review.get("review")
         if result["eligible"]:
             job["verified"] = result["candidate"]
         return result
@@ -261,8 +344,14 @@ class Project:
             raise ValueError("Verified candidate and promotion authority required")
         approval = json.loads(self.file(work / "approval.json").read_text())
         if (approval.get("revision") != revision or approval.get("candidate") != expected
-                or not approval.get("approved_by")):
+                or not isinstance(approval.get("approved_by"), str) or not approval["approved_by"].strip()):
             raise ValueError("Approval does not match candidate")
+        if "build_review" in self.config:
+            from .project_review import regression
+            review = regression(self, work, board, candidate, revision)
+            if (review["issues"] or review["review"] != job["review"]
+                    or approval.get("review") != job["review"]):
+                raise ValueError("Build review changed or not approved")
         lock = board.with_name(board.name + ".apply.lock")
         with lock.open("x"):
             try:

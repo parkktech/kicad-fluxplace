@@ -65,7 +65,7 @@ branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD 2>/dev/null); [ "$branch" = HE
 echo "merge-gate: waiting for a slot ($SLOTS max, ticket $t${prio:+, priority})" >&2
 while [ -z "$got" ]; do
   if [ "$(waiters | head -1)" = "${wfile##*/}" ]; then
-    for i in $(seq 1 "$SLOTS"); do exec {fd}>>"$LOCKDIR/slot$i"; if flock -n "$fd"; then got=$i; break; fi; exec {fd}>&-; done
+    for i in $(seq 1 "$SLOTS"); do exec {fd}>>"$LOCKDIR/slot$i"; if flock -n "$fd" && [ "$(waiters | head -1)" = "${wfile##*/}" ]; then got=$i; break; fi; exec {fd}>&-; done
   fi
   [ -z "$got" ] && sleep "$POLL"
 done
@@ -106,7 +106,7 @@ fi
 head1=$(git -C "$WT" rev-parse HEAD); dirty1=$(git -C "$WT" status --porcelain --untracked-files=no | wc -l)
 if [ "$head1" != "$head0" ] || [ "$dirty1" != "$dirty0" ]; then echo "merge-gate: worktree changed during the run (HEAD $head0 -> $head1, modified $dirty0 -> $dirty1): result is for no single sha"; exit 2; fi
 now=$( { grep -E '^(FAILED|ERROR) ' "$out"; echo "$rep"; } | grep . | sed -E 's/^(FAILED|ERROR) //; s/ - .*//' | sort -u)
-base=$(grep -vE '^\s*(#|$)' "$BASE" 2>/dev/null | { [ -n "$rep$GATE_REPLAY" ] && cat || grep -v '^tests/replay/'; } | sort -u)
+base=$(grep -vE '^\s*(#|$)' "$BASE" 2>/dev/null | { [ "${GATE_REPLAY:-0}" = 1 ] && [ -d "$WT/tests/replay" ] && cat || grep -v '^tests/replay/'; } | sort -u)
 new=$(comm -23 <(echo "$now") <(echo "$base") | grep .)
 gone=$(comm -13 <(echo "$now") <(echo "$base") | grep .)
 echo "merge-gate: $(tail -1 "$out")"

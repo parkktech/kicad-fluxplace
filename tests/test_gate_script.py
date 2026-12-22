@@ -141,3 +141,10 @@ def test_status_reports_stale_when_no_row_for_current_sha(tmp_path):
     res.write_text(res.read_text() + f"2026-11-27 15:00:00\t{sha[:12]}\tmain\tPASS\t0\n")
     p = subprocess.run(["bash", str(gate), "--status", "HEAD"], capture_output=True, text=True, env=env)
     assert p.returncode == 0 and p.stdout.startswith("CURRENT") and "PASS" in p.stdout
+
+
+def test_unset_replay_keeps_normal_baseline(tmp_path, monkeypatch):
+    monkeypatch.delenv("GATE_REPLAY", raising=False)
+    gate = _gate(tmp_path, _wt(tmp_path), {"GATE_RESULTS": str(tmp_path / "results")})
+    output, _ = gate.communicate(timeout=60)
+    assert gate.returncode == 0 and "unbound variable" not in output, output

@@ -114,3 +114,134 @@ def test_cancel_invalidates_job(tmp_path, monkeypatch):
     proc.poll.return_value = 0
     with pytest.raises(ValueError):
         project_session.call("verify_candidate", {"job": job})
+
+
+def test_recovery_does_not_trust_state_or_prior_approval(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    rev = p.call("project_status", {})["revision"]
+    key = p.call("run_candidate", {"revision": rev})["job"]
+    work = tmp_path / key
+    candidate = work / "result.kicad_pcb"
+    candidate.write_text(BOARD)
+    (work / "state.json").write_text(json.dumps(dict(board=str(candidate), stage="review",
+        verdict="pass", stages={k: {"verdict": "pass"} for k in ("ready", "route", "review")})))
+    args = dict(job=key)
+    restarted = v.Project(p.path)
+    assert restarted.call("job_status", args)["phase"] == "interrupted"
+    with pytest.raises(ValueError):
+        restarted.call("cancel_job", args)
+    with pytest.raises(ValueError):
+        restarted.call("verify_candidate", args)
+    v.jobrunner.publish(work / "exit.json", {"exit": 0})
+    assert restarted.call("compare_artifacts", args)["preserved"]
+    with pytest.raises(ValueError, match="Verified candidate"):
+        restarted.call("apply_candidate", args)
+    (tmp_path / "c.toml").write_text("# changed")
+    with pytest.raises(ValueError, match="stale"):
+        restarted.call("compare_artifacts", args)
+
+
+def test_worker_records_exit_and_excludes_second_writer(tmp_path):
+    p = project(tmp_path)
+    with p.lease() as lease:
+        with pytest.raises(ValueError, match="active"):
+            v.Project(p.path).lease()
+        proc = v.subprocess.Popen([v.sys.executable, v.jobrunner.__file__, str(lease.fileno()),
+                                   v.sys.executable, "-c", "raise SystemExit(7)"],
+                                  pass_fds=(lease.fileno(),), cwd=tmp_path)
+    assert proc.wait(timeout=10) == 7
+    assert json.loads((tmp_path / "exit.json").read_text()) == {"exit": 7}
+
+
+def test_input_changes(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    rev = p.call("project_status", {})["revision"]
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: Mock())
+    job = p.call("run_candidate", dict(revision=rev))["job"]
+    spec = dict(components=[dict(ref="U1", mpn="Y", sheet="power")],
+                requirements=[dict(id=str(i)) for i in range(12)])
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    result = p.call("project_changes", dict(job=job, index=0))
+    assert result["changes"][1]["sheet"] == "power"
+    assert result["next"] == 10 and "routing" in result["affected"]
+    assert len(p.call("project_changes", dict(job=job, index=10))["changes"]) == 4
+    with pytest.raises(ValueError, match="stale"):
+        p.call("verify_candidate", dict(job=job))
+
+
+def test_selection_policy(tmp_path):
+    from datetime import datetime, timezone
+    p = project(tmp_path)
+    board = tmp_path / "a.kicad_pcb"
+    board.write_text(BOARD.replace('(at', '(property "MPN" "X") (at'))
+    p.config["selection_review"] = dict(quantity=2, max_age_days=7, limits=["voltage"])
+    (tmp_path / "spec.json").write_text(json.dumps(dict(components=[dict(ref="U1", mpn="X", package="Q")])) )
+    file = tmp_path / "parts.json"
+    data = json.loads(file.read_text())
+    part = data["parts"][0]
+    part.update(package="Q", stock=dict(mpn="X", quantity=2, source="vendor",
+                as_of=datetime.now(timezone.utc).date().isoformat()), no_alternative_reason="sole source",
+                checks=[dict(parameter=k, page=2, verdict="within") for k in ("temperature", "voltage")])
+    file.write_text(json.dumps(data))
+    assert not p.call("project_status", {})["issues"]
+    part["stock"]["as_of"] = "2001-01-01"
+    part["checks"].pop(0)
+    file.write_text(json.dumps(data))
+    assert len(p.call("project_status", {})["first"][0]["reason"]) == 2
+
+
+def test_mating_and_edit_scope(tmp_path):
+    from fluxplace.project_review import placement
+    p = project(tmp_path)
+    peer = tmp_path / "other.kicad_pcb"
+    peer.write_text(BOARD.replace('(at', '(layer "F.Cu") (at'))
+    p.config["inputs"].append(peer.name)
+    end = dict(ref="U1", at=[3, 4, 0], side="F.Cu", pins={"1": "A"})
+    p.config["placement_review"] = dict(editable=[], mates=[dict(board=peer.name, local=end, peer=end)])
+    original = v.board_facts(peer)
+    assert not placement(p, original, original)
+    peer.write_text(peer.read_text().replace("3 4", "5 4").replace('"A"', '"B"'))
+    assert len(placement(p, original, v.board_facts(peer))) == 5
+
+
+def test_attempt_budget(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    p.config["max_attempts"] = 1
+    proc = Mock()
+    proc.poll.return_value = 1
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    args = dict(revision=p.call("project_status", {})["revision"])
+    p.call("run_candidate", args)
+    with pytest.raises(ValueError, match="attempt limit"):
+        p.call("run_candidate", args)
+
+
+def test_build_metrics(tmp_path):
+    from fluxplace.project_review import regression, METRICS
+    p = project(tmp_path)
+    p.config["build_review"] = dict(seed=9)
+    board = tmp_path / "a.kicad_pcb"
+    work = tmp_path / "candidate-x"
+    work.mkdir()
+    def check():
+        return regression(p, work, board, board, "rev")["issues"]
+    assert check()
+    row = dict(seed=9, board=v.digest(board), metrics=dict.fromkeys(METRICS, 0))
+    for name in ("bom", "positions", "measurements"):
+        (work / name).write_text(name)
+        row[name] = dict(file=name, sha256=v.digest(work / name))
+    candidate = dict(row, metrics=row["metrics"].copy())
+    def save():
+        (work / "review.json").write_text(json.dumps(dict(baseline=row, candidate=candidate,
+            revision="rev", recipe="recipe", toolchain="tools")))
+    save()
+    assert not check()
+    candidate["metrics"].update(drop_mv=None, vias=1)
+    candidate["seed"] = 4
+    save()
+    assert len(check()) == 3
+    (work / "positions").write_text("tamper")
+    assert "unbound positions" in check()
