@@ -32,3 +32,25 @@ def test_unverified_alternative_is_never_clean():
                        dict(quantity=1, max_age_days=2), {})["offers"]
     reasons = next(r["issues"] for r in rows if r["mpn"] == "Y")
     assert {"unpriced", "unverified datasheet or land pattern", "incomplete substitution contract"} <= set(reasons)
+
+
+def test_objective_geometry():
+    from fluxplace.placeselect import placement_penalties
+    parts = {r: dict(pos=(x, 0), court=(x-1, -1, x+1, 1), pads=[dict(num="1", x=x+1, y=0)])
+             for r, x in zip("ABCD", [0, 4, 6, 11])}
+    objectives = [dict(kind="loop", refs=["A", "B"]), dict(kind="decoupling", refs=["A:1", "B"]),
+                  dict(kind="access", refs=["A"], at=[0, 2]), dict(kind="bend", refs=["A"]),
+                  dict(kind="separation", refs=["A", "B"], mm=5),
+                  dict(kind="repeat", template=["A", "B"], refs=["C", "D"])]
+    result = placement_penalties(parts, dict(objective=objectives, bends=[dict(rect=[-1,-1,1,1])]))
+    assert result == dict(loop=8, decoupling=3, access=2, bend=2, separation=3, repeat=1)
+
+
+def test_choose_respects_legal_placement(monkeypatch):
+    from fluxplace import placeselect as ps, floorplan2, routediag
+    monkeypatch.setattr(floorplan2, "passes", lambda row: row["board"] > 0)
+    monkeypatch.setattr(ps, "twists", lambda r: 0)
+    monkeypatch.setattr(routediag, "load", lambda x: dict(parts={"A": dict(pos=(x, 0))}))
+    cons = dict(floorplan=dict(objective=[dict(kind="access", refs=["A"], at=[0,0])]))
+    starts = [(dict(board=x), None, None) for x in [0, 3, 1]]
+    assert ps.choose(starts, cons, None)[0]["board"] == 1

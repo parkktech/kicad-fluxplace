@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.15.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Score placement candidates for electrical paths, access, spacing, repeated groups and bends."
+    },
+    {
       "version": "0.14.0",
       "status": "development",
       "kicad_version": "10.0",

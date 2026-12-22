@@ -70,9 +70,21 @@ def choose(cands, cons, spec, log=print):
     ok = [r for r in cands if passes(r[0])]
     if not ok:
         return min(cands, key=lambda r: (len(r[0]["blocked"]), r[1].total(r[0]["annealed"])))
+    settings = cons.get("floorplan") or {}
+    if settings.get("objective"):
+        from . import routediag
+        settings = dict(settings, bends=(cons.get("flexboard") or {}).get("bend", []))
+        for result, _, _ in ok:
+            penalties = placement_penalties(routediag.load(result["board"])["parts"], settings)
+            result["placement_penalties"] = penalties
+            log(f"placement {result.get('start')}: {penalties}")
     ok = nearest(ok)
     tw = [twists(r) for r in ok]                             # a pair whose legs cross cannot be laid as a pair without vias, and then fails its skew
     ok = [r for r, t in zip(ok, tw) if t == min(tw)]
+    if settings.get("objective"):
+        scores = [sum(r[0]["placement_penalties"].values()) for r in ok]
+        best = min(scores)
+        ok = [r for r, score in zip(ok, scores) if score == best]
     if len(ok) == 1:
         return ok[0]
     rows = [measures(r) for r in ok]
@@ -95,3 +107,68 @@ def choose(cands, cons, spec, log=print):
             keep = sorted(real, key=lambda i: real[i])
             log("routed: " + "; ".join(f"{ok[i][0]['start']}: {real[i][0]} open, {real[i][1]} vias, {real[i][2]:.0f} mm" for i in keep))
     return ok[keep[0]]
+
+
+def placement_penalties(parts, settings):
+    """Score declared placement objectives in mm, using transformed pads and courtyards."""
+    import math
+
+    def point(node):
+        ref, _, number = node.partition(":")
+        part = parts[ref]
+        if not number:
+            return part["pos"]
+        hits = [p for p in part["pads"] if p["num"] == number]
+        if len(hits) != 1:
+            raise ValueError(f"Expected exactly one pad for {node}")
+        return hits[0]["x"], hits[0]["y"]
+
+    def distance(a, b):
+        x, y, u, v = a
+        i, j, k, l = b
+        return math.hypot(max(x-k, i-u, 0), max(y-l, j-v, 0))
+
+    scores = {}
+    for rule in settings.get("objective", []):
+        kind = rule["kind"]
+        refs = rule["refs"]
+        weight = float(rule.get("weight", 1))
+        limit = float(rule.get("mm", 0))
+        if not all(math.isfinite(v) and v >= 0 for v in (limit, weight)) or not refs:
+            raise ValueError("Expected references and finite nonnegative placement parameters")
+        if kind in ("loop", "decoupling"):
+            pts = [point(r) for r in refs]
+            if len(pts) < 2:
+                raise ValueError("Path needs at least two endpoints")
+            if kind == "loop":
+                pts.append(pts[0])
+            error = max(0, sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) - limit)
+        elif kind == "separation":
+            if len(refs) < 2:
+                raise ValueError("Separation needs at least two references")
+            error = sum(max(0, limit-distance(parts[r]["court"], parts[s]["court"]))
+                        for i, r in enumerate(refs) for s in refs[:i])
+        elif kind == "access":
+            error = sum(max(0, math.dist(point(r), rule["at"])-limit) for r in refs)
+        elif kind == "repeat":
+            template = rule["template"]
+            if len(template) != len(refs) or len(refs) < 2:
+                raise ValueError("Expected corresponding reference lists")
+            def offsets(group):
+                x, y = point(group[0])
+                return [(a-x, b-y) for a, b in map(point, group)]
+            error = sum(max(0, math.dist(a, b)-limit) for a, b in zip(offsets(template), offsets(refs)))
+        elif kind == "bend":
+            if not settings.get("bends"):
+                raise ValueError("Missing flex bend rectangles")
+            error = 0
+            for bend in settings.get("bends", []):
+                x, y, u, v = bend["rect"]
+                for r in refs:
+                    a, b, c, d = parts[r]["court"]
+                    overlap = max(0, min(c, u)-max(a, x))*max(0, min(d, v)-max(b, y))
+                    error += math.sqrt(overlap) + max(0, limit-distance((x, y, u, v), (a, b, c, d)))
+        else:
+            raise ValueError(f"Unknown placement objective {kind}")
+        scores[kind] = scores.get(kind, 0) + error*weight
+    return {k: round(v, 6) for k, v in scores.items()}
