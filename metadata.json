@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.18.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Batch MCP component reads, cache parsed inputs and expose restart history and local usage."
+    },
+    {
       "version": "0.17.0",
       "status": "development",
       "kicad_version": "10.0",

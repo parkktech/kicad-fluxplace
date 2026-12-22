@@ -269,3 +269,30 @@ def test_auto_routes(tmp_path, monkeypatch):
     measured = review.measure_routes(p, tmp_path, board, board, dict(unconnected_items=0, violations=0))
     assert measured["baseline"] == dict(opens=1, drc=0, length_mm=5, vias=1)
     assert measured["candidate"] == dict(opens=0, drc=0, length_mm=5, vias=1, runtime_s=2.1)
+
+
+def test_project_cache_and_batch(tmp_path):
+    p = project(tmp_path)
+    original = p.call("component_batch", dict(refs="U1,U2,U1"))
+    assert len(original["components"]) == 2 and original["components"][1]["missing"]
+    p.call("component_evidence", dict(ref="U1"))[0]["mpn"] = "mutated"
+    assert p.call("component_batch", dict(refs="U1"))["components"][0]["mpn"] == "X"
+    file = tmp_path / "parts.json"
+    file.write_text(file.read_text().replace('"X"', '"Y"'))
+    changed = p.call("component_batch", dict(refs="U1"))
+    assert changed["revision"] != original["revision"] and changed["components"][0]["issues"]
+    stats = p.call("session_usage", {})
+    assert stats["calls"] == 4 and stats["parsed"] == 3 and stats["cache_hits"] == 5
+    assert stats["output_bytes"] > 0
+    with pytest.raises(ValueError):
+        p.call("component_batch", dict(refs=",".join(map(str,range(26)))))
+
+
+def test_saved_job_history(tmp_path):
+    p = project(tmp_path)
+    work = tmp_path / "candidate-example"
+    work.mkdir()
+    v.jobrunner.publish(work / "job.json", dict(job=work.name, manifest=p.path.name, revision="old"))
+    v.jobrunner.publish(work / "exit.json", dict(exit=1))
+    result = v.Project(p.path).call("recent_jobs", dict(index=0))
+    assert result["jobs"] == [dict(job=work.name, phase="finished", exit=1, stale=True)]

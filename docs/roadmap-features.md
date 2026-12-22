@@ -57,3 +57,14 @@ limit max, except thermal_vias uses min. A missing input fails the requested che
 
 These screens complement existing return-path and power-flow review. They do not
 replace simulation, stackup confirmation, fatigue testing or bench measurements.
+
+## Project MCP efficiency (0.18)
+
+Start with recent_jobs(index=0) to recover the latest eight saved outcomes.
+Use component_batch(refs="U1,U2") to summarize up to 25 references in one
+revision. Drill down with component_evidence or explain_finding. The session
+caches parsed input records by content digest. Input checks, evidence freshness
+and promotion authority remain live. session_usage returns prior call count,
+errors, parse counts, hits, elapsed milliseconds and compact JSON payload bytes.
+These counters exclude transport framing and are not a billable token count.
+Model choice, usage limits and conversation pruning belong to the MCP client.

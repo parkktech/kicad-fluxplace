@@ -87,6 +87,9 @@ def evidence(data):
 
 
 TOOLS = {
+    "session_usage": ("Prior calls, milliseconds, JSON bytes and cache hits for this session.", ()),
+    "recent_jobs": ("List eight saved project jobs starting at offset index.", ("index",)),
+    "component_batch": ("Read up to 25 comma-separated references in one revision.", ("refs",)),
     "project_changes": ("Compare job inputs to current design, ten changes from offset index.", ("job", "index")),
     "project_status": ("Report the design revision, stage and unresolved evidence.", ()),
     "component_options": ("Rank qualified distributor offers for one populated MPN.", ("ref",)),
@@ -109,6 +112,8 @@ class Project:
         self.config = json.loads(self.path.read_text())
         self.manifest_hash = digest(self.path)
         self.jobs = {}
+        self.views = {}
+        self.stats = dict(cache_hits=0, parsed=0, calls=0, errors=0, output_bytes=0, milliseconds=0)
 
     def lease(self):
         import fcntl
@@ -173,9 +178,61 @@ class Project:
             "properties": {k: {"type": "integer" if k == "index" else "string"} for k in keys}}}
                 for name, (desc, keys) in TOOLS.items()]
 
+    def cached(self, key, hashes, parse):
+        """Read-only views. Always rehash inputs, never cache approval or check verdicts."""
+        path = self.file(self.config[key])
+        sha = hashes[str(path.relative_to(self.root))]
+        entry = self.views.get(key)
+        if entry and entry[0] == sha:
+            self.stats["cache_hits"] += 1
+            return entry[1]
+        value = parse(path)
+        if digest(path) != sha:
+            raise ValueError("Input changed while parsing")
+        self.views[key] = (sha, value)
+        self.stats["parsed"] += 1
+        return value
+
+    def recent(self, revision, index):
+        if type(index) is not int or index < 0:
+            raise ValueError("Expected nonnegative index")
+        records = []
+        for file in self.root.glob("candidate-*/job.json"):
+            try:
+                if file.is_symlink() or file.parent.is_symlink():
+                    continue
+                job = self.recover(file.parent.name)
+                records.append((file.stat().st_mtime_ns, file.parent.name, job))
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+        page = []
+        for _, key, job in sorted(records, reverse=True)[index:index+8]:
+            code, phase = self.outcome(job)
+            if (job["work"] / "cancelled").exists():
+                phase = "cancelled"
+            page.append(dict(job=key, phase=phase, exit=code, stale=revision != job["revision"]))
+        return dict(jobs=page, total=len(records), next=index+8 if index+8 < len(records) else None)
+
     def call(self, name, args):
+        import time
+        from copy import deepcopy
+        start = time.monotonic()
+        try:
+            result = self._call(name, args)
+            self.stats["output_bytes"] += len(json.dumps(result, separators=(",", ":")).encode())
+            return deepcopy(result)
+        except Exception:
+            self.stats["errors"] += 1
+            raise
+        finally:
+            self.stats["calls"] += 1
+            self.stats["milliseconds"] += round((time.monotonic()-start)*1000)
+
+    def _call(self, name, args):
         if name not in TOOLS or set(args) != set(TOOLS[name][1]):
             raise ValueError("Unknown operation or parameters")
+        if name == "session_usage":
+            return dict(self.stats)
         c = self.config
         board = self.file(c["board"])
         if "job" in args:
@@ -201,9 +258,11 @@ class Project:
             from .impact import changes
             return changes(self, work, hashes, args["index"])
         revision = fingerprint([self.manifest_hash, hashes, __version__])
-        data = json.loads(self.file(c["components"]).read_text())
+        if name == "recent_jobs":
+            return self.recent(revision, args["index"])
+        data = self.cached("components", hashes, lambda p: json.loads(p.read_text()))
         issues = evidence(data)
-        spec = json.loads(self.file(c["spec"]).read_text())
+        spec = self.cached("spec", hashes, lambda p: json.loads(p.read_text()))
         mapped = {p["ref"]: p for p in data["parts"]}
         if len(mapped) != len(data["parts"]):
             raise ValueError("Duplicate evidence references")
@@ -214,7 +273,7 @@ class Project:
             if any(type(policy[k]) is not int or policy[k] < minimum
                    for k, minimum in (("quantity", 1), ("max_age_days", 0))):
                 raise ValueError("Invalid stock policy")
-            facts = board_facts(board)
+            facts = self.cached("board", hashes, board_facts)
         from collections import Counter
         populated = Counter(s.get("mpn") for s in spec["components"] if not s.get("dnp"))
         for part in spec["components"]:
@@ -244,6 +303,15 @@ class Project:
                   "version": __version__, "issues": len(issues), "first": issues[:3]}
         if name == "project_status":
             return status
+        if name == "component_batch":
+            refs = list(dict.fromkeys(r.strip() for r in args["refs"].split(",")))
+            if "" in refs or len(refs) > 25:
+                raise ValueError("Expected 1 to 25 references")
+            problems = Counter(i.get("ref") for i in issues)
+            return dict(revision=revision, project_issues=len(issues), components=[
+                dict(ref=r, mpn=mapped[r].get("mpn"), footprint=mapped[r].get("footprint"),
+                     issues=problems[r]) if r in mapped else dict(ref=r, missing=True)
+                for r in refs])
         if name == "component_options":
             from .qualification import shortlist
             if policy is None or args["ref"] not in mapped:

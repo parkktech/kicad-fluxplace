@@ -461,7 +461,7 @@ class Server:
         if self.project:
             try:
                 output = self.project.call(name, args)
-                text, is_err = json.dumps(output, indent=2), False
+                text, is_err = json.dumps(output, separators=(",", ":")), False
             except Exception as exc:
                 text, is_err = str(exc), True
         else:
