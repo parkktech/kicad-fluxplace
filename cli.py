@@ -202,7 +202,7 @@ def _deliver_jlc(a):
     with open(os.path.join(a.fab_dir, "MANIFEST.txt")) as f:
         drc = next((line.partition(":")[2].strip() for line in f if line.startswith("DRC verdict")), "unknown")
     review = "skipped" if getattr(a, "no_review", False) else "PASS"
-    reasons = F.order_summary(a.board, a.fab_dir, cons, jlc, drc, review, problems)
+    reasons = F.order_summary(a.board, a.fab_dir, cons, jlc, drc, review, problems, delivering=True)
     if reasons:
         raise SystemExit("deliver: NOT READY - " + "; ".join(reasons))
 

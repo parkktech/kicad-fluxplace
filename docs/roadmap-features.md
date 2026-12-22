@@ -68,3 +68,18 @@ and promotion authority remain live. session_usage returns prior call count,
 errors, parse counts, hits, elapsed milliseconds and compact JSON payload bytes.
 These counters exclude transport framing and are not a billable token count.
 Model choice, usage limits and conversation pruning belong to the MCP client.
+
+## Manufacturing inspection (0.19)
+
+Each [[fab.quote]] records source, boards and whole-order USD amounts for
+fabrication, assembly, parts, fees, shipping and tax. Enter zero only for a
+confirmed zero. ORDER.txt groups supplied quotes by quantity then total cost.
+
+Enable [fab.inspection] to attach a placement checklist and save inspection.json
+beside a passing export. Delivery must match the board, inspection policy and
+uncompressed package files. Re-export after a change. Optional previous names
+a prior snapshot relative to the board. Byte comparisons include timestamps.
+Use [fab.inspection.orientation.U1] with side (Top or Bottom), degrees and
+source to check a corrected CPL row. [fab.inspection.stencil] takes min_paste_mm
+and min_mask_expansion_mm. Pad-face checks use KiCad sizes and effective margins.
+They cannot validate custom stencil window geometry, bridges or actual solder yield.

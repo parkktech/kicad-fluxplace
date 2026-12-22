@@ -1,5 +1,9 @@
 # Change log (moved from the README)
 
+## 0.19.0 - 2026-12-22
+
+- Compare supplier quotes and verify stencil, orientation and release inventory. See [roadmap features](roadmap-features.md).
+
 ## 0.18.0 - 2026-12-22
 
 - Batch MCP component reads, cache parsed inputs and expose restart history and local usage. See [roadmap features](roadmap-features.md).

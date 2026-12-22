@@ -86,3 +86,31 @@ def test_engineering_screen():
     rows = e.check(facts, dict(engineering=dict(screen=rules)))
     assert [r["level"] for r in rows] == ["FAIL", "INFO", "FAIL", "FAIL"]
     assert rows[-1]["code"] == "ENGINEERING_UNRESOLVED"
+
+
+def test_inspection_and_delivery_binding(tmp_path):
+    from fluxplace import inspection as ins
+    import pytest
+    board = tmp_path / "b"
+    board.write_text("board")
+    d = tmp_path / "jlcpcb"
+    d.mkdir()
+    f = d / "CPL-JLCPCB.csv"
+    f.write_text("Designator,Layer,Rotation,Mid X,Mid Y\nU1,Bottom,270,1,2\n")
+    policy = dict(orientation=dict(U1=dict(side="Bottom", degrees=-90, source="sheet")))
+    inventory = dict(jlcpcb=[f.name])
+    assert not ins.review(board, tmp_path, policy, inventory, False)[1]
+    f.write_text(f.read_text().replace("270", "180"))
+    assert len(ins.review(board, tmp_path, policy, inventory, True)[1]) == 2
+    offer = dict(boards=5, fabrication=10, assembly=3, parts=10, fees=0, shipping=1, tax=1)
+    assert "5.0000 per board" in ins.quotes([dict(offer,source="A"),dict(offer,source="B", tax=2)])[0]
+    with pytest.raises(ValueError):
+        ins.quotes([dict(source="X", boards=1)])
+
+
+def test_stencil_on_rigid_sample():
+    from pathlib import Path
+    from fluxplace import inspection, jlcset
+    path = Path(__file__).resolve().parents[1] / "fluxplace/sample/sample.kicad_pcb"
+    checked, failures = inspection.stencil(path, jlcset.board_parts(path), dict(min_paste_mm=100, min_mask_expansion_mm=0))
+    assert checked and len(failures) >= checked

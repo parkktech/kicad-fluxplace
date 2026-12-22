@@ -110,6 +110,8 @@ def emit(board, out, kicad_cli="kicad-cli", layers=None, log=print, formats=None
     (drc verdict, files written). Never raises on a single stage failing — it records
     the failure in the manifest so the engineer sees exactly what did and didn't emit."""
     os.makedirs(out, exist_ok=True)
+    from pathlib import Path
+    (Path(out) / "inspection.json").unlink(missing_ok=True)
     gdir = os.path.join(out, "gerbers"); _reset_dir(gdir)
     ddir = os.path.join(out, "drill"); _reset_dir(ddir)
     pdir = os.path.join(out, "place"); _reset_dir(pdir)
@@ -538,7 +540,7 @@ def upload_package(board, out, project_dir=None, log=print):
     return written
 
 
-def order_summary(board, directory, cons, jlc, drc, review, problems=(), destination=None, log=print):
+def order_summary(board, directory, cons, jlc, drc, review, problems=(), destination=None, log=print, delivering=False):
     """Write the purchasing decision independently of the CAM inventory."""
     from . import fabcaps, lcsc
     import zipfile
@@ -641,6 +643,19 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
     lines.extend(fp + " " + " ".join(refs) for fp, refs in jlc.get("viewer", {}).items())
     if jlc.get("negative"):
         lines.append("WARN negative placements: " + ", ".join(jlc["negative"]))
+    from . import inspection
+    config = cons.get("fab", {})
+    try:
+        lines.extend(inspection.quotes(config.get("quote", [])))
+        if delivering and os.path.isfile(os.path.join(directory, "inspection.json")) and "inspection" not in config:
+            reasons.append("Missing original inspection policy")
+        if "inspection" in config and board and "files" in jlc:
+            detail, errors = inspection.review(board, directory, config["inspection"],
+                                               inventory, delivering, save=not reasons)
+            lines.extend(detail)
+            reasons.extend(errors)
+    except Exception as exc:
+        reasons.append(f"Inspection incomplete: {exc}")
     verdict = "NOT READY" if reasons else "READY"
     path = os.path.join(destination or directory, "ORDER.txt")
     with open(path, "w") as f:
