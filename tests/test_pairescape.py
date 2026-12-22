@@ -432,3 +432,31 @@ def test_a_worker_with_an_inherited_term_handler_still_stops():
     finally:
         signal.signal(signal.SIGTERM, old)
     assert out == [1, None] and time.time() - t0 < 20
+
+
+def test_deadline_shutdown_when_worker_ignores_term():
+    import multiprocessing
+    import os
+    import signal
+    import time
+    import pytest
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        pytest.skip("Linux process descriptors required")
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+
+    def ignore_term():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        ready.set()
+
+    pool = ctx.Pool(1, initializer=ignore_term)
+    try:
+        pool.apply_async(time.sleep, (8,))
+        assert ready.wait(5)
+        time.sleep(.1)
+        started = time.monotonic()
+        PE._stop_pool(pool, grace=.25)
+        assert time.monotonic() - started < 5
+        assert all(not p.is_alive() for p in pool._pool)
+    finally:
+        pool.terminate()
