@@ -1,0 +1,116 @@
+import json
+from pathlib import Path
+from unittest.mock import Mock
+import pytest
+from fluxplace import verified as v, mcp_server as m, exits
+
+BOARD = '''(kicad_pcb (gr_arc (layer "Edge.Cuts") (start 0 0))
+ (footprint "L:F" (locked yes) (property "Reference" "U1") (at 3 4)
+ (pad "1" smd rect (net "A"))) (zone (keepout (tracks not_allowed))))'''
+
+
+def project(root):
+    manifest = dict(id="sample", stage="layout", board="a.kicad_pcb", schematic="b.kicad_sch",
+                    spec="spec.json", constraints="c.toml", components="parts.json", inputs=["u.pdf"],
+                    allow_apply=True)
+    for path in ("a.kicad_pro", "b.kicad_sch", "c.toml", "u.pdf"):
+        (root / path).write_text("{}")
+    (root / "a.kicad_pcb").write_text(BOARD)
+    part = dict(ref="U1", mpn="X", footprint="L:F", rating_source="exempt: fixture",
+                datasheet=dict(file="u.pdf", sha256=v.digest(root / "u.pdf"), pages="1",
+                               pin_check_by="reviewer", land_check_by="reviewer"))
+    (root / "parts.json").write_text(json.dumps(dict(parts=[part])))
+    (root / "spec.json").write_text(json.dumps(dict(components=[dict(ref="U1", mpn="X")])))
+    path = root / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return v.Project(path)
+
+
+def test_default_mcp_scope():
+    for name, args in [("fab", {}), ("pipeline", {}), ("doctor", {"install": True}),
+                       ("route-ready", {"board": "--force"}), ("place", {})]:
+        for tool, params in [(m.tool_name(name), args), (m.RUN_TOOL, dict(command=name, args=args))]:
+            assert m.call_tool(tool, params)[1]
+    assert all(t["_kind"] == "read" for t in m.build_tools())
+
+
+def test_double_bank():
+    pads = [dict(x=x, y=y, net=str(x), ex=.2, ey=.2) for x in range(8) for y in (0, 2)]
+    board = dict(parts={"J": dict(pads=pads)})
+    assert [len(r["at"]) for r in exits.rows(board).values()] == [8, 8]
+
+
+def test_changes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_text(BOARD)
+    for old, new in [('0 0', '1 1'), ('3 4', '4 3'), ('not_allowed', 'allowed'), ('"A"', '"B"')]:
+        b.write_text(BOARD.replace(old, new))
+        assert not v.compare(a, b)["preserved"]
+
+
+def test_missing_or_open():
+    with pytest.raises(ValueError):
+        v.drc_summary({"violations": []})
+    for key in ("violations", "unconnected_items", "schematic_parity", "ignored_checks"):
+        report = dict(violations=[], unconnected_items=[], schematic_parity=[], ignored_checks=[])
+        report[key] = [{}]
+        assert v.drc_summary(report)[key] == 1
+
+
+def test_stale_and_evidence(tmp_path):
+    p = project(tmp_path)
+    info = p.call("project_status", {})
+    assert info["issues"] == 0
+    (tmp_path / "u.pdf").write_text("edited")
+    assert p.call("project_status", {})["issues"] == 1
+    with pytest.raises(ValueError):
+        p.call("run_candidate", dict(revision=info["revision"]))
+    with pytest.raises(ValueError):
+        p.file("../")
+    with pytest.raises(ValueError):
+        p.call("fab", {})
+    assert m.Server(project=p).on_tools_call({"name": "fluxplace_run", "arguments": {}})["isError"]
+
+
+def test_candidate(tmp_path, monkeypatch):
+    p = project(tmp_path)
+    revision = p.call("project_status", {})["revision"]
+    proc = Mock()
+    proc.poll.return_value = 0
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    job = p.call("run_candidate", dict(revision=revision))["job"]
+    work = tmp_path / job
+    candidate = work / "result.kicad_pcb"
+    candidate.write_text(BOARD + "\n")
+    stages = {k: {"verdict": "pass"} for k in ("ready", "route", "review")}
+    (work / "state.json").write_text(json.dumps(dict(board=str(candidate), stage="review",
+                                                   verdict="pass", stages=stages)))
+    def check(cmd, **kw):
+        assert "--schematic-parity" in cmd and "--refill-zones" in cmd
+        Path(cmd[-2]).write_text(json.dumps(dict(violations=[], unconnected_items=[],
+                                               schematic_parity=[], ignored_checks=[])))
+    monkeypatch.setattr(v.subprocess, "run", check)
+    assert p.call("verify_candidate", dict(job=job))["eligible"]
+    with pytest.raises(FileNotFoundError):
+        p.call("apply_candidate", dict(job=job))
+    (work / "approval.json").write_text(json.dumps(dict(revision=revision, candidate=v.digest(candidate),
+                                                      approved_by="reviewer")))
+    result = p.call("apply_candidate", dict(job=job))
+    assert Path(result["backup"]).read_text() == BOARD
+    assert Path(result["board"]).read_text() == BOARD + "\n"
+
+
+def test_cancel_invalidates_job(tmp_path, monkeypatch):
+    project_session = project(tmp_path)
+    proc = Mock(pid=42)
+    proc.poll.return_value = None
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: proc)
+    stop = Mock()
+    monkeypatch.setattr(v.os, "killpg", stop)
+    rev = project_session.call("project_status", {})["revision"]
+    job = project_session.call("run_candidate", {"revision": rev})["job"]
+    assert project_session.call("cancel_job", {"job": job})["cancelled"]
+    stop.assert_called_once_with(42, v.signal.SIGTERM)
+    proc.poll.return_value = 0
+    with pytest.raises(ValueError):
+        project_session.call("verify_candidate", {"job": job})

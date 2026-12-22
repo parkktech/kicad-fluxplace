@@ -14,8 +14,8 @@ drift from the CLI within a week.
 
 Commands are classified by what they cost the caller:
 
-  read   analysis only — reports, never writes a board. Always exposed.
-  write  produces files (fab packages, documents). Always exposed.
+  read   analysis only — reports, default scope.
+  write  produces files (fab packages, documents). Requires explicit opt-in.
   long   minutes-long pipelines that shell out to a router and rewrite boards.
          NOT exposed by default: a synchronous MCP call is the wrong shape for
          a job that can run for ten minutes. Pass --all or set
@@ -305,7 +305,7 @@ def build_tools(expose_long=False):
         if not pol:
             continue
         kind, desc = pol
-        if kind == "long" and not expose_long:
+        if not expose_long and (kind != "read" or cmd not in LISTED):
             continue
         keep = LISTED.get(cmd)
         if keep is None and kind != "long":
@@ -387,6 +387,13 @@ def call_tool(name, args, expose_long=False):
                 "by default. Start the server with --all (or FLUXPLACE_MCP_ALL=1) "
                 "to enable it, or run it from the CLI." % cmd, True)
 
+    if not expose_long:
+        if pol[0] != "read" or cmd not in LISTED:
+            return ("Command requires explicit write access (--all)", True)
+        if not isinstance(args, dict) or set(args) - set(LISTED[cmd]):
+            return ("Unexpected argument in restricted mode", True)
+        if any(isinstance(v, (list, dict)) or str(v).startswith("-") for v in args.values()):
+            return ("Invalid argument in restricted mode", True)
     import cli
     ap = cli.build_parser()
     parser = _subparsers(ap).get(cmd)
@@ -415,7 +422,8 @@ def call_tool(name, args, expose_long=False):
 # --------------------------------------------------------------------------
 
 class Server:
-    def __init__(self, expose_long=False, out=None, err=None):
+    def __init__(self, expose_long=False, out=None, err=None, project=None):
+        self.project = project
         self.expose_long = expose_long
         self.out = out or sys.stdout
         self.err = err or sys.stderr
@@ -423,7 +431,7 @@ class Server:
 
     def tools(self):
         if self._tools is None:
-            self._tools = build_tools(self.expose_long)
+            self._tools = self.project.tools() if self.project else build_tools(self.expose_long)
         return self._tools
 
     # ---- protocol methods ------------------------------------------------
@@ -433,7 +441,7 @@ class Server:
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": self._version()},
-            "instructions": _instructions(),
+            "instructions": "Start with project_status." if self.project else _instructions(),
         }
 
     def _version(self):
@@ -450,7 +458,14 @@ class Server:
     def on_tools_call(self, params):
         name = (params or {}).get("name", "")
         args = (params or {}).get("arguments", {})
-        text, is_err = call_tool(name, args, self.expose_long)
+        if self.project:
+            try:
+                output = self.project.call(name, args)
+                text, is_err = json.dumps(output, indent=2), False
+            except Exception as exc:
+                text, is_err = str(exc), True
+        else:
+            text, is_err = call_tool(name, args, self.expose_long)
         text, spilled = budget(text, tool=name)
         res = {"content": [{"type": "text", "text": text}],
                "isError": bool(is_err)}
@@ -510,17 +525,23 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="fluxplace-mcp",
         description="fluxplace MCP server (JSON-RPC 2.0 over stdio)")
+    ap.add_argument("--project", help="operator-owned candidate workflow manifest")
     ap.add_argument("--all", action="store_true",
-                    help="also expose the long-running board-mutating pipelines")
+                    help="enable unrestricted CLI tools including writes, long jobs and fabrication")
     ap.add_argument("--list", action="store_true",
                     help="print the tool list and exit (does not start the server)")
     a = ap.parse_args(argv)
 
     expose_long = a.all or os.environ.get("FLUXPLACE_MCP_ALL") == "1"
 
+    project = None
+    if a.project:
+        from .verified import Project
+        project = Project(a.project)
+    server = Server(expose_long=expose_long, project=project)
     if a.list:
-        for t in build_tools(expose_long):
-            print("%-34s %-6s %s" % (t["name"], t["_kind"],
+        for t in server.tools():
+            print("%-34s %-6s %s" % (t["name"], t.get("_kind", "project"),
                                      t["description"].split("\n")[0]))
         return
 
@@ -535,7 +556,7 @@ def main(argv=None):
     except ImportError:
         pass
 
-    Server(expose_long=expose_long).serve()
+    server.serve()
 
 
 if __name__ == "__main__":

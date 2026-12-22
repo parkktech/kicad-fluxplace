@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.11.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Placement preview, preserved outlines, verified candidate jobs, block-first planning, two-row exits, flex geometry and whole-board routing."
+    },
+    {
       "version": "0.10.0",
       "status": "development",
       "kicad_version": "10.0",

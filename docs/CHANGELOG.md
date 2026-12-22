@@ -1,6 +1,12 @@
 # Change log (moved from the README)
 
-## 2026-12-20
+## 0.11.0 - 2026-12-21
+
+- The editor creates a saved-board preview. Place and auto preserve existing edges by default.
+  Pass --redraw-outline to explicitly replace edges in basic placement or auto. Compact is an explicit resize.
+- The default MCP surface is limited to analysis. Project mode adds isolated jobs and verified promotion.
+- Two-row connector banks share cached escape geometry. Flex outlines and whole-board negotiation are available.
+- Earlier revisions can supply component records. Manufacturer and MPN travel with schematic symbols.
 
 - floorplan: block-first placement with functional blocks (overlaps allowed while sorting, then seated in tiers), twisted pairs and
   parts in a pair's lane are costs, a part between two pins of one IC is seated for both ends
