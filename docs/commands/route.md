@@ -217,6 +217,7 @@ After Freerouting the per-net router finishes what is left (`route_batches(hybri
 
 `[flow.negotiate] enable = true` in the constraints adds a whole-board step to the route and close stages: copper and movable parts are
 solved together, and the board is taken only when no conflict is left. Limits: 2 copper layers, one net class, parts at 90 degree steps.
-It does not close every time; try another `seed`. Keys: head of `fluxplace/negotiate.py`.
+It does not close every time; try another `seed`. A clean result is kept in the cache and used again while parts, rules and settings stay the
+same (a silkscreen edit does not cost it; delete `~/.cache/fluxplace/negotiate-*.sol` to search anew). Keys: head of `fluxplace/negotiate.py`.
 On a board that is still unrouted run it alone: `pipeline B --from close --to close` (all nets are laid together; the route stage before it
 would lay them one by one first).

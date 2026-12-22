@@ -5,6 +5,7 @@ bend areas (rule areas: no vias, pads or parts), cut lines on the silkscreen, po
 come from the schematic. All numbers are sheet millimetres in `[flexboard]`; keys: head of `fluxplace/flexboard.py`.
 
 It stops, and writes nothing, when a part has no position, a position has no part, a footprint is missing, or a bend lies under a
-stiffener. `fit-sheet --constraints` shifts every `[flexboard]` coordinate with the board.
+stiffener. `fit-sheet --constraints` shifts every `[flexboard]` coordinate with the board. `origin` at 0,0 counts as not set in KiCad: run `flex-board` once more after the shift
+if the board file has to carry it (drill, pos and 3D exports measured from it).
 
 Next: `route-ready`, then `pipeline` (`[flow.negotiate]` for dense 2-layer boards), `silk`, `review`.

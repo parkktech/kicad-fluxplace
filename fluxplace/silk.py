@@ -1034,6 +1034,19 @@ def _candidates(t, spec, part, s, tk, va, cfg, stage, pref):
 MARK_SHIFT_MM, MARK_STEP_MM = 1.0, 0.05      # an assembly mark may move this far from its drawn place, searched in these steps
 
 
+def _mark_group(sc, g):
+    """Every stroke of the mark `g` belongs to: the marks of its part that touch it, directly or through each other (the two arms of a '+')."""
+    pool = [m for m in sc["gfx"] if m.get("mark") and m["owner"] == g["owner"] and m["side"] == g["side"] and m is not g]
+    out, todo = [g], [g]
+    while todo:
+        a = todo.pop()
+        hit = [m for m in pool if any(_poly_poly(p, q) for p in a["polys"] for q in m["polys"])]
+        pool = [m for m in pool if not any(m is h for h in hit)]
+        out += hit
+        todo += hit
+    return out
+
+
 def _mark_shift(lay, g, cfg):
     """Smallest [dx, dy] (mm) that takes the assembly mark `g` clear of every pad and hole and keeps it on the board, one step of
     margin added when that is clear too; None when no place within MARK_SHIFT_MM is clear."""
@@ -1225,10 +1238,15 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
             own = f["msg"].split()[0]
             for g in sc["gfx"]:
                 if g["owner"] == own and (only is None or own in set(only)) and g.get("gi") in f["marks"] and (side == "both" or g["side"] == side[0].upper()):
-                    d = _mark_shift(lay, g, cfg)
+                    done = plan.get("@gfxmove:" + own, {"items": {}})["items"]
+                    if str(g["gi"]) in done:
+                        continue                               # moved with another stroke of the same mark
+                    grp = _mark_group(sc, g)                   # one shift for all strokes: a '+' stays a '+'
+                    d = _mark_shift(lay, dict(g, polys=[q for m in grp for q in m["polys"]]), cfg)
                     if d:
-                        plan.setdefault("@gfxmove:" + own, {"items": {}})["items"][str(g["gi"])] = d
-                        nudged.append(f"{own}#{g['gi']}")
+                        for m in grp:
+                            plan.setdefault("@gfxmove:" + own, {"items": {}})["items"][str(m["gi"])] = d
+                            nudged.append(f"{own}#{m['gi']}")
     tinfo, tfind = {}, []
     if own_title:                                        # AFTER the references: it sees their final places
         for sd in cfg["title"]["sides"]:

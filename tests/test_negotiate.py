@@ -189,3 +189,17 @@ def test_the_whole_board_rung_goes_first_and_once_per_round():
         seen.append(t[1])
     assert "negotiate" not in seen and len(seen) == 4
     assert CX.next_task(units[:1], set(), {})[1] == "joingaps"       # not enabled: nothing changes
+
+
+@needs_cxx
+def test_a_solved_problem_is_not_searched_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "cache"))
+    p = crossing(tmp_path)
+    r, out = run(p, tmp_path, ON)
+    assert r["status"] == "ran" and not r["reused"]
+    monkeypatch.setattr(NG, "solve", lambda *a, **k: pytest.fail("searched again"))
+    r, out = run(p, tmp_path, ON)
+    assert r["reused"] and opens(out) == 0
+    monkeypatch.setattr(NG, "solve", lambda *a, **k: 3)
+    r, out = run(p, tmp_path, cfg(seed=2))                     # another seed is another search; its failure is not kept
+    assert r["status"] == "conflicts left"

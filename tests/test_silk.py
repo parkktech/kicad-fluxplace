@@ -472,3 +472,14 @@ def test_assembly_mark_over_a_neighbour_pad_is_nudged_clear_not_hidden(tmp_path)
     d = list(res["plan"]["@gfxmove:U9"]["items"].values())[0]
     assert 0 < (d[0] ** 2 + d[1] ** 2) ** 0.5 <= SK.MARK_SHIFT_MM + SK.MARK_STEP_MM
     assert not [x for x in a if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]
+
+
+def test_both_strokes_of_a_plus_are_nudged_together(tmp_path):
+    """Only one arm of U9's '+' lies on R1's pad: both arms take the same shift, so the polarity mark stays readable."""
+    ln = '(fp_line (start {} {}) (end {} {}) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))'
+    plus = ln.format(-1.8, 0, -1.2, 0) + ln.format(-1.5, -0.3, -1.5, 0.3)              # x 18.2..18.8 and x 18.5; R1 pad 2 ends at 18.6
+    p = brd(tmp_path, part("U9", 20, 15, extra=plus) + part("R1", 17.5, 15))
+    b, a, res = SK.fix_board(p, str(tmp_path / "o.kicad_pcb"))
+    it = res["plan"]["@gfxmove:U9"]["items"]
+    assert len(it) == 2 and len({tuple(d) for d in it.values()}) == 1, it
+    assert not [x for x in a if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]

@@ -231,6 +231,14 @@ def apply(board, sol, out):
     return n
 
 
+def saved(txt, cfg):
+    """Cache path of the legal result of this very problem (parts, start places, copper, rules, `near`, seed and move settings)."""
+    with open(txt, "rb") as f, open(SRC, "rb") as src:
+        key = hashlib.sha1(f.read() + src.read() + repr([cfg.get(k) for k in ("seed", "move_s", "polish_s")]).encode()).hexdigest()[:16]
+    d = os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
+    return os.path.join(d, "negotiate-" + key + ".sol")
+
+
 def solve(txt, sol, cfg, budget_s=None, log=None):
     """Run the search. -> conflicts left (0 = legal copper), or None when there is no compiler."""
     exe = binary()
@@ -263,11 +271,19 @@ def repair(base, out, cons, work, budget_s=None, log=None):
     r = export(base, txt, cons)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
-    left = solve(txt, sol, cfg, budget_s, log)
+    keep = saved(txt, cfg)
+    reused = os.path.exists(keep)                        # the search is timed and not repeatable: a silkscreen edit must not cost the result
+    if reused:
+        shutil.copy(keep, sol)
+    left = 0 if reused else solve(txt, sol, cfg, budget_s, log)
     if left is None:
         return {"status": "no C++ compiler"}
     if left:
         return {"status": "conflicts left", "conflicts": left, "nets": r["nets"]}
     GP._sidecars(base, out)
     n = apply(base, sol, out)
-    return {"status": "ran", "nets": r["nets"], "moved": len(n["moved"]), "tracks": n["tracks"], "vias": n["vias"], "stitched": n["stitched"]}
+    if not reused:
+        os.makedirs(os.path.dirname(keep), exist_ok=True)
+        shutil.copy(sol, keep + f".{os.getpid()}")
+        os.replace(keep + f".{os.getpid()}", keep)
+    return {"status": "ran", "reused": reused, "nets": r["nets"], "moved": len(n["moved"]), "tracks": n["tracks"], "vias": n["vias"], "stitched": n["stitched"]}
