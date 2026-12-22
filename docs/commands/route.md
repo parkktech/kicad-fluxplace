@@ -212,3 +212,9 @@ After Freerouting the per-net router finishes what is left (`route_batches(hybri
 - **Resume.** The stage writes `finish_resume.json` + `resume.kicad_pcb`. `pipeline --from route` with the same stage input (hash) does
   not run Freerouting again: the finish step continues on that board, untried nets first, failed ones last. `--no-resume` runs everything again.
 - **Handed-over pairs.** Pairs the pairs stage leaves in state `c` (see `pairs.md`) are not on Freerouting's skip list; they are routed as ordinary nets of their class.
+
+## Dense 2-layer boards that stay open: `[flow.negotiate]`
+
+`[flow.negotiate] enable = true` in the constraints adds a whole-board step to the route and close stages: copper and movable parts are
+solved together, and the board is taken only when no conflict is left. Limits: 2 copper layers, one net class, parts at 90 degree steps.
+It does not close every time; try another `seed`. Keys: head of `fluxplace/negotiate.py`.

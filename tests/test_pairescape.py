@@ -412,3 +412,23 @@ def test_pmap_deadline_stops_a_single_call():
     from fluxplace import pairescape as PE
     t = time.time()
     assert PE.pmap(lambda s: (time.sleep(s), s)[1], [(5,)], 1, deadline=time.time() + 0.5) == [None] and time.time() - t < 3
+
+
+def _nap(x):
+    import time
+    time.sleep(0 if x else 60)
+    return x
+
+
+def test_a_worker_with_an_inherited_term_handler_still_stops():
+    """a SIGTERM handler that returns (set by a host program) was inherited by the pool workers: terminate() hung"""
+    import signal
+    import time
+    from fluxplace import pairescape as PE
+    old = signal.signal(signal.SIGTERM, lambda *a: None)
+    try:
+        t0 = time.time()
+        out = PE._pmap_deadline(_nap, [(1,), (0,)], 2, time.time() + 1.5)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert out == [1, None] and time.time() - t0 < 20

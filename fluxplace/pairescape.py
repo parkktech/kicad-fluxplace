@@ -431,7 +431,7 @@ def pmap(fn, arglist, workers, timeout=900.0, deadline=None):
     _G.update(fn=fn, args=arglist)
     pool = None
     try:
-        pool = mp.get_context("fork").Pool(min(workers, len(arglist)))
+        pool = mp.get_context("fork").Pool(min(workers, len(arglist)), initializer=_plain_term)
         jobs = [pool.apply_async(_gcall, (i,)) for i in range(len(arglist))]
         out = [j.get(timeout) for j in jobs]
         pool.close()
@@ -445,6 +445,12 @@ def pmap(fn, arglist, workers, timeout=900.0, deadline=None):
         _G.clear()
 
 
+def _plain_term():
+    """a forked worker keeps the parent's SIGTERM handler; one that does not exit leaves Pool.terminate() waiting for ever"""
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def _pmap_deadline(fn, arglist, workers, deadline):
     """pmap that stops at `deadline` (time.time()): unfinished calls are None. Serial in a threaded process (fork hazard), each call
     started only while time is left."""
@@ -455,7 +461,7 @@ def _pmap_deadline(fn, arglist, workers, deadline):
     _G.update(fn=fn, args=arglist)
     pool, out = None, [None] * len(arglist)
     try:
-        pool = mp.get_context("fork").Pool(max(1, min(workers, len(arglist))))     # one worker too: the deadline must be able to stop it
+        pool = mp.get_context("fork").Pool(max(1, min(workers, len(arglist))), initializer=_plain_term)     # one worker too: the deadline must be able to stop it
         jobs = [pool.apply_async(_gcall, (i,)) for i in range(len(arglist))]
         for i, j in enumerate(jobs):
             left = deadline - time.time()
