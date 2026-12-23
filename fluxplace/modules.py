@@ -76,7 +76,7 @@ def _legalise_arranged(B, cons, fixed, cl, of, base0, orig, flips, refused, isol
     from . import clusters as CL, legality as LGL, legalgate as LG
     L = LGL.Legal(B, cons, fixed)
     on_input = LG.known(base0)
-    held = lambda r: r in fixed or MECH.match(r)
+    held = lambda r: r in fixed                          # fixed_set: mounting hardware included, unless freed by [floorplan] movable
 
     def known(r, k, d):                                  # a conflict inside one module travels with it: no pose of the module can cure it
         o = LG._other(r, k, d)
@@ -297,7 +297,7 @@ def build(B, cons=None, spec=None, arrange=True, log=None, strict=False, unseat=
         for r in sorted(m["refs"]):
             p = parts[r]
             mem[r] = {"dx": round(p["pos"][0] - ax, 4), "dy": round(p["pos"][1] - ay, 4), "ang": round(p["angle"], 4), "side": p["side"]}
-        mod = {"name": key, "anchor": m["anchor"], "members": mem, "fixed": bool(m["anchor"] in fixed or MECH.match(m["anchor"])),
+        mod = {"name": key, "anchor": m["anchor"], "members": mem, "fixed": m["anchor"] in fixed,
                "pos": [round(ax, 4), round(ay, 4)], "angle": round(a["angle"], 4), "side": a["side"],
                "fixed_members": sorted(r for r in m["refs"] if r in fixed and r != m["anchor"])}
         if m.get("mirror"):
