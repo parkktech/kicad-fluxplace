@@ -131,17 +131,21 @@ def check(fb, parts):
 
 def take_copper(b, origin, src, skip=()):
     """Copy the tracks and vias of the finished board `src` onto `b`, locked, moved by the difference of the two origins.  Every pad of a copied
-    net must stand at the same place on both boards, else ValueError: copper that misses its pad must never be laid.  -> number of items"""
+    net must stand at the same place on both boards, else ValueError: copper that misses its pad must never be laid.  Parts that `src` does not
+    have may join a copied net: the router ties them to the locked copper.  -> number of items"""
     import fnmatch
     import pcbnew
     s = pcbnew.LoadBoard(src)
     o, mm = s.GetDesignSettings().GetAuxOrigin(), pcbnew.FromMM
     d = pcbnew.VECTOR2I(mm(float(origin[0])) - o.x, mm(float(origin[1])) - o.y)
     left = lambda n: not n or any(fnmatch.fnmatchcase(n, g) for g in skip)                         # noqa: E731
+    known = {f.GetReference() for f in s.GetFootprints()}
 
     def pads(board, x=0, y=0):
         out = {}
         for f in board.GetFootprints():
+            if f.GetReference() not in known:               # a part this board has in addition
+                continue
             for p in f.Pads():
                 if not left(p.GetNetname()):
                     q = p.GetPosition()

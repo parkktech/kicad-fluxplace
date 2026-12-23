@@ -35,7 +35,7 @@
 using namespace std;
 struct P2 { double x, y; };
 struct Pad { string num; int net, layers; double hole; int viaok; vector<P2> poly; };
-struct FP { string ref; double x, y; int rot, mov; double cb[4]; vector<Pad> pads; double ox, oy; int region = -1; };
+struct FP { string ref; double x, y; int rot, mov; double cb[4]; vector<Pad> pads; double ox, oy; int region = -1, orot = 0; };
 struct Area { int novia, notrack, nofp; char cross; double hw; int layers; vector<P2> poly; };
 struct Keep { int a, b; P2 pa, pb; double free, w; };
 typedef vector<vector<int>> Paths;                     // net -> list of node paths
@@ -63,7 +63,7 @@ struct Board {
             if (t == "RULE") s >> G >> CLR >> HW >> VR >> HOLE >> HCLR >> EDGE >> VC;
             else if (t == "LOOP") loops.push_back(poly(s));
             else if (t == "AREA") { Area a; s >> a.novia >> a.notrack >> a.nofp >> a.cross >> a.hw >> a.layers; a.poly = poly(s); areas.push_back(a); }
-            else if (t == "FP") { FP p; double r; s >> p.ref >> p.x >> p.y >> r >> p.mov; for (double& c : p.cb) s >> c; p.rot = ((int)lround(r) % 360 + 360) % 360; p.ox = p.x; p.oy = p.y; fid[p.ref] = fps.size(); fps.push_back(p); }
+            else if (t == "FP") { FP p; double r; s >> p.ref >> p.x >> p.y >> r >> p.mov; for (double& c : p.cb) s >> c; p.rot = ((int)lround(r) % 360 + 360) % 360; p.ox = p.x; p.oy = p.y; p.orot = p.rot; fid[p.ref] = fps.size(); fps.push_back(p); }
             else if (t == "PAD") { Pad p; string a; s >> p.num >> a >> p.layers >> p.hole >> p.viaok; p.net = net(a); p.poly = poly(s); if (fps.empty()) return false; fps.back().pads.push_back(p); }
             else if (t == "COPPER") { Pad p; string a; s >> a >> p.layers >> p.hole; p.net = net(a); p.viaok = p.hole <= 0; p.poly = poly(s); copper.push_back(p); }   // no second via beside the hole of a fixed one
             else if (t == "STITCH") { string a; double d; s >> a >> d; stitch.push_back({a, d}); }
@@ -102,11 +102,24 @@ struct Board {
         auto c = crt(f); int r = -2; for (double y = c[1];; y = min(c[3], y + .2)) { for (double x = c[0];; x = min(c[2], x + .2)) { int X = lround((x - X0) / G), Y = lround((y - Y0) / G); if (X < 0 || Y < 0 || X >= NX || Y >= NY) return -1; int q = region[Y * NX + X]; if (q < 0 || (r != -2 && q != r)) return -1; r = q; if (x >= c[2]) break; } if (y >= c[3]) break; }
         return r;
     }
+    static bool closer(const vector<P2>& a, const vector<P2>& b, double m) {     // two shapes nearer than m, or crossing
+        for (auto& p : a) if (sdist(p, b) < m) return true; for (auto& p : b) if (sdist(p, a) < m) return true;
+        auto cr = [](P2 o, P2 p, P2 q) { return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x); };
+        for (size_t i = 0; i < a.size(); i++) for (size_t j = 0; j < b.size(); j++) { P2 p = a[i], q = a[(i + 1) % a.size()], u = b[j], v = b[(j + 1) % b.size()]; if (cr(p, q, u) * cr(p, q, v) < 0 && cr(u, v, p) * cr(u, v, q) < 0) return true; }
+        return false;
+    }
+    bool onCopper(const FP& f) const {                 // a part that left its place stands on fixed copper of another net
+        if (copper.empty() || (f.x == f.ox && f.y == f.oy && f.rot == f.orot)) return false;
+        for (auto& p : f.pads) { vector<P2> q; double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (auto& v : p.poly) { P2 w = xf(f, v); q.push_back(w); x0 = min(x0, w.x); y0 = min(y0, w.y); x1 = max(x1, w.x); y1 = max(y1, w.y); }
+            for (auto& k : copper) if ((k.net != p.net || p.net < 0) && (k.layers & p.layers || p.hole > 0 || k.hole > 0)) { double m = max(CLR, k.hole > 0 || p.hole > 0 ? HCLR : 0.), a = 1e9, b = 1e9, c = -1e9, d = -1e9; for (auto& v : k.poly) a = min(a, v.x), b = min(b, v.y), c = max(c, v.x), d = max(d, v.y);
+                if (a < x1 + m && c > x0 - m && b < y1 + m && d > y0 - m && closer(q, k.poly, m)) return true; } }
+        return false;
+    }
     bool legal(int i) const {
         const FP& f = fps[i]; auto c = crt(f); if (regionOf(f) != f.region || f.region < 0) return false;
         for (size_t j = 0; j < fps.size(); j++) if ((int)j != i && fps[j].mov >= 0) { auto d = crt(fps[j]); if (c[0] < d[2] + .004 && d[0] < c[2] + .004 && c[1] < d[3] + .004 && d[1] < c[3] + .004) return false; }
         for (auto& p : f.pads) for (auto& q : p.poly) { P2 w = xf(f, q); if (sdist(w, loops[0]) > -(EDGE + .002)) return false; for (size_t k = 1; k < loops.size(); k++) if (sdist(w, loops[k]) < EDGE + .002) return false; for (auto& r : areas) if (r.notrack && sdist(w, r.poly) < 0) return false; }
-        return true;
+        return !onCopper(f);
     }
     double near() const { double s = 0; for (auto& k : keep) { P2 a = xf(fps[k.a], k.pa), b = xf(fps[k.b], k.pb); s += k.w * max(0.0, hypot(a.x - b.x, a.y - b.y) - k.free); } return s; }
 };
@@ -188,6 +201,12 @@ struct Router {
         }
         prune(net); return !failed[net];
     }
+    int loose(int net) {                               // connections still missing: groups of pads and copper that the kept paths do not join
+        if (pins[net].size() < 2) return 0; ccur++; vector<int> par; function<int(int)> fd = [&](int a) { while (par[a] != a) a = par[a] = par[par[a]]; return a; };
+        auto add = [&](const vector<int>& v) { int c = par.size(); par.push_back(c); for (int n : v) if (cver[n] == ccur) par[fd(c)] = fd(cid[n]); else cver[n] = ccur, cid[n] = c; };
+        for (auto& p : pins[net]) add(p); for (auto& p : sol[net]) add(p); set<int> g; for (size_t i = 0; i < pins[net].size(); i++) g.insert(fd(i)); return (int)g.size() - 1;
+    }
+    bool again(float pres) { vector<int> rr; for (int n : order()) if (failed[n]) rip(n), rr.push_back(n); relay(rr, pres); return rr.size(); }     // an unfinished net starts over: its own copper may stand in its way
     vector<int> order() { vector<int> o; for (int n = 0; n < nn; n++) if (pins[n].size() > 1) o.push_back(n); return o; }
     int total(float h = 0) { int t = 0; for (int n : order()) t += over(n, h); return t; }
     int vias() { int v = 0; for (auto& s : sol) for (auto& p : s) for (size_t k = 0; k < p.size(); k++) v += isVia(p, k); return v; }
@@ -197,16 +216,16 @@ struct Router {
         for (int it = 0; it <= iters; it++) { int t = total(.4f); if (t < best) best = t, bs = sol, seen = it; if (!t || it == iters || stop() || (it >= 3 && best > limit) || (it >= 7 && best > late) || it - seen > 60) break;
             shuffle(ord.begin(), ord.end(), rng); for (int n : ord) if (over(n, 0)) { if (rng() % max<size_t>(3, pins[n].size())) ripBad(n); else ripBad(n, true);   // a big net is rarely re-laid whole: it costs a search per pin
              route(n, pres); stamp(n); } pres = min(pmax, pres * mul); }
-        for (int n : ord) if (sol[n] != bs[n]) { rip(n); sol[n] = bs[n]; stamp(n); } return best;
+        for (int n : ord) if (sol[n] != bs[n]) { rip(n); sol[n] = bs[n]; stamp(n); failed[n] = loose(n); } return best;
     }
     // re-lay the window: random extra cost there finds another way through a knot
     void noise(float amp) { uniform_real_distribution<float> u(0, 1); for (int y = wy0; y <= wy1; y++) for (int x = wx0; x <= wx1; x++) { float c = amp * exp(-3 * u(rng)); int i = y * NX + x; hT[i] = c * u(rng); hT[NN + i] = c * u(rng); hV[i] = amp * u(rng); } }
     void relay(vector<int>& nets, float pres) { shuffle(nets.begin(), nets.end(), rng); for (int n : nets) route(n, pres), stamp(n); }
     void knot(float pres) { vector<int> rr; for (int n : order()) { bool hit = false; for (auto& p : sol[n]) { for (int q : p) if (inw(q)) { hit = true; break; } if (hit) break; } if (hit && rng() % 8) ripBad(n, true), rr.push_back(n); } relay(rr, pres); }
     void start(const vector<Paths>& s, const set<int>& dirty, float pres) {   // new part positions: keep what is still legal, re-lay the rest
-        place(); vector<int> rr; for (int n : order()) { if (s[n].size() && !dirty.count(n) && ok(n, s[n])) sol[n] = s[n], stamp(n); else { Paths k; for (auto& p : s[n]) cut(p, k); if (!ok(n, k)) k.clear(); sol[n] = k; rr.push_back(n); } } relay(rr, pres);
+        place(); vector<int> rr; for (int n : order()) { if (s[n].size() && !dirty.count(n) && ok(n, s[n])) { sol[n] = s[n]; stamp(n); failed[n] = loose(n); } else { Paths k; for (auto& p : s[n]) cut(p, k); if (!ok(n, k)) k.clear(); sol[n] = k; rr.push_back(n); } } relay(rr, pres);
     }
-    void load(const vector<Paths>& s) { for (int n = 0; n < nn; n++) if (sol[n] != s[n]) { rip(n); sol[n] = s[n]; stamp(n); } }     // same part positions
+    void load(const vector<Paths>& s) { for (int n = 0; n < nn; n++) if (sol[n] != s[n]) { rip(n); sol[n] = s[n]; stamp(n); failed[n] = loose(n); } }     // same part positions
 };
 struct State { vector<array<double, 3>> pos; vector<Paths> sol; double score = 1e18; int over = 1 << 30, bad = 0; bool clean() const { return !over && !bad; } double key() const { return score + (clean() ? 0 : 1e6); } };
 struct Worker {
@@ -219,7 +238,7 @@ struct Worker {
     void heat() { hot.clear(); for (int n = 0; n < r.nn; n++) for (auto& p : r.sol[n]) for (int k : p) if (r.uT[k] > 1) hot.push_back({X0 + (k % NN % NX) * G, Y0 + (k % NN / NX) * G}); }
     bool propose(set<int>& dirty, vector<P2>& at) {
         auto& F = r.b.fps; auto dn = [&](int i) { at.push_back({F[i].x, F[i].y}); for (auto& p : F[i].pads) if (p.net >= 0) dirty.insert(p.net); }; auto un = [&](double a, double c) { return uniform_real_distribution<>(a, c)(rng); }; auto sn = [&](double v, double o) { return o + round((v - o) / G) * G; };
-        int i = mv[rng() % mv.size()]; if (hot.size() && rng() % 10 < 7) { P2 h = hot[rng() % hot.size()]; vector<int> q; for (int m : mv) if (hypot(F[m].x - h.x, F[m].y - h.y) < 2.6) q.push_back(m); if (q.size()) i = q[rng() % q.size()]; }
+        if (mv.empty()) return false; int i = mv[rng() % mv.size()]; if (hot.size() && rng() % 10 < 7) { P2 h = hot[rng() % hot.size()]; vector<int> q; for (int m : mv) if (hypot(F[m].x - h.x, F[m].y - h.y) < 2.6) q.push_back(m); if (q.size()) i = q[rng() % q.size()]; }
         if (rng() % 2) { auto q = illegal(); if (q.size()) i = q[rng() % q.size()]; } FP old = F[i]; double u = un(0, 1);
         if (F[i].mov == 2) { vector<int> q; for (int m : mv) if (m != i && F[m].mov == 2 && F[m].region == F[i].region && equal(F[m].cb, F[m].cb + 4, F[i].cb)) q.push_back(m); if (q.empty()) return false; int j = q[rng() % q.size()]; swap(F[i].x, F[j].x); swap(F[i].y, F[j].y); swap(F[i].rot, F[j].rot); dn(i); dn(j); return true; }
         if (u < .35) { vector<int> q; for (int m : mv) if (m != i && F[m].mov == 1 && F[m].region == F[i].region) q.push_back(m); if (q.empty()) return false; int j = q[rng() % q.size()]; FP oj = F[j]; swap(F[i].x, F[j].x); swap(F[i].y, F[j].y); swap(F[i].rot, F[j].rot); if (rng() % 2) F[i].rot = (F[i].rot + 180) % 360; if (rng() % 2) F[j].rot = (F[j].rot + 180) % 360; if (r.b.legal(i) && r.b.legal(j)) { dn(i); dn(j); return true; } F[i] = old; F[j] = oj; return false; }
@@ -233,7 +252,7 @@ int main(int c, char** v) {
     int T = atoi(v[3]), seed = atoi(v[6]); double rs = atof(v[4]), ms = atof(v[5]), ps = c > 7 ? atof(v[7]) : 0; b.statics(); int nn = b.nets.size(); vector<Paths> s0(nn);
     for (size_t k = 0; k < b.path0.size(); k++) { vector<int> p; for (auto& q : b.path0[k]) { int X = lround((q[1] - X0) / G), Y = lround((q[2] - Y0) / G); if (X >= 0 && Y >= 0 && X < NX && Y < NY) p.push_back((int)q[0] * NN + Y * NX + X); } if (p.size() > 1) s0[b.pathnet[k]].push_back(p); }
     auto t0 = chrono::steady_clock::now(); auto el = [&] { return chrono::duration<double>(chrono::steady_clock::now() - t0).count(); };
-    vector<unique_ptr<Worker>> w(T); atomic<bool> done{false}; atomic<long> ev{0}; State best; bool resume = !b.path0.empty();
+    vector<unique_ptr<Worker>> w(T); atomic<bool> done{false}; atomic<long> ev{0}; atomic<int> idle{0}; State best; bool resume = !b.path0.empty();
     auto par = [&](const function<void(int)>& f) { vector<thread> th; for (int i = 0; i < T; i++) th.emplace_back(f, i); for (auto& t : th) t.join(); };
     auto take = [&] { int k = 0; for (int i = 1; i < T; i++) if (w[i]->s.key() < w[k]->s.key()) k = i; if (w[k]->s.key() < best.key()) best = w[k]->s; };
     // 1 routing only, one seed per thread
@@ -245,23 +264,25 @@ int main(int c, char** v) {
     while (true) {
         if (best.clean() && !polish) { if (ps < 2) break; polish = true; done = false; t1 = el(); ms = ps; tend = t1 + ps; stale = 0; for (auto& k : w) k->s = best; }   // 3 legal: shorten the near terms, drop vias
         if (el() >= tend - 1 || (!best.over && !parts && !polish)) break;
-        double rend = min(tend, el() + 15), temp = max(.7, min(14.0, best.over * .12) * (1 - (el() - t1) / ms)); temp = min(14.0, temp * (1 + .6 * stale)); double wide = 3 + min(4.0, .7 * stale), kept = best.key(); if (polish) temp = .05 + .6 * (1 - (el() - t1) / ms);
-        par([&](int i) { Worker& k = *w[i]; State cu = stale % 4 && k.cur.pos.size() ? k.cur : k.s; Router& r = k.r; r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); k.heat(); auto un = [&](double a, double d) { return uniform_real_distribution<>(a, d)(k.rng); }; bool same = true;
+        idle = 0; double rend = min(tend, el() + 15), temp = max(.7, min(14.0, best.over * .12) * (1 - (el() - t1) / ms)); temp = min(14.0, temp * (1 + .6 * stale)); double wide = 3 + min(4.0, .7 * stale), kept = best.key(); if (polish) temp = .05 + .6 * (1 - (el() - t1) / ms);
+        par([&](int i) { Worker& k = *w[i]; State cu = stale % 4 && k.cur.pos.size() ? k.cur : k.s; Router& r = k.r; r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); k.heat(); auto un = [&](double a, double d) { return uniform_real_distribution<>(a, d)(k.rng); }; bool same = true; int tries = 0;
             while (el() < rend && !done) {
                 bool lo = cu.over < 80; if (polish) { k.hot.clear(); for (int n = 0; n < nn; n++) for (auto& p : r.sol[n]) for (size_t a = 0; a < p.size(); a++) if (r.isVia(p, a)) k.hot.push_back({X0 + (p[a] % NN % NX) * G, Y0 + (p[a] % NN / NX) * G}); }
+                bool lost = !parts && k.hot.empty(); if (lost && (polish || ++tries > 40)) { idle++; break; }   // nothing to move and no crossing to undo: a net that stays unreachable after 40 fresh tries is given up
                 bool kn = k.hot.size() && (!parts || un(0, 1) < (lo ? .75 : .4)); float pr = lo ? 12 : 6;
-                if (kn) { if (!same) { r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); same = true; } P2 h = k.hot[k.rng() % k.hot.size()]; double a = un(.6, wide), d = un(.6, wide); h.x += un(-.7, .7); h.y += un(-.7, .7); r.window(h.x - a, h.y - d, h.x + a, h.y + d); r.noise(3 * un(0, 1)); r.knot(un(1, pr)); }
+                if (lost) { r.whole(); r.noise(3 * un(0, 1)); r.again(un(1, pr)); }
+                else if (kn) { if (!same) { r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); same = true; } P2 h = k.hot[k.rng() % k.hot.size()]; double a = un(.6, wide), d = un(.6, wide); h.x += un(-.7, .7); h.y += un(-.7, .7); r.window(h.x - a, h.y - d, h.x + a, h.y + d); r.noise(3 * un(0, 1)); r.knot(un(1, pr)); }
                 else { set<int> d; vector<P2> at; k.pos(cu); bool any = k.propose(d, at); if (k.rng() % 5 == 0) any |= k.propose(d, at); if (!any) { k.pos(cu); continue; } double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (auto& p : at) x0 = min(x0, p.x), y0 = min(y0, p.y), x1 = max(x1, p.x), y1 = max(y1, p.y);
                     double m = un(2, 4); r.window(x0 - m, y0 - m, x1 + m, y1 + m); r.noise(un(0, 1)); r.start(cu.sol, d, pr); same = false; }
                 int o = r.run(lo ? 16 : 10, pr, 1.1, 60, polish ? 40 : int(cu.over * 1.3 + 25), [&] { return el() > rend + 2; }, polish ? 0 : int(cu.over * 1.1 + 8)); int bad = k.illegal().size(); double sc = k.score(o, bad); ev++;
                 if ((!polish || (!o && !bad)) && (sc < cu.score || un(0, 1) < exp((cu.score - sc) / temp))) { k.get(cu); cu.score = sc; cu.over = o; cu.bad = bad; same = true; k.heat(); if (cu.key() < k.s.key()) k.s = cu; if (!o && !bad && !polish) done = true; }
-                else if (kn) r.load(cu.sol); }
+                else if (kn || lost) r.load(cu.sol); }
             k.cur = cu; });
         take(); stale = best.key() < kept - .5 ? 0 : stale + 1; vector<int> o(T); iota(o.begin(), o.end(), 0); sort(o.begin(), o.end(), [&](int a, int d) { return w[a]->s.key() < w[d]->s.key(); }); for (int i = stale % 4 ? T - T / 8 : T / 2; i < T; i++) w[o[i]]->s = w[o[(i - T / 2) % max(1, T / 4)]]->s;
-        printf(polish ? "polish t %.0f evals %ld conflicts %d misplaced %d score %.1f\n" : "move t %.0f evals %ld conflicts %d misplaced %d score %.1f\n", el(), ev.load(), best.over, best.bad, best.score); fflush(stdout);
+        printf(polish ? "polish t %.0f evals %ld conflicts %d misplaced %d score %.1f\n" : "move t %.0f evals %ld conflicts %d misplaced %d score %.1f\n", el(), ev.load(), best.over, best.bad, best.score); fflush(stdout); if (idle == T) break;
     }
     // re-measure the kept state from scratch, then write it
-    Worker& k = *w[0]; k.pos(best); k.r.whole(); k.r.place(); for (int n = 0; n < nn; n++) k.r.sol[n] = best.sol[n], k.r.stamp(n); int tot = 0; string who; for (int n : k.r.order()) { set<int> q; k.r.failed[n] = 0; int x = k.r.over(n, 0); if (x) who += k.r.b.nets[n] + ":" + to_string(x) + " "; tot += x; }
+    Worker& k = *w[0]; k.pos(best); k.r.whole(); k.r.place(); for (int n = 0; n < nn; n++) k.r.sol[n] = best.sol[n], k.r.stamp(n); int tot = 0; string who; for (int n : k.r.order()) { set<int> q; k.r.failed[n] = k.r.loose(n); if (k.r.failed[n]) printf("unfinished %s %d\n", k.r.b.nets[n].c_str(), k.r.failed[n]); int x = k.r.over(n, 0); if (x) who += k.r.b.nets[n] + ":" + to_string(x) + " "; tot += x; }
     if (!best.over && tot) best.over = tot; if (best.over && !tot) tot = best.over;
     FILE* f = fopen(v[2], "w"); if (!f) return 2; for (auto& p : k.r.b.fps) if (p.mov > 0) fprintf(f, "PLACE %s %.4f %.4f %d\n", p.ref.c_str(), p.x, p.y, p.rot);
     for (int n = 0; n < nn; n++) for (auto& p : k.r.sol[n]) { fprintf(f, "PATH %s %zu", b.nets[n].c_str(), p.size()); for (int q : p) fprintf(f, " %d %.4f %.4f", q / NN, X0 + (q % NN % NX) * G, Y0 + (q % NN / NX) * G); fprintf(f, "\n"); }

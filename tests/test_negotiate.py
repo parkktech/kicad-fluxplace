@@ -3,6 +3,7 @@ import math
 import os
 import shutil
 import sys
+import time
 
 import pytest
 
@@ -119,6 +120,30 @@ def test_locked_copper_stays_and_is_avoided(tmp_path):
     ys = [pcbnew.ToMM(max(t.GetStart().y, t.GetEnd().y)) for t in pcbnew.LoadBoard(out).GetTracks() if t.GetNetname() == "A"]
     assert max(ys) > 8.0
     assert sum(t.IsLocked() for t in pcbnew.LoadBoard(out).GetTracks()) == 2
+
+
+@needs_cxx
+@pytest.mark.parametrize("wall,left", [("", 0), ('(segment (start 7 0) (end 7 10) (width 0.2) (layer "{}") (net "W") (locked yes))\n', 1)])
+def test_no_part_may_move_but_time_to_move_parts_is_given(tmp_path, wall, left):
+    """Every part locked: the search must neither crash nor spin; an unreachable net is reported as a conflict, long before the time is over."""
+    body = PG.two("R1", 3, 5, "A", "", court=COURT, locked=True) + PG.two("R2", 11, 5, "A", "", court=COURT, locked=True)
+    body += "".join(wall.format(y) for y in ("F.Cu", "B.Cu"))
+    t = time.monotonic()
+    r, _ = run(make(tmp_path, body), tmp_path, cfg(move=["*"], route_s=2, move_s=60, polish_s=60))
+    assert r["status"] == ("conflicts left" if left else "ran") and time.monotonic() - t < 40
+
+
+@needs_cxx
+def test_a_moved_part_keeps_clear_of_locked_copper(tmp_path):
+    """C1 is pulled towards R1, where a locked track of another net runs: it must not come to stand on it."""
+    body = PG.two("R1", 3, 5, "A", "", court=COURT, locked=True) + PG.two("C1", 11, 5, "A", "", court=COURT)
+    body += '(segment (start 5 1) (end 5 9) (width 0.2) (layer "F.Cu") (net "W") (locked yes))\n(segment (start 5.6 1) (end 5.6 9) (width 0.2) (layer "F.Cu") (net "W") (locked yes))\n'
+    r, out = run(make(tmp_path, body), tmp_path, cfg(move=["C1"], near=[["C1.1", "R1.2", 0, 50]], route_s=3, move_s=6, polish_s=6))
+    assert r["status"] == "ran" and r["moved"] == 1
+    b = pcbnew.LoadBoard(out)
+    walls = [t for t in b.GetTracks() if t.GetNetname() == "W"]
+    for p in b.FindFootprintByReference("C1").Pads():
+        assert not any(p.GetEffectiveShape(pcbnew.F_Cu).Collide(t.GetEffectiveShape(pcbnew.F_Cu), pcbnew.FromMM(0.1)) for t in walls)
 
 
 def test_only_named_and_unlocked_parts_may_move(tmp_path):

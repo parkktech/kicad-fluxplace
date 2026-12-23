@@ -122,6 +122,13 @@ def test_the_shared_copper_of_a_family_is_taken_over_locked(tmp_path, monkeypatc
     assert len(got) == 2 and all(t.GetNetname() == "GND" and t.IsLocked() for t in got.values())
     assert [pcbnew.ToMM(x) for x in (tr.GetStart().x, tr.GetStart().y, tr.GetEnd().x, tr.GetWidth())] == [124, 88, 130, 0.15] and tr.GetLayer() == pcbnew.B_Cu
     assert pcbnew.ToMM(via.GetPosition().x) == 130 and pcbnew.ToMM(via.GetDrillValue()) == 0.3
+    more = NET.replace("(nets ", ' (comp (ref "R3") (value "1") (footprint "Resistor_SMD:R_0402_1005Metric") (sheetpath (names "/") (tstamps "/")) (tstamps "33333333-3333-3333-3333-333333333333")))\n (nets ', 1)
+    more = more.replace('222222222222")))\n', '222222222222"))\n', 1).replace('(node (ref "R2") (pin "1"))', '(node (ref "R2") (pin "1")) (node (ref "R3") (pin "1"))', 1)
+    monkeypatch.setattr(FX, "netlist", lambda sch: FX.parse_netlist(more))
+    fb["at"]["R3"] = [135, 88, 0]                                       # a part the finished board does not have joins the copied net: copper comes over, R3 is left to the router
+    assert FX.draw(sch, c, two, str(tmp_path)) == {"parts": 3, "nets": 2, "copper": 2}
+    monkeypatch.setattr(FX, "netlist", lambda sch: FX.parse_netlist(NET))
+    del fb["at"]["R3"]
     fb["at"]["R2"] = [145, 88, 90]                                      # a part of a copied net stands elsewhere: refuse
     with pytest.raises(ValueError, match="GND: R2 not at the same place"):
         FX.draw(sch, c, two, str(tmp_path))
