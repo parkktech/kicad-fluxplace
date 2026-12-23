@@ -233,6 +233,7 @@ def evaluate(spec, cons, facts, board, ds_dir, sess, parts_res, api=False, allow
         cls = NC.classify(B, cons, spec)
         detail["_cls"] = cls
         for key, label, fn in (("rails", "rails", QS.check_rail_pour), ("fixed", "fixed parts", QS.check_fixed_parts),
+                               ("main", "main parts", QS.check_main_parts),
                                ("floors", "design-rule floors", QS.check_floors),
                                ("sides", "placement sides", QS.check_placement_sides),
                                ("crowding", "crowding", QS.check_crowding), ("pinswap", "pin choice", QS.check_pinswap)):
@@ -244,6 +245,7 @@ def evaluate(spec, cons, facts, board, ds_dir, sess, parts_res, api=False, allow
                                f"{len(new)} undecided: {ids}" if new else
                                {"rails": f"every rail of >= {_minpads(cons)} pads has a plane/pour or an answer",
                                 "fixed": "anchors and mounting hardware are locked or declared",
+                                "main": "a connector, module or main chip is held, the board is declared partial, or it needs neither",
                                 "floors": "floors declared ([fab]/[route] or the project's rules)",
                                 "sides": "[placement] sides decided",
                                 "crowding": "no side over the crowding limits, or answered",

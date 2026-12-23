@@ -18,6 +18,9 @@ per edge; fixed parts within 1.5 mm of a grown edge ride with it; plane-size zon
 the first failing reason; the last line is the minimal passing size. `<out>.floorplan.json` has every size.
 Channel overflow (plan-route) is reported by `plan-route` on the result, not searched. Metrics printed: RF_EXT length, pair spans.
 
+Before the search the main parts are listed (`placed first: ...`, also `placed_first` in the JSON). `floorplan` and `modules` stop with the
+question `main-parts` (exit 3) when there is nothing to build around: see `questions.md`; for a part of a larger board: `floorplan-check.md`.
+
 ## Block-first placement (`[placement] use_blocks = true`; `fluxplace/blockplan.py`)
 The annealing accepts legal moves only, and on a half-full board nearly no large move is legal (measured: 101 of 1500 tries on a
 300-part board), so the order of the first pass used to stand. With functional blocks on, the constructive start now:

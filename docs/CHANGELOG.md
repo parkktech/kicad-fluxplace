@@ -1,5 +1,11 @@
 # Change log (moved from the README)
 
+## Unreleased
+
+- `floorplan`, `modules` and `ready` ask `main-parts` when a board has no connector, or no held connector, module or main chip.
+- `[placement] partial` declares a board that is not complete; `[placement.region.NAME] reserved` keeps room for a circuit that is not drawn yet.
+- `floorplan-check` and `floorplan` list what was placed first and what holds it.
+
 ## 0.29.1 - 2026-12-22
 
 - `[floorplan] movable` also frees test points and mounting hardware that it names; hardware that is not named stays fixed.

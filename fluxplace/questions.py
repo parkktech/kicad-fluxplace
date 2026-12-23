@@ -386,6 +386,26 @@ def check_fixed_parts(S, B, cons, **_):
               "fixed", sorted(set(box["cons"].get("placement", {}).get("fixed", [])) | (set(cand) if ch == "lock" else set()))))
 
 
+
+def check_main_parts(S, B, cons, **_):
+    """nothing to build around: no connector on the board, or no connector / module / main chip held. A board whose connectors
+    are only undeclared is asked by `fixed-parts`; the answer there (lock or movable) settles this one too."""
+    from . import anchors as AN
+    if "fixed-parts" in S.used or "fixed-parts" in S.assumed or any(q["id"] == "fixed-parts" for q in S.open):
+        rows = AN.first(B, cons)
+        if any(r["kind"] == "connector" for r in rows):
+            return
+    why = AN.missing_first(B, cons)
+    if not why:
+        return
+    S.ask("main-parts", "main-parts", why,
+          {"free": "the search places everything by wire length; where the main parts end up is a result, not a plan",
+           "partial": "this is one part of a larger board; reserve room for the rest with [placement.region.NAME] reserved"}, "free",
+          "place the connectors, modules and main chip and list them in [placement] fixed; or, for a part of a larger board, "
+          "[placement] partial = \"what is still missing\"",
+          apply=lambda box, ch: box["cons"].setdefault("placement", {}).__setitem__("partial", "not described") if ch == "partial" else None)
+
+
 def _ask_back_height(S):
     S.ask("back-max-height", "placement-sides", "[placement] sides = \"both-light-back\" with no back_max_height_mm: the tallest part allowed on the back",
           {"2.0": "parts taller than 2.0 mm stay on the front",
@@ -615,6 +635,7 @@ def check_crowding(S, B, cons, spec=None, **_):
 
 CHECKS = {"layer-roles": check_layer_roles, "controlled": check_controlled, "rip-existing": check_rip_existing,
           "fixed-parts": check_fixed_parts, "rail-pour": check_rail_pour, "floors": check_floors, "spec-board": check_spec_board}
+CHECKS["main-parts"] = check_main_parts
 CHECKS["placement-sides"] = check_placement_sides
 CHECKS["crowding"] = check_crowding
 def check_connector_entry(S, B, cons, **_):
@@ -636,8 +657,8 @@ def check_pinswap(S, B, cons, spec=None, **_):
 
 CHECKS["pinswap"] = check_pinswap
 TOPICS = {"fanout": ("spec-board", "layer-roles", "controlled", "floors", "rail-pour"),
-          "modules": ("spec-board", "fixed-parts", "layer-roles", "controlled", "placement-sides"),
-          "floorplan": ("spec-board", "fixed-parts", "layer-roles", "controlled", "connector-entry", "placement-sides"),
+          "modules": ("spec-board", "fixed-parts", "main-parts", "layer-roles", "controlled", "placement-sides"),
+          "floorplan": ("spec-board", "fixed-parts", "main-parts", "layer-roles", "controlled", "connector-entry", "placement-sides"),
           "route": ("spec-board", "rip-existing", "layer-roles", "controlled", "floors", "rail-pour", "pinswap")}
 
 

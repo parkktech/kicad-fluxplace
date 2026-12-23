@@ -14,6 +14,7 @@ Runs first in `pipeline` (stage `ready`) and standalone. Prints a checklist, one
 | `stackup` | declared in the constraints (`[stackup]`) or read from the board file (printed as inferred) | question `stackup` (profile choice) |
 | `class <name>` | the controlled class has a geometry (layer, width, gap) COMPUTED from the stackup; a netclass the project already declares for it is within tolerance | FAIL: no reference plane / target not reachable / declared netclass off target |
 | `rails` | every rail of >= `[route] rail_min_pads` pads has a plane/pour or an answer | OPEN: `rail-pour:NET` = `tree` \| `pour` |
+| `main parts` | a connector, module or main chip is held, or `[placement] partial` is declared, or fewer than 20 parts are free | OPEN: `main-parts` |
 | `fixed parts` | anchors and mounting hardware locked or declared (`[placement] fixed`, `[lock.at]`) or answered | OPEN: `fixed-parts` |
 | `outline` | an Edge.Cuts outline exists | FAIL |
 | `design-rule floors` | `[fab]`/`[route]` floors, the project's rules, or an answer | OPEN: `rule-floors` |

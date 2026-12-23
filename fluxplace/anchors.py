@@ -72,6 +72,87 @@ def detect(B, cons=None):
     return out
 
 
+
+FEW_PARTS = 20                      # a board with fewer free parts needs no main part to build around
+_CONN_REF = re.compile(r"^(J|P|CN|X)\d", re.I)
+
+
+def partial(cons):
+    """What `[placement] partial` says is still missing from the board; "" for a complete board."""
+    v = ((cons or {}).get("placement") or {}).get("partial")
+    if not v and ((cons or {}).get("answers") or {}).get("main-parts") == "partial":
+        v = True
+    return "" if v in (None, False, "") else ("not described" if v is True else str(v))
+
+
+def reserved(cons):
+    """[(name, rect, side, what)]: `[placement.region.NAME]` with `reserved`: room kept for a circuit that is not on the board yet."""
+    rows = ((cons or {}).get("placement") or {}).get("region") or {}
+    return [(n, [float(v) for v in r["rect"]], str(r.get("side", "both")), str(r["reserved"]))
+            for n, r in sorted(rows.items()) if isinstance(r, dict) and r.get("reserved") and r.get("rect")]
+
+
+def first(B, cons=None):
+    """The parts everything else is placed around, largest pad count first within a kind: every connector, every module / main chip
+    `detect` finds, and what `[placement] anchors` / `[placement.group.*]` name.
+    -> [{ref, kind: connector|main, pads, pos, angle, side, held, why}]; `held` = the floorplan leaves it where it is."""
+    from . import fixedreason as FR, modules as MD
+    pl = (cons or {}).get("placement") or {}
+    held, reasons = MD.fixed_set(B, cons), FR.declared(cons)
+    lock_at = ((cons or {}).get("lock") or {}).get("at") or {}
+    movable = set(((cons or {}).get("floorplan") or {}).get("movable") or [])
+    refs = {r for a in detect(B, cons) for r in a["refs"]}
+    refs |= {r for r, p in B["parts"].items() if _CONN_REF.match(r) and p["n_pads"] >= 2}
+    out = []
+    for r in refs:
+        p = B["parts"][r]
+        d = reasons.get(r) or {}
+        src = ("[floorplan] movable" if r in movable else "nothing holds it") if r not in held else \
+            "[lock.at]" if r in lock_at else "[placement] fixed" if r in (pl.get("fixed") or []) else \
+            "locked in the board" if p.get("locked") else "[placement] anchors" if r in (pl.get("anchors") or []) else "group with a centre"
+        why = src + "".join(f", {d[k]}" for k in ("reason", "decision", "note") if d.get(k))
+        out.append({"ref": r, "kind": "connector" if _CONN_REF.match(r) else "main", "pads": p["n_pads"],
+                    "pos": [round(p["pos"][0], 2), round(p["pos"][1], 2)], "angle": round(p["angle"] % 360, 1), "side": p["side"][0],
+                    "held": r in held, "why": why})
+    return sorted(out, key=lambda x: (not x["held"], x["kind"], -x["pads"], x["ref"]))
+
+
+def missing_first(B, cons=None, rows=None):
+    """Why this board has nothing to build around ("" = it has, is declared partial, or is too small to need it)."""
+    from . import modules as MD
+    if partial(cons):
+        return ""
+    free = len(set(B["parts"]) - MD.fixed_set(B, cons))
+    if free < FEW_PARTS:
+        return ""
+    rows = first(B, cons) if rows is None else rows
+    named = set(((cons or {}).get("placement") or {}).get("anchors") or [])
+    if not any(r["kind"] == "connector" or r["ref"] in named for r in rows):
+        return f"no connector is on this board, {free} parts are free: it looks like a part of a larger board"
+    if not any(r["held"] for r in rows):
+        names = ", ".join(r["ref"] for r in rows[:6]) + (f" and {len(rows) - 6} more" if len(rows) > 6 else "")
+        return f"no connector, module or main chip is held ({names}), {free} parts are free"
+    return ""
+
+
+def first_lines(rows, cons=None, top=12):
+    """Report lines: what was placed first and why, what is still loose, what is reserved."""
+    held, loose = [r for r in rows if r["held"]], [r for r in rows if not r["held"]]
+    L = [f"placed first: {len(held)} of {len(rows)} main part(s) held" + ("" if rows else " (no connector, module or main chip found)")]
+    for r in held[:top]:
+        L.append(f"  {r['ref']:8s} {r['kind']:9s} {r['pads']:4d} pads  ({r['pos'][0]:g}, {r['pos'][1]:g}) {r['angle']:g} deg {r['side']}  {r['why']}")
+    if len(held) > top:
+        L.append(f"  ... {len(held) - top} more held")
+    if loose:
+        L.append(f"  not held: {', '.join(r['ref'] for r in loose[:top])}" + (f" and {len(loose) - top} more" if len(loose) > top else ""))
+    if partial(cons):
+        rs = reserved(cons)
+        L.append(f"partial board, still missing: {partial(cons)}; " + ("room kept for " + ", ".join(
+            f"{w} ({n}, {abs((q[2] - q[0]) * (q[3] - q[1])):.0f} mm2, side {s})" for n, q, s, w in rs) if rs else
+            "no room is reserved for it ([placement.region.NAME] rect, side, reserved)"))
+    return L
+
+
 def _centre(B, a):
     if a["centre"]:
         return a["centre"]
