@@ -774,6 +774,11 @@ _PKG_RULES = [
 ]
 
 
+# PowerPAK SO-8 / SO-8L / 1212-8 / SC70-6: the number names the body outline, not the leads (a single FET has 3 or 5 pads, a dual 6),
+# and the land is not the SOIC / SC-70 one
+_POWERPAK = re.compile(r"\bPOWERPAK\W*(SO|1212|SC-?7\d)-?\d+\w*")
+
+
 def package_key(text):
     """Every (family, pins) reading of a package string. Distributors list
     aliases ('SC-74A, SOT-753'); footprints carry one name plus decoration
@@ -783,7 +788,8 @@ def package_key(text):
         return set()
     u = text.upper().replace("_", " ").replace("−", "-")
     u = u.replace("(", " ").replace(")", " ").replace(",", " ")
-    keys = set()
+    keys = {("POWERPAK-" + m.group(1).replace("-", ""), None) for m in _POWERPAK.finditer(u)}
+    u = _POWERPAK.sub(" ", u)
     m = re.search(r"\b(" + "|".join(_CHIP) + r")\b", u)
     if m and not re.search(r"\b(SOT|SOIC|QFN|DFN|SOD|TO-?\d)", u):
         keys.add(("CHIP", m.group(1)))
