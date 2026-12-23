@@ -12,6 +12,25 @@ max_utilisation` (0.7) and when a big part (>= 25 mm2) has no free rectangle its
 `block` field, or `block_refdes = true`. Regions: `[placement.region.NAME] rect, side, blocks`. Pure text,
 sub-second on a 337-part board (0.5 mm grid, `cell_mm`).
 
+## Placed first, and boards that are not complete yet
+
+The report lists the main parts (connectors, modules, main chip): position, whether the floorplan holds them, what holds them, and the
+reason from `[placement.fixed_reason."REF"]`. `RESULT: fits (...)` says so when nothing is there to build around. `--json`: `placed_first`,
+`partial`, `reserved`.
+
+A board that is drawn circuit by circuit declares what is still missing and keeps room for it:
+
+```toml
+[placement]
+partial = "radio and display circuits"
+[placement.region.radio]
+rect = [60, 0, 100, 30]
+side = "both"
+reserved = "radio"          # a keep-out for every placement command; allow = ["J5"] lets named parts in
+```
+
+A reserved region is not a routing keep-out. `RESERVED_NO_RECT` (FAIL): `reserved` without a `rect`.
+
 ## The enclosure in three dimensions
 
 With `[enclosure] inner_height_mm`, `[[enclosure.zone]]` or `[enclosure.part.REF]` declared, the check also places every part, boss, plug, cable

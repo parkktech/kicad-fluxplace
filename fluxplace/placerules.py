@@ -129,6 +129,10 @@ def expand(cons, B=None):
     """Write the `[placement.module.NAME]` expansions into cons["placement"]["keepout"] / ["no_tht"] (in place;
     returns cons). Without `B` only modules with an explicit `outline` are expanded."""
     pl = _pl(cons)
+    from . import anchors as AN
+    for name, rect, side, what in AN.reserved(cons):        # room for a circuit that is not drawn yet: no part body goes there
+        pl.setdefault("keepout", {}).setdefault(f"reserved.{name}", {
+            "rect": rect, "side": side, "allow": list(pl["region"][name].get("allow", [])), "reason": f"reserved for {what}"})
     mods = pl.get("module")
     if not isinstance(mods, dict):
         return cons

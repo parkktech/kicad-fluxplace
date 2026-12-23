@@ -2112,6 +2112,10 @@ def cmd_floorplan(a):
     B0 = RD.load(a.board)
     from . import legalgate as LG
     a.legal_base = LG.baseline(RD.load(src_board), cons)       # what the input board as it came in already violates: the stage may add nothing to it
+    from . import anchors as AN
+    main_parts = AN.first(B0, cons)                            # what the search builds around, said before it starts
+    for ln in AN.first_lines(main_parts, cons):
+        print("floorplan: " + ln, flush=True)
     grow = tuple(float(v) for v in a.grow.split(",")) if a.grow else (0, 0, 0, 0)
     from . import density as DN
     ga = DN.parse_grow(QS.board_grow_answer(S))                # the owner's answer to `board-grow` of an earlier run: that outline growth
@@ -2191,7 +2195,7 @@ def cmd_floorplan(a):
     if wl and wl["moved"]:
         Bn = RD.load(out)
     rp = os.path.splitext(out)[0] + ".floorplan.json"
-    json.dump({"history": [{k: v for k, v in h.items() if k != "blocked"} for h in history], "final": best["tag"]}, open(rp, "w"), indent=1, default=str)
+    json.dump({"history": [{k: v for k, v in h.items() if k != "blocked"} for h in history], "final": best["tag"], "placed_first": main_parts, "partial": AN.partial(cons)}, open(rp, "w"), indent=1, default=str)
     print(f"floorplan: {'PASS' if passes(best) else 'FAIL'} at grow {best['grow']}; wrote {out}; report {rp}; total {time.time() - t0:.0f} s")
     print(f"  metrics: RF_EXT {best['metrics'].get('RF_EXT')} mm; pair spans {span_summary(best['metrics']['pair_spans'])}")
     try:

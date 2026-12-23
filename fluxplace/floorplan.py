@@ -125,7 +125,7 @@ def regions(B, cons):
     """[(name, rect|None, side, [blocks])]: the named regions."""
     out = []
     for name, r in sorted((((cons or {}).get("placement") or {}).get("region") or {}).items()):
-        if isinstance(r, dict) and r.get("rect"):
+        if isinstance(r, dict) and r.get("rect") and not r.get("reserved"):      # reserved room is a keep-out (placerules.expand)
             side = str(r.get("side", "both")).upper()
             out.append((name, tuple(float(v) for v in r["rect"]), {"F", "B"} if side in ("BOTH", "") else {side[0]},
                         list(r.get("blocks", []))))
@@ -153,6 +153,9 @@ def check(B, cons=None, spec=None, fixed=None):
     R = regions(B, cons)
     assigned = {b: name for name, _r, _s, bs in R for b in bs}
     findings, rows = [], []
+    for name, r in sorted((pl.get("region") or {}).items()):
+        if isinstance(r, dict) and r.get("reserved") and not r.get("rect"):
+            findings.append(_f("FAIL", "RESERVED_NO_RECT", f"[placement.region.{name}] reserves room for {r['reserved']} without a rect: nothing is kept free"))
     base = {}
     for side in ("F", "B"):
         m = inside
@@ -229,18 +232,19 @@ def PCK_fixed(B, cons):
     return fixed_parts(B, cons)
 
 
-def format_text(findings, rows, title=""):
+def format_text(findings, rows, title="", first=(), note=""):
     L = [f"FLOORPLAN {title}".rstrip(),
          f"  {'region / side':22s} {'side':4s} {'parts':>5s} {'need mm2':>9s} {'free mm2':>9s} {'util':>6s}  blocks"]
     for r in rows:
         if r["parts"] or r["name"].startswith("(side") is False:
             L.append(f"  {r['name']:22s} {r['side']:4s} {r['parts']:5d} {r['demand'] + r['escape']:9.0f} "
                      f"{r['free']:9.0f} {100 * r['util']:5.0f}%  {', '.join(r['blocks'])}")
+    L += ["  " + ln for ln in first]
     for f in findings:
         L.append(f"  {f['level']:4s} {f['code']}: {f['msg']}")
     n = {}
     for f in findings:
         if f["level"] == "FAIL":
             n[f["code"]] = n.get(f["code"], 0) + 1
-    L.append("  RESULT: " + (", ".join(f"{k} ({v})" for k, v in n.items()) or "fits"))
+    L.append("  RESULT: " + (", ".join(f"{k} ({v})" for k, v in n.items()) or "fits" + (f" ({note})" if note else "")))
     return "\n".join(L)

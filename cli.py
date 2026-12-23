@@ -2565,11 +2565,15 @@ def cmd_floorplan_check(a):
     from fluxplace import routediag as RD, floorplan as FP
     cons, spec = _text_ctx(a)
     B = RD.load(a.board)
+    from fluxplace import anchors as AN
     f, rows = FP.check(B, cons, spec)
-    print(FP.format_text(f, rows, a.board))
+    first = AN.first(B, cons)
+    note = "the parts on the board; more is missing" if AN.partial(cons) else AN.missing_first(B, cons, first)
+    print(FP.format_text(f, rows, a.board, first=AN.first_lines(first, cons), note=note))
     if a.json:
         with open(a.json, "w") as fh:
-            _json.dump({"rows": rows, "findings": f}, fh, indent=1)
+            _json.dump({"rows": rows, "findings": f, "placed_first": first, "partial": AN.partial(cons),
+                        "reserved": [dict(zip(("name", "rect", "side", "for"), r)) for r in AN.reserved(cons)]}, fh, indent=1)
     if any(x["level"] == "FAIL" for x in f):
         raise SystemExit(1)
 

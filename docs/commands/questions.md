@@ -18,6 +18,7 @@ board. Decisive inferences are printed as `INFO inferred: ... because ...`, not 
 | `controlled:pair\|rf\|clock\|rail` | no net classes / `[pairs]` / `[rf]` / `[power]`; the nets are classed by name only (a clean `_P/_N` pair of a known interface is inferred, not asked) | controlled, ordinary |
 | `rip-existing` | unlocked tracks/vias on the board, no `[route] allow_rip` | never, low-speed |
 | `fixed-parts` | mounting hardware / edge connectors not locked or declared (`[placement] fixed`, `[lock.at]`) | lock, movable |
+| `main-parts` | 20 or more free parts and nothing to build around: no connector on the board, or no connector / module / main chip held (`[placement] fixed`, `anchors`, `[lock.at]`, locked) and `fixed-parts` does not already ask about them | free, partial (`[placement] partial = "what is still missing"`) |
 | `rail-pour:NET` | a rail (>= `rail_min_pads`) with no plane or declared pour | tree, pour (zone on the outer layer of most pads) |
 | `rule-floors` | no `[fab]`/`[route]` floors and no design-rule minimums on the board | relaxed, standard, advanced |
 | `spec-board` | the spec names parts/nets the board lacks (or the board has many parts the spec lacks) | trust-board, trust-spec |
