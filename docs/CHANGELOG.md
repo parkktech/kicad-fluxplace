@@ -1,5 +1,10 @@
 # Change log (moved from the README)
 
+## 0.29.1 - 2026-12-22
+
+- `[floorplan] movable` also frees test points and mounting hardware that it names; hardware that is not named stays fixed.
+- Parts gate: PowerPAK package numbers (SO-8, 1212-8, SC-70-6) are body names, not pin counts, and do not match a SOIC or SC-70 land.
+
 ## 0.29.0 - 2026-12-22
 
 - Expand seeded board coverage and reject incomplete release checks. See [roadmap features](roadmap-features.md).

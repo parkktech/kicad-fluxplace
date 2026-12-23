@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.29.1",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Let [floorplan] movable free named test points and mounting hardware; read PowerPAK numbers as body names, not pin counts."
+    },
+    {
       "version": "0.29.0",
       "status": "development",
       "kicad_version": "10.0",

@@ -214,3 +214,38 @@ def test_two_supports_that_stand_in_each_other_on_the_input_are_pulled_apart(tmp
     assert GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])
     M = MD.build(B, {}, None, arrange=True)
     assert M["of"]["C1"] != M["of"]["C2"] or not GM.overlap(B["parts"]["C1"]["court"], B["parts"]["C2"]["court"])
+
+
+def _test_point_board(tmp, x=40):
+    body = PB.column_ic("U1", 40, 40, [f"S{i}" for i in range(8)])
+    body += PB.fp("J1", 80, 20, [PB.pad(str(i + 1), 0, i * 2.0, f"S{i}", 1.2, 1.2) for i in range(8)])
+    body += PB.fp("TP1", x, 20, [PB.pad("1", 0, 0, "S0", 1.0, 1.0)])
+    body += PB.fp("MH1", 60, 60, [PB.pad("1", 0, 0, "GND", 3.0, 3.0)])
+    return RD.load(PB.write(tmp, body))
+
+
+def test_hardware_named_in_floorplan_movable_is_a_free_module(tmp_path):
+    B = _test_point_board(tmp_path)
+    for arrange in (False, True):
+        held = {m["name"]: m["fixed"] for m in MD.build(B, {}, None, arrange=arrange)["modules"]}
+        assert held["TP1"] and held["MH1"]                               # default: test points and mounting holes stay
+        free = {m["name"]: m["fixed"] for m in MD.build(B, {"floorplan": {"movable": ["TP1"]}}, None, arrange=arrange)["modules"]}
+        assert not free["TP1"] and free["MH1"]                           # only what the owner names is freed
+
+
+def test_floorplan_brings_a_freed_test_point_onto_the_board(tmp_path):
+    for movable in ([], ["TP1"]):
+        B = _test_point_board(tmp_path, x=-30)                           # parked beside the outline
+        x0, y0, x1, y1 = B["bbox"]
+        cons = {"floorplan": {"movable": movable}}
+        P = FP.Plan(B, cons, None, MD.build(B, cons, None, arrange=False), log=lambda *a, **k: None)
+        P.set_claims({})
+        P.freeze_baseline()
+        assert FP.construct(P, seed=1) == []
+        moved = {r: v for r, v in FP.all_moves(P).items() if r in ("TP1", "MH1")}
+        if not movable:
+            assert not moved and B["parts"]["TP1"]["pos"][0] == -30.0
+        else:
+            assert "MH1" not in moved
+            x, y = B["parts"]["TP1"]["pos"][:2]
+            assert x0 < x < x1 and y0 < y < y1
