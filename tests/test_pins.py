@@ -231,6 +231,9 @@ def test_floorplan_command_resolves_pins_first(tmp_path, capsys, monkeypatch):
     import cli
     from fluxplace import floorplan2 as FP2
     path = load(tmp_path, D1_BODY)
+    text = open(path).read()
+    with open(path, "w") as fh:                                          # KiCad loads two copper layers, not three: [lock.at] is applied with it
+        fh.write(text.replace('(4 "In1.Cu" signal) ', ""))
     cf = tmp_path / "c.toml"
     cf.write_text('[placement]\nfixed = ["J1"]\n[placement.budget]\nsignal = 500\n[lock.at]\nJ2 = [33, 3.5, "F"]\n')
     seen = {}

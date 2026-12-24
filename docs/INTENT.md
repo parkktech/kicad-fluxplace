@@ -113,7 +113,7 @@ crystals, test points and mounting hardware are not connectors):
    search): rigid groups, hard `near` chains that start at a held part, edge parts (largest first, each with its support
    parts), the remaining hard `near` (no held member: the parts become one rigid body the floorplan moves as a block).
    Movable parts left on a held part or in a forbidden zone are moved to the nearest legal pose (an IC with its support
-   parts; a support part first gets another seat at its own pin). Held parts are added to `[placement] fixed` for that run.
+   parts; a support part first gets another seat at its own pin). Held parts are added to `[placement] fixed` for that run. `[lock.at]` rows are applied before the seating; a support part in `[placement] fixed` is not re-seated.
 2. **Zones**: regions, swept areas, the clear depth in front of an edge part and hard `away` distances from held parts are
    forbidden rectangles in `legalise._Model` - the one model behind `legality.Legal` (every placer) and the legaliser.
 3. **Soft intent is cost** in the floorplan: `near` = a two-pin net with weight and budget, `away` = a penalty; hard `away`

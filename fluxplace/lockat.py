@@ -23,6 +23,8 @@ def apply(board_in, board_out, cons):
         return []
     tol = float((cons.get("lock") or {}).get("tol_mm", 0.01))
     b = pcbnew.LoadBoard(board_in)
+    if b is None:
+        raise LockError(f"[lock.at]: KiCad cannot load {board_in}")
     fps = {f.GetReference(): f for f in b.GetFootprints()}
     missing = sorted(r for r in want if r not in fps)
     if missing:
@@ -60,3 +62,37 @@ def apply(board_in, board_out, cons):
         os.makedirs(os.path.dirname(os.path.abspath(board_out)), exist_ok=True)
         b.Save(board_out)
     return moved
+
+
+def carry(src, dst, exts=(".kicad_pro", ".kicad_dru", ".fluxmap.json", ".assumed.json", ".pins.json")):
+    """the files that travel with a board to a copy of it."""
+    import shutil
+    for ext in exts:
+        s, d = os.path.splitext(src)[0] + ext, os.path.splitext(dst)[0] + ext
+        if os.path.exists(s) and not (os.path.exists(d) and os.path.samefile(s, d)):
+            shutil.copy(s, d)
+
+
+def stage(board, cons, workdir, who, name="locked", copy=carry, log=print, what="[lock.at]"):
+    """What every placement command runs first: the parts named in [lock.at] go to their rows on a copy in `workdir`; the placer then
+    holds them there. -> the board to go on with (the input itself when nothing had to move). On a routed board that
+    only gets new parts (incplace), a row that would move a placed part is refused: SystemExit, as for a row that cannot be met."""
+    if not rows(cons):
+        return board
+    from . import incplace as IP, questions as QS, routediag as RD
+    det = IP.detect(RD.load(board), cons)
+    if det["incremental"] and det["drift"]:         # a routed board with new parts: a locked part is never moved (its copper stays)
+        raise SystemExit(f"{who}: REFUSED: [lock.at] would move locked part(s) of a board with copper: "
+                         + ", ".join(f"{r} ({p[0]:.2f},{p[1]:.2f}) -> ({q[0]:.2f},{q[1]:.2f})" for r, p, q in det["drift"][:6]))
+    out = os.path.join(workdir, name + ".kicad_pcb")
+    try:
+        moved = apply(board, out, cons)
+    except LockError as e:
+        raise SystemExit(f"{who}: {e}")
+    if not moved:
+        return board
+    copy(board, out)
+    said = [f"{r} ({x0:.2f},{y0:.2f})->({x1:.2f},{y1:.2f})" for r, (x0, y0), (x1, y1) in moved]
+    log(f"{who}: {what} moved {', '.join(said[:12])}" + (f" and {len(said) - 12} more" if len(said) > 12 else ""), flush=True)
+    QS.inherit(board, out)
+    return out

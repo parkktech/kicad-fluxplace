@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `floorplan`, `intent --apply` and `clusters --apply` apply `[lock.at]` first, on a copy, also to parts that stand off the board.
+- `floorplan --jobs N`: many tries side by side, a short round for all and the full effort for the best; the result does not depend on N.
+- `[placement] main_first`: the main parts are placed alone first, with room for their circuits; `[placement.arrangement.NAME]` gives own arrangements.
+- `work plan / claim / release / submit / merge / status`: several agents place areas of one board; the merge is checked as a whole board.
+- Fixed: the seats found for the small parts of a held chip were not written to the board (`floorplan`).
+- Fixed: support parts listed in `[placement] fixed` were re-seated by `intent --apply`, `clusters --apply` and `place`.
+- Off-board parts reach the whole board in all four turns; a broken `near` distance is no longer frozen into a rigid body.
+
 ## 0.29.2 - 2026-12-23
 
 - `floorplan`, `modules` and `ready` ask `main-parts` when a board has no connector, or no held connector, module or main chip.

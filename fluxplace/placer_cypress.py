@@ -197,7 +197,7 @@ def _reseat_far(B, cons, spec, fixed):
         cl = [c for c in CL.build(B, cons, spec)[0] if c["ic"] not in fixed]
         if not [1 for c in cl for s in c["supports"] if s["sure"] and s["dist"] > s["limit"]]:
             break
-        n += len(CL.reseat(B, cl, bounds=bounds, legal=legal, strict=True))
+        n += len(CL.reseat(B, cl, only=set(B["parts"]) - set(fixed), bounds=bounds, legal=legal, strict=True))
     if _intent(cons):                    # as the intent seating does: rail caps near no IC pin go to the pin they are assigned to
         cl = CL.build(B, cons, spec)[0]
         spread = {s["ref"] for c in cl for s in c["supports"] if s["how"] == "spread" and s["dist"] > s["limit"]

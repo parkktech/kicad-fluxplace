@@ -281,7 +281,7 @@ class Placer:
         # macro cells: every confident support part laid out beside its own IC on its own
         # (overlaps with other parts are legalise's job, with the unit moving as one body)
         mv = CL.reseat(self.B, [c for c in cl if c["ic"] not in self.fixed], everything=True,
-                       bounds=(x0 + .2, y0 + .2, x1 - .2, y1 - .2), isolate=True)
+                       only=set(self.B["parts"]) - self.fixed, bounds=(x0 + .2, y0 + .2, x1 - .2, y1 - .2), isolate=True)
         self.moves.update(mv)
         self._nets()
         return cl
@@ -310,7 +310,7 @@ class Placer:
             cl, _ = CL.build(self.B, self.cons, self.spec)
             x0, y0, x1, y1 = self.B["bbox"]
             mv2 = CL.reseat(self.B, [c for c in cl if c["ic"] in t["refs"] and c["ic"] not in self.fixed],
-                            everything=True, bounds=(x0 + .2, y0 + .2, x1 - .2, y1 - .2), legal=L)
+                            everything=True, only=set(self.B["parts"]) - self.fixed, bounds=(x0 + .2, y0 + .2, x1 - .2, y1 - .2), legal=L)
             self.moves.update(mv2)
             self._nets()
             grp = TP.group_of(self.B, self.cls, t, cl)
@@ -448,7 +448,7 @@ class Placer:
                 break
             x0, y0, x1, y1 = self.B["bbox"]
             em = float((self.cons.get("placement") or {}).get("edge_clearance_mm", 0.3))
-            mv = CL.reseat(self.B, [c for c in cl if c["ic"] not in self.fixed],
+            mv = CL.reseat(self.B, [c for c in cl if c["ic"] not in self.fixed], only=set(self.B["parts"]) - self.fixed,
                            bounds=(x0 + em, y0 + em, x1 - em, y1 - em))
             self.moves.update(mv)
             self._nets()

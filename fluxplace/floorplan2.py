@@ -101,6 +101,7 @@ class Plan:
         sr = set(st.get("refs", []) or [])
         self.stay = np.array([float(st.get("weight", 5.0)) if sr & set(m["members"]) else 0.0 for m in self.mods])
         self.halo = np.zeros(self.n)
+        self.shuffle = 0                              # construct: 0 = the largest first; another number = another order (placesearch.py)
         fx = MD.fixed_set(B, cons)
         self.L = LGL.Legal(B, cons, fx)
         self.cls = NC.classify(B, cons, spec)
@@ -853,17 +854,52 @@ def settle(P, orig, step=1.0):
     return out
 
 
+def off_board(P, i):
+    """every part of module i stands wholly outside the outline (a board fresh from the schematic parks its parts there)."""
+    x0, y0, x1, y1 = P.B["bbox"]
+    return all(c[2] <= x0 or c[0] >= x1 or c[3] <= y0 or c[1] >= y1 for c in (P.B["parts"][r]["court"] for r in P.mods[i]["members"]))
+
+
+def bring_in(P, step=1.0):
+    """the source start keeps the input's poses: a movable module that stands off the board is seated first, the largest first, near the
+    parts it connects to. -> (names seated, names with no legal pose, left where they stand)."""
+    out = [i for i in range(P.n) if not P.fixed[i] and off_board(P, i)]
+    got, left = [], []
+    for i in sorted(out, key=lambda i: (-P.mods[i]["area"], P.mods[i]["name"])):
+        (got if reseat_module(P, i, step=step) else left).append(P.mods[i]["name"])
+    return got, left
+
+
+def _aim_inside(P, i):
+    """where the search for a module that stands off the board starts: the middle of the parts it is wired to that are on the board, else the
+    nearest point of the board."""
+    x0, y0, x1, y1 = P.B["bbox"]
+    mine, xs, ys = set(P.mods[i]["members"]), [], []
+    nets = {q["net"] for r in mine for q in P.B["parts"][r]["pads"] if q["net"]}
+    for r, p in P.B["parts"].items():
+        if r not in mine:
+            for q in p["pads"]:
+                if q["net"] in nets and (P.cls.get(q["net"]) or {}).get("class") != "rail" and q["net"] not in P.plane and x0 <= q["x"] <= x1 and y0 <= q["y"] <= y1:
+                    xs.append(q["x"])
+                    ys.append(q["y"])
+    if xs:
+        return float(np.median(xs)), float(np.median(ys))
+    return min(max(float(P.X[i]), x0), x1), min(max(float(P.Y[i]), y0), y1)
+
+
 def reseat_module(P, i, step=1.0):
     """move module i to the nearest legal pose (by the same cost as the constructive pass) outside the halos."""
     x0, y0, x1, y1 = P.B["bbox"]
+    out = off_board(P, i) if not P.unplaced(i) else False
+    cx, cy = _aim_inside(P, i) if out else (float(P.X[i]), float(P.Y[i]))
     was_out = P.unplaced(i)
     old = None if was_out else P.apply(i, P.X[i], P.Y[i], int(P.T[i]))
     P.unplace(i)
     placed = set(j for j in range(P.n) if j != i and P.cur[j][0] < 9e4)
     occ = P.raster(skip=P.mods[i]["members"], edge=any(r in P.L.edge for r in P.mods[i]["members"]), skip_mod=i)
     P._ints = {}
-    for R in (4.0, 8.0, 16.0, 40.0, 120.0):
-        for c, X, Y, th in _grid(P, i, float(P.X[i]), float(P.Y[i]), R, step, placed, x0, y0, x1, y1, occ):
+    for R in (4.0, 8.0, 16.0, 40.0, 120.0) + ((P.B["diag"],) if out and P.B["diag"] > 120.0 else ()):
+        for c, X, Y, th in _grid(P, i, cx, cy, R, step, placed, x0, y0, x1, y1, occ):
             ok, _ = P.try_pose(i, X, Y, th)
             if ok:
                 P.X[i], P.Y[i], P.T[i] = X, Y, th
@@ -971,7 +1007,7 @@ def construct(P, seed=1, log=print, step=1.0, goal=None):
     fixed, only how many run side by side follows the machine: the same board gives the same placement everywhere."""
     if not P.blk:
         return _construct(P, seed, log, step, goal)
-    got = _starts(P, [seed + k for k in range(BLOCK_STARTS)], max(1, min(BLOCK_STARTS, (os.cpu_count() or 1) // 2)), step)
+    got = _starts(P, [seed + k for k in range(BLOCK_STARTS)], max(1, min(BLOCK_STARTS, int(os.environ.get("FLUXPLACE_INNER_JOBS") or (os.cpu_count() or 1) // 2))), step)
     if not got:
         return _construct(P, seed, log, step, goal)
     got.sort(key=lambda g: g[:3])
@@ -996,6 +1032,10 @@ def _construct(P, seed=1, log=print, step=1.0, goal=None):
     -> names of the modules left unplaced."""
     mov = [i for i in range(P.n) if not P.fixed[i]]
     order = sorted(mov, key=lambda i: (-P.mods[i]["area"], P.mods[i]["name"]))
+    if P.shuffle:                          # another try of the same start: the sizes are blurred, so the order and with it the arrangement differ
+        rng = random.Random(P.shuffle)
+        blur = {i: P.mods[i]["area"] * rng.uniform(0.4, 1.6) for i in order}
+        order.sort(key=lambda i: (-blur[i], P.mods[i]["name"]))
     conn = np.zeros((P.n, P.n))
     for ni in range(len(P.net_name)):
         ms = sorted(set(P.tm[P.tstarts[ni]:(P.tstarts[ni + 1] if ni + 1 < len(P.net_name) else len(P.tm))]))
@@ -1460,8 +1500,25 @@ def home_supports(P, cons, spec, step=0.5, back="auto"):
     return done, left
 
 
-def all_moves(P):
+def held_seats(P):
+    """{ref: pose} of the free support parts the seating moved to the pins of a HELD chip: the chip stays, its parts do not. (They were in the
+    model only, the written board had them where the input had them.)"""
+    from . import legalgate as LG
+    orig = getattr(P, "orig", None)
+    if not orig:
+        return {}
     out = {}
+    for m in P.mods:
+        if m["fixed"]:
+            for r in m["members"]:
+                p = P.B["parts"][r]
+                if r != m["anchor"] and r not in m.get("fixed_members", ()) and r in orig and LG.displaced(p, orig[r]) > LG.MOVE_EPS:
+                    out[r] = (p["pos"][0], p["pos"][1], p["angle"])
+    return out
+
+
+def all_moves(P):
+    out = held_seats(P)
     for i, m in enumerate(P.mods):
         if m["fixed"] or P.unplaced(i) or i in P.parked:                  # an unplaced module keeps its parts where the input has them
             continue
@@ -1583,13 +1640,47 @@ def _pro(src, dst):
         shutil.copyfile(pro, os.path.splitext(dst)[0] + ".kicad_pro")
 
 
+def grown_copy(board, cons, grow, workdir):
+    """a copy of the board with the outline grown and the edge parts moved with their edge; parts of [lock.at] get their rows afterwards."""
+    from . import boardwrite as BW, lockat as LK, routediag as RD
+    B = RD.load(board)
+    text, moves = apply_growth(open(board, errors="surrogateescape").read(), B, cons, grow, MD.fixed_set(B, cons))
+    out = os.path.join(workdir, "grown.kicad_pcb")
+    with open(out, "w", errors="surrogateescape") as fh:
+        fh.write(BW.apply_moves(text, moves)[0])
+    LK.carry(board, out)
+    from . import questions as QS
+    QS.inherit(board, out)
+    return out
+
+
 STARTS = ("construct", "flow", "source")
 
 
 def floorplan_once(board, cons, spec, grow, args, text_in, workdir, tag, log=print):
     """one size: every start (constructive, constructive toward the signal flow, source poses), each annealed and fan-out repaired, side by
-    side; then the winner's in-line parts are put in lane order (lanes.py). -> (result, Plan, board model)."""
+    side; then the winner's in-line parts are put in lane order (lanes.py). -> (result, Plan, board model). With --jobs the candidates are the
+    finalists of placesearch.py, over every arrangement in args.bases."""
+    cands = floorplan_all(board, cons, spec, grow, args, text_in, workdir, tag, log)
+    from . import placeselect as PSL
+    win = PSL.choose(cands, cons, spec, lambda t: log(f"  [{tag}] {t}"))
+    b = next((b for b in getattr(args, "bases", None) or () if b["name"] == win[0].get("arrangement")), None)
+    win = lane_pass(win, b["cons"] if b else cons, spec, args, workdir, tag, lambda t: log(f"  [{tag}] {t}"))
+    win[0]["variants"] = "both" if args.start == "both" else args.start
+    return win
+
+
+def floorplan_all(board, cons, spec, grow, args, text_in, workdir, tag, log=print):
+    """every candidate of one size, not yet judged: [(result, Plan, board model)]."""
     starts = list(STARTS) if args.start == "both" else [args.start]
+    if getattr(args, "jobs", None):
+        from . import placesearch as SR
+        if len(starts) > 1 and (cons.get("placement") or {}).get("use_blocks"):
+            starts = ["construct", "source"]
+        cands, rows = SR.candidates(getattr(args, "bases", None) or [{"name": "as is", "board": board, "cons": cons, "text": text_in}], cons, spec, grow, args, starts, workdir, tag, log)
+        for r in cands:
+            r[0]["search"] = rows
+        return cands
     job = lambda s: (board, cons, spec, grow, args, text_in, workdir, f"{tag}_{s}", s)                      # noqa: E731
     if len(starts) > 1 and (cons.get("placement") or {}).get("use_blocks"):      # block-first compares BLOCK_STARTS starts of its own and takes no flow goal:
         starts, runs = ["construct"], [_one(*job("construct"))]                  # the input's poses only serve when it failed
@@ -1607,11 +1698,7 @@ def floorplan_once(board, cons, spec, grow, args, text_in, workdir, tag, log=pri
         cands.append(r)
     if not cands:
         raise RuntimeError(f"floorplan: no start finished at {tag}")
-    from . import placeselect as PSL
-    win = PSL.choose(cands, cons, spec, lambda t: log(f"  [{tag}] {t}"))
-    win = lane_pass(win, cons, spec, args, workdir, tag, lambda t: log(f"  [{tag}] {t}"))
-    win[0]["variants"] = "both" if args.start == "both" else args.start
-    return win
+    return cands
 
 
 def _run_starts(jobs, log=print):
@@ -1805,6 +1892,11 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
             print(f"  [{tag}] back fill: {len(bf['singles'])} single part(s) flipped, {len(bf['modules'])} module(s) mirrored ({', '.join(bf['modules'][:8])}), {bf['mm2']:.0f} mm2"
                   + (f"; skipped {bf['skipped']}" if bf["skipped"] else ""), flush=True)
         P = Plan(B, cons, spec, M, log=log, base=base_in)
+        P.shuffle, P.orig = getattr(args, "shuffle", 0), orig
+        room = getattr(args, "room", None) or {}      # main parts first: the room round a main part is kept like a halo
+        for i, m in enumerate(P.mods):
+            if not m["fixed"]:
+                P.halo[i] = max([room.get(r, 0.0) for r in m["members"]] + [0.0])
         fa = argparse.Namespace(track=None, clearance=None, via=None, drill=None, via_pad_gap=0.2, reach=2.2, lane=1.0, max_dom=60,
                                 nodes=200000, repairs=12, check_only=True)
         set_claims(P, M, B, cons, spec, fres0)
@@ -1819,6 +1911,9 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
         unseat |= more
         B = RD.load(path_g)
     if start != "construct":                     # the construct start places every module afresh; the source start keeps the seated poses
+        got_in, left_out = bring_in(P, step=args.step)
+        if got_in or left_out:
+            print(f"  [{tag}] {len(got_in)} module(s) brought in from off the board ({', '.join(got_in[:8])}), no legal pose for {len(left_out)} ({', '.join(left_out[:8])})", flush=True)
         moved_u, left_u = legalise_units(P, step=args.step)
         if moved_u or left_u:
             print(f"  [{tag}] units illegal where they stand: {len(moved_u)} re-seated ({', '.join(moved_u[:8])}), {len(left_u)} left ({', '.join(left_u[:8])})", flush=True)
@@ -2102,13 +2197,26 @@ def cmd_floorplan(a):
     ds_dir = PTS.resolve_dir((cons.get("docs") or {}).get("datasheets"), [a.constraints, a.board])
     rows_in = RDY.stage_rows(spec, cons, RD.load(a.board), a.board, ds_dir)
     ex = LV.Exporter(cons, a.constraints, stage="floorplan") if LV.work() else None
+    grow = tuple(float(v) for v in a.grow.split(",")) if a.grow else (0, 0, 0, 0)
+    from . import density as DN
+    ga = DN.parse_grow(QS.board_grow_answer(S))                # the owner's answer to `board-grow` of an earlier run: that outline growth
+    if ga and not a.grow:
+        grow = ga
+        print(f"floorplan: board-grow answered: grow L{ga[0]:g} R{ga[1]:g} T{ga[2]:g} B{ga[3]:g} mm", flush=True)
+    if len(grow) != 4:
+        raise SystemExit("floorplan: --grow L,R,T,B (four numbers)")
+    from . import lockat as LK, mainfirst as MF
+    asked = (0, 0, 0, 0)
+    if any(grow) and (LK.rows(cons) or MF.want(cons) is not None or MF.declared(cons)):      # written positions are positions on the board as it will be: it grows first
+        a.board, asked, grow = grown_copy(a.board, cons, grow, wd), grow, (0, 0, 0, 0)
+    a.board = LK.stage(a.board, cons, wd, "floorplan")                 # --- the parts of [lock.at] go to their rows, everything else is placed around them
     from . import pins as PN
     a.board, cons, pin_res = PN.prepare(a.board, cons, spec, wd)       # --- pins: collisions among pinned parts, resolved by precedence
     if pin_res is not None and pin_res.unresolved:
         print("floorplan: FAIL - PIN_CONFLICT (see pins: above); nothing was placed")
         raise SystemExit(1)
-    a.board, cons, seated = IT.prepare(a.board, cons, spec, wd)        # --- intent: hard items seated and held before the search
-    text_in = open(a.board, errors="surrogateescape").read()
+    a.bases = MF.bases(a, a.board, cons, spec, wd)                     # --- main parts first (when asked for); intent: hard items seated and held before the search
+    a.board, cons, text_in = a.bases[0]["board"], a.bases[0]["cons"], a.bases[0]["text"]
     B0 = RD.load(a.board)
     from . import legalgate as LG
     a.legal_base = LG.baseline(RD.load(src_board), cons)       # what the input board as it came in already violates: the stage may add nothing to it
@@ -2116,20 +2224,12 @@ def cmd_floorplan(a):
     main_parts = AN.first(B0, cons)                            # what the search builds around, said before it starts
     for ln in AN.first_lines(main_parts, cons):
         print("floorplan: " + ln, flush=True)
-    grow = tuple(float(v) for v in a.grow.split(",")) if a.grow else (0, 0, 0, 0)
-    from . import density as DN
-    ga = DN.parse_grow(QS.board_grow_answer(S))                # the owner's answer to `board-grow` of an earlier run: that outline growth
-    if ga and not a.grow:
-        grow = ga
-        print(f"floorplan: board-grow answered: grow L{ga[0]:g} R{ga[1]:g} T{ga[2]:g} B{ga[3]:g} mm", flush=True)
     try:                                                       # crowding of the input, before the back fill
         rep_in = DN.crowding_report(B0, cons, spec, with_size=False)
         print(f"floorplan: {rep_in['line']}  [input, before the back fill]", flush=True)
     except Exception as e:                                     # noqa: BLE001 - a measurement must never stop the floorplan
         rep_in = None
         print(f"floorplan: density unavailable: {type(e).__name__}: {e}", flush=True)
-    if len(grow) != 4:
-        raise SystemExit("floorplan: --grow L,R,T,B (four numbers)")
     history = []
     cur = list(grow)
     order = edge_order(B0, cons)
@@ -2140,7 +2240,9 @@ def cmd_floorplan(a):
         res, P, Bn = floorplan_once(a.board, cons, spec, tuple(cur), a, text_in, wd, tag)
         res["why_not"] = first_failure(res)
         history.append(res)
-        print(f"floorplan grow L{cur[0]:g} R{cur[1]:g} T{cur[2]:g} B{cur[3]:g}: {'FANOUT_OK' if passes(res) else 'FAIL'} - "
+        g_ = [x + y for x, y in zip(asked, cur)]
+        res["grow"] = g_
+        print(f"floorplan grow L{g_[0]:g} R{g_[1]:g} T{g_[2]:g} B{g_[3]:g}: {'FANOUT_OK' if passes(res) else 'FAIL'} - "
               f"fan-out {res['escaped']}/{res['required']}, {res['moved_modules']}/{res['movable']} modules moved, "
               f"cross {res['source']['cross']} -> {res['annealed']['cross']}, wl {res['source']['wl']:.0f} -> {res['annealed']['wl']:.0f}, "
               f"{res['secs']} s; {res['why_not']}")
@@ -2153,6 +2255,10 @@ def cmd_floorplan(a):
         k = {"L": 0, "R": 1, "T": 2, "B": 3}[e]
         cur[k] += 1.0
     best = history[-1]
+    if len(a.bases) > 1:                                       # the arrangement that won is the one everything below repairs, holds and checks
+        w_ = next(b for b in a.bases if b["name"] == best["arrangement"])
+        a.board, cons = w_["board"], w_["cons"]
+        print(f"floorplan: arrangement {w_['name']} of {', '.join(b['name'] for b in a.bases)} kept", flush=True)
     import shutil
     shutil.copyfile(best["board"], out)
     _pro(src_board, out)
@@ -2330,6 +2436,8 @@ def add_parser(sub):
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--start", choices=("both",) + STARTS, default="both",
                    help="constructive placement, constructive toward the signal flow, the source poses, or all of them (both: the better result wins)")
+    p.add_argument("--jobs", type=int, default=None, metavar="N",
+                   help="many tries, N at a time: a short round, then the full effort on the best quarter ([floorplan] tries, default 16; N never changes the result)")
     p.add_argument("--step", type=float, default=1.0, help="constructive grid mm")
     p.add_argument("--full", dest="full_output", action="store_true")
     p.add_argument("-q", "--quiet", dest="quiet", action="store_true")
