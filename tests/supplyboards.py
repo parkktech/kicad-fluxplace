@@ -193,3 +193,53 @@ def two_supplies(tmp_path):
     """Two supplies that cross: each needs most of the board's width, on planes they have to share."""
     body = (power("U1", 8, 20, "VP") + power("U2", 52, 20, "VP") + power("U3", 30, 6, "VQ", ground=False) + power("U4", 30, 35, "VQ", ground=False))
     return make(tmp_path, body, (60, 41)), cons({"VP": ("U1", {"U2": 14.0}), "VQ": ("U3", {"U4": 9.0})})
+
+
+# ---- boards on which a plan can look good and the filled copper is not (the measurement has to say so) ----
+
+def _pair(body, loads=None, amps=12.0):
+    return body, cons({"VP": ("U1", loads or {"U2": amps})})
+
+
+def area_wall(tmp_path, open_mm=0.0):
+    """The channel board with a wall that forbids only copper areas (tracks and vias may pass), `open_mm` left open."""
+    wall = lambda y0, y1: keepout(29, y0, 31, y1).replace("(tracks not_allowed) (vias not_allowed)", "(tracks allowed) (vias allowed)")   # noqa: E731
+    walls = wall(0.2, 15 - open_mm / 2) + wall(15 + open_mm / 2, 29.8) if open_mm else wall(0.2, 29.8)
+    body, c = _pair(power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + walls)
+    return make(tmp_path, body, (60, 30)), c
+
+
+def spokes(tmp_path):
+    """Source and load in the open, but the load's pad joins areas through thermal spokes only (set on the pad itself)."""
+    body, c = _pair(power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP"))
+    board = make(tmp_path, body, (60, 30))
+    with open(board) as f:
+        text = f.read()
+    head, _, tail = text.rpartition('(net "VP"))')                    # the last VP pad is the load's
+    with open(board, "w") as f:
+        f.write(head + '(net "VP") (zone_connect 1) (thermal_bridge_width 0.25) (thermal_gap 0.5))' + tail)
+    return board, c
+
+
+def small_source(tmp_path):
+    """12 A out of a source pad of 0.5 x 0.5 mm."""
+    pads = [PG.pad("1", 0, 0, "VP", 0.5, 0.5), PG.pad("2", 0, 3, "GND", 0.5, 0.5)] + [PG.pad(str(i), i, -3, "", 0.5, 0.5) for i in range(3, 7)]
+    body, c = _pair(PG.fp("U1", 10, 15, pads) + power("U2", 50, 15, "VP"))
+    return make(tmp_path, body, (60, 30)), c
+
+
+def through_part(tmp_path):
+    """U2 has two pads of the supply 16 mm apart with a closed wall between them; U3 lies behind the wall.  The only way to U3
+    is through U2 itself, which is not copper of the board."""
+    two = PG.fp("U2", 30, 15, [PG.pad("1", -8, 0, "VP", 4, 7), PG.pad("2", 8, 0, "VP", 4, 7), PG.pad("3", 0, 10, "GND", 2, 1.2)])
+    body, c = _pair(power("U1", 8, 15, "VP") + two + power("U3", 54, 15, "VP") + keepout(29.5, 0.2, 30.5, 29.8), loads={"U2": 2.0, "U3": 10.0})
+    return make(tmp_path, body, (60, 30)), c
+
+
+def close_pads(tmp_path, gap=2.6, open_mm=1.0):
+    """Two 4 x 4 mm pads `gap` apart with a wall between them that leaves `open_mm` open."""
+    part = lambda r, x: PG.fp(r, x, 15, [PG.pad("1", 0, 0, "VP", 4, 4), PG.pad("2", 0, 6, "GND", 1, 1)]   # noqa: E731
+                              + [PG.pad(str(i), i - 4, -6, "", 0.5, 0.5) for i in range(3, 7)])
+    x = 22 + gap / 2
+    body, c = _pair(part("U1", 20) + part("U2", 24 + gap) + keepout(x - 0.15, 0.2, x + 0.15, 15 - open_mm / 2) + keepout(x - 0.15, 15 + open_mm / 2, x + 0.15, 29.8))
+    return make(tmp_path, body, (60, 30)), c

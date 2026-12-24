@@ -3,6 +3,7 @@ that make them share, area from the plane that may give it with the ground left 
 carry the current, and a last resort only when no layout can."""
 import filecmp
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -18,13 +19,15 @@ needs_cli = pytest.mark.skipif(not shutil.which("kicad-cli"), reason="no kicad-c
 
 @pytest.fixture(scope="session")
 def engine(tmp_path_factory):
-    return SP.binary(cache=str(tmp_path_factory.mktemp("engine")))
+    """The planner and the measurement, each built once: {source: program}."""
+    cache = str(tmp_path_factory.mktemp("engine"))
+    return {src: SP.binary(cache=cache, src=src) for src in (SP.SRC, SP.JUDGE)}
 
 
 @pytest.fixture(autouse=True)
 def _built_once(monkeypatch, engine):
-    """The tests' cache is a new folder per test: the engine is built once per session instead."""
-    monkeypatch.setattr(SP, "binary", lambda cache=None: engine)
+    """The tests' cache is a new folder per test: the programs are built once per session instead."""
+    monkeypatch.setattr(SP, "binary", lambda cache=None, src=SP.SRC: engine[src])
 
 
 def solve(tmp_path, made, **opts):
@@ -193,3 +196,171 @@ def test_the_large_board_meets_every_supply_when_the_parts_stand_together(tmp_pa
     assert all(g["pieces"] == 1 for g in p["ground"])
     assert [n for n, _ in p["missing"]] == ["VD"]
     assert p["secs"] < 60
+
+
+# ---- "met" is measured on the copper, never read from the plan ----
+
+LAYERS = "LAYER F.Cu 1 0\nLAYER In1.Cu 2 1\nLAYER B.Cu 2 0\n"
+
+
+def box(x0, y0, x1, y1, turn=0.0, about=(30.0, 30.0)):
+    """A rectangle as the rings of a POLY or PAD row, turned by `turn` degrees about a point."""
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    pts = [(about[0] + (x - about[0]) * c - (y - about[1]) * s, about[1] + (x - about[0]) * s + (y - about[1]) * c)
+           for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+    return "4 " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
+
+
+def measure(tmp_path, engine, body, amps, rule="RULE 10 0.02 1.6"):
+    """The measurement of copper written by hand: one supply V from part A to part B.  -> (its row, its tightest set)."""
+    src, dst = tmp_path / "m.in", tmp_path / "m.out"
+    src.write_text(f"{rule}\n{LAYERS}NET V {amps}\nSRC V A\nLOAD V B {amps}\n{body}")
+    subprocess.run([engine[SP.JUDGE], str(src), str(dst)], check=True)
+    m = SP._measured(str(dst))["V"]
+    return m, SP.tightest(m)
+
+
+def strip(width, turn, cut=0.0):
+    """A strip of 40 mm on the inner layer between two pads, with a gap of `cut` across its middle."""
+    a, b = 30 - width / 2, 30 + width / 2
+    copper = [box(10, a, 50, b, turn)] if not cut else [box(10, a, 30 - cut / 2, b, turn), box(30 + cut / 2, a, 50, b, turn)]
+    return ("".join(f"POLY V In1.Cu {r}\n" for r in copper)
+            + f"PAD V A 1 In1.Cu 0 0 0 {box(10, a, 12, b, turn)}\nPAD V B 1 In1.Cu 0 0 0 {box(48, a, 50, b, turn)}\n")
+
+
+@pytest.mark.parametrize("turn", [0, 13, 26.565, 45, 77])
+def test_a_strip_is_never_measured_wider_than_it_is(tmp_path, engine, turn):
+    for width in (1.0, 3.0, 10.0):
+        m, t = measure(tmp_path, engine, strip(width, turn), 12.0)
+        assert 0.84 * width <= t["reached_mm"] <= width and not m["met"] and m["why"] == "width"       # 12 A needs 12.03 mm
+    m, t = measure(tmp_path, engine, strip(13.0, turn), 12.0)
+    assert m["met"] and t["need_mm"] == pytest.approx(12.03, abs=0.01) and t["need_mm"] <= t["reached_mm"] <= 13.0
+
+
+@pytest.mark.parametrize("turn", [0, 13, 26.565, 45, 77])
+def test_a_gap_narrower_than_a_cell_is_not_bridged(tmp_path, engine, turn):
+    m, t = measure(tmp_path, engine, strip(13.0, turn, cut=0.06), 12.0)
+    assert not m["met"] and t["carried"] == 0 and t["reached_mm"] == 0
+
+
+def test_a_supply_too_large_for_cells_that_see_its_gaps_gets_no_verdict(tmp_path, engine):
+    body = f"POLY V In1.Cu {box(0, 0, 400, 400)}\nPAD V A 1 In1.Cu 0 0 0 {box(0, 0, 2, 400)}\nPAD V B 1 In1.Cu 0 0 0 {box(398, 0, 400, 400)}\n"
+    m, _ = measure(tmp_path, engine, body, 12.0)
+    assert not m["met"] and m["why"] == "too_large_to_measure"
+
+
+def plates(amps):
+    """A pad on the front and one on the back, joined by four barrels: each lies between the same two potentials."""
+    vias = "".join(f"VIA V {x} {y} 0.6 0.3 F.Cu B.Cu\n" for x in (12, 18) for y in (12, 18))
+    return f"PAD V A 1 F.Cu 0 15 15 {box(10, 10, 20, 20)}\nPAD V B 1 B.Cu 0 15 15 {box(10, 10, 20, 20)}\n" + vias, amps
+
+
+def test_equal_barrels_share_alike_and_carry_no_more_than_their_limit(tmp_path, engine):
+    m, t = measure(tmp_path, engine, *plates(3.0))
+    assert m["via_limit"] == pytest.approx(0.80, abs=0.005) and m["via_max"] == pytest.approx(0.75, rel=0.01) and m["met"]
+    m, t = measure(tmp_path, engine, *plates(3.4))
+    assert not m["met"] and t["carried"] == pytest.approx(4 * m["via_limit"], rel=0.01) and t["cut_vias"] == 4
+
+
+def ladder(amps, width):
+    """Two barrels 10 mm apart along a strip: 1 oz from the source to both, 2 oz from both to the load."""
+    y = 10 + width
+    return (f"POLY V F.Cu {box(10, 10, 40, y)}\nPOLY V B.Cu {box(20, 10, 60, y)}\nPAD V A 1 F.Cu 0 0 0 {box(10, 10, 12, y)}\n"
+            f"PAD V B 1 B.Cu 0 0 0 {box(58, 10, 60, y)}\nVIA V 25 {10 + width / 2} 0.6 0.3 F.Cu B.Cu\nVIA V 35 {10 + width / 2} 0.6 0.3 F.Cu B.Cu\n"), amps
+
+
+@pytest.mark.parametrize("width", [1.0, 2.0])
+def test_barrels_share_by_the_resistance_of_their_ways(tmp_path, engine, width):
+    """Worked by hand: the first barrel's way has 10 mm of 2 oz after it, the second's 10 mm of 1 oz before it."""
+    rho, plating, board = 1.72e-5, 0.02, 1.6
+    barrel = rho * board / (math.pi / 4 * ((0.3 + 2 * plating) ** 2 - 0.3 ** 2))
+    thin, thick = rho * 10 / (0.035 * width), rho * 10 / (0.070 * width)
+    first = (barrel + thin) / (2 * barrel + thin + thick)
+    m, _ = measure(tmp_path, engine, *ladder(1.0, width))
+    assert first > 0.59 and m["via_max"] == pytest.approx(first, rel=0.02) and m["met"]
+
+
+def test_a_barrel_above_its_limit_is_not_met_though_the_width_is_there(tmp_path, engine):
+    m, t = measure(tmp_path, engine, *ladder(1.5, 2.0))
+    assert t["met"] and t["carried"] == pytest.approx(1.5)                       # two barrels could carry 1.6 A between them
+    assert not m["met"] and m["why"] == "vias" and m["via_over"] == 1 and m["via_max"] > m["via_limit"]
+
+
+def test_the_measurement_gives_the_same_rows_every_time(tmp_path, engine):
+    rows = []
+    for _ in range(2):
+        measure(tmp_path, engine, *ladder(1.5, 2.0))
+        rows.append([r for r in (tmp_path / "m.out").read_text().splitlines() if not r.startswith("TIME")])
+    assert rows[0] == rows[1] and len(rows[0]) == 2
+
+
+def laid(tmp_path, made, **opts):
+    """A generated board planned, laid, filled and measured.  -> (plan, the measurement of VP, its tightest set)."""
+    p, board, c = solve(tmp_path, made, **opts)
+    SP.lay(board, p, str(tmp_path / "laid.kicad_pcb"), cons=c)
+    m = p["measured"]["VP"]
+    return p, m, SP.tightest(m)
+
+
+def test_a_plan_is_not_met_before_its_copper_is_measured(tmp_path):
+    p, board, c = solve(tmp_path, SB.channel(tmp_path))
+    assert not p["short"] and p["met"] == [] and p["measured"] is None
+    assert [r for r in SP.report(p) if "measured on the copper" in r] == ["  measured on the copper: NOT MEASURED (planned only)"]
+    SP.lay(board, p, str(tmp_path / "laid.kicad_pcb"))                           # laid without the constraints: still not measured
+    assert p["met"] == [] and p["measured"] is None
+
+
+@pytest.mark.parametrize("which", ["channel", "tree", "two_supplies"])
+def test_what_the_plan_carries_is_met_on_the_filled_copper(tmp_path, which):
+    p, m, t = laid(tmp_path, getattr(SB, which)(tmp_path))
+    assert not p["short"] and p["met"] == sorted(p["nets"])
+    assert m["why"] == "ok" and t["reached_mm"] >= t["need_mm"] and m["via_max"] <= m["via_limit"] and not m["via_over"]
+    assert any(r.startswith("  measured on the copper: met: ") for r in SP.report(p))
+
+
+def test_a_wall_that_forbids_only_areas_is_not_met(tmp_path):
+    p, m, t = laid(tmp_path, SB.area_wall(tmp_path))
+    assert not p["short"]                                                        # the plan's own figures see no wall
+    assert p["met"] == [] and m["why"] == "width" and t["carried"] == 0 and t["reached_mm"] == 0
+
+
+def test_the_opening_of_a_wall_is_measured_as_wide_as_it_is(tmp_path):
+    p, m, t = laid(tmp_path, SB.area_wall(tmp_path, open_mm=3.0))
+    x, y = (float(v) for v in t["at"].split(","))
+    assert p["met"] == [] and t["need_mm"] == pytest.approx(12.03, abs=0.01) and 2.4 <= t["reached_mm"] <= 3.0
+    assert 28.5 <= x <= 31.5 and 13.0 <= y <= 17.0
+    assert "NOT MET (width): U2 12.0 A needs 12.0 mm, " in "\n".join(SP.report(p))
+
+
+def test_thermal_spokes_are_measured_as_the_copper_they_are(tmp_path):
+    p, m, t = laid(tmp_path, SB.spokes(tmp_path))
+    assert not p["short"] and p["met"] == []
+    assert 0 < t["carried"] <= 12.0 * 4 * 0.25 / 9.25                            # four spokes of 0.25 mm on 1 oz outside; 12 A needs 9.25 mm there
+
+
+def test_a_tiny_source_pad_passes_no_more_than_its_rim(tmp_path):
+    p, m, t = laid(tmp_path, SB.small_source(tmp_path))
+    x, y = (float(v) for v in t["at"].split(","))
+    assert p["met"] == [] and 0 < t["carried"] <= 12.0 * 4 * 0.5 / 9.25 and abs(x - 10) < 1 and abs(y - 15) < 1
+
+
+def test_a_part_is_no_way_through_for_the_current(tmp_path):
+    p, m, _ = laid(tmp_path, SB.through_part(tmp_path))
+    by = {"+".join(s["loads"]): s for s in m["sets"]}
+    assert by["U2"]["met"] and by["U3"]["carried"] == 0 and by["U3"]["reached_mm"] == 0 and not m["met"] and p["met"] == []
+
+
+def test_two_pads_close_together_with_a_wall_between_are_not_met(tmp_path):
+    p, m, t = laid(tmp_path, SB.close_pads(tmp_path))
+    assert p["met"] == [] and t["reached_mm"] < 0.5 * t["need_mm"]
+
+
+def test_a_copper_weight_that_is_not_declared_is_not_met(tmp_path):
+    p, board, c = solve(tmp_path, SB.channel(tmp_path))
+    out = str(tmp_path / "laid.kicad_pcb")
+    SP.lay(board, p, out)
+    blank = json.loads(json.dumps(c))
+    next(r for r in blank["stackup"]["layers"] if r.get("name") == "In3.Cu").pop("weight_oz")
+    m = SP.judge(out, blank, str(tmp_path), p)
+    assert p["met"] == [] and m["VP"]["why"] == "copper_weight_unknown:In3.Cu"
+    assert "NOT MET (copper weight unknown:In3.Cu)" in "\n".join(SP.report(p))

@@ -27,11 +27,9 @@ const ISLAND_MM2: f32 = 150.;      // ground cut off by a supply on the giving p
 const VIA_ROUNDS: usize = 4;      // times the network is solved again after vias were added beside an overloaded one
 const HEAT: f32 = 3.45e-3;      // J per mm3 and K, copper
 const NODES: usize = 40_000;   // a branch is solved on blocks of cells large enough that its graph has no more nodes
-const ROUGH: usize = 10_000;
+const ROUGH: usize = 10_000;   // and before that roughly, on blocks for a graph this small
 const FINE: usize = 4;          // blocks of more cells than this let through more than the cells in them: no final answer from them
-const MESH: usize = 80_000;    // a supply's finished copper is checked on blocks for a graph of this size   // and before that roughly, on blocks for a graph this small
-const FAN_MM: f32 = 1.5;        // this close to a pad the copper is not held to the width: so short a neck is cooled by the pad
-                               // and the wide copper behind it; the resistor network reports the density there
+const MESH: usize = 80_000;    // a supply's finished copper is checked on blocks for a graph of this size
 const REACH_MM: f32 = 8.;       // the most room a pad keeps for its own supply
 const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the input has no layer heights
 
@@ -211,7 +209,7 @@ fn statics(q: &Input, cell: f32, only: Option<usize>) -> Board {
                 if (d.mask >> l & 1 == 1 && dd < c + half) || (d.hole > 0. && cd < d.hole / 2. + q.hc + half) { put(&mut b.blk[l][k], id); b.who[l][k] = pi as u32 }
             }
             if d.hole > 0. && cd < d.hole / 2. + rh + q.hh { b.via[k] = WALL }
-            else if d.hole == 0. && !d.big && dd < rv + 0.1 { b.via[k] = WALL }       // no via in a small pad, the net's own included
+            else if d.hole == 0. && dd < rv + 0.1 { b.via[k] = WALL }       // no via in a pad, the net's own included
             else if dd < rv + clmax + half { put(&mut b.via[k], id) }
         } }
     }
@@ -574,9 +572,6 @@ fn via_sites(q: &Input, b: &Board, id: u16, (x0, y0, wx, wy): (usize, usize, usi
 /// The cells of a terminal on each layer its pads are on: where the current enters or leaves the copper.
 fn pad_cells(q: &Input, g: &Grid, t: &Term) -> Vec<(usize, usize)> { near_cells(q, g, t, 0.) }
 
-/// Where the current of a terminal enters the copper: its pads and the first FAN_MM around them.
-fn fan_cells(q: &Input, g: &Grid, t: &Term) -> Vec<(usize, usize)> { near_cells(q, g, t, FAN_MM) }
-
 fn near_cells(q: &Input, g: &Grid, t: &Term, by: f32) -> Vec<(usize, usize)> {
     let mut v = vec![];
     for &p in &t.pads {
@@ -721,7 +716,7 @@ fn flow_edge(q: &Input, b: &Board, net: usize, terms: &[Term], e: &mut Edge, who
     let (s, t) = (base + nc * lc, base + nc * lc + 1);
     let ends_of = |tm: &Term| -> Vec<usize> {
         let mut v: Vec<usize> = if tm.thru { zone_cells(q, b, id, tm).into_iter().filter_map(|c| block(c)).flat_map(|i| (0..lc).map(move |li| li * wn + i)).collect() }
-            else { fan_cells(q, &g, tm).into_iter().filter_map(|(l, c)| Some(cand.iter().position(|&x| x == l)? * wn + block(c)?)).collect() };
+            else { pad_cells(q, &g, tm).into_iter().filter_map(|(l, c)| Some(cand.iter().position(|&x| x == l)? * wn + block(c)?)).collect() };
         v.retain(|&n| m.cnt[n / wn][n % wn] > 0);
         v.sort(); v.dedup(); v
     };
@@ -729,7 +724,7 @@ fn flow_edge(q: &Input, b: &Board, net: usize, terms: &[Term], e: &mut Edge, who
     // on blocks a pad would pass current over the whole rim of its block: what leaves it is held to the rim of the pad itself
     let units: Vec<f32> = cand.iter().map(|&l| UNIT as f32 * g.h / e.wide(q.layers[l].oz, l != 0 && l != last, q.rise)).collect();
     let rim_of = |tm: &Term| -> Vec<i32> {
-        let mut cells = fan_cells(q, &g, tm);
+        let mut cells = pad_cells(q, &g, tm);
         cells.sort();
         let mut sum = vec![0f32; lc];
         for &(l, c) in &cells {
@@ -990,7 +985,7 @@ fn carry(q: &Input, b: &Board, j: &Job) -> (f32, Vec<(usize, f32)>) {
         for &li in &on { f.link(vb + ci * lc + li, li * wn + i, BIG) }
     }
     for (i, tm) in j.terms.iter().enumerate() {
-        let at = ms.nodes(g, fan_cells(q, g, tm));
+        let at = ms.nodes(g, pad_cells(q, g, tm));
         match loads.iter().position(|&x| x == i) {
             None => for n in at { f.arc(s, n, BIG, 0) },
             Some(x) => { for n in at { f.link(n, lb + x, BIG) } f.arc(lb + x, t, (AMP * tm.amps).round() as i32, 0) }
@@ -1186,7 +1181,10 @@ fn check(q: &Input, b: &mut Board, jobs: &mut [Job]) {
             let t = Instant::now();
             let over = network(q, b, j);
             if env::var("SUPPLYPLAN_TRACE").is_ok() { eprintln!("  network {} {:?}", q.nets[j.net].name, t.elapsed()) }
-            if over.is_empty() || more_vias(q, b, j.net, &over) == 0 { break }
+            if over.is_empty() { break }
+            let added = more_vias(q, b, j.net, &over);
+            if env::var("SUPPLYPLAN_TRACE").is_ok() { eprintln!("  vias over {} at {:?}: {:.3} A, {added} added", over.len(), over.iter().map(|&v| b.vias[v].1).collect::<Vec<_>>(), j.via_max) }
+            if added == 0 { break }
         }
     }
 }
