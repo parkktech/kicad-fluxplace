@@ -507,6 +507,23 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
             c.count(&us[i], false);
             wall(&mut c, &us[i]);
         }
+        // the vias of the parts that stand on a corridor will cut holes into it. Once every heavy corridor has its place,
+        // each may take a wider class to make up for that, where the others leave the room: none is squeezed by it
+        for &i in order.iter().filter(|_| before) {
+            let fits = |need: f32| (1..HALF.len()).find(|&h| HALF[h] >= 0.95 * need).unwrap_or(HALF.len() - 1);
+            let now = us[i].cls;
+            if us[i].paths.is_empty() || now != fits(us[i].want) { continue }
+            let lost = holes(q, &c, role, us[i].net, &us[i].paths, HALF[now]);
+            for h in (now + 1..=fits(us[i].want + lost / 2.)).rev() {
+                us[i].cls = h;
+                let Some((paths, vias, _)) = c.route(&mut t, &us[i]) else { us[i].cls = now; continue };
+                us[i].paths = paths; us[i].vias = vias;
+                c.stamp(&mut t, &mut us[i]);
+                c.count(&us[i], false);
+                wall(&mut c, &us[i]);
+                break
+            }
+        }
         us.retain(|u| !u.paths.is_empty() || !u.fixed && !before);
         heavy.push(us.iter().filter(|u| u.fixed).cloned().collect());
         // narrow corridors: all at once, narrower where they cross
@@ -593,6 +610,20 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
     }
     let c = grid.unwrap_or_else(|| Eng::new(bb, CELL, 1, vec![(0.3, q.gap)], 0.4, 0.0, 0.4, 24.));
     Plan { c, regions, spine, change, heavy }
+}
+
+/// Width in mm that the vias of the parts on a corridor are expected to take from it: every pad of another net inside the
+/// corridor gets a via through all layers (a pad of a track net every second time), and its hole in the area is `hole` wide
+/// and long. Averaged over the length of the corridor.
+fn holes(q: &Input, c: &Eng, role: &[u8], net: usize, paths: &[Vec<u32>], half: f32) -> f32 {
+    let hole = q.vd + 2. * q.gap + CELL;
+    let spine: Vec<P2> = paths.iter().flatten().map(|&m| c.xy(m as usize % c.n)).collect();
+    if spine.len() < 2 { return 0. }
+    let bb = spine.iter().fold([1e9, 1e9, -1e9, -1e9f32], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    let on = |d: &&Pad| d.c[0] > bb[0] - half && d.c[0] < bb[2] + half && d.c[1] > bb[1] - half && d.c[1] < bb[3] + half
+        && spine.iter().any(|p| (p[0] - d.c[0]).hypot(p[1] - d.c[1]) < half);
+    let n: f32 = q.pads.iter().filter(|d| d.hole == 0. && d.net != net && d.net != usize::MAX).filter(on).map(|d| if role[d.net] == b'S' { 0.5 } else { 1. }).sum();
+    n * hole * hole / (spine.len() as f32 * CELL)
 }
 
 /// Where a via of a net may drop: one cell inside its own area (areas of other nets step back from the ring in the fill).
