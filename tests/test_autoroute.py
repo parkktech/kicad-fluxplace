@@ -524,6 +524,24 @@ def test_an_area_keeps_the_clearance_of_the_net_it_passes(tmp_path):
     assert gaps and min(gaps) >= 0.5
 
 
+@needs_rust
+@pytest.mark.parametrize("amps", [9, 12])
+def test_a_small_net_with_a_wide_clearance_does_not_narrow_the_areas_of_the_others(tmp_path, amps):
+    """Two small parts of one supply in a corner ask for a wider clearance. The gap counts between that net and its neighbours
+    only: the heavy supply across the board keeps its width, less at most the extra gap on both sides of one border."""
+    got = {}
+    for cl in (0.2, 0.5, 0.8):
+        parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP"), ("S1", 3, 3, 1.0, 0.8, "VS"), ("S2", 3, 7.2, 1.0, 0.8, "VS")]
+        text = heavy((64, 33), dict(LIGHT, VP=amps, VS=0.5), parts + field()).replace("NET VS P 0.2 0.2 ", f"NET VS P 0.2 {cl} ")
+        assert f"NET VS P 0.2 {cl} " in text
+        r, w, _ = engine(tmp_path, text, seconds=900)
+        assert clean(r), (cl, r)
+        got[cl] = w["VP"][1]
+        gaps = {ln.split()[1]: float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ") and " In" in ln}
+        assert gaps["VP"] == 0.2 and gaps.get("VS", cl) == cl, (cl, gaps)          # each area carries its own net's clearance
+    assert all(got[cl] >= got[0.2] - 2 * (cl - 0.2) - 0.05 for cl in got), got
+
+
 def ruled(tmp_path, text):
     b = rules(crossing(tmp_path))
     with open(b[:-len("kicad_pcb")] + "kicad_dru", "w") as f:
