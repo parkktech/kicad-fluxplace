@@ -678,6 +678,29 @@ def test_the_wider_clearance_of_two_nets_holds_at_a_pad(tmp_path):
     assert clean(r), [ln for ln in r["notes"]]
 
 
+CROSSED = {"another start": [25, 2, 11, 23, 0, 3, 14, 9, 6, 13, 1, 12, 22, 4, 26, 24, 29, 10, 21, 19, 28, 16, 17, 27, 15, 8, 7, 20, 5, 18],
+           "a dearer overlap": [18, 24, 6, 13, 10, 19, 20, 27, 11, 16, 21, 26, 5, 14, 8, 29, 1, 28, 17, 25, 0, 22, 2, 4, 15, 12, 23, 3, 9, 7]}
+
+
+@needs_rust
+@pytest.mark.parametrize("how", sorted(CROSSED))
+def test_a_search_that_goes_round_in_a_circle_starts_again(tmp_path, how):
+    """Thirty nets from a row of pads at 0.5 mm on the front to a column on the back, in a mixed order, on two layers. The search
+    ended with the last few nets across each other: the price of an overlap was let down every third round for ever, and after
+    sixty rounds without progress the run gave up. Both orders have a clean result: one is found when the price may rise, the
+    other by a new start in another order."""
+    def box(x, y, w, h):
+        return " ".join(f"{v:.3f}" for v in (x - w / 2, y - h / 2, x + w / 2, y - h / 2, x + w / 2, y + h / 2, x - w / 2, y + h / 2))
+    n = len(CROSSED[how])
+    t = ["RULE 0.1 0.5 0.25 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", "LOOP 4 " + box(15, 15, 30, 30)]
+    t += [f"NET N{i} S 0.2 0.15 0 - 0" for i in range(n)]
+    for i, j in enumerate(CROSSED[how]):
+        t.append(f"PAD U1 {i} N{i} 1 0 0 {4 + i * 0.5:.3f} 4.0 4 {box(4 + i * 0.5, 4, 0.3, 1.2)}")
+        t.append(f"PAD U2 {i} N{i} 2 0 0 26.0 {8 + j * 0.5:.3f} 4 {box(26, 8 + j * 0.5, 1.2, 0.3)}")
+    r, _, _ = engine(tmp_path, "\n".join(t) + "\n")
+    assert clean(r), r
+
+
 @needs_rust
 def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearance(tmp_path):
     """Copper of a net that this run leaves alone had no way to say its clearance: without a NET row it was a wall that a track
