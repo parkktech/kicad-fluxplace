@@ -11,7 +11,8 @@ A board is a file in <out>.loop/ (a candidate is a new file, undo is removing it
   adjust     silk: reference texts put where they are legal (only for findings on texts; copper has no piece on this rung yet)
   net        scoperoute: the nets of a finding and of the nearest findings that ask for the same cure taken out and laid again
              in one go, then those of the one finding
-  area       scoperoute: everything inside the box of the finding laid again, the box growing with the variation
+  area       scoperoute: everything inside the box of the finding laid again, the box growing with the variation; the first
+             repair for a starved pad or an island of a filled area (a net that owns a filled area is never taken out whole)
   supplies   autoroute: the whole board laid again with another seed (stand-in until the supplies can be planned alone)
   parts      the parts of the finding pushed apart, their nets laid again (stand-in for the placer's move, turn, flip)
   placement  fastplace with another seed where `[flow.fastplace]` is on, then the whole board laid again (stand-in for the tournament)
@@ -38,7 +39,7 @@ VARIATIONS = 3              # alternatives a local rung offers for one finding o
 GROUP_NETS = 32             # findings asking for the same cure whose nets are laid again in one go
 AREA_MM = 2.0               # the box of a finding grows by this much per variation
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
-FIRST_SHARE = 0.4           # the first whole-board lay may take this part of the loop's time, when that is more than its own
+FIRST_SHARE = 0.25           # the first whole-board lay may take this part of the loop's time, when that is more than its own
 LOOK_POOR = 0.5             # a number of the look nearer to a poor board than to a good one is a finding
 VIA_MM = 2.0                # one hole counts like this much track when two passing boards are compared
 COPPER = ("open", "drc", "electrical", "heat", "making", "look")     # what laying copper again can cure; a text is not among them
@@ -50,19 +51,20 @@ PLACING = ("courtyards_overlap", "pth_inside_courtyard", "npth_inside_courtyard"
 KIND = {"unconnected_items": "open", "silk_over_copper": "silk", "silk_overlap": "silk", "silk_edge_clearance": "silk",
         "text_height": "silk", "text_thickness": "silk", "isolated_copper": "making", "starved_thermal": "making",
         "solder_mask_bridge": "making", "annular_width": "making", "drill_out_of_range": "making", "copper_sliver": "making"}
-MAKING = ("FAB_", "ACID_TRAP", "COPPER_", "DEAD_COPPER", "TRACK_STUB", "VIA_IN_PAD")
-CURE = {"widen": "net", "reroute": "net", "widen_gap": "net", "add_via": "adjust", "add_copper": "adjust", "remove": "adjust", "resize_via": "adjust"}
+MAKING = ("FAB_", "ACID_TRAP", "COPPER_", "DEAD_COPPER", "TRACK_STUB", "VIA_IN_PAD", "VIA_STUB", "MASK_DAM", "ASSEMBLY_GAP", "EDGE_TRACE", "TEST_ACCESS")
+CURE = {"widen": "net", "reroute": "net", "widen_gap": "net", "lengthen": "net", "shorten": "net", "move": "parts",
+        "add_via": "adjust", "add_copper": "adjust", "remove": "adjust", "resize_via": "adjust"}
 ACTION = {"unconnected_items": "net", "clearance": "net", "shorting_items": "net", "tracks_crossing": "net", "hole_clearance": "net",
           "hole_to_hole": "net", "copper_edge_clearance": "net", "track_width": "net", "track_dangling": "net", "via_dangling": "net",
           "courtyards_overlap": "parts", "pth_inside_courtyard": "parts", "npth_inside_courtyard": "parts",
-          "starved_thermal": "supplies", "isolated_copper": "supplies", "silk_over_copper": "adjust", "silk_overlap": "adjust"}
+          "starved_thermal": "area", "isolated_copper": "area", "silk_over_copper": "adjust", "silk_overlap": "adjust"}
 
 
 class Files:
     """Boards as files of one folder."""
 
     def __init__(self, work):
-        self.work, self.n, self._sha, self.reports = work, 0, {}, {}
+        self.work, self.n, self._sha, self.reports, self._pours = work, 0, {}, {}, {}
         os.makedirs(work, exist_ok=True)
 
     def new(self):
@@ -86,6 +88,14 @@ class Files:
         for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru", ".kicad_prl"):
             if os.path.exists(os.path.splitext(path)[0] + ext):
                 os.remove(os.path.splitext(path)[0] + ext)
+
+    def pours(self, board):
+        """The nets that own a filled area on `board` (a board file never changes: asked once)."""
+        if board not in self._pours:
+            import pcbnew
+            zones = pcbnew.LoadBoard(board).Zones()
+            self._pours[board] = {z.GetNetname() for z in zones if not z.GetIsRuleArea() and z.GetNetname()}
+        return self._pours[board]
 
     def save(self, path, out):
         from . import gaps as GP
@@ -149,7 +159,8 @@ def native_check(cons):
         from . import drcnative as DN
     except ImportError:
         return None
-    return L.Check("drc", lambda b, scope: {"findings": report_findings(DN.check(b)), "scope": None, "not_checked": []}) if DN.enabled(cons) else None
+    n = int(L.config(cons).get("threads") or 4)
+    return L.Check("drc", lambda b, scope: {"findings": report_findings(DN.check(b, threads=n)), "scope": None, "not_checked": []}) if DN.enabled(cons) else None
 
 
 def _missing(name, what):
@@ -159,12 +170,19 @@ def _missing(name, what):
 def _signoff_finding(f, hard):
     """A finding of signoff.py (rule, limit, actual, net, items, at, action) as a finding of the loop."""
     rule = str(f.get("rule", "?"))
-    kind = "heat" if rule.startswith("HEAT") else "making" if rule.startswith(MAKING) else "electrical"
+    kind = "open" if rule == "NET_OPEN" else "heat" if rule.startswith("HEAT") else "making" if rule.startswith(MAKING) else "electrical"
     lim, val = f.get("limit"), f.get("actual", f.get("value"))
     num = isinstance(lim, (int, float)) and isinstance(val, (int, float)) and lim
     return L.finding(kind, rule, hard=hard, at=(f.get("at") or [])[:2] or None, items=f.get("items") or (), nets=[f["net"]] if f.get("net") else (),
                      refs={str(i).split(".")[0] for i in f.get("items") or ()}, limit=lim, value=val,
                      missing=min(1.0, abs(val - lim) / abs(lim)) if num else 1.0, action=CURE.get(f.get("action")))
+
+
+def _signoff_gap(u):
+    """A row signoff.py could not check ({check, net, why}), in the loop's words."""
+    if not isinstance(u, dict):
+        return {"check": "signoff", "missing_input": str(u)}
+    return {"check": f"signoff:{u.get('check', '?')}", "missing_input": u.get("why") or u.get("missing_input") or "?", "net": u.get("net") or ""}
 
 
 def signoff_check(cons, work):
@@ -180,7 +198,7 @@ def signoff_check(cons, work):
         r = SO.check(board, cons, work=work)
         if r is None:
             return {"findings": [], "scope": None, "not_checked": [{"check": "signoff", "missing_input": "a Rust compiler (rustc)"}]}
-        nc = [u if isinstance(u, dict) else {"check": "signoff", "missing_input": str(u)} for u in r.get("not_checked") or []]
+        nc = [_signoff_gap(u) for u in r.get("not_checked") or []]
         return {"findings": [_signoff_finding(f, True) for f in r.get("hard") or []] + [_signoff_finding(f, False) for f in r.get("soft") or []],
                 "scope": None, "not_checked": nc}
     return L.Check("signoff", run)
@@ -278,12 +296,18 @@ def _laid_nets(files, cons, seed, budget, board, nets):
     return {"board": out, "changed": {"nets": r["free"]}, "note": f"{len(r['free'])} net(s), {len(r['items'])} item(s) laid, {r['status']}"}
 
 
+def _to_lay(files, board, f):
+    """The nets to take out for a finding, with those of the faults a refused try made.  Never a net that owns a filled area: it
+    reaches every part, and what starves its pad, cuts its island off or leaves its pad open is local, which the area repair takes."""
+    return sorted((set(f["nets"]) | {n for m in f.get("made") or () for n in m["nets"]}) - files.pours(board))
+
+
 def lay_nets(files, cons, seed, budget):
     """The nets of one finding taken out and laid again; the variation is another seed."""
     def run(board, f, v, room):
-        if not f["nets"] or v >= VARIATIONS:
+        if v >= VARIATIONS:
             return None
-        return _laid_nets(files, cons, seed + v, budget, board, f["nets"])
+        return _laid_nets(files, cons, seed + v, budget, board, _to_lay(files, board, f))
     return L.Repair("net", "scoperoute-nets", run, kinds=COPPER)
 
 
@@ -296,7 +320,7 @@ def lay_group(files, cons, seed, budget):
             return None
         k = len(group)
         while k >= 2:
-            res = _laid_nets(files, cons, seed + v, budget, board, sorted({n for g in group[:k] for n in g["nets"]}))
+            res = _laid_nets(files, cons, seed + v, budget, board, sorted({n for g in group[:k] for n in _to_lay(files, board, g)}))
             if res:
                 return res
             k //= 2
@@ -309,7 +333,8 @@ def lay_area(files, cons, seed, budget):
         if not f["box"] or v >= VARIATIONS:
             return None
         m = AREA_MM * (v + 1)
-        box = (f["box"][0] - m, f["box"][1] - m, f["box"][2] + m, f["box"][3] + m)
+        b = [f["box"]] + [g["box"] for g in f.get("made") or () if g["box"]]                # what a refused try made lies inside
+        box = (min(x[0] for x in b) - m, min(x[1] for x in b) - m, max(x[2] for x in b) + m, max(x[3] for x in b) + m)
         out, r = _scoped(files, cons, seed, budget, board, area=box)
         if out and not r["ripped"]:
             files.discard(out)

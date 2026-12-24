@@ -190,6 +190,22 @@ def test_a_finding_of_the_electrical_checks_keeps_rule_place_amount_and_cure():
     g = LP._signoff_finding({"rule": "HEAT_PART", "limit": 125.0, "actual": 150.0, "items": ["Q1"], "at": [3, 3], "action": "add_copper"}, False)
     assert (g["kind"], g["action"], g["hard"]) == ("heat", "adjust", False)
     assert LP._signoff_finding({"rule": "FAB_ANNULAR", "action": "change_footprint"}, True)["kind"] == "making"
+    assert [LP._signoff_finding({"rule": r, "action": "move"}, True)[k] for r, k in (("NET_OPEN", "kind"), ("MASK_DAM", "kind"), ("XTALK", "action"))] == [
+        "open", "making", "parts"]
+
+
+def test_what_the_electrical_checks_could_not_check_is_handed_on_with_its_reason(monkeypatch):
+    import sys
+    import types
+    result = {"hard": [{"rule": "PDN_NECK", "limit": 0.5, "actual": 0.3, "net": "VA", "items": ["U1.1"], "at": [1, 2], "action": "widen"}],
+              "soft": [{"rule": "ROUTE_VIAS", "limit": 2, "actual": 4, "net": "S", "items": [], "at": [3, 4], "action": "reroute"}],
+              "not_checked": [{"check": "pdn", "net": "VB", "why": "no current given for the rail"}]}
+    fake = types.SimpleNamespace(config=lambda cons: {"enable": True}, check=lambda board, cons, work=None: result)
+    monkeypatch.setitem(sys.modules, "fluxplace.signoff", fake)
+    monkeypatch.setattr(sys.modules["fluxplace"], "signoff", fake, raising=False)
+    got = LP.signoff_check({}, None).run("b", None)
+    assert [(f["rule"], f["hard"], f["action"]) for f in got["findings"]] == [("PDN_NECK", True, "net"), ("ROUTE_VIAS", False, "net")]
+    assert got["not_checked"] == [{"check": "signoff:pdn", "missing_input": "no current given for the rail", "net": "VB"}]
 
 
 def test_what_only_kicad_finds_goes_back_in_and_is_written_down_as_an_escape(tmp_path):
@@ -230,6 +246,23 @@ def test_without_a_clean_first_lay_the_start_is_the_rough_lay_only_when_it_is_ne
     monkeypatch.setattr(AR, "apply", lambda board, sol, out, keep=(): shutil.copyfile(worse, out))
     assert LP._first(files, c, bare, LP.Budget(100), log.append)() == bare                   # five faults against four: the input stays
     assert [n for n in os.listdir(files.work) if n.endswith(".kicad_pcb")] == [os.path.basename(start)]
+
+
+def test_a_net_that_owns_a_filled_area_is_never_taken_out_whole(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(LP, "_scoped", lambda files, cons, seed, budget, board, **scope: asked.append(scope) or (None, {}))
+    item = {"description": "Zone [GND] on F.Cu", "pos": {"x": 5, "y": 5}}
+    f = LP._finding({"type": "starved_thermal", "severity": "error", "items": [item]})
+    gap = LP._finding({"items": [item, {"description": "Pad 1 [S1] of R1", "pos": {"x": 6, "y": 5}}]}, True)
+    files = LP.Files(str(tmp_path / "w"))
+    bare = TA.supplies(tmp_path, seed=1, nx=2, ny=2)
+    assert files.pours(bare) == set() and "GND" in files.pours(laid(tmp_path, bare, TA.cons(("In1.Cu", "In2.Cu"))))   # the lay makes the areas
+    files._pours["b"] = {"GND"}
+    assert (f["nets"], f["action"]) == (["GND"], "area")
+    assert LP.lay_nets(files, cons(), 1, LP.Budget(9)).run("b", f, 0, None) is None and asked == []
+    LP.lay_group(files, cons(), 1, LP.Budget(9)).run("b", dict(gap, like=[f]), 0, None)
+    LP.lay_area(files, cons(), 1, LP.Budget(9)).run("b", f, 0, None)
+    assert asked == [{"nets": ["S1"]}, {"area": (3.0, 3.0, 7.0, 7.0)}]
 
 
 def test_a_first_lay_whose_engine_is_killed_leaves_the_input_as_the_start(tmp_path, monkeypatch):

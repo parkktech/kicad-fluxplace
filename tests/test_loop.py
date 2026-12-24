@@ -284,6 +284,33 @@ def test_findings_of_other_rules_that_ask_for_the_same_cure_go_to_a_group_repair
     assert all("courtyards_overlap" not in s or s == ["courtyards_overlap"] for s in seen)
 
 
+def test_a_refused_try_hands_the_fault_it_made_to_the_next_try_of_the_same_repair():
+    seen = []
+
+    def lay(b, f, v, room):
+        seen.append([m["nets"] for m in f["made"]])
+        short = T.fault("drc", "drc", "shorting_items", "net", "n", nets=["B", "C"], at=(2, 1))
+        return {"board": dict(b, faults={} if f["made"] else {"n": short}, tries=b["tries"] + 1), "changed": None}
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", "lay", lay)] + [r for r in p.repairs if r.rung != "net"])
+    rec, _ = run(T.board([T.fault("drc", "drc", "clearance", "none", "c", nets=["A", "B"], at=(1, 1))]), p)
+    steps = [(h["step"], h["kept"]) for h in rec["history"] if h["step"].startswith("net:")]
+    assert rec["state"] == L.PASSED and seen == [[], [["B", "C"]]] and steps == [("net:lay#0", False), ("net:lay#0", True)]
+
+
+def test_steps_that_offer_nothing_do_not_run_past_the_time():
+    now, asked = [0.0], []
+
+    def slow(b, f, v, room):
+        asked.append(v)
+        now[0] += 40.0
+        return None
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", f"slow{i}", slow) for i in (1, 2, 3)] + list(p.repairs))
+    rec = L.Loop(p, seconds=60, clock=lambda: now[0]).run(T.board([T.fault("drc", "drc", "clearance", "net", "c", nets=["A", "B"], at=(1, 1))]))
+    assert rec["state"] == L.BUDGET and len(asked) == 2 and rec["next"].startswith("net:slow3#0")
+
+
 def test_a_repair_that_falls_over_is_written_down_and_the_next_step_cures_the_fault():
     def dies(b, f, v, room):
         raise RuntimeError("engine failed (exit -9)")

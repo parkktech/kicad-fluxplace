@@ -20,7 +20,9 @@ This module only orders calls.  It knows no board format and no rule; the pieces
                                scope says what one try covers, so that nothing is tried twice on one board: "finding" (the one
                                handed in), "group" (it and finding["like"], the other findings that ask for the same cure,
                                nearest first), or "board" (the whole board whatever the finding).  kinds = the kinds of finding
-                               it can cure (None: all); it is never asked about another.
+                               it can cure (None: all); it is never asked about another.  finding["made"] = the hard faults
+                               ({key, nets, refs, box, at}) that refused tries for this finding made on this board: they belong
+                               to the cure, and with a new one among them the same repair is asked once more.
   boards                       digest(board) -> id of the content, discard(board), save(board, path).  A board handle is a value
                                that json can write (a path, a dict).
 
@@ -44,7 +46,8 @@ LOCAL, STARTS, OPTIMIZE = RUNGS[:6], RUNGS[6:], "optimize"
 KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
 PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
 FAILS = (RuntimeError, OSError, subprocess.SubprocessError)      # how a piece says that it could not run at all
-STATE = 3                   # layout of the stored state: a state of another layout is not continued
+MADE_MAX = 4                # so many faults of refused tries are handed on with one finding
+STATE = 4                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
@@ -139,6 +142,12 @@ def counts(view):
     return {k: dict(sorted(v.items())) for k, v in n.items()}
 
 
+def made(old, new):
+    """The hard faults of `new` that `old` did not have, one per key."""
+    had = {key(f) for f in findings(old) if f["hard"]}
+    return list({key(f): f for f in findings(new) if f["hard"] and key(f) not in had}.values())
+
+
 def refusal(old, new):
     """Why the board `new` must not replace `old`, or None."""
     hard = lambda v: collections.Counter(key(f) for f in findings(v) if f["hard"])                 # noqa: E731
@@ -188,7 +197,7 @@ class Loop:
         return {"ident": ident, "round": 0, "spent": 0.0, "phase": "repair", "board": board, "digest": d, "view": view,
                 "best": {"board": board, "digest": d, "rank": list(rank(view))}, "final_ok": None,
                 "variation": 0, "stalls": 0, "dry": 0, "offers": 0, "starts": {}, "seen": [d], "grown": 0, "tried": [],
-                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "failed": self.fails, "history": [], "end": None, "times": {"start": 0.0, "repair": 0.0, "judge": 0.0}}
+                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "failed": self.fails, "made": {}, "history": [], "end": None, "times": {"start": 0.0, "repair": 0.0, "judge": 0.0}}
 
     def _open(self, board, input):
         names = [c.name for c in self.checks] + [f"{p.rung}:{p.name}" for r in self.repairs.values() for p in r]
@@ -251,7 +260,7 @@ class Loop:
     def _asked(self, r, f, v):
         """What a repair offers.  One that fell over offers nothing here; the next step is tried and the failure is written down."""
         try:
-            return r.run(self.s["board"], self._like(f) if f is not None and r.scope == "group" else f, v, self._room())
+            return r.run(self.s["board"], self._handed(f, r), v, self._room())
         except FAILS as e:
             self._failed(f"{r.rung}:{r.name}#{v}", e)
             return None
@@ -315,13 +324,30 @@ class Loop:
         """What one try covers: tried once on a board, whichever finding leads to it."""
         if f is None or r.scope == "board":
             return f"{r.name}|{v}"
-        return f"{_family(f)}|{r.name}|{v}" if r.scope == "group" else f"{_ident(f)}|{r.name}|{v}"
+        more = f"|+{len(self.s['made'].get(_ident(f), ()))}"                  # with the faults of a refused try it is another try
+        return (_family(f) if r.scope == "group" else _ident(f)) + f"|{r.name}|{v}{more}"
+
+    def _handed(self, f, r):
+        """The finding as a repair gets it."""
+        if f is None:
+            return None
+        g = dict(f, made=self.s["made"].get(_ident(f), []))
+        return dict(g, like=self._like(f)) if r.scope == "group" else g
+
+    def _blame(self, f, view):
+        """The hard faults a refused try made join its finding."""
+        if f is None:
+            return
+        have = self.s["made"].setdefault(_ident(f), [])
+        for g in made(self.s["view"], view):
+            if len(have) < MADE_MAX and key(g) not in {m["key"] for m in have}:
+                have.append({"key": key(g), "nets": g["nets"], "refs": g["refs"], "box": g["box"], "at": g["at"]})
 
     def _like(self, f):
-        """`f` with the other open findings that ask for the same cure, the nearest first."""
+        """The other open findings that ask for the same cure as `f`, the nearest first."""
         far = lambda g: (math.dist(f["at"], g["at"]) if f["at"] and g["at"] else math.inf, _ident(g))      # noqa: E731
         same = [g for g in self._targets() if g is not None and g is not f and _family(g) == _family(f)]
-        return dict(f, like=sorted(same, key=far))
+        return sorted(same, key=far)
 
     def _steps(self, f):
         rungs = [OPTIMIZE] if f is None else self._order(f)
@@ -357,7 +383,7 @@ class Loop:
     def _take(self, board, view):
         """`board` becomes the board of the run."""
         s, old = self.s, self.s["board"]
-        s.update(board=board, digest=self.boards.digest(board), view=view, variation=0, stalls=0)
+        s.update(board=board, digest=self.boards.digest(board), view=view, variation=0, stalls=0, made={})
         self.tried.clear()
         if tuple(rank(view)) < tuple(s["best"]["rank"]):
             was, s["best"] = s["best"]["board"], {"board": board, "digest": s["digest"], "rank": list(rank(view))}
@@ -389,6 +415,7 @@ class Loop:
             if s["phase"] == "optimize":                 # the final judge was part of the view: this board has passed too
                 s["final_ok"] = s["digest"]
         else:
+            self._blame(f, view)
             self.boards.discard(res["board"])
         self._row(f"{r.rung}:{r.name}#{v}", _ident(f), why is None, why or res.get("note") or "")
         return why is None
@@ -433,7 +460,7 @@ class Loop:
             p = self._pick()
             if p is None:
                 return self._stall()
-            if self._attempt(*p) is not None:
+            if self._attempt(*p) is not None or self._over():        # a step that offered nothing has cost time all the same
                 return True
 
     # ------------------------------------------------------------------------------------------------------------ the run
@@ -455,6 +482,9 @@ class Loop:
             self.log(f"loop: PASSED after {s['round']} round(s); the rest of the time makes the board better")
         return None
 
+    def _over(self):
+        return self.clock() - self.t0 >= self.seconds
+
     def run(self, board, input=None):
         """Repair `board` (never changed) and return the record; the best board is `record["board"]`.
         `input` names what the run was started from when `board` is made from it: then `board` may be a function that makes the
@@ -463,7 +493,7 @@ class Loop:
         self._open(board, input)
         while True:
             end = self._state()
-            if end is None and self.clock() - self.t0 >= self.seconds:
+            if end is None and self._over():
                 end = PASSED if self.s["phase"] == "optimize" else BUDGET
             if end is None and not self._round():
                 end = PASSED if self.s["phase"] == "optimize" else EXHAUSTED
