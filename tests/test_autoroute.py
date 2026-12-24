@@ -376,10 +376,13 @@ def test_the_plating_goes_to_the_engine(tmp_path):
 
 # ---------------------------------------------------------------- tracks on a board of two layers, input written directly
 def two(size, nets, pads, outline=None):
-    """nets {name: (width, clearance, amps)}; pads [(ref, net, x, y, w, h[, drill])]: with a drill the pad is on both layers."""
+    """nets {name: (width, clearance, amps)}; pads [(ref, net, x, y, w, h[, drill or "B"])]: on the front, with a drill on both
+    layers, with "B" on the back."""
     t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {outline or rect(size[0] / 2, size[1] / 2, *size)}"]
     t += [f"NET {n} S {w} {cl} {a} - 0" for n, (w, cl, a) in nets.items()]
-    t += [f"PAD {p[0]} 1 {p[1]} {3 if len(p) > 6 else 1} {p[6] if len(p) > 6 else 0} 0 {p[2]} {p[3]} {rect(*p[2:6])}" for p in pads]
+    for p in pads:
+        mask, drill = (1, 0) if len(p) < 7 else (2, 0) if p[6] == "B" else (3, p[6])
+        t.append(f"PAD {p[0]} 1 {p[1]} {mask} {drill} 0 {p[2]} {p[3]} {rect(*p[2:6])}")
     return "\n".join(t) + "\n"
 
 
@@ -440,3 +443,18 @@ def test_locked_copper_of_a_net_joins_its_pads(tmp_path):
     pads = [("J1", "A", 5, 5, 1, 1), ("J2", "A", 15, 5, 1, 1), ("@lock", "A", 10, 5, 10, 0.3), ("J3", "A", 25, 5, 1, 1)]
     r, _, _ = engine(tmp_path, two((30, 10), {"A": (0.2, 0.2, 0)}, pads))
     assert clean(r) and all(min(s[0], s[2]) >= 14.5 for s in segs(tmp_path, "A"))       # one link, from the joined piece to the third pad
+
+
+@needs_rust
+def test_a_track_changes_layer_through_the_vias_its_current_needs(tmp_path):
+    r, _, vias = engine(tmp_path, two((40, 20), WIDE, [ENDS[0], ENDS[1] + ("B",), ("R1", "A", 10, 4, 1, 1), ("R2", "A", 30, 4, 1, 1)]))
+    assert vias["W"] >= math.ceil(3 / PW.via_current_a(0.2, 20, 10)) > 1 and r["width_short"] == 0 and clean(r)
+
+
+@needs_rust
+def test_a_layer_change_without_room_for_its_vias_is_counted_as_short(tmp_path):
+    ring = [(f"K{i}_{x}", "A", x, 8.0 + 1.3 * i, 0.8, 0.8, 0.3) for i in range(5) for x in (19, 21)]
+    ring += [("K8", "A", 20, 8.0, 0.8, 0.8, 0.3), ("K9", "A", 20, 13.2, 0.8, 0.8, 0.3)]
+    r, _, vias = engine(tmp_path, two((40, 20), WIDE, [("J1", "W", 20, 10, 0.6, 0.6), ("J2", "W", 20, 11.2, 0.6, 0.6, "B")] + ring))
+    said = [ln for ln in r["notes"] if ln.startswith("width W ")]
+    assert clean(r) and r["width_short"] == 1 and f"{vias['W']} of 5 vias at a layer change" in said[0]

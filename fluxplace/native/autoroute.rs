@@ -81,7 +81,7 @@ fn disc(r: f32, p: f32) -> Vec<(i32, i32)> { let k = (r / p).ceil() as i32; let 
 fn jitter(seed: u32, i: usize) -> f32 { if seed < 2 { return 0. } let mut h = (i as u32 + 1).wrapping_mul(0x9E3779B1) ^ seed.wrapping_mul(0x85EBCA6B); h ^= h >> 15; h = h.wrapping_mul(0xC2B2AE35); h ^= h >> 13; (h % 1000) as f32 / 1000. }
 struct Eng { seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<u16>, occ: Vec<Vec<AtomicU32>>, ov: Vec<AtomicU32>, oh: Vec<AtomicU32>, own: Vec<AtomicU32>,
     hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU32>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u8>>, land0: Vec<Vec<u16>>, lower: Vec<usize>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>, dtv: Vec<Vec<(i32, i32)>>, dvv: Vec<(i32, i32)>, dvh: Vec<(i32, i32)> }
-#[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<u32>, hc: Vec<u32>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32 }
+#[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<u32>, hc: Vec<u32>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize }
 struct Thr { g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, lax: bool, missed: usize }
 impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, lax: false, missed: 0 } } }
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]; const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
@@ -174,7 +174,7 @@ impl Eng {
               std::thread::scope(|s| { for t in th.iter_mut().take(busy) { s.spawn(move || { t.pops = 0; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { break } let mut u = slots[order[i]].lock().unwrap();
                 if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
                 done.fetch_add(1, Relaxed);
-                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0 } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a && !u.plane) } } } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
+                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a && !u.plane) } } } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
             let mut bad = vec![]; let mut sealed = 0; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
             // every unit, not only those just laid: three overlapping nets can hide one overlap from one of them (the sum of the ids fits), and it shows when the third has left
             for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if us[i].sealed > 0 && moved[i] { sealed += 1 } if k > 0 { bad.push(i) } }
@@ -298,12 +298,14 @@ fn main() {
     for i in 0..us.len() { us[i].mate = usize::MAX; let m = q.nets[us[i].net].mate; if m != usize::MAX && !us[i].plane && !us[i].fixed { if let Some(j) = us.iter().position(|v| v.net == m && !v.plane && !v.fixed) { us[i].mate = j } } }
     println!("units {} blind pads {blind}", us.len());
     let left = e.negotiate(&mut us, threads, iters, until, "route", None);
+    via_rows(&q, &e, &mut us, &role, per_via);
     // supplies whose areas were cut in pieces by vias: only the main piece counts, pins on the others look for a new way down
     let mut left = left; let mut pcs: Vec<Vec<u32>> = vec![]; let mut npc = 0; let mut pnet: Vec<u16> = vec![];
     if let (Some(c), Some(g0)) = (coarse.as_ref(), ground) {
         let mut last = usize::MAX;
         let mut stuck = true;
         for round in 0..12 {
+            if round > 0 { via_rows(&q, &e, &mut us, &role, per_via) }
             // the areas are laid through the vias that stand now; the wide corridors of the first plan stay.
             // Once is enough as a rule: pins laid again stand on the main piece and their vias keep off every corridor.
             if stuck {
@@ -360,8 +362,9 @@ fn main() {
     // a net laid as a track narrower than its current or its class asks for is short as well
     let mut short = supplies.iter().filter(|s| s.short()).count();
     for u in us.iter().filter(|u| !u.plane && !u.fixed && !u.paths.is_empty() && matches!(role[u.net], b'S' | b'O')) {
-        let (w, laid) = (need(u.net), e.cls[u.cls].0 * 2.);
-        if laid < w - 0.05 { short += 1; println!("width {} {:.1} A: needs {:.2} mm, reaches {:.2} mm as a track: SHORT", q.nets[u.net].name, q.nets[u.net].amps, w, laid) }
+        let (w, laid, amps) = (need(u.net), e.cls[u.cls].0 * 2., q.nets[u.net].amps);
+        let few = if u.rows && u.fewest > 0 && u.fewest < via_need(amps, per_via) { format!(", {} of {} vias at a layer change", u.fewest, via_need(amps, per_via)) } else { String::new() };
+        if laid < w - 0.05 || !few.is_empty() { short += 1; println!("width {} {:.1} A: needs {:.2} mm, reaches {:.2} mm as a track{few}: SHORT", q.nets[u.net].name, amps, w, laid) }
     }
     let (errs, open) = check(&q, &segs, &vias, &e, &role, &pcs, npc, &pnet);
     let mut o = String::new(); for s in &segs { let _ = writeln!(o, "SEG {} {} {:.4} {:.4} {:.4} {:.4} {:.4}", q.nets[s.0].name, q.layers[s.1].name, s.2[0], s.2[1], s.3[0], s.3[1], s.4); } for v in &vias { let _ = writeln!(o, "VIA {} {:.4} {:.4} {:.4} {:.4}", q.nets[v.0].name, v.1[0], v.1[1], q.vd, q.vh); }
@@ -832,6 +835,53 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
     let mut tot: HashMap<usize, usize> = HashMap::new(); for z in 1..=num as usize { *tot.entry(find(&mut up, z)).or_default() += size[z] } let mut top: HashMap<u16, (usize, usize)> = HashMap::new(); let mut ks: Vec<_> = tot.into_iter().collect(); ks.sort(); for (z, c) in ks { let t = top.entry(net[z]).or_insert((0, 0)); if c > t.0 { *t = (c, z) } }
     let main = (1..=num as usize).filter(|&z| { let r = find(&mut up, z); top[&net[z]].1 == r }).map(|z| z as u32).collect(); (out, num as usize, main, net) }
 // ------------------------------------------------------------------ width of the heavy supplies
+/// Vias a current needs side by side.
+fn via_need(amps: f32, per_via: f32) -> usize { (amps / per_via - 0.01).ceil().clamp(1., 12.) as usize }
+
+/// A track that carries more than one via can: every layer change gets the vias its current needs, in a row a via pitch apart and
+/// joined by the track on both layers. A unit laid again loses its rows and gets them anew; `fewest` is the worst layer change.
+fn via_rows(q: &Input, e: &Eng, us: &mut [Unit], role: &[u8], per_via: f32) {
+    let todo = |u: &Unit| !u.plane && !u.fixed && !u.rows && role[u.net] == b'S' && !u.vias.is_empty() && via_need(q.nets[u.net].amps, per_via) > 1;
+    if !us.iter().any(todo) { return }
+    let mut t = Thr::new(e);
+    let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64);
+    for u in us.iter_mut().filter(|u| todo(u)) {
+        let (want, id) = (via_need(q.nets[u.net].amps, per_via), (u.net + 1) as u32);
+        let free = |l: usize, k: usize| { let s = e.st[u.cls][l * n + k]; (s == FREE || s == id as u16) && foreign(e.occ[u.cls][l * n + k].load(Relaxed), id) == 0 };
+        let site = |k: usize| { let s = e.sv[k]; (s == FREE || s == id as u16) && foreign(e.ov[k].load(Relaxed), id) == 0 && e.oh[k].load(Relaxed) == 0 };
+        let first = u.vias.clone();
+        let (mut vias, mut stubs) = (u.vias.clone(), vec![]);
+        u.fewest = usize::MAX;
+        for &v in &first {
+            let v = v as usize;
+            let layers: Vec<usize> = (0..e.nl).filter(|&l| u.paths.iter().flatten().any(|&m| m as usize == l * n + v)).collect();
+            let mut got = 1;
+            for ring in 1..=3i64 {
+                for d in 0..8 {
+                    if got >= want { break }
+                    let step = (VIA_PITCH / (e.p * if d % 2 == 1 { 1.4142 } else { 1. })).ceil() as i64 * ring;
+                    let at = |i: i64| ((v % e.nx) as i64 + DX[d] as i64 * i, (v / e.nx) as i64 + DY[d] as i64 * i);
+                    let (x, y) = at(step);
+                    if x < 0 || y < 0 || x >= nx || y >= ny { continue }
+                    let line: Vec<usize> = (0..=step).map(|i| { let (x, y) = at(i); (y * nx + x) as usize }).collect();
+                    let c = line[step as usize];
+                    let apart = |&o: &u32| { let (a, b) = ((o as i64 % nx - x) as f32 * e.p, (o as i64 / nx - y) as f32 * e.p); a * a + b * b >= VIA_PITCH * VIA_PITCH - EPS };
+                    if !site(c) || !vias.iter().all(apart) || !layers.iter().all(|&l| line.iter().all(|&k| free(l, k))) { continue }
+                    vias.push(c as u32);
+                    for &l in &layers { stubs.push(line.iter().map(|&k| (l * n + k) as u32).collect::<Vec<u32>>()) }
+                    got += 1;
+                }
+            }
+            u.fewest = u.fewest.min(got);
+        }
+        u.rows = true;
+        if stubs.is_empty() { continue }
+        e.count(u, false);
+        u.vias = vias; u.paths.extend(stubs);
+        e.stamp(&mut t, u);
+    }
+}
+
 /// Current one via carries at the board's temperature rise: IPC-2221 inner conductor, cross-section of the plated barrel.
 fn via_amps(drill: f32, plating: f32, rise: f32) -> f32 {
     let mil2 = std::f32::consts::PI / 4. * ((drill + 2. * plating).powi(2) - drill * drill) / (0.0254 * 0.0254);
