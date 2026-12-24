@@ -9,11 +9,25 @@ have to move or the last resorts.  Nothing here asks a person: the router takes 
     terminals(board, cons)         SRC / LOAD rows from [power] and [[dcdrop]]
     weights(cons, names)           the copper weight of every layer, and which of them the constraints do not state
     router_rows(plan)              rows for the router's input: SUPPLY, SRECT, SVIA
-    links(plan)                    what the placer keeps together, in current order: (from, to, limit_mm, weight)
+    links(plan)                    what the placer keeps together, in current order: (from, to, net, limit_mm, weight)
+    write_moves(plan, path)        links and moves as a file a placer reads without this module (read_moves reads it back)
     lay(board, plan, out)          the plan as filled areas and vias on a board (proof boards and the router's last step)
     judge(board, cons, work)       what the copper on a board carries, measured (native/supplymeasure.rs): the only source of "met"
     ground(board, layers)          pieces and area of the ground on planes, as KiCad fills it: counted before and after lay()
     under_pairs(board, cons, roles) pairs, laid or planned, that have a heavy supply under them on their reference plane
+
+The file for the placer.  plan() and fit() write `supplymoves.txt` beside their other files in `work` (plan["moves_file"]), for
+the plan that stays.  One row a line, words parted by blanks, mm in board coordinates, `#` starts a comment; the head of the
+file says the same:
+    LINK from to net limit_mm weight          keep the centres of the two parts within limit_mm; rows in order of weight
+                                              (current times needed width), so the first pulls hardest
+    MOVE ref dx dy toward limit_mm net why    the plan is short and this part has to move by dx, dy.  why = nearer_its_source
+                                              (toward = the source part, limit_mm = the distance that carries the current) or
+                                              stands_in_the_cut (toward = -, limit_mm = the width that is lacking)
+A file without MOVE rows says that no part has to move for the supplies.  A part the placer may not move (its own list: locks,
+`[lock.at]`, fixed parts, anchors, parts of an intent) is never named in a MOVE row: where the load is held and its source is
+not, the source comes to the load (why = nearer_its_load); where nothing may move, the row goes to plan["held"] and report()
+has a `held` line with the distance that stays.
 
 Two cases per supply.  `current_a` of `[power.NET]` is the current that lasts.  `peak_a` with `peak_s` is a current that is over
 after that many seconds: a trip limit, a start-up or a cranking peak.  The peak comes on copper that is already as warm as the
@@ -375,6 +389,8 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     said = set(p["missing"])
     p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(n.replace(" ", "_"), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
+    p["moves"], p["held"] = free_moves(p["moves"], held_parts(board, cons) if p["moves"] else ())
+    write_moves(p, os.path.join(work, "supplymoves.txt"))
     return p if p["nets"] or p["missing"] else None
 
 
@@ -408,6 +424,54 @@ def links(p):
     for e in p["edges"]:
         out.append((e["from"], e["to"], e["net"], round(max(2.0, 0.5 * e["need"]), 2), round(e["amps"] * e["need"], 2)))
     return sorted(out, key=lambda r: -r[4])
+
+
+MOVES_HEAD = """# supplymoves 1: what a placer does for the heavy supplies.  mm, board coordinates, one row a line.
+# LINK from to net limit_mm weight        keep the centres of the two parts within limit_mm; heaviest first
+# MOVE ref dx dy toward limit_mm net why  move the part by dx, dy; toward = the part it goes to, or -
+#      why = nearer_its_source (limit_mm: the distance that carries the current) | stands_in_the_cut (limit_mm: the width lacking)
+"""
+
+
+def held_parts(board, cons):
+    """The parts no move may name: exactly what the placer itself may not move."""
+    from . import fastplace as FP, routediag as RD
+    return FP.held_parts(RD.load(board), cons or {})
+
+
+def free_moves(moves, held):
+    """-> (the moves a placer can follow, the ones nothing can follow).  A load that is held sends its source instead."""
+    free, stuck = [], []
+    for m in moves:
+        if m["ref"] not in held:
+            free.append(m)
+        elif m["why"] == "nearer_its_source" and m["toward"] not in held:
+            free.append(dict(m, ref=m["toward"], toward=m["ref"], dx=-m["dx"], dy=-m["dy"], why="nearer_its_load"))
+        else:
+            stuck.append(m)
+    return free, stuck
+
+
+def write_moves(p, path):
+    """The links and moves of the plan as the file a placer reads (format: MOVES_HEAD and the module's head).  -> path"""
+    rows = ["LINK {} {} {} {:.2f} {:.2f}".format(*link) for link in links(p)]
+    rows += [f"MOVE {m['ref']} {m['dx']:.2f} {m['dy']:.2f} {m['toward']} {m['limit']:.2f} {m['net']} {m['why']}" for m in p["moves"]]
+    with open(path, "w") as f:
+        f.write(MOVES_HEAD + "".join(row + "\n" for row in rows))
+    p["moves_file"] = path
+    return path
+
+
+def read_moves(path):
+    """-> (links as links() gives them, moves as plan["moves"] holds them) of a file written by write_moves."""
+    found, moves = [], []
+    with open(path) as f:
+        for w in (line.split("#")[0].split() for line in f):
+            if w[:1] == ["LINK"]:
+                found.append((w[1], w[2], w[3], float(w[4]), float(w[5])))
+            elif w[:1] == ["MOVE"]:
+                moves.append({"ref": w[1], "dx": float(w[2]), "dy": float(w[3]), "toward": w[4], "limit": float(w[5]), "net": w[6], "why": w[7]})
+    return found, moves
 
 
 def _behind(plan):
@@ -754,6 +818,8 @@ def report(p):
     lines += [f"WARN {net}: {text}" for net, text in p.get("doubts") or []]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
     lines += [f"move {m['ref']} by {m['dx']:.1f}, {m['dy']:.1f} mm ({m['why'].replace('_', ' ')}, {m['net']})" for m in p["moves"]]
+    lines += [f"held {m['ref']}: may not move ({m['why'].replace('_', ' ')}, {m['net']}), " + (f"{math.hypot(m['dx'], m['dy']):.1f} mm too far from {m['toward']}"
+              if m["toward"] != "-" else f"{m['limit']:.1f} mm of width stay lacking") for m in p.get("held") or []]
     lines += [f"last resort {r['kind']} for {r['net']} {r['from']} -> {r['to']}: {r['text']}" for r in p["last_resort"]]
     return lines
 
@@ -946,4 +1012,5 @@ def fit(txt, board, cons, work, out, log=None, clearance=0.2, **opts):
     p["plans"] = plans
     p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged, clearance))
     p["fail"] += under_pairs(out, cons, p["roles"])
+    write_moves(p, os.path.join(work, "supplymoves.txt"))            # of the plan that stays, not of the last one tried
     return p

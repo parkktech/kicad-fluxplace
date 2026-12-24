@@ -839,3 +839,38 @@ def test_a_current_above_what_feeds_or_fuses_it_is_told(tmp_path):
     rows = SP.terminals(board, c)
     c["power"]["VP"]["fuse_a"] = 1.0
     assert SP.terminals(board, c) == rows                              # a doubt changes no row the plan is sized by
+
+
+def test_the_moves_are_a_file_a_placer_reads_without_the_plan(tmp_path):
+    made = SB.channel(tmp_path, wide=3.5)
+    tight, _, _ = solve(tmp_path, made, asks={"wider": {("VP", "U2"): 1.6}, "tight": {}})
+    path = tight["moves_file"]
+    assert path == str(tmp_path / "supplymoves.txt") and open(path).read().startswith(SP.MOVES_HEAD)
+    found, moves = SP.read_moves(path)
+    assert found == SP.links(tight) and [(m["ref"], m["toward"], m["net"], m["why"]) for m in moves] == [("U2", "U1", "VP", "nearer_its_source")]
+    for m, n in zip(moves, tight["moves"]):
+        assert {k: m[k] for k in ("dx", "dy", "limit")} == pytest.approx({k: n[k] for k in ("dx", "dy", "limit")}, abs=0.006)
+    room, _, _ = solve(tmp_path, made)                                # the next plan needs no move: the file says so, no row is left over
+    assert SP.read_moves(path) == (SP.links(room), [])
+    rows = [line.split() for line in open(path) if not line.startswith("#")]
+    assert rows and all(r[0] == "LINK" and len(r) == 6 for r in rows)
+
+
+def test_a_part_the_placer_may_not_move_is_not_told_to_move(tmp_path):
+    made = SB.channel(tmp_path, wide=3.5)
+    ask = {"wider": {("VP", "U2"): 1.6}, "tight": {}}
+    free, board, c = solve(tmp_path, made, asks=ask)
+    (m,) = free["moves"]
+    assert (m["ref"], m["toward"], m["why"]) == ("U2", "U1", "nearer_its_source") and free["held"] == []
+    assert SP.free_moves([m], {"U9"}) == ([m], [])
+    c["lock"] = {"at": {"U2": [0, 0]}}                                # the load is held: its source comes to it, the same way back
+    turned = solve(tmp_path, (board, c), asks=ask)[0]
+    (t,) = turned["moves"]
+    assert (t["ref"], t["toward"], t["why"]) == ("U1", "U2", "nearer_its_load") and (t["dx"], t["dy"]) == (-m["dx"], -m["dy"])
+    assert SP.read_moves(turned["moves_file"])[1][0]["ref"] == "U1"
+    c["lock"]["at"]["U1"] = [0, 0]                                    # both held: no row for the placer, and the report says what stays
+    none = solve(tmp_path, (board, c), asks=ask)[0]
+    assert none["moves"] == [] and [h["ref"] for h in none["held"]] == ["U2"] and SP.read_moves(none["moves_file"])[1] == []
+    assert "held U2: may not move (nearer its source, VP), %.1f mm too far from U1" % math.hypot(m["dx"], m["dy"]) in SP.report(none)
+    cut = {"ref": "C7", "dx": 1.0, "dy": 0.0, "toward": "-", "limit": 2.5, "net": "VP", "why": "stands_in_the_cut"}
+    assert SP.free_moves([cut], {"C7"}) == ([], [cut])
