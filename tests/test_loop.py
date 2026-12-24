@@ -1,0 +1,237 @@
+"""loop: findings drive the repairs until every check passes; one test per promise of the loop, on stand-in pieces (looptoy.py)."""
+import copy
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+import looptoy as T
+from fluxplace import loop as L
+
+
+def run(b, p=None, seconds=1e9, store=None, clock=None, **kw):
+    log = []
+    lp = L.Loop(p or T.pieces(**kw), seconds=seconds, store=store, log=log.append, **({"clock": clock} if clock else {}))
+    return lp.run(b), log
+
+
+def kept(rec):
+    return [(h["step"].split(":")[0], h["target"].split("|")[1]) for h in rec["history"] if h["kept"]]
+
+
+def test_a_fault_of_every_kind_is_cured_and_the_board_passes():
+    b = T.board(T.planted())
+    before = copy.deepcopy(b)
+    rec, log = run(b)
+    assert rec["state"] == L.PASSED and rec["exit"] == 0 and not rec["left"] and not rec["not_checked"]
+    assert sorted(kept(rec)) == sorted((x["cure"], x["rule"]) for x in T.planted())
+    assert b == before                                                            # the input is never changed
+    assert any("PASSED" in ln for ln in log) and all(ln.startswith("loop: ") for ln in log)
+
+
+def test_the_worst_finding_comes_first_and_every_kept_step_is_better():
+    rec, _ = run(T.board(T.planted()))
+    first = rec["history"][0]
+    assert first["target"].split("|")[1] in ("hole_clearance", "starved_thermal", "return_path_slot", "courtyards_overlap")    # missing 1.0
+    hard = [sum(h["hard"].values()) for h in rec["history"] if h["kept"]]
+    assert hard == sorted(hard, reverse=True) and hard[-1] == 0
+
+
+def test_a_repair_that_fails_goes_one_rung_up():
+    calls = []
+    rec, _ = run(T.board([T.fault("drc", "drc", "courtyards_overlap", "parts", refs=["R7", "U2"])]), calls=calls)
+    assert [c[2] for c in calls] == ["adjust", "net", "area", "supplies", "parts"]
+    assert [h["kept"] for h in rec["history"]] == [False] * 4 + [True] and rec["state"] == L.PASSED
+
+
+def test_nothing_is_tried_twice_on_the_same_board():
+    calls = []
+    run(T.board(T.planted()), calls=calls)
+    assert len(calls) == len(set(calls))
+
+
+def test_a_refused_step_is_undone_exactly():
+    bad = T.fault("drc", "drc", "clearance", "area", nets=["X"])
+    f = T.fault("signoff", "electrical", "pair_uncoupled", "net", nets=["D+", "D-"], breaks={"0": [bad]})
+    p = T.pieces()
+    b = T.board([f])
+    lp = L.Loop(p, seconds=1e9)
+    lp._open(b)
+    lp.t0 = 0
+    d = lp.s["digest"]
+    assert lp._attempt(*lp._pick()) is False                                      # adjust: cures nothing -> not better
+    assert lp._attempt(*lp._pick()) is False                                      # net: cures the pair but a clearance fault is new
+    assert lp.s["history"][-1]["why"].startswith("new hard fault: drc|clearance")
+    assert lp.s["digest"] == d and p.boards.digest(lp.s["board"]) == d and p.boards.dropped == 2
+
+
+def test_a_piece_that_changes_the_board_it_was_given_is_stopped():
+    def run_(b, f, v, room):
+        b["tries"] += 1
+        return {"board": b, "changed": None}
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("adjust", "in-place", run_)])
+    with pytest.raises(RuntimeError, match="changed the board it was given"):
+        run(T.board(T.planted()), p)
+
+
+def test_what_cured_a_kind_of_finding_is_tried_first_the_next_time():
+    calls = []
+    two = [T.fault("signoff", "electrical", "return_path_slot", "area", name=n, nets=[n], at=[x, 40]) for n, x in (("CLK", 20), ("STB", 60))]
+    rec, _ = run(T.board(two), calls=calls)
+    rungs = [c[2] for c in calls]
+    assert rungs == ["adjust", "net", "area", "area"] and rec["state"] == L.PASSED
+    assert rec["learned"]["cured"]["electrical|return_path_slot"]["area"] == [2, 2]
+
+
+def test_a_rung_that_never_cures_a_kind_goes_last():
+    calls = []
+    many = [T.fault("drc", "drc", "clearance", "net", name=f"c{i}", nets=[f"N{i}"], at=[10 * i, 5]) for i in range(5)]
+    run(T.board(many), calls=calls, without=())
+    assert [c[2] for c in calls].count("adjust") == 1                              # tried once, then net is known to cure it
+
+
+def test_a_place_that_keeps_failing_gets_more_room():
+    tight = T.fault("drc", "drc", "clearance", "region", nets=["A", "B"], at=[22, 31], room=2.5)
+    rec, _ = run(T.board([tight]))
+    assert rec["state"] == L.PASSED
+    assert rec["learned"]["room"] and rec["learned"]["room"][0][0] == [20.0, 30.0, 25.0, 35.0] and rec["learned"]["room"][0][1] >= 2.5
+
+
+def test_a_stall_raises_the_variation_and_is_not_an_end():
+    f = T.fault("signoff", "electrical", "pair_uncoupled", "net", nets=["D+", "D-"], **{"from": 2})
+    rec, _ = run(T.board([f]))
+    assert rec["state"] == L.PASSED and rec["history"][-1]["step"] == "net:toy-net#2"
+
+
+def test_a_stall_opens_another_placement_and_only_then_a_larger_board():
+    calls = []
+    f = [T.fault("drc", "drc", "courtyards_overlap", "placement", refs=["U1", "U2"], index=1),
+         T.fault("drc", "drc", "clearance", "board", nets=["A", "B"])]
+    rec, _ = run(T.board(f), calls=calls, placements=2, steps=2, top=0)
+    starts = [(c[2], c[3]) for c in calls if c[1] is None]
+    assert starts == [("placement", 0), ("placement", 1), ("placement", 2), ("board", 0)]
+    assert rec["state"] == L.PASSED and rec["larger_board_steps"] == 1
+
+
+def test_what_kicad_finds_goes_back_in_and_is_written_down_as_an_escape():
+    late = T.fault("kicad", "drc", "hole_to_hole", "area", nets=["VA"], at=[33, 9])
+    rec, log = run(T.board(T.planted()[:2] + [late]))
+    assert rec["state"] == L.PASSED
+    assert [(e["rule"], e["at"], e["nets"]) for e in rec["escapes"]] == [("hole_to_hole", [33, 9], ["VA"])]
+    assert any("final judge: 1 fault" in ln for ln in log) and any("final judge: clean" in ln for ln in log)
+
+
+def test_a_check_without_its_input_is_never_a_pass():
+    rec, _ = run(T.board(T.planted()[:1], no_input=[["signoff", "[power.VB] max_current_ma"]]))
+    assert rec["state"] == L.NOT_CHECKED and rec["exit"] == 1 and not rec["left"]
+    assert rec["not_checked"] == [{"check": "signoff", "missing_input": "[power.VB] max_current_ma"}]
+
+
+def test_a_repair_cannot_cure_a_fault_by_taking_the_input_from_its_check():
+    f = T.fault("signoff", "electrical", "supply_width", "adjust", nets=["VB"], loses=[["signoff", "the copper of VB"]])
+    rec, _ = run(T.board([f]), top=0)
+    assert rec["state"] == L.EXHAUSTED and rec["exit"] == 1 and len(rec["left"]) == 1
+    assert rec["history"][0]["why"].startswith("a check lost its input")
+
+
+def test_a_need_that_cannot_be_met_ends_with_its_proof():
+    f = T.fault("signoff", "heat", "pad_current", "board", nets=["VM"], proof="6 A through a pad rated for 3 A")
+    calls = []
+    rec, _ = run(T.board([f] + T.planted()[:1]), calls=calls)
+    assert rec["state"] == L.IMPOSSIBLE and rec["exit"] == 1
+    assert [x["proof"] for x in rec["left"]] == ["6 A through a pad rated for 3 A"] and all(c[1] != L.key(T.as_finding(f)) for c in calls)
+
+
+def test_when_no_piece_has_anything_further_the_end_is_exhausted_not_passed():
+    rec, _ = run(T.board([T.fault("drc", "drc", "clearance", "nothing", nets=["A", "B"])]), placements=1, steps=1)
+    assert rec["state"] == L.EXHAUSTED and rec["exit"] == 1 and rec["left"][0]["rule"] == "clearance" and rec["larger_board_steps"] == 1
+
+
+def test_a_missing_piece_is_passed_over_and_named():
+    rec, _ = run(T.board(T.planted()), without=("net",), top=0)
+    assert rec["state"] == L.EXHAUSTED and [x["rule"] for x in rec["left"]] == ["pair_uncoupled"]
+    rec, _ = run(T.board(T.planted()[:1]), top=-1)                               # every piece says "not here"
+    assert rec["cannot"]["adjust:toy-adjust"] >= 1 and rec["state"] == L.EXHAUSTED
+
+
+def test_only_what_changed_is_judged_again():
+    scopes = []
+    run(T.board(T.planted()[:2]), scopes=scopes)
+    first, later = scopes[:4], [s for s in scopes[4:] if s[0] != "kicad"]
+    assert all(s is None for _, s in first) and all(s is not None for _, s in later[:4])
+    assert later[0][1]["nets"] in (["TIE_A"], ["VA"])
+
+
+def test_the_time_left_after_a_pass_makes_the_board_better_but_never_breaks_it():
+    moves = [{"name": "shorter", "gain": 2.0},
+             {"name": "tighter", "gain": 5.0, "breaks": [T.fault("drc", "drc", "clearance", "net", nets=["Q"])]},
+             {"name": "fewer vias", "gain": 1.0},
+             {"name": "over the slot", "gain": 4.0, "breaks": [T.fault("kicad", "drc", "copper_edge_clearance", "net", nets=["Z"])]}]
+    rec, _ = run(T.board(T.planted()[:2], cost=20.0), moves=moves)
+    assert rec["state"] == L.PASSED and rec["exit"] == 0 and rec["rank"] == [0, 0, 0, 0, 0, 17.0]
+    assert rec["board"]["done"] == ["shorter", "fewer vias"] and not rec["board"]["faults"]
+    undone = [h["why"] for h in rec["history"] if h["step"].startswith("optimize") and not h["kept"]]
+    assert len(undone) >= 2 and {w.split(":")[0] for w in undone} == {"new hard fault"}
+
+
+def test_soft_findings_are_worked_on_only_after_the_pass():
+    soft = T.fault("look", "look", "acute_corner", "adjust", nets=["S1"], hard=False, missing=0.5)
+    rec, _ = run(T.board(T.planted()[:2] + [soft]))
+    steps = [h["target"].split("|")[1] for h in rec["history"] if h["kept"]]
+    assert steps[-1] == "acute_corner" and rec["state"] == L.PASSED and rec["counts"] == {"hard": {}, "soft": {}}
+
+
+def test_the_budget_ends_with_the_best_board_what_is_left_and_the_next_repair(tmp_path):
+    clock = T.Clock()
+    p = T.pieces()
+    lp = L.Loop(p, seconds=7, store=L.FileStore(str(tmp_path / "s" / "state.json")), clock=clock)
+    tick = lp._round
+    lp._round = lambda: (tick(), setattr(clock, "now", clock.now + 1))[0]
+    rec = lp.run(T.board(T.planted()))
+    assert rec["state"] == L.BUDGET and rec["exit"] == 1 and rec["rounds"] == 7 and len(rec["left"]) == 6
+    assert rec["next"] == "net:toy-net#0 on drc|starved_thermal|VA|C4@(6, 1)"
+    assert len(rec["board"]["faults"]) == 6 and os.path.exists(tmp_path / "s" / "state.json")
+
+
+def test_a_stopped_run_continues_to_the_same_result(tmp_path):
+    whole, _ = run(T.board(T.planted()))
+    store, clock = L.FileStore(str(tmp_path / "state.json")), T.Clock()
+    parts = []
+    for _ in range(40):
+        lp = L.Loop(T.pieces(), seconds=4, store=store, clock=clock)
+        tick = lp._round
+        lp._round = lambda tick=tick: (tick(), setattr(clock, "now", clock.now + 1))[0]
+        parts.append(lp.run(T.board(T.planted())))
+        if parts[-1]["state"] != L.BUDGET:
+            break
+    strip = lambda rec: [(h["step"], h["target"], h["kept"]) for h in rec["history"]]            # noqa: E731
+    assert len(parts) > 2 and parts[-1]["state"] == L.PASSED
+    assert strip(parts[-1]) == strip(whole) and parts[-1]["board"] == whole["board"]
+
+
+def test_same_input_same_sequence():
+    a, _ = run(T.board(T.planted()), placements=2, steps=1)
+    b, _ = run(T.board(T.planted()), placements=2, steps=1)
+    assert a["history"] == b["history"] and a["board"] == b["board"]
+
+
+def test_another_input_starts_again(tmp_path):
+    store = L.FileStore(str(tmp_path / "state.json"))
+    run(T.board(T.planted()[:1]), store=store)
+    rec, log = run(T.board(T.planted()[:2]), store=store)
+    assert not any("continuing" in ln for ln in log) and rec["state"] == L.PASSED and rec["rounds"] >= 2
+
+
+def test_the_progress_line_counts_per_kind():
+    _, log = run(T.board(T.planted()))
+    assert "hard 8 (drc 3, electrical 3, making 1, silk 1) soft 0 not-checked 0 | adjust:toy-adjust#0 drc|courtyards_overlap||R7,U2@(14, 2) -> undone: not better" in log[0]
+
+
+def test_a_finding_of_an_unknown_kind_is_refused():
+    with pytest.raises(ValueError):
+        L.finding("cosmetic", "x")
+    with pytest.raises(ValueError):
+        L.finding("drc", "x", action="pray")

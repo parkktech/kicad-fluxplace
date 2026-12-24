@@ -1,0 +1,434 @@
+"""loop: one board repaired until every check passes, then made better with the time that is left.
+
+Why: placer, router, supply planner and the checks each did their part once and wrote a report; what was left was repaired by
+hand.  Here the findings of all checks drive the repairs: the worst finding gets the cheapest repair that can cure it, only what
+changed is judged again, and a repair is kept only when no hard fault is new and the total is better.  A repair that fails goes
+one rung up and is never repeated unchanged; a stall raises the variation or opens another start, it is not an end.
+
+This module only orders calls.  It knows no board format and no rule; the pieces are handed in (looppieces.py holds today's):
+
+  Check(name, run, final)      run(board, scope) -> {"findings": [finding()], "not_checked": [{"check", "missing_input"}], "cost": x,
+                               "scope": the scope it judged or None for the whole board}.  scope = {"nets", "refs", "box"} of what
+                               the last repair changed, None = everything.  not_checked is always the complete list.
+                               final = the closing judge (KiCad's own check): run when all others pass; what it finds goes back in
+                               as findings and is written down as an escape of the other checks.
+  Repair(rung, name, run)      run(board, finding, variation, room) -> {"board": a NEW board, "changed": scope or None, "note"} or
+                               None (cannot cure this, or no further variation: also none for any higher one).  The board handed in
+                               is never changed: undo is dropping the new one, and the loop verifies it.  room = [(box, factor)]:
+                               places where repairs kept failing, to be given more room.  Rungs "placement" and "board" get
+                               finding None and make a new start; rung "optimize" gets finding None once everything has passed.
+  boards                       digest(board) -> id of the content, discard(board), save(board, path).  A board handle is a value
+                               that json can write (a path, a dict).
+
+End states: PASSED = every check ran and passed and the final judge is clean (exit 0).  Everything else is exit 1 with the best
+board saved, what is left and the repair it would try next: BUDGET (time), IMPOSSIBLE (every fault left carries a proof),
+NOT_CHECKED (a check lacks an input: named), EXHAUSTED (every repair of every rung said it has nothing further).
+No limit is relaxed here and no finding is dropped: the loop has no access to either.
+
+Same pieces + same board + same seed = same sequence of rounds; the clock only cuts it.  The state is written after every round,
+and a run with the same input continues where the last one stopped.
+"""
+import collections
+import json
+import os
+import time
+
+RUNGS = ("adjust", "net", "area", "supplies", "parts", "region", "placement", "board")
+LOCAL, STARTS, OPTIMIZE = RUNGS[:6], RUNGS[6:], "optimize"
+KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
+PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
+CELL_MM = 5.0               # grid of the history cost
+DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
+
+Check = collections.namedtuple("Check", "name run final", defaults=(False,))
+Repair = collections.namedtuple("Repair", "rung name run")
+Pieces = collections.namedtuple("Pieces", "boards checks repairs")
+
+
+def config(cons):
+    return ((cons or {}).get("flow") or {}).get("loop") or {}
+
+
+def finding(kind, rule, hard=True, at=None, box=None, items=(), nets=(), refs=(), limit=None, value=None, missing=1.0, action=None,
+            proof=None):
+    """One fault as every piece reports it.  missing = how far it is from its limit, > 0, in units of the limit."""
+    if kind not in KINDS or (action is not None and action not in RUNGS):
+        raise ValueError(f"finding: unknown kind or action ({kind}, {action})")
+    if box is None and at is not None:
+        box = [at[0], at[1], at[0], at[1]]
+    return {"kind": kind, "rule": rule, "hard": bool(hard), "at": list(at) if at else None, "box": list(box) if box else None,
+            "items": sorted(items), "nets": sorted(nets), "refs": sorted(refs), "limit": limit, "value": value,
+            "missing": max(float(missing), 1e-9), "action": action, "proof": proof}
+
+
+def _cell(f):
+    b = f.get("box")
+    return None if not b else (int((b[0] + b[2]) / 2 // CELL_MM), int((b[1] + b[3]) / 2 // CELL_MM))
+
+
+def key(f):
+    """What a fault is, wherever its copper lies now: the same fault after a repair has the same key."""
+    who = ",".join(f["nets"]) + "|" + ",".join(f["refs"])
+    return f"{f['kind']}|{f['rule']}|{who if who != '|' else _cell(f)}"
+
+
+def _ident(f):
+    return "-" if f is None else f"{key(f)}@{_cell(f)}"
+
+
+def _apart(a, b):
+    return a[0] > b[2] or b[0] > a[2] or a[1] > b[3] or b[1] > a[3]
+
+
+def touches(f, scope):
+    """Whether a finding lies in what a repair changed."""
+    if scope is None:
+        return True
+    if set(f["nets"]) & set(scope.get("nets") or ()) or set(f["refs"]) & set(scope.get("refs") or ()):
+        return True
+    return bool(scope.get("box") and f.get("box") and not _apart(f["box"], scope["box"]))
+
+
+def _worst_first(f):
+    return (not f["hard"], -f["missing"], KINDS.index(f["kind"]), key(f), f.get("at") or [])
+
+
+def findings(view):
+    return sorted((f for c in view.values() for f in c["findings"]), key=_worst_first)
+
+
+def unchecked(view):
+    return [u for c in view.values() for u in c["not_checked"]]
+
+
+def rank(view):
+    """Lower is better, hard faults before everything: (hard, their missing sum, not checked, soft, their sum, cost)."""
+    fs = findings(view)
+    hard, soft = [f for f in fs if f["hard"]], [f for f in fs if not f["hard"]]
+    return (len(hard), round(sum(f["missing"] for f in hard), 6), len(unchecked(view)), len(soft),
+            round(sum(f["missing"] for f in soft), 6), round(sum(c["cost"] for c in view.values()), 6))
+
+
+def counts(view):
+    n = {"hard": collections.Counter(), "soft": collections.Counter()}
+    for f in findings(view):
+        n["hard" if f["hard"] else "soft"][f["kind"]] += 1
+    return {k: dict(sorted(v.items())) for k, v in n.items()}
+
+
+def refusal(old, new):
+    """Why the board `new` must not replace `old`, or None."""
+    hard = lambda v: collections.Counter(key(f) for f in findings(v) if f["hard"])                 # noqa: E731
+    fresh = hard(new) - hard(old)
+    if fresh:
+        return "new hard fault: " + sorted(fresh)[0]
+    lost = collections.Counter(json.dumps(u, sort_keys=True) for u in unchecked(new)) - \
+        collections.Counter(json.dumps(u, sort_keys=True) for u in unchecked(old))
+    if lost:
+        return "a check lost its input: " + sorted(lost)[0]
+    return None if rank(new) < rank(old) else "not better"
+
+
+class FileStore:
+    """The state of a run as one JSON file, replaced whole."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return None
+        with open(self.path) as f:
+            return json.load(f)
+
+    def save(self, state):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = f"{self.path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(state, f, indent=1)
+        os.replace(tmp, self.path)
+
+
+class Loop:
+    def __init__(self, pieces, seconds=600.0, seed=1, store=None, log=None, clock=time.monotonic):
+        self.boards, self.checks = pieces.boards, list(pieces.checks)
+        self.repairs = {r: [p for p in pieces.repairs if p.rung == r] for r in RUNGS + (OPTIMIZE,)}
+        self.seconds, self.seed, self.store, self.clock = float(seconds), seed, store, clock
+        self.log = log or (lambda m: None)
+        self.s = None
+
+    # ------------------------------------------------------------------------------------------------------------ state
+
+    def _fresh(self, board, ident):
+        view = self._judge(board, None, None, final=False)
+        d = self.boards.digest(board)
+        return {"ident": ident, "round": 0, "spent": 0.0, "phase": "repair", "board": board, "digest": d, "view": view,
+                "best": {"board": board, "digest": d, "rank": list(rank(view))}, "final_ok": None,
+                "variation": 0, "stalls": 0, "dry": 0, "offers": 0, "starts": {}, "seen": [d], "grown": 0, "tried": [],
+                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "history": [], "end": None}
+
+    def _input(self, board):
+        names = [c.name for c in self.checks] + [f"{p.rung}:{p.name}" for r in self.repairs.values() for p in r]
+        return {"input": self.boards.digest(board), "seed": self.seed, "pieces": names}
+
+    def _open(self, board):
+        ident, old = self._input(board), self.store.load() if self.store else None
+        if old and old.get("ident") == ident and old.get("end") != PASSED and self._there(old):
+            self.s = dict(old, end=None)
+            self.log(f"loop: continuing at round {old['round']} ({old['spent']:.0f} s spent so far)")
+        else:
+            self.s = self._fresh(board, ident)
+        self.tried = set(self.s["tried"])
+
+    def _there(self, old):
+        """The boards a stored state names are still what they were."""
+        try:
+            return all(self.boards.digest(b["board"]) == b["digest"] for b in (old, old["best"]))
+        except OSError:
+            return False
+
+    def _save(self):
+        if self.store:
+            self.s["tried"] = sorted(self.tried)
+            self.store.save(self.s)
+
+    def _held(self):
+        return {self.s["digest"], self.s["best"]["digest"]}
+
+    def _release(self, board):
+        if self.boards.digest(board) not in self._held():
+            self.boards.discard(board)
+
+    # ------------------------------------------------------------------------------------------------------------ judging
+
+    def _judge(self, board, changed, old, final):
+        """Every check on `board`: on what changed where the check can, the rest of its findings carried over."""
+        view = {}
+        for c in self.checks:
+            if c.final and not final:
+                continue
+            prev = (old or {}).get(c.name)
+            r = c.run(board, changed if prev is not None else None)
+            fs, scope = list(r["findings"]), r.get("scope")
+            if scope is not None and prev is not None:
+                fs = [f for f in prev["findings"] if not touches(f, scope)] + fs
+            view[c.name] = {"findings": sorted(fs, key=_worst_first), "not_checked": list(r.get("not_checked") or []),
+                            "cost": float(r.get("cost", prev["cost"] if prev else 0.0))}
+        return view
+
+    def _armed(self):
+        """The final judge has open findings, or everything has passed: from then on it judges every candidate too."""
+        mine = [self.s["view"].get(c.name) for c in self.checks if c.final]
+        return self.s["phase"] == "optimize" or any(v and (v["findings"] or v["cost"]) for v in mine)
+
+    def _final(self):
+        """All other checks pass: the closing judge.  What it finds is an escape of ours and goes back in as findings."""
+        s = self.s
+        s["view"] = self._judge(s["board"], None, None, final=True)
+        fresh = [f for c in self.checks if c.final for f in s["view"][c.name]["findings"] if f["hard"]]
+        for f in fresh:
+            s["escapes"].append({"round": s["round"], "rule": f["rule"], "kind": f["kind"], "at": f["at"], "items": f["items"],
+                                 "nets": f["nets"], "refs": f["refs"]})
+        s["final_ok"] = None if fresh else s["digest"]
+        self.log(f"loop: final judge: {len(fresh)} fault(s) the other checks did not report" if fresh else "loop: final judge: clean")
+
+    # ------------------------------------------------------------------------------------------------------------ learning
+
+    def _order(self, f):
+        """Local rungs for a finding: what cured its kind before first, then the suggested one, then cheapest first; a rung that
+        never cured this kind goes last."""
+        mem = self.s["mem"].get(f"{f['kind']}|{f['rule']}", {})
+
+        def place(rung):
+            tries, cures = mem.get(rung, (0, 0))
+            if cures:
+                return (0, -cures / tries, LOCAL.index(rung))
+            if tries >= DEMOTE_AFTER:
+                return (3, 0, LOCAL.index(rung))
+            return (1 if rung == f.get("action") else 2, 0, LOCAL.index(rung))
+        return sorted(LOCAL, key=place)
+
+    def _learn(self, f, rung, kept):
+        if f is None:
+            return
+        m = self.s["mem"].setdefault(f"{f['kind']}|{f['rule']}", {}).setdefault(rung, [0, 0])
+        m[0] += 1
+        m[1] += int(kept)
+        if not kept and _cell(f) is not None:
+            c = "%d,%d" % _cell(f)
+            self.s["heat"][c] = self.s["heat"].get(c, 0) + 1
+
+    def _room(self):
+        out = []
+        for c, n in sorted(self.s["heat"].items()):
+            i, j = (int(v) for v in c.split(","))
+            out.append(([i * CELL_MM, j * CELL_MM, (i + 1) * CELL_MM, (j + 1) * CELL_MM], 1.0 + 0.5 * n))
+        return out
+
+    # ------------------------------------------------------------------------------------------------------------ one round
+
+    def _sig(self, f, r, v):
+        return f"{_ident(f)}|{r.name}|{v}"
+
+    def _steps(self, f):
+        rungs = [OPTIMIZE] if f is None else self._order(f)
+        for v in range(self.s["variation"] + 1):
+            for rung in rungs:
+                for r in self.repairs[rung]:
+                    if self._sig(f, r, v) not in self.tried:
+                        yield r, v
+
+    def _targets(self):
+        fs = findings(self.s["view"])
+        if self.s["phase"] == "optimize":
+            return [f for f in fs if not f["hard"]] + [None]
+        return [f for f in fs if f["hard"] and not f.get("proof")]
+
+    def _pick(self):
+        for f in self._targets():
+            for r, v in self._steps(f):
+                return f, r, v
+        return None
+
+    def _row(self, what, target, kept, why=""):
+        s = self.s
+        n = counts(s["view"])
+        row = {"round": s["round"], "t": round(s["spent"] + self.clock() - self.t0, 1), "hard": n["hard"], "soft": n["soft"],
+               "not_checked": len(unchecked(s["view"])), "step": what, "target": target, "kept": kept, "why": why}
+        s["history"].append(row)
+        per = lambda d: f"{sum(d.values())}" + (" (" + ", ".join(f"{k} {v}" for k, v in d.items()) + ")" if d else "")    # noqa: E731
+        self.log(f"loop: round {row['round']} {row['t']:.1f}s hard {per(n['hard'])} soft {per(n['soft'])} not-checked {row['not_checked']}"
+                 f" | {what} {target} -> {'kept' if kept else 'undone'}{': ' + why if why else ''}")
+
+    def _take(self, board, view):
+        """`board` becomes the board of the run."""
+        s, old = self.s, self.s["board"]
+        s.update(board=board, digest=self.boards.digest(board), view=view, variation=0, stalls=0)
+        self.tried.clear()
+        if tuple(rank(view)) < tuple(s["best"]["rank"]):
+            was, s["best"] = s["best"]["board"], {"board": board, "digest": s["digest"], "rank": list(rank(view))}
+            self._release(was)
+        self._release(old)
+
+    def _attempt(self, f, r, v):
+        """One repair tried and judged. -> True kept, False undone, None when the piece has nothing to offer here."""
+        s = self.s
+        self.tried.add(self._sig(f, r, v))
+        res = r.run(s["board"], f, v, self._room())
+        if res is None:
+            s["cannot"][f"{r.rung}:{r.name}"] = s["cannot"].get(f"{r.rung}:{r.name}", 0) + 1
+            return None
+        s["offers"] += 1
+        s["round"] += 1
+        view = self._judge(res["board"], res.get("changed"), s["view"], final=self._armed())
+        why = refusal(s["view"], view)
+        if self.boards.digest(s["board"]) != s["digest"]:
+            raise RuntimeError(f"loop: repair {r.name} changed the board it was given; undo would not be exact")
+        self._learn(f, r.rung, why is None)
+        if why is None:
+            self._take(res["board"], view)
+            if s["phase"] == "optimize":                 # the final judge was part of the view: this board has passed too
+                s["final_ok"] = s["digest"]
+        else:
+            self.boards.discard(res["board"])
+        self._row(f"{r.rung}:{r.name}#{v}", _ident(f), why is None, why or res.get("note") or "")
+        return why is None
+
+    def _new_start(self):
+        """Another placement, or as the last rung a larger board: a new start, judged whole.  The best board so far stays kept."""
+        s = self.s
+        for rung in STARTS:
+            for r in self.repairs[rung]:
+                i = s["starts"].get(r.name, 0)
+                res = None if i < 0 else r.run(s["board"], None, i, self._room())
+                s["starts"][r.name] = i + 1 if res else -1
+                if not res:
+                    continue
+                d = self.boards.digest(res["board"])
+                if d in s["seen"]:
+                    self.boards.discard(res["board"])
+                    continue
+                s["seen"].append(d)
+                s["offers"] += 1
+                s["round"] += 1
+                s["grown"] += rung == "board"
+                self._take(res["board"], self._judge(res["board"], None, None, final=False))
+                self._row(f"{rung}:{r.name}#{i}", "new start", True, res.get("note") or "")
+                return True
+        return False
+
+    def _stall(self):
+        """Nothing left to try on this board at this variation. -> False only when no piece has anything further to offer."""
+        s = self.s
+        s["dry"] = 0 if s["offers"] else s["dry"] + 1
+        s["offers"] = 0
+        if s["dry"] >= 2 or (s["dry"] and s["phase"] == "optimize"):
+            return False
+        s["stalls"] += 1
+        if s["phase"] == "optimize" or s["stalls"] % 2 or not self._new_start():
+            s["variation"] += 1
+        return True
+
+    def _round(self):
+        while True:
+            p = self._pick()
+            if p is None:
+                return self._stall()
+            if self._attempt(*p) is not None:
+                return True
+
+    # ------------------------------------------------------------------------------------------------------------ the run
+
+    def _state(self):
+        """The end state reached, or None while there is work."""
+        s = self.s
+        hard = [f for f in findings(s["view"]) if f["hard"]]
+        if hard:
+            return IMPOSSIBLE if all(f.get("proof") for f in hard) else None
+        if s["final_ok"] != s["digest"]:
+            self._final()
+            return self._state()
+        if unchecked(s["view"]):
+            return NOT_CHECKED
+        if s["phase"] != "optimize":
+            s.update(phase="optimize", variation=0, stalls=0, dry=0, offers=1)
+            self.tried.clear()
+            self.log(f"loop: PASSED after {s['round']} round(s); the rest of the time makes the board better")
+        return None
+
+    def run(self, board):
+        """Repair `board` (never changed) and return the record; the best board is `record["board"]`."""
+        self.t0 = self.clock()
+        self._open(board)
+        while True:
+            end = self._state()
+            if end is None and self.clock() - self.t0 >= self.seconds:
+                end = PASSED if self.s["phase"] == "optimize" else BUDGET
+            if end is None and not self._round():
+                end = PASSED if self.s["phase"] == "optimize" else EXHAUSTED
+            if end:
+                return self._end(end)
+            self._save()
+
+    def _next(self):
+        p = self._pick()
+        if p:
+            return f"{p[1].rung}:{p[1].name}#{p[2]} on {_ident(p[0])}"
+        return "variation " + str(self.s["variation"] + 1) + " of every rung, then another placement, then a larger board"
+
+    def _end(self, end):
+        s = self.s
+        s["spent"] += self.clock() - self.t0
+        s["end"] = end
+        out = s["board"] if end == PASSED else s["best"]["board"]             # after a pass every kept board has passed
+        view = s["view"] if end == PASSED else self._judge(out, None, None, final=True)
+        left = [dict(f, key=key(f)) for f in findings(view)]
+        rec = {"state": end, "exit": 0 if end == PASSED else 1, "board": out, "rounds": s["round"], "seconds": round(s["spent"], 1),
+               "rank": list(rank(view)), "counts": counts(view), "left": left, "not_checked": unchecked(view),
+               "next": None if end == PASSED else self._next(), "escapes": s["escapes"], "learned": {"cured": s["mem"], "room": self._room()},
+               "cannot": s["cannot"], "larger_board_steps": s["grown"], "history": s["history"]}
+        self._save()
+        n = rec["counts"]
+        self.log(f"loop: {end} after {rec['rounds']} round(s), {rec['seconds']:.1f} s: hard {sum(n['hard'].values())}, "
+                 f"soft {sum(n['soft'].values())}, not checked {len(rec['not_checked'])}" + (f"; next: {rec['next']}" if rec["next"] else ""))
+        return rec
