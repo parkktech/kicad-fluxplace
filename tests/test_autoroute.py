@@ -312,12 +312,12 @@ def field(skip=lambda x, y: False):
 LIGHT = {"VA": 0.5, "VB": 0.5, "VC": 0.5}
 
 
-def engine(tmp_path, text):
+def engine(tmp_path, text, seconds=40, log=None):
     """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}."""
     txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
     with open(txt, "w") as f:
         f.write(text)
-    r = AR._run(AR.binary(), txt, sol, {"threads": 2, "seconds": 40, "seed": 1}, None, None)
+    r = AR._run(AR.binary(), txt, sol, {"threads": 2, "seconds": seconds, "seed": 1}, None, log)
     w = {}
     for ln in r["notes"]:
         m = re.match(r"width (\S+) .*needs ([0-9.]+) mm, reaches ([0-9.]+) mm.*pads allow ([0-9.]+) mm", ln)
@@ -372,3 +372,71 @@ def test_large_pads_side_by_side_keep_their_copper_under_a_heavier_supply(tmp_pa
 def test_the_plating_goes_to_the_engine(tmp_path):
     _, rows = lines(crossing(tmp_path), tmp_path, cons(), "RULE")
     assert len(rows[0]) == 10 and float(rows[0][9]) == PW._plating_um() / 1000
+
+
+# ---------------------------------------------------------------- tracks on a board of two layers, input written directly
+def two(size, nets, pads, outline=None):
+    """nets {name: (width, clearance, amps)}; pads [(ref, net, x, y, w, h[, drill])]: with a drill the pad is on both layers."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {outline or rect(size[0] / 2, size[1] / 2, *size)}"]
+    t += [f"NET {n} S {w} {cl} {a} - 0" for n, (w, cl, a) in nets.items()]
+    t += [f"PAD {p[0]} 1 {p[1]} {3 if len(p) > 6 else 1} {p[6] if len(p) > 6 else 0} 0 {p[2]} {p[3]} {rect(*p[2:6])}" for p in pads]
+    return "\n".join(t) + "\n"
+
+
+def segs(tmp_path, net):
+    return [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"SEG {net} ")]
+
+
+def clean(r):
+    return r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"] + r["open"] == 0
+
+
+WIDE = {"W": (0.2, 0.2, 3), "A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}
+ENDS = [("J1", "W", 5, 10, 2, 2), ("J2", "W", 35, 10, 2, 2)]
+
+
+@needs_rust
+def test_a_track_is_as_wide_as_its_current_needs(tmp_path):
+    r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + [("R1", "A", 10, 4, 1, 1), ("R2", "A", 30, 4, 1, 1)]))
+    need = PW.ipc2221_width_mm(3, 10, 1, False)
+    assert need > 0.8 and max(s[4] for s in segs(tmp_path, "W")) >= need and r["width_short"] == 0 and clean(r)
+
+
+@needs_rust
+def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short(tmp_path):
+    fence = [(f"F{i}_{x}", "AB"[i % 2], x, 1.0 + 1.8 * i, 0.8, 0.8, 0.4) for i in range(11) for x in (20, 24)]
+    r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + fence))
+    said = [ln for ln in r["notes"] if ln.startswith("width W ")]
+    assert clean(r) and r["width_short"] == 1 and len(said) == 1 and said[0].endswith("SHORT")
+    assert float(re.search(r"reaches ([0-9.]+) mm", said[0]).group(1)) == max(s[4] for s in segs(tmp_path, "W"))
+
+
+@needs_rust
+def test_the_wider_clearance_of_two_nets_holds_at_a_pad(tmp_path):
+    pads = [("J1", "A", 5, 6, 1, 1), ("J2", "A", 35, 6, 1, 1)] + [(f"K{i}", "H", 20, 3 + 3 * i, 0.8, 0.8) for i in range(3)]
+    r, _, _ = engine(tmp_path, two((40, 12), {"A": (0.15, 0.15, 0), "H": (0.3, 0.5, 0)}, pads))
+    assert clean(r), [ln for ln in r["notes"]]
+
+
+@needs_rust
+def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
+    pads = [("J1", "A", 6, 6, 1, 1), ("J2", "A", 34, 6, 1, 1), ("J3", "B", 8, 9, 1, 1), ("J4", "B", 32, 9, 1, 1)]
+    r, _, _ = engine(tmp_path, two((40, 30), {"A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads, outline="4 0 0 20 10 40 0 20 30"))
+    inside = lambda x, y: y > 0.5 * min(x, 40 - x) + 0.5 and y < 1.5 * min(x, 40 - x)       # noqa: E731
+    assert clean(r) and all(inside(s[0], s[1]) and inside(s[2], s[3]) for n in "AB" for s in segs(tmp_path, n))
+
+
+@needs_rust
+def test_the_areas_do_not_work_past_the_time_given(tmp_path):
+    said = []
+    parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field()
+    r, _, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VP=9), parts), seconds=0, log=said.append)
+    assert any(ln.startswith("autoroute: corridors 0:") for ln in said) and not any(re.match(r"autoroute: corridors [1-9]", ln) for ln in said)
+    assert "conflicts" in r and "open" in r                            # out of time it still says what is left
+
+
+@needs_rust
+def test_locked_copper_of_a_net_joins_its_pads(tmp_path):
+    pads = [("J1", "A", 5, 5, 1, 1), ("J2", "A", 15, 5, 1, 1), ("@lock", "A", 10, 5, 10, 0.3), ("J3", "A", 25, 5, 1, 1)]
+    r, _, _ = engine(tmp_path, two((30, 10), {"A": (0.2, 0.2, 0)}, pads))
+    assert clean(r) and all(min(s[0], s[2]) >= 14.5 for s in segs(tmp_path, "A"))       # one link, from the joined piece to the third pad
