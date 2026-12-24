@@ -1,0 +1,191 @@
+"""Synthetic boards with heavy supplies (pure text, generic names): a large one in the proportions of a controller with a 48 A
+feed, and small ones that each force one decision of the supply plan."""
+import json
+import random
+
+import pcbgen as PG
+
+EIGHT = ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu"]
+PLANES = ("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")
+IDS = {"F.Cu": 0, "B.Cu": 2, **{f"In{i}.Cu": 2 + 2 * i for i in range(1, 7)}}
+
+
+def thru(num, dx, dy, net, size, drill):
+    return f'(pad "{num}" thru_hole circle (at {dx} {dy}) (size {size} {size}) (drill {drill}) (layers "*.Cu") (net "{net}"))'
+
+
+def stud(ref, x, y, net, n=4, size=6.0, drill=3.2, pitch=8.0):
+    """A connector: n round pins of one supply in a column, and a ground pin beside each."""
+    pads = []
+    for i in range(n):
+        dy = (i - (n - 1) / 2) * pitch
+        pads += [thru(str(2 * i + 1), 0, dy, net, size, drill), thru(str(2 * i + 2), -pitch, dy, "GND", size, drill)]
+    return PG.fp(ref, x, y, pads)
+
+
+def power(ref, x, y, vin, vout="", w=6.0, h=7.0, ground=True):
+    """A switch, regulator or load: a large pad on each of its supplies, a ground pad and four small pins."""
+    pads = [PG.pad("1", -w / 2 - 0.6, 0, vin, w, h)]
+    if vout:
+        pads.append(PG.pad("2", w / 2 + 0.6, 0, vout, w, h))
+    if ground:
+        pads.append(PG.pad("3", 0 if vout else w / 2 + 0.2, h / 2 + 1.6, "GND", 2.0, 1.2))
+    pads += [PG.pad(str(4 + i), -w + 1.2 * i, -h / 2 - 1.2, "", 0.6, 1.0) for i in range(4)]
+    return PG.fp(ref, x, y, pads)
+
+
+def edge(pts):
+    return "".join(f'(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+                   for a, b in zip(pts, pts[1:] + pts[:1]))
+
+
+def keepout(x0, y0, x1, y1, layers="*.Cu"):
+    return (f'(zone (net 0) (net_name "") (layers "{layers}") (name "wall") (hatch edge 0.5) '
+            f'(keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) '
+            f'(polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n')
+
+
+def make(tmp_path, body, outline, layers=EIGHT, name="b.kicad_pcb", via=(0.6, 0.3)):
+    """The board file and its project (net class, least sizes).  `outline`: (w, h) or a list of corner points."""
+    pts = outline if isinstance(outline, list) else [(0, 0), (outline[0], 0), (outline[0], outline[1]), (0, outline[1])]
+    p = PG.board(tmp_path, body, name=name, edge=edge(pts))
+    t = open(p).read()
+    old = t[t.index("(layers (0"):t.index("\n", t.index("(layers (0"))]
+    open(p, "w").write(t.replace(old, "(layers " + " ".join(f'({IDS[n]} "{n}" signal)' for n in layers) + ' (25 "Edge.Cuts" user))', 1))
+    cls = {"name": "Default", "track_width": 0.15, "clearance": 0.15, "via_diameter": via[0], "via_drill": via[1], "diff_pair_gap": 0.25, "diff_pair_width": 0.2}
+    least = {"min_clearance": 0.15, "min_track_width": 0.15, "min_via_diameter": via[0], "min_through_hole_diameter": via[1],
+             "min_hole_clearance": 0.25, "min_hole_to_hole": 0.25, "min_copper_edge_clearance": 0.5, "min_via_annular_width": 0.125}
+    with open(p[:-len("kicad_pcb")] + "kicad_pro", "w") as f:
+        json.dump({"board": {"design_settings": {"rules": least}}, "net_settings": {"classes": [cls]}}, f)
+    return p
+
+
+def cons(supplies, layers=EIGHT, planes=PLANES, small=("V3",), seconds=60, peaks=None, **kw):
+    """Constraints: `supplies` = {net: (source part, {load part: amps or None})}; a load with None has no declared current.
+    `peaks` = {net: (amps, seconds)}: the short case of a supply beside the current that lasts."""
+    c = {"flow": {"autoroute": dict({"enable": True, "threads": 4, "seconds": seconds, "seed": 1}, **kw)},
+         "preroute": {"plane_layers": [n for n in layers if n in planes], "signal_layers": [n for n in layers if n not in planes]},
+         "stackup": {"layers": [{"name": n, "type": "copper", "weight_oz": 2 if n in planes else 1} for n in layers]},
+         "power": {n: {"pour": True, "max_current_ma": 500} for n in small}, "dcdrop": []}
+    for net, (src, loads, *total) in supplies.items():
+        amps = total[0] if total else sum(a for a in loads.values() if a)
+        c["power"][net] = {"pour": True, "max_current_ma": round(amps * 1000), "source": src}
+        c["dcdrop"] += [{"net": net, "from": src, "to": ref, "current_a": a} for ref, a in loads.items() if a]
+    for net, (amps, secs) in (peaks or {}).items():
+        c["power"][net].update(peak_a=amps, peak_s=secs)
+    return c
+
+
+# ------------------------------------------------------------------ the large board
+# net: (amps, source, its place, {load: (amps, place)});  a part that is the load of one supply and the source of the next
+# appears once, with both pads.  `SPREAD`: sources and loads far apart, as a placer without a supply term leaves them.
+BIG = {
+    "VBAT": ("J1", {"UA": 22.0, "UB": 9.0, "UC": 9.0, "QD": 8.0}),
+    "VSW": ("UA", {"MA": 12.0, "MB": 10.0}),
+    "VA": ("UB", {"LA": 3.0, "LB": 3.0, "UF": 3.0}),
+    "VB": ("UC", {"UE": 4.5, "LC": 4.5}),
+    "VC": ("QD", {"LD": 2.3, "LE": 3.0}),
+    "VD": ("UE", {"LF": 5.0}),
+    "VE": ("UF", {"LG": 2.4, "LH": 2.0}),
+}
+SPREAD = {"J1": (14, 80), "UA": (97, 30), "UB": (60, 101), "UC": (97, 96), "QD": (42, 44), "MA": (142, 24), "MB": (142, 62),
+          "LA": (62, 146), "LB": (92, 142), "UF": (30, 138), "UE": (130, 96), "LC": (136, 126), "LD": (22, 18), "LE": (62, 14),
+          "LF": (148, 150), "LG": (14, 118), "LH": (14, 150)}
+NEAR = {"J1": (14, 80), "UA": (34, 62), "UB": (34, 92), "UC": (34, 108), "QD": (34, 46), "MA": (64, 56), "MB": (64, 70),
+        "LA": (60, 88), "LB": (60, 100), "UF": (50, 124), "UE": (62, 112), "LC": (50, 136), "LD": (50, 30), "LE": (64, 40),
+        "LF": (84, 112), "LG": (72, 124), "LH": (72, 136)}
+
+
+def big_parts(at):
+    """The power parts of the large board at the places `at`."""
+    out_of = {src: net for net, (src, _) in BIG.items()}
+    in_of = {ref: net for net, (_, loads) in BIG.items() for ref in loads}
+    body = stud("J1", *at["J1"], "VBAT")
+    for ref in sorted(set(in_of) | set(out_of) - {"J1"}):
+        size = (8.0, 9.0) if ref in ("UA", "MA", "MB") else (6.0, 7.0)
+        body += power(ref, *at[ref], in_of[ref], out_of.get(ref, ""), *size)
+    return body
+
+
+def filler(size, holes, seed=1, pitch=(6.0, 5.0), supply="V3"):
+    """Small parts over the whole board except around `holes` (x, y, half width, half height): ICs with signals to their neighbours,
+    resistors on those signals and capacitors on the small supply.  -> (text, count)"""
+    rnd = random.Random(seed)
+    nx, ny = int((size[0] - 8) / pitch[0]), int((size[1] - 8) / pitch[1])
+    free = lambda x, y: not any(abs(x - hx) < hw and abs(y - hy) < hh for hx, hy, hw, hh in holes)      # noqa: E731
+    cells = [(i, j) for j in range(ny) for i in range(nx) if free(5 + pitch[0] * i, 5 + pitch[1] * j)]
+    ics = [c for c in cells if (c[0] + c[1]) % 2 == 0]
+    index = {c: k for k, c in enumerate(ics)}
+    nets = {c: ["GND", supply] for c in ics}
+    for (i, j) in ics:
+        for other in ((i + 1, j + 1), (i + 2, j), (i - 1, j + 1)):
+            if other in index:
+                for k in range(2):
+                    name = f"S{index[(i, j)]}_{index[other]}_{k}"
+                    nets[(i, j)].append(name)
+                    nets[other].append(name)
+    body, count = "", 0
+    for c in cells:
+        x, y = 5 + pitch[0] * c[0], 5 + pitch[1] * c[1]
+        if c in index:
+            v = nets[c]
+            rnd.shuffle(v)
+            body += PG.ic(f"U{100 + index[c]}", x, y, v, pitch=0.5)
+        else:
+            near = [n for d in ((1, 0), (-1, 0), (0, 1), (0, -1)) for n in nets.get((c[0] + d[0], c[1] + d[1]), [])[2:]]
+            a = rnd.choice(near) if near and count % 3 else supply
+            body += PG.two(f"{'R' if a != supply else 'C'}{200 + count}", x, y, a, "GND")
+        count += 1
+    return body, count
+
+
+def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb"):
+    """160 x 160 mm, 8 layers (4 planes of 2 oz, 4 signal layers of 1 oz), seven supplies from 48 A to 4.4 A, some 680 parts.
+    -> (board, constraints, part count)"""
+    at = NEAR if near else SPREAD
+    body = big_parts(at)
+    holes = [(x, y, 13 if ref != "J1" else 14, 9 if ref != "J1" else 20) for ref, (x, y) in at.items()]
+    text, count = filler((160, 160), holes, seed) if fill else ("", 0)
+    return make(tmp_path, body + text, (160, 160), name=name), cons(BIG), count + len(at)
+
+
+# ------------------------------------------------------------------ small boards, one decision each
+def channel(tmp_path, amps=12.0, wide=5.0, layers=EIGHT, planes=PLANES):
+    """A source and a load 40 mm apart with a wall across the board between them that leaves one channel `wide` mm open."""
+    y0 = 15 - wide / 2
+    body = power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + keepout(29, 0.2, 31, y0) + keepout(29, y0 + wide, 31, 29.8)
+    return make(tmp_path, body, (60, 30), layers=layers), cons({"VP": ("U1", {"U2": amps})}, layers=layers, planes=planes)
+
+
+def tree(tmp_path, loads=(6.0, 3.0, 1.5), unknown=False):
+    """One source and loads in a row behind each other: every branch carries only what lies behind it."""
+    body = power("U1", 10, 12, "VP")
+    for i, _ in enumerate(loads):
+        body += power(f"U{i + 2}", 30 + 20 * i, 12, "VP")
+    if unknown:
+        body += power("U9", 30, 30, "VP")
+    draws = {f"U{i + 2}": a for i, a in enumerate(loads)}
+    c = cons({"VP": ("U1", dict(draws, **({"U9": None} if unknown else {})), sum(loads) + (2.0 if unknown else 0))})
+    return make(tmp_path, body, (40 + 20 * len(loads), 40 if unknown else 24)), c
+
+
+def neck(tmp_path, amps=40.0, waist=6.0):
+    """The outline itself narrows between source and load: no placement and no layer gives the width."""
+    a, b = 20 - waist / 2, 20 + waist / 2
+    pts = [(0, 0), (30, 0), (30, a), (40, a), (40, 0), (70, 0), (70, 40), (40, 40), (40, b), (30, b), (30, 40), (0, 40)]
+    body = power("U1", 14, 20, "VP", w=8.0, h=9.0) + power("U2", 56, 20, "VP", w=8.0, h=9.0)
+    return make(tmp_path, body, pts), cons({"VP": ("U1", {"U2": amps})})
+
+
+def crowd(tmp_path, amps=20.0):
+    """A row of through-hole pins of other nets stands across the way between source and load: they have to step aside."""
+    pins = "".join(PG.fp(f"J{i}", 30, 2.2 + 2.0 * i, [thru("1", 0, 0, f"N{i}", 1.7, 1.0)]) for i in range(13))
+    tails = "".join(PG.two(f"R{i}", 36, 2.2 + 2.0 * i, f"N{i}", "GND") for i in range(13))
+    body = power("U1", 12, 14, "VP") + power("U2", 48, 14, "VP") + pins + tails
+    return make(tmp_path, body, (60, 28)), cons({"VP": ("U1", {"U2": amps})})
+
+
+def two_supplies(tmp_path):
+    """Two supplies that cross: each needs most of the board's width, on planes they have to share."""
+    body = (power("U1", 8, 20, "VP") + power("U2", 52, 20, "VP") + power("U3", 30, 6, "VQ", ground=False) + power("U4", 30, 35, "VQ", ground=False))
+    return make(tmp_path, body, (60, 41)), cons({"VP": ("U1", {"U2": 14.0}), "VQ": ("U3", {"U4": 9.0})})
