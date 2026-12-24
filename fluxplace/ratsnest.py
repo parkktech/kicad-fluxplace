@@ -14,6 +14,8 @@ import math
 
 import numpy as np
 
+from . import nativeplan as NP
+
 EPS = 1e-9            # orientation tolerance, relative to the two edge lengths (sine of the angle)
 Q = 1e6               # distances equal to the nanometre are a tie
 
@@ -131,15 +133,18 @@ class Net:
         self.pads_of = [np.where(self.body == k)[0] for k in range(nbody)]
         self.nets_of = [np.unique(self.net[p]) for p in self.pads_of]
         self.pose = None
+        self.native = None                 # nativeplan.py: where the arrays above are
         self.tot = 0
         self.old = None                    # (bodies, their poses, slots, a, b, ia, ib, pads, wx, wy, total)
-        self.rank = []
-        self.still = []                    # nets whose tree no move can change: two pads, or all pads on one body
+        self.ranks = np.zeros(len(self.net), int)                             # per pad: the order of its identity within its net
+        self.still = np.zeros(nn, bool)    # nets whose tree no move can change: two pads, or all pads on one body
         for k in range(nn):
             v = range(self.p0[k], self.p0[k + 1])
-            self.still.append(len(v) == 2 or len(set(self.body[self.p0[k]:self.p0[k + 1]])) == 1)
-            r = {p: i for i, p in enumerate(sorted(v, key=lambda p: self.ids[p]))}
-            self.rank.append([r[p] for p in v])
+            self.still[k] = len(v) == 2 or len(set(self.body[self.p0[k]:self.p0[k + 1]])) == 1
+            self.ranks[sorted(v, key=lambda p: self.ids[p])] = np.arange(len(v))
+
+    def __getstate__(self):
+        return dict(self.__dict__, native=None)
 
     def _pads(self, bodies):
         return np.concatenate([self.pads_of[k] for k in bodies]) if len(bodies) else np.zeros(0, int)
@@ -152,6 +157,13 @@ class Net:
         self.wx[p] = X[k] + self.rx[p] * c + self.ry[p] * s
         self.wy[p] = Y[k] - self.rx[p] * s + self.ry[p] * c
 
+    def _spans(self, nets, act):
+        L = NP.lib()
+        if L:
+            return NP.rats_span(L, self, nets, act)
+        for k in nets:
+            self._span(k, act)
+
     def _span(self, k, act):
         p0, p1, e0, e1 = self.p0[k], self.p0[k + 1], self.e0[k], self.e0[k + 1]
         if e1 == e0:
@@ -163,8 +175,7 @@ class Net:
         pads = range(p0, p1)
         if act is not None:
             pads = [p for p in pads if act[self.body[p]]]
-        rk = self.rank[k]
-        ed = mst([(self.wx[p], self.wy[p]) for p in pads], [rk[p - p0] for p in pads])
+        ed = mst([(self.wx[p], self.wy[p]) for p in pads], [self.ranks[p] for p in pads])
         n = len(ed)
         if n:
             i = np.fromiter((pads[a] for a, _ in ed), int, n)
@@ -178,6 +189,9 @@ class Net:
 
     def _against(self, sl):
         """crossings of the edges in slots `sl` with every other edge, pairs inside `sl` once."""
+        L = NP.lib()
+        if L:
+            return NP.rats_count(L, self, sl)
         sl = sl[~np.isnan(self.a[sl, 0]) & ~self.mute[sl]]
         if not len(sl):
             return 0
@@ -190,15 +204,20 @@ class Net:
         mine = np.isin(near, sl)
         return int(hit.sum()) - int(hit[:, mine].sum()) // 2
 
+    def _total(self):
+        L = NP.lib()
+        if L:
+            return NP.rats_count(L, self)
+        ok = ~np.isnan(self.a[:, 0]) & ~self.mute
+        return _self_count(self.a[ok], self.b[ok], self.en[ok])
+
     def rebuild(self, X, Y, T, active=None):
         """everything afresh (the reference of the tests)."""
         act = np.ones(self.nbody, bool) if active is None else np.asarray(active, bool).copy()
         self._place(np.arange(len(self.net)), np.asarray(X, float), np.asarray(Y, float), np.asarray(T))
-        for k in range(len(self.e0) - 1):
-            self._span(k, None if act.all() else act)
+        self._spans(np.arange(len(self.e0) - 1), None if act.all() else act)
         self.pose = np.stack([np.asarray(X, float), np.asarray(Y, float), np.asarray(T, float), act.astype(float)], 1)
-        ok = ~np.isnan(self.a[:, 0]) & ~self.mute
-        self.tot = _self_count(self.a[ok], self.b[ok], self.en[ok])
+        self.tot = self._total()
         self.old = None
         return np.arange(self.nbody)
 
@@ -229,8 +248,7 @@ class Net:
         before = self._against(sl)
         self._place(pd, new[:, 0], new[:, 1], new[:, 2])
         al = None if act.all() else act
-        for k in nets:
-            self._span(k, al)
+        self._spans(nets, al)
         self.tot += self._against(sl) - before
         self.pose[ch] = new[ch]
         self.old = old

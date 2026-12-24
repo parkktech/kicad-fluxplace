@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np  # noqa: E402
-from fluxplace import boardfile as BF, globalroute as GR, nativeplan as NP, pocket as PK  # noqa: E402
+from fluxplace import boardfile as BF, corridor as CO, geom as GM, globalroute as GR, nativeplan as NP, pocket as PK, ratsnest as RN  # noqa: E402
 
 COPPER = ["F.Cu", "In1.Cu", "B.Cu"]
 NETS = ["", "A", "B", "C", "D"]
@@ -170,3 +170,59 @@ def test_the_global_router_takes_the_same_paths(both):
         got = [c["path"] for r in n.routes.values() for c in r["conns"]]
         paths, missed = paths + sum(map(bool, got)), missed + got.count(None)
     assert paths > 1000 and missed > 5
+
+
+def test_the_ratsnest_and_the_lanes_follow_a_search_alike(both):
+    """random moves, turns, rejects and absent bodies, on a coarse grid (ties, touches, collinear edges) or free."""
+    def search(seed):
+        rng = random.Random(seed)
+        nb, nn, grid = rng.randint(2, 40), rng.randint(1, 60), rng.random() < 0.5
+        step = (lambda v: round(v)) if grid else (lambda v: v)
+        pads = [(k, rng.randrange(nb), step(rng.uniform(-3, 3)), step(rng.uniform(-3, 3)), (f"U{rng.randrange(99)}", str(c), c)) for k in range(nn) for c in range(rng.randint(1, 9))]
+        N = RN.Net([p[1] for p in pads], [p[2] for p in pads], [p[3] for p in pads], [p[0] for p in pads], [p[4] for p in pads], nb, [rng.random() < .1 for _ in range(nn)])
+        B = {"bbox": (0, 0, 61, 47), "edge": [], "zones": [{"keepout": True, "no_tracks": True, "pts": [(5, 5), (19, 5), (19, 30)]}]}
+        blocks = list(zip(*[(rng.randrange(nb), rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(.1, 2)) for _ in range(rng.choice((0, 1, 80)))])) or ([], [], [], [])
+        C = CO.Corridor(B, N, [rng.choice((.2, .5, 6.0)) for _ in range(nn)], blocks, 2)
+        X, Y = (np.array([float(step(rng.uniform(-5, 65))) for _ in range(nb)]) for _ in range(2))
+        T, act, seen = np.zeros(nb, int), np.ones(nb, bool), []
+        for k in range(60):
+            keep = X.copy(), Y.copy(), T.copy(), act.copy()
+            for b in rng.sample(range(nb), min(nb, rng.choice((1, 1, 2, 20)))):
+                X[b], Y[b], T[b], act[b] = X[b] + step(rng.gauss(0, 8)), Y[b] + step(rng.gauss(0, 8)), rng.choice((0, 90, 180, 270)), rng.random() < .9
+            N.update(X, Y, T, act)
+            if k == 40:
+                C.restart()
+            H, V, cap = (C.short(), *C.fields())[1:]
+            seen.append((N.count(), N.count_of([k % nn, (k + 1) % nn]) if nn > 1 else 0, C.val, H.tobytes(), V.tobytes(), cap.tobytes(),
+                         N.a.tobytes(), N.b.tobytes(), N.ia.tolist(), N.ib.tolist()))
+            if rng.random() < .6:
+                X, Y, T, act = keep
+        return seen
+    crossings = short = 0
+    for seed in range(120):
+        n, p = both(lambda: search(seed))
+        assert n == p, seed
+        crossings, short = crossings + n[-1][0], short + (n[-1][2] > 0)
+    assert crossings > 10000 and short > 60
+
+
+def test_a_hash_lists_the_overlaps_in_a_fixed_order():
+    rng = random.Random(4)
+    box = lambda: (lambda x, y: (x, y, x + rng.uniform(0, 9), y + rng.uniform(0, 9)))(rng.uniform(0, 40), rng.uniform(0, 40))
+    H, now = GM.Hash(3.0), {}
+    for _ in range(600):
+        k = ("U%d" % rng.randrange(60), rng.randrange(3))
+        if rng.random() < .3:
+            H.remove(k)
+            now.pop(k, None)
+        else:
+            now[k] = (box(), rng.choice("FB"))
+            H.add(k, *now[k])
+        q, gap, skip = box(), rng.choice((0.0, 0.3, -0.001)), {("U1", 0), k}
+        got = list(H.hits(q, "F", gap, ignore=skip))
+        assert len(set(got)) == len(got)
+        assert set(got) == {k for k, (r, s) in now.items() if s == "F" and k not in skip and GM.overlap(r, q, gap)}
+        fresh = GM.Hash(3.0)
+        for k in rng.sample(sorted(now), len(now)):
+            fresh.add(k, *now[k])
+        assert got == list(fresh.hits(q, "F", gap, ignore=skip))

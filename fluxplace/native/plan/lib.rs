@@ -1,8 +1,10 @@
 //! Inner loops of the checks and planners that run before routing, as a library that fluxplace/nativeplan.py loads.
 //! Every function gives the same bits as the numpy code it stands in for (tests/test_nativeplan.py).
 mod cells;
+mod corridor;
 mod field;
 mod flood;
+mod rats;
 mod sexpr;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -117,6 +119,107 @@ pub unsafe extern "C" fn plan_cells(
 #[no_mangle]
 pub unsafe extern "C" fn plan_free(p: *mut u8, n: usize) {
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)));
+}
+
+/// The arrays of a ratsnest.Net: one entry per edge slot, per pad, per net (first_*: one more).
+#[repr(C)]
+pub struct Ratsnest {
+    edges: usize,
+    pads: usize,
+    nets: usize,
+    a: *mut rats::Point,
+    b: *mut rats::Point,
+    ia: *mut i64,
+    ib: *mut i64,
+    net_of_edge: *const i64,
+    mute: *const u8,
+    wx: *const f64,
+    wy: *const f64,
+    body: *const i64,
+    rank: *const i64,
+    first_pad: *const i64,
+    first_edge: *const i64,
+    still: *const u8,
+}
+
+impl Ratsnest {
+    unsafe fn net<'a>(&self) -> rats::Net<'a> {
+        rats::Net {
+            a: view_mut(self.a, self.edges),
+            b: view_mut(self.b, self.edges),
+            ia: view_mut(self.ia, self.edges),
+            ib: view_mut(self.ib, self.edges),
+            net_of_edge: view(self.net_of_edge, self.edges),
+            mute: view(self.mute, self.edges),
+            wx: view(self.wx, self.pads),
+            wy: view(self.wy, self.pads),
+            body: view(self.body, self.pads),
+            rank: view(self.rank, self.pads),
+            first_pad: view(self.first_pad, self.nets + 1),
+            first_edge: view(self.first_edge, self.nets + 1),
+            still: view(self.still, self.nets),
+        }
+    }
+}
+
+/// Span the `n` listed nets afresh over the pads of active bodies (`active` null: all).
+/// # Safety
+/// The arrays hold their counts, `active` one entry per body.
+#[no_mangle]
+pub unsafe extern "C" fn plan_rats_span(r: *const Ratsnest, nets: *const i64, n: usize, active: *const u8, bodies: usize) -> i64 {
+    guard(|| {
+        let mut net = (*r).net();
+        let active = if active.is_null() { None } else { Some(view(active, bodies)) };
+        for &k in view(nets, n) {
+            net.span(k as usize, active);
+        }
+        0
+    })
+}
+
+/// Crossings of the `n` listed edge slots with every edge; `slots` null: of the whole ratsnest.
+/// # Safety
+/// As `plan_rats_span`.
+#[no_mangle]
+pub unsafe extern "C" fn plan_rats_count(r: *const Ratsnest, slots: *const i64, n: usize) -> i64 {
+    guard(|| if slots.is_null() { (*r).net().total() } else { (*r).net().against(view(slots, n)) })
+}
+
+/// corridor.Corridor.short; the result goes to `out`.
+/// # Safety
+/// `at` holds the arrays in the order of corridor::Corridor, each as long as `shape` says; the last six are written.
+#[no_mangle]
+pub unsafe extern "C" fn plan_corridor(shape: *const corridor::Shape, pads: usize, at: *const *mut f64, fresh: i64, out: *mut f64) -> i64 {
+    guard(|| {
+        let s = &*shape;
+        let p = view(at, 22);
+        let (cells, nl) = (s.nx * s.ny, s.lanes);
+        *out = corridor::Corridor {
+            s,
+            ends: [view(p[0].cast(), s.edges), view(p[1].cast(), s.edges)],
+            pads: [view(p[2].cast(), s.edges), view(p[3].cast(), s.edges)],
+            body: view(p[4].cast(), pads),
+            pose: view(p[5].cast(), s.bodies),
+            lane_edge: view(p[6].cast(), nl),
+            lane_row: view(p[7].cast(), nl),
+            lane_mm: view(p[8], nl),
+            block_body: view(p[9].cast(), s.blocks),
+            block_x: view(p[10], s.blocks),
+            block_y: view(p[11], s.blocks),
+            block_mm2: view(p[12], s.blocks),
+            first_block: view(p[13].cast(), s.bodies + 1),
+            block_list: view(p[14].cast(), s.blocks),
+            free: view(p[15], cells),
+            horizontal: view_mut(p[16], cells + s.ny),
+            vertical: view_mut(p[17], cells + s.nx),
+            taken: view_mut(p[18], cells),
+            cells: view_mut(p[19].cast(), s.blocks),
+            laid: view_mut(p[20].cast(), nl),
+            laid_pose: view_mut(p[21].cast(), s.bodies),
+        }
+        .short(fresh != 0);
+        0
+    })
 }
 
 /// Cells within `grow` of any pad whose net is `net`.

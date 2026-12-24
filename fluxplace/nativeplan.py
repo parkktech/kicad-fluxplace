@@ -31,6 +31,15 @@ class Cells(C.Structure):
     _fields_ = [(n, C.c_size_t) for n in ("nx", "ny", "layers", "nets", "terms")] + [(n, C.c_double) for n in ("cell", "wrong", "outer", "via_units", "pres")]
 
 
+class Ratsnest(C.Structure):
+    _fields_ = ([(n, C.c_size_t) for n in ("edges", "pads", "nets")]
+                + [(n, C.c_void_p) for n in ("a", "b", "ia", "ib", "en", "mute", "wx", "wy", "body", "ranks", "p0", "e0", "still")])
+
+
+class Corridor(C.Structure):
+    _fields_ = [(n, C.c_size_t) for n in ("nx", "ny", "edges", "lanes", "blocks", "bodies")] + [(n, C.c_double) for n in ("x0", "y0", "cell", "full", "layers")]
+
+
 def _build():
     rustc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
     h = hashlib.sha1()
@@ -52,7 +61,9 @@ def _build():
     L = C.CDLL(so)
     p, n, x = C.c_void_p, C.c_size_t, C.c_double
     for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p]),
-                       ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n]), ("plan_cells", [p] * 8)):
+                       ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n]), ("plan_cells", [p] * 8),
+                       ("plan_rats_span", [p, p, n, p, n]), ("plan_rats_count", [p, p, n]),
+                       ("plan_corridor", [p, n, p, C.c_int64, p])):
         f = getattr(L, name)
         f.argtypes, f.restype = args, C.c_int64
     return L
@@ -222,3 +233,33 @@ def cells(L, g, names, pres):
             i += 2 + size
         out.append(conns)
     return out
+
+
+def _ratsnest(r):
+    """the arrays of ratsnest.Net `r`, which writes to them but never replaces them."""
+    if r.native is None:
+        r.native = Ratsnest(len(r.en), len(r.net), len(r.e0) - 1, *(_ptr(getattr(r, n)) for n, _ in Ratsnest._fields_[3:]))
+    return r.native
+
+
+def rats_span(L, r, nets, active):
+    """ratsnest.Net._span for each of `nets` (int64 array)."""
+    _done(L.plan_rats_span(C.byref(_ratsnest(r)), _ptr(nets), len(nets), None if active is None else _ptr(active), r.nbody))
+
+
+def rats_count(L, r, slots=None):
+    """ratsnest.Net._against(slots), or every crossing of the ratsnest."""
+    return _done(L.plan_rats_count(C.byref(_ratsnest(r)), None if slots is None else _ptr(slots), 0 if slots is None else len(slots)))
+
+
+def corridor(L, c):
+    """corridor.Corridor.short before rounding; the arrays of `c` follow the state of its ratsnest."""
+    import numpy as np
+    N, fresh = c.net, c.cells is None
+    if fresh:
+        c.cells, c.lanes, c.pose = np.empty(len(c.bb), np.int64), np.empty((len(c.xe), 6)), np.empty_like(N.pose)
+    shape = Corridor(c.nx, c.ny, len(N.en), len(c.xe), len(c.bb), N.nbody, c.x0, c.y0, c.cell, c.full, c.nl)
+    at = [_ptr(a) for a in (N.a, N.b, N.ia, N.ib, N.body, N.pose, c.xe, c.xo, c.xw, c.bb, c.bx, c.by, c.ba, c.of0, c.of_all, c.free, c.dh, c.dv, c.block, c.cells, c.lanes, c.pose)]
+    out = C.c_double()
+    _done(L.plan_corridor(C.byref(shape), len(N.net), (C.c_void_p * len(at))(*at), fresh, C.byref(out)))
+    return out.value
