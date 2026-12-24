@@ -623,6 +623,31 @@ def test_a_wide_track_leaves_its_pad_between_two_foreign_pads(tmp_path, amps):
     assert clean(r) and r["width_short"] == 0 and max(wide) >= PW.ipc2221_width_mm(amps, 10, 1, False) and min(wide) < 0.3, (r, wide)
 
 
+def band(tmp_path, amps):
+    """A supply from one side of a two-layer board to the other whose track takes a fifth of the board, and two thin nets that lie
+    crosswise over it: both pass under the wide track on the back, and one of them has to give way to the other."""
+    parts = (("J1", "W", 10, 40, 4), ("J2", "W", 90, 40, 4), ("R1", "A", 20, 10, 1), ("R2", "A", 80, 70, 1), ("R3", "B", 20, 70, 1),
+             ("R4", "B", 80, 12, 1))
+    c = cons()
+    c["power"] = {"W": {"load_a": amps}}
+    body = "".join(PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w=size, h=size)]) for ref, net, x, y, size in parts)
+    return rules(make(tmp_path, body, (100, 80), layers=2)), c
+
+
+@needs_rust
+@needs_cli
+@pytest.mark.parametrize("amps", [15, 20])
+def test_two_thin_nets_that_cross_under_a_wide_track_end_apart(tmp_path, amps):
+    """The two thin nets lay across each other on the back to the last round and the result went out with a short: the price of an
+    overlap was let down every third round for ever, so giving way never got cheaper than staying. The wide track keeps the width
+    its current needs."""
+    b, c = band(tmp_path, amps)
+    r, out, _ = run(b, tmp_path, c)
+    wide = [float(ln.split()[-1]) for ln in open(tmp_path / "autoroute.sol") if ln.startswith("SEG W ")]
+    assert r["status"] == "ran" and clean(r) and r["width_short"] == 0, [ln for ln in r["notes"] if not ln.startswith("route ")]
+    assert min(wide) >= PW.ipc2221_width_mm(amps, 10, 1, False) - 0.05 and violations(out) == ({}, 0)
+
+
 def gate(gap):
     """One layer, a wall with one opening of `gap` mm; a 3 A track and a thin one must both pass it."""
     ys = [10 + s * (gap / 2 + 0.4 + i) for i in range(10) for s in (-1, 1)]
