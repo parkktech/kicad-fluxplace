@@ -44,13 +44,14 @@ import os
 import subprocess
 import time
 
+SHORTS = ("shorting_items", "tracks_crossing")
 RUNGS = ("adjust", "net", "area", "supplies", "parts", "region", "placement", "board")
 LOCAL, STARTS, OPTIMIZE = RUNGS[:6], RUNGS[6:], "optimize"
 KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
 PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
 FAILS = (RuntimeError, OSError, subprocess.SubprocessError)      # how a piece says that it could not run at all
 MADE_MAX = 4                # so many faults of refused tries are handed on with one finding
-STATE = 5                   # layout of the stored state: a state of another layout is not continued
+STATE = 6                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
@@ -113,8 +114,15 @@ def _beyond(f, scope):
     return bool(set(f["nets"]) - set(scope.get("nets") or ()) or set(f["refs"]) - set(scope.get("refs") or ()))
 
 
+def klass(f):
+    """How bad a kind of fault is, 0 worst: shorts and opens, then spacing and holes, then supply width and heat, then the rest."""
+    if f["kind"] == "open" or f["rule"] in SHORTS:
+        return 0
+    return 1 if f["kind"] == "drc" else 2 if f["kind"] in ("electrical", "heat") else 3
+
+
 def _worst_first(f):
-    return (not f["hard"], -f["missing"], KINDS.index(f["kind"]), key(f), f.get("at") or [])
+    return (not f["hard"], klass(f), -f["missing"], KINDS.index(f["kind"]), key(f), f.get("at") or [])
 
 
 def findings(view):
@@ -136,10 +144,13 @@ def unchecked(view):
 
 
 def rank(view):
-    """Lower is better, hard faults before everything: (hard, their missing sum, not checked, soft, their sum, cost)."""
+    """Lower is better: (not checked, then the hard faults class by class, worst class first, each as count and missing sum,
+    soft, their sum, cost).  What was not checked stands above every judged fault, and one short more is never paid for by
+    many narrow gaps less."""
     fs = findings(view)
     hard, soft = [f for f in fs if f["hard"]], [f for f in fs if not f["hard"]]
-    return (len(hard), round(sum(f["missing"] for f in hard), 6), len(unchecked(view)), len(soft),
+    by = [[f["missing"] for f in hard if klass(f) == k] for k in range(4)]
+    return (len(unchecked(view)), *(v for m in by for v in (len(m), round(sum(m), 6))), len(soft),
             round(sum(f["missing"] for f in soft), 6), round(sum(c["cost"] for c in view.values()), 6))
 
 

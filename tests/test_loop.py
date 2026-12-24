@@ -171,7 +171,7 @@ def test_the_time_left_after_a_pass_makes_the_board_better_but_never_breaks_it()
              {"name": "fewer vias", "gain": 1.0},
              {"name": "over the slot", "gain": 4.0, "breaks": [T.fault("kicad", "drc", "copper_edge_clearance", "net", nets=["Z"])]}]
     rec, _ = run(T.board(T.planted()[:2], cost=20.0), moves=moves)
-    assert rec["state"] == L.PASSED and rec["exit"] == 0 and rec["rank"] == [0, 0, 0, 0, 0, 17.0]
+    assert rec["state"] == L.PASSED and rec["exit"] == 0 and rec["rank"] == [0] * 11 + [17.0]
     assert rec["board"]["done"] == ["shorter", "fewer vias"] and not rec["board"]["faults"]
     undone = [h["why"] for h in rec["history"] if h["step"].startswith("optimize") and not h["kept"]]
     assert len(undone) >= 2 and {w.split(":")[0] for w in undone} == {"new hard fault"}
@@ -413,3 +413,23 @@ def test_a_repair_for_a_whole_group_or_board_is_tried_once_on_a_board_not_once_p
     assert seen[0] == ("unconnected_items", [["C"], ["B"]])                              # the others of the rule, nearest first
     boards = "".join("k" if h["kept"] else {"adjust:all-of-a-rule#0": "g", "adjust:whole#0": "w"}.get(h["step"], ".") for h in rec["history"])
     assert rec["state"] == L.PASSED and all(part.count("g") <= 1 and part.count("w") <= 1 for part in boards.split("k"))
+
+
+def test_one_short_or_open_weighs_more_than_any_number_of_narrow_gaps_and_not_checked_more_than_both():
+    gap = [L.finding("drc", "clearance", True, at=(i, 0), nets=["A", f"N{i}"], missing=0.5) for i in range(5)]
+    short, open_ = L.finding("drc", "shorting_items", True, at=(9, 9), nets=["A", "B"]), L.finding("open", "unconnected_items", True, nets=["C"])
+    thin = L.finding("electrical", "supply_width", True, at=(1, 1), nets=["V"], missing=3.0)
+    view = lambda fs, nc=(): {"k": {"findings": list(fs), "not_checked": list(nc), "cost": 0}}    # noqa: E731
+    assert L.rank(view(gap + [thin])) < L.rank(view([short])) and L.rank(view(gap)) < L.rank(view([open_]))
+    assert L.rank(view([thin, thin])) < L.rank(view([gap[0]]))                      # supply width and heat stand below spacing
+    assert L.rank(view(gap[:2])) < L.rank(view(gap[:3])) and L.rank(view(gap[:3])) < L.rank(view(gap[:2] + [dict(gap[2], missing=9)]))
+    assert L.rank(view([short, open_] + gap)) < L.rank(view([], [{"check": "heat", "missing_input": "x"}]))
+    assert [f["rule"] for f in L.findings(view([thin] + gap + [open_, short]))][:3] == ["unconnected_items", "shorting_items", "clearance"]
+
+
+def test_the_same_fault_reported_in_another_order_and_a_hair_beside_keeps_its_key():
+    a = L.finding("drc", "clearance", True, at=(3.40, 2.20), nets=["A", "B"], refs=["R1", "U1"], missing=0.1)
+    b = L.finding("drc", "clearance", True, at=(3.41, 2.19), nets=["B", "A"], refs=["U1", "R1"], missing=0.1)
+    assert L.key(a) == L.key(b) and L._ident(a) == L._ident(b)
+    view = lambda fs: {"k": {"findings": fs, "not_checked": [], "cost": 0}}                         # noqa: E731
+    assert L.refusal(view([a]), view([b])) == "not better" and L.made(view([a]), view([b])) == []

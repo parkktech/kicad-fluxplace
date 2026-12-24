@@ -76,6 +76,7 @@ class Files:
 
     def __init__(self, work):
         self.work, self.n, self._sha, self.reports, self._pours = work, 0, {}, {}, {}
+        self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place
         os.makedirs(work, exist_ok=True)
 
     def new(self):
@@ -674,8 +675,8 @@ def _held(board, cons):
     return set(PR.fixed_parts(RD.load(board), cons))
 
 
-def _beside(b, f, held):
-    """The small parts at a finding that may move: its own first, then the nearest."""
+def _beside(b, f, held, kept=None):
+    """The small parts at a finding that may move: its own first, then the nearest.  Those a lock keeps in place go to `kept`."""
     import pcbnew
     x0, y0, x1, y1 = f["box"]
 
@@ -683,8 +684,11 @@ def _beside(b, f, held):
         bb = fp.GetBoundingBox(False, False)
         return math.hypot(max(pcbnew.ToMM(bb.GetLeft()) - x1, 0, x0 - pcbnew.ToMM(bb.GetRight())),
                           max(pcbnew.ToMM(bb.GetTop()) - y1, 0, y0 - pcbnew.ToMM(bb.GetBottom())))
-    small = [fp for fp in b.GetFootprints() if not fp.IsLocked() and fp.GetReference() not in held and len(fp.Pads()) <= ROOM_PADS]
-    near = sorted((fp.GetReference() not in f["refs"], round(far(fp), 3), fp.GetReference()) for fp in small if far(fp) <= ROOM_MM)
+    small = [fp for fp in b.GetFootprints() if len(fp.Pads()) <= ROOM_PADS and far(fp) <= ROOM_MM]
+    fast = sorted(fp.GetReference() for fp in small if fp.IsLocked() or fp.GetReference() in held)
+    if kept is not None:
+        kept += fast
+    near = sorted((fp.GetReference() not in f["refs"], round(far(fp), 3), fp.GetReference()) for fp in small if fp.GetReference() not in fast)
     return [b.FindFootprintByReference(r) for _, _, r in near[:ROOM_PARTS]]
 
 
@@ -731,7 +735,9 @@ def make_room(files, cons, seed, budget):
         import pcbnew
         from . import gaps as GP
         b, pours = pcbnew.LoadBoard(board), files.pours(board)
-        near = _beside(b, f, _held(board, cons))
+        fast = []
+        near = _beside(b, f, _held(board, cons), fast)
+        files.held[L.key(f)] = fast
         if v >= 2 * len(near):
             return None
         part = near[v // 2]
@@ -829,6 +835,13 @@ def _first(files, cons, board, budget, log):
     return make
 
 
+def _name_locks(files, rec):
+    """A fault that is left and whose room a lock keeps shut names the parts that lock holds."""
+    for f in rec["left"]:
+        if files.held.get(f["key"]):
+            f["held"] = files.held[f["key"]]
+
+
 def command(board, out, cons, pieces=today, log=None):
     """`route --board B --out O` with `[flow.loop] enable`: lay, then repair until every check passes.  -> exit code, 0 only for
     PASSED.  The record goes to <out>.route.json; state, what was learned and the escapes lie in <out>.loop/.
@@ -846,6 +859,7 @@ def command(board, out, cons, pieces=today, log=None):
     for name in ("learned", "escapes"):
         with open(os.path.join(files.work, name + ".json"), "w") as f:
             json.dump(rec[name], f, indent=1)
+    _name_locks(files, rec)
     with open(stem + ".route.json", "w") as f:
         json.dump({"loop": dict(rec, board=out)}, f, indent=1, default=str)
     if rec["state"] == L.PASSED:
@@ -854,7 +868,8 @@ def command(board, out, cons, pieces=today, log=None):
     for u in rec["not_checked"]:
         print(f"route: not checked: {u.get('check')}: needs {u.get('missing_input')}")
     for f in rec["left"][:20]:
-        print(f"route: left: {'hard' if f['hard'] else 'soft'} {f['key']} at {f['at']}" + (f" (proof: {f['proof']})" if f.get("proof") else ""))
+        print(f"route: left: {'hard' if f['hard'] else 'soft'} {f['key']} at {f['at']}" + (f" (proof: {f['proof']})" if f.get("proof") else "")
+              + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else ""))
     print(f"route: loop {rec['state']} after {rec['rounds']} round(s), {rec['seconds']:.0f} s -> {out}"
           + ("; review request written" if rec["state"] == L.PASSED else f"; next: {rec['next']}"))
     return rec["exit"]

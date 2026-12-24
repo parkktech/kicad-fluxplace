@@ -465,3 +465,7 @@ def test_a_part_the_constraints_hold_is_not_shifted_to_make_room(tmp_path):
     assert {p.GetReference() for p in LP._beside(bd, f, LP._held(b, c))} == {"C1", "C2"}
     c["lock"] = {"at": {"C1": [6.7, 5.58], "C2": [6.7, 6.45]}}
     assert LP._beside(bd, f, LP._held(b, c)) == []
+    p = without_signoff(c, files, b, LP.Budget(30))
+    rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=30).run(b)
+    LP._name_locks(files, rec)                                                       # the fault that is left names the lock
+    assert rec["state"] != L.PASSED and rec["left"][0]["hard"] and rec["left"][0].get("held") == ["C1", "C2"]
