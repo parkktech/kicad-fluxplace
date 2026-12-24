@@ -273,7 +273,7 @@ def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem
     """subprocess.run in its own process group; the whole group is reaped on timeout / interrupt / error / memory cap.
     A `kicad-cli pcb drc` of a board already answered is answered from drccache.py."""
     from . import drccache as DC
-    q = DC.question(cmd, kw.get("cwd")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
+    q = DC.question(cmd, kw.get("cwd"), kw.get("env")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
     if q:
         hit = DC.fetch(q, cmd)
         if hit is not None:

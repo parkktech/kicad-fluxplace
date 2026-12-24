@@ -25,8 +25,9 @@ def on():
     return v != "0" and (v == "1" or "PYTEST_CURRENT_TEST" not in os.environ)
 
 
-def question(cmd, cwd=None):
+def question(cmd, cwd=None, env=None):
     """(key, report path) of a DRC command line, or None when it is not one this cache answers."""
+    from . import drclibs
     cmd = [str(c) for c in cmd]
     at = next((i for i in range(len(cmd) - 2) if cmd[i + 1:i + 3] == ["pcb", "drc"]), None)
     if at is None or not on() or any(c in NEVER for c in cmd):
@@ -58,6 +59,8 @@ def question(cmd, cwd=None):
         st = os.stat(exe)
         # flags stay in order: an option's value follows it
         h.update(repr((flags, os.path.realpath(exe), st.st_size, st.st_mtime_ns)).encode())
+        if drclibs.skipped(env):                        # a report made without the global libraries answers only such a question
+            h.update(b"|no global footprint libraries")
         stem = os.path.splitext(board)[0]
         for p in (board, stem + ".kicad_pro", stem + ".kicad_dru"):
             h.update(b"|" + os.path.splitext(p)[1].encode())

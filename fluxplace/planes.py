@@ -17,7 +17,8 @@ pcbnew gotchas encoded here (each cost a debug session):
 import math
 import collections
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 
 _keepalive = []   # refs held so SWIG proxies outlive Save() — see module docstring
 

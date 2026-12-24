@@ -6,7 +6,6 @@ written to a log, exception message, cache or failure file goes through `redact`
 """
 import re
 import urllib.error
-import urllib.request
 
 # Credential key names. client_id is deliberately absent (public identifier); the DigiKey client-id header is
 # covered by the header pattern below because the header is sent with the secret-bearing requests.
@@ -111,6 +110,7 @@ def urlopen(req, timeout=30, slow=False):
     slow: a manufacturer document host (large PDFs, slow CDNs): the caller's timeout is not capped and the host gets two more
     failures of grace before it is skipped."""
     import time
+    import urllib.request                       # 20 ms of http and email modules: only a call that goes out pays for them
     cap, after, down_s = _limits()
     if slow:
         cap, after = max(cap, timeout), after + 2
