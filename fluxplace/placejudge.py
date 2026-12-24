@@ -498,7 +498,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         judged.sort(key=lambda c: (key(c), c["name"]))
         rec["search_s"] = round(time.time() - t0, 1)
         cand, spare = os.path.join(wd, "cand.kicad_pcb"), os.path.join(wd, "spare.kicad_pcb")
-        winner, second, tries, ranked = None, None, 0, list(judged)
+        winner, second, ranked, kept = None, None, list(judged), None
         while judged:
             c = judged[0]
             if c is here:
@@ -512,8 +512,10 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 else:
                     judged.sort(key=lambda c: (key(c), c["name"]))
                 continue
-            judged.pop(0)
             box = None if c["box"] == full else c["box"]
+            if second and not box and c["routed"]["faults"]:           # KiCad passed none of the clean ones: no worse one wins unread
+                break
+            judged.pop(0)
             written(board, cand, c["mv"], box, pro)
             W = RD.load(cand, project=pro)
             W["project"] = pro
@@ -534,8 +536,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 why = [f"the fan-out blocks {b1} pin(s), {b0} before"] if b1 > b0 else []
             if not why and refuse:
                 why = [w for w in [refuse(board, cand)] if w]
-            if not why and tc.get("kicad", True) and (box or (c["routed"]["faults"] == 0 and tries < 3)):
-                tries += not box                                       # the checks of smaller outlines do not use up those of the outline as it is
+            if not why and tc.get("kicad", True) and (box or c["routed"]["faults"] == 0):   # every clean one in turn: none wins unread
                 c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1)
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
@@ -551,6 +552,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             shutil.copyfile(cand, board)
             c["grade"] = as_written
             winner = c
+            if c.get("kicad") and not c["kicad"]["bad"] and os.path.exists(os.path.splitext(cand)[0] + ".routed.kicad_pcb"):
+                kept = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
             break
         if second and (winner is None or winner is here):              # KiCad passed none: the best by the router's numbers, findings on record
             winner, as_written = second
@@ -571,6 +574,14 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                              "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
                                       + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")
                                       + ("; " + winner["kicad"]["why"] if winner.get("kicad") else ""))}
+        beside = os.path.splitext(board)[0] + ".tournament.kicad_pcb"    # the routed board KiCad passed: what was judged can be what is delivered
+        for ext in (".kicad_pcb", ".kicad_pro"):
+            if os.path.exists(os.path.splitext(beside)[0] + ext):
+                os.remove(os.path.splitext(beside)[0] + ext)
+            if kept and os.path.exists(os.path.splitext(kept)[0] + ext):
+                shutil.copyfile(os.path.splitext(kept)[0] + ext, os.path.splitext(beside)[0] + ext)
+        if kept:
+            rec["tournament"]["routed_board"] = beside
         if winner is here:
             return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "area", "vias", "length"), key(here))))
         mv = winner["mv"]

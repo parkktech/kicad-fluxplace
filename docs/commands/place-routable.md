@@ -39,7 +39,9 @@ refused) judges the candidates that were routed without a fault, side by side; w
 search follows (`rounds`, 3). Rank: hard faults (the router's conflicts, sealed pins, open
 connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. The winner is
 written and checked as a file: the gate, the router's export of the file against what was judged, a full route, and KiCad's design rule check on that
-routed copy (the board keeps no tracks). PLAN_SCORE is reported but does not decide.
+routed copy (the board keeps no tracks). Every candidate routed without a fault is read by KiCad in its turn until one passes: none wins unread. When
+KiCad passes none, the first of them by the router's numbers wins, its findings on record. The routed copy KiCad passed is kept beside the board as
+`NAME.tournament.kicad_pcb` with its project (`routed_board` of the record; removed when a later run has none). PLAN_SCORE is reported but does not decide.
 
 With `smallest = true` the outline is made smaller, only when it is one rectangle along the axes: sizes between the outline as it is and the smallest
 box that still holds everything that may not move (held parts with their copper and the edge clearances, keep-outs, regions, height regions, rule

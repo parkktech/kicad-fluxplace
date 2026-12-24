@@ -175,6 +175,47 @@ def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatc
     assert RD.load(board)["bbox"] == before["bbox"] and tn["winner"]["kicad"]["bad"] == 0
     assert any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"] == "no smaller outline was routed clean and passed as written"
     assert any("1 starved_thermal" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
+    kept = tn["routed_board"]                                           # the routed board KiCad passed is kept beside the placed one
+    assert kept == board[:-len("kicad_pcb")] + "tournament.kicad_pcb" and os.path.exists(kept[:-3] + "pro")
+    K = RD.load(kept)
+    assert F.same_placement(K, RD.load(board)) and K["segs"] and not RD.load(board)["segs"]
+
+
+def test_no_winner_that_kicad_has_not_read(small, tmp_path, monkeypatch):
+    """KiCad finds an error in the first three clean routes: the fourth is read as well, and no unread placement wins."""
+    board, cons = fresh(small, tmp_path)
+    open(board[:-len("kicad_pcb")] + "tournament.kicad_pcb", "w").write("an older run")
+    calls = []
+
+    def check(judge, cand, *a):
+        calls.append(cand)
+        bad = int(len(calls) <= 3)
+        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": 1} if bad else {}, "bad": bad, "vias": 0, "length_mm": 0.0,
+                "why": "KiCad's check of the routed board: 0 unconnected, " + ("1 starved_thermal" if bad else "no error")}
+    monkeypatch.setattr(T, "kicad_check", check)
+    tn = F.stage_step(board, cons)["tournament"]
+    clean = [x for x in [tn["winner"]] + tn["losers"] if x.get("routed") and x["routed"]["faults"] + x["rule_misses"] == 0]
+    assert len(clean) > 3, "this board must give more than three clean candidates"
+    assert len(calls) == 4 and tn["winner"]["kicad"]["bad"] == 0
+    assert sum("1 starved_thermal" in x["reason"] for x in tn["losers"]) == 3
+    assert "routed_board" not in tn and not os.path.exists(board[:-len("kicad_pcb")] + "tournament.kicad_pcb")   # no file of this check: none claimed
+
+
+def test_kicad_passes_none_the_best_read_one_wins(small, tmp_path, monkeypatch):
+    """KiCad finds an error in every clean route: all were read, the first by the router's numbers wins with its findings on record."""
+    board, cons = fresh(small, tmp_path)
+    calls = []
+
+    def check(judge, cand, *a):
+        calls.append(cand)
+        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": 1}, "bad": 1, "vias": 0, "length_mm": 0.0,
+                "why": "KiCad's check of the routed board: 0 unconnected, 1 starved_thermal"}
+    monkeypatch.setattr(T, "kicad_check", check)
+    tn = F.stage_step(board, cons)["tournament"]
+    rows = [tn["winner"]] + tn["losers"]
+    clean = [x for x in rows if x.get("routed") and x["routed"]["faults"] == 0 and "refused" not in x.get("reason", "") and x["name"] != "the board as it is"]
+    assert len(calls) > 3 and tn["winner"]["kicad"]["bad"] == 1 and "routed_board" not in tn
+    assert all(x.get("kicad") for x in clean), [x["name"] for x in clean if not x.get("kicad")]
 
 
 def test_the_whole_gate_judges_what_was_routed_clean_and_has_the_last_word(small, tmp_path, monkeypatch):
