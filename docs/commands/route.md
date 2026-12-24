@@ -228,6 +228,28 @@ needed ones, the engine reports what does not fit.
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
 and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
 
+## Repaired until every check passes: `[flow.loop]`
+
+`[flow.loop] enable = true` (with `[flow.autoroute]` on; keys `seconds` 600, `threads`, `seed` 1) puts a repair loop behind the same
+`route --board B --constraints C --out O`: the board is laid once, every check reports findings (rule, place, items, missing amount,
+suggested repair), and each round the worst finding gets the cheapest repair that can cure it. A step stays only when no hard fault is new,
+no check lost an input and the total is better; otherwise the board is exactly the one before. A repair that fails goes one rung up and is
+never tried twice on the same board: lay the nets again, lay the area again, lay the whole board with another seed, push the parts apart,
+another placement. When all checks pass KiCad's own check judges; what it alone finds goes back in as a finding and into
+`O.loop/escapes.json`. After a pass the rest of the time lays the board again with other seeds and keeps a result only when it is shorter
+with fewer vias and still passes.
+
+End states (last line and `O.route.json`): `PASSED` (exit 0) = every check ran and passed and KiCad is clean. Exit 1 with the best board
+written, what is left and the repair it would try next: `BUDGET` (time over), `NOT_CHECKED` (a check could not run; the line names the
+input it needs, for example `[flow.signoff] enable`), `IMPOSSIBLE` (every fault left carries a proof), `EXHAUSTED` (no piece has anything
+further to offer). `O.loop/` holds the state (`state.json`: the same command continues there; another board, other constraints or another
+seed start anew), what the run learned (`learned.json`: which rung cured which rule, places that kept failing) and the candidate boards.
+The same input and seed give the same steps as long as no time limit cuts an engine short.
+
+`place` with the switch on repairs the placement the same way before copper exists: parts KiCad finds too close are pushed apart, then the
+placer is run with another seed (`[flow.fastplace]`); exit 1 with what is left when that does not cure it. Pieces and stand-ins: head of
+`fluxplace/looppieces.py`; the loop itself and the interfaces a new piece has to meet: head of `fluxplace/loop.py`.
+
 ## Dense 2-layer boards that stay open: `[flow.negotiate]`
 
 `[flow.negotiate] enable = true` in the constraints adds a whole-board step to the route and close stages: copper and movable parts are

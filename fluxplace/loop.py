@@ -12,11 +12,14 @@ This module only orders calls.  It knows no board format and no rule; the pieces
                                the last repair changed, None = everything.  not_checked is always the complete list.
                                final = the closing judge (KiCad's own check): run when all others pass; what it finds goes back in
                                as findings and is written down as an escape of the other checks.
-  Repair(rung, name, run)      run(board, finding, variation, room) -> {"board": a NEW board, "changed": scope or None, "note"} or
+  Repair(rung, name, run, scope)  run(board, finding, variation, room) -> {"board": a NEW board, "changed": scope or None, "note"} or
                                None (cannot cure this, or no further variation: also none for any higher one).  The board handed in
                                is never changed: undo is dropping the new one, and the loop verifies it.  room = [(box, factor)]:
                                places where repairs kept failing, to be given more room.  Rungs "placement" and "board" get
                                finding None and make a new start; rung "optimize" gets finding None once everything has passed.
+                               scope says what one try covers, so that nothing is tried twice on one board: "finding" (the one
+                               handed in), "group" (it and finding["like"], the other findings of its rule, nearest first), or
+                               "board" (the whole board whatever the finding).
   boards                       digest(board) -> id of the content, discard(board), save(board, path).  A board handle is a value
                                that json can write (a path, a dict).
 
@@ -30,6 +33,7 @@ and a run with the same input continues where the last one stopped.
 """
 import collections
 import json
+import math
 import os
 import time
 
@@ -41,7 +45,7 @@ CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
 Check = collections.namedtuple("Check", "name run final", defaults=(False,))
-Repair = collections.namedtuple("Repair", "rung name run")
+Repair = collections.namedtuple("Repair", "rung name run scope", defaults=("finding",))
 Pieces = collections.namedtuple("Pieces", "boards checks repairs")
 
 
@@ -94,7 +98,17 @@ def _worst_first(f):
 
 
 def findings(view):
-    return sorted((f for c in view.values() for f in c["findings"]), key=_worst_first)
+    """Every finding once, worst first: what two checks both report (same rule, same items, same place) is one fault, and it is
+    hard when one of them says so."""
+    seen = {}
+    for c in view.values():
+        n = collections.Counter()
+        for f in c["findings"]:
+            n[_ident(f)] += 1
+            k = (_ident(f), n[_ident(f)])
+            if k not in seen or (f["hard"] and not seen[k]["hard"]):
+                seen[k] = f
+    return sorted(seen.values(), key=_worst_first)
 
 
 def unchecked(view):
@@ -165,19 +179,17 @@ class Loop:
         return {"ident": ident, "round": 0, "spent": 0.0, "phase": "repair", "board": board, "digest": d, "view": view,
                 "best": {"board": board, "digest": d, "rank": list(rank(view))}, "final_ok": None,
                 "variation": 0, "stalls": 0, "dry": 0, "offers": 0, "starts": {}, "seen": [d], "grown": 0, "tried": [],
-                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "history": [], "end": None}
+                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "history": [], "end": None, "times": {"repair": 0.0, "judge": 0.0}}
 
-    def _input(self, board):
+    def _open(self, board, input):
         names = [c.name for c in self.checks] + [f"{p.rung}:{p.name}" for r in self.repairs.values() for p in r]
-        return {"input": self.boards.digest(board), "seed": self.seed, "pieces": names}
-
-    def _open(self, board):
-        ident, old = self._input(board), self.store.load() if self.store else None
+        ident = {"input": input or self.boards.digest(board), "seed": self.seed, "pieces": names}
+        old = self.store.load() if self.store else None
         if old and old.get("ident") == ident and old.get("end") != PASSED and self._there(old):
             self.s = dict(old, end=None)
             self.log(f"loop: continuing at round {old['round']} ({old['spent']:.0f} s spent so far)")
         else:
-            self.s = self._fresh(board, ident)
+            self.s = self._fresh(board() if callable(board) else board, ident)
         self.tried = set(self.s["tried"])
 
     def _there(self, old):
@@ -268,7 +280,16 @@ class Loop:
     # ------------------------------------------------------------------------------------------------------------ one round
 
     def _sig(self, f, r, v):
-        return f"{_ident(f)}|{r.name}|{v}"
+        """What one try covers: tried once on a board, whichever finding leads to it."""
+        if f is None or r.scope == "board":
+            return f"{r.name}|{v}"
+        return f"{f['kind']}|{f['rule']}|{r.name}|{v}" if r.scope == "group" else f"{_ident(f)}|{r.name}|{v}"
+
+    def _like(self, f):
+        """`f` with the other open findings of its rule, the nearest first."""
+        far = lambda g: (math.dist(f["at"], g["at"]) if f["at"] and g["at"] else math.inf, _ident(g))      # noqa: E731
+        same = [g for g in self._targets() if g is not f and (g["kind"], g["rule"]) == (f["kind"], f["rule"])]
+        return dict(f, like=sorted(same, key=far))
 
     def _steps(self, f):
         rungs = [OPTIMIZE] if f is None else self._order(f)
@@ -307,20 +328,25 @@ class Loop:
         self.tried.clear()
         if tuple(rank(view)) < tuple(s["best"]["rank"]):
             was, s["best"] = s["best"]["board"], {"board": board, "digest": s["digest"], "rank": list(rank(view))}
-            self._release(was)
+            if was != old:
+                self._release(was)
         self._release(old)
 
     def _attempt(self, f, r, v):
         """One repair tried and judged. -> True kept, False undone, None when the piece has nothing to offer here."""
         s = self.s
         self.tried.add(self._sig(f, r, v))
-        res = r.run(s["board"], f, v, self._room())
+        t = self.clock()
+        res = r.run(s["board"], self._like(f) if f is not None and r.scope == "group" else f, v, self._room())
+        s["times"]["repair"] += self.clock() - t
         if res is None:
             s["cannot"][f"{r.rung}:{r.name}"] = s["cannot"].get(f"{r.rung}:{r.name}", 0) + 1
             return None
         s["offers"] += 1
         s["round"] += 1
+        t = self.clock()
         view = self._judge(res["board"], res.get("changed"), s["view"], final=self._armed())
+        s["times"]["judge"] += self.clock() - t
         why = refusal(s["view"], view)
         if self.boards.digest(s["board"]) != s["digest"]:
             raise RuntimeError(f"loop: repair {r.name} changed the board it was given; undo would not be exact")
@@ -396,10 +422,12 @@ class Loop:
             self.log(f"loop: PASSED after {s['round']} round(s); the rest of the time makes the board better")
         return None
 
-    def run(self, board):
-        """Repair `board` (never changed) and return the record; the best board is `record["board"]`."""
+    def run(self, board, input=None):
+        """Repair `board` (never changed) and return the record; the best board is `record["board"]`.
+        `input` names what the run was started from when `board` is made from it: then `board` may be a function that makes the
+        start, called only when there is no stored state of the same input to continue."""
         self.t0 = self.clock()
-        self._open(board)
+        self._open(board, input)
         while True:
             end = self._state()
             if end is None and self.clock() - self.t0 >= self.seconds:
@@ -410,7 +438,11 @@ class Loop:
                 return self._end(end)
             self._save()
 
-    def _next(self):
+    def _next(self, end):
+        if end == NOT_CHECKED:
+            return "give the checks the inputs they name and run again"
+        if end == IMPOSSIBLE:
+            return "none: change the need or the parts the proofs name"
         p = self._pick()
         if p:
             return f"{p[1].rung}:{p[1].name}#{p[2]} on {_ident(p[0])}"
@@ -425,8 +457,9 @@ class Loop:
         left = [dict(f, key=key(f)) for f in findings(view)]
         rec = {"state": end, "exit": 0 if end == PASSED else 1, "board": out, "rounds": s["round"], "seconds": round(s["spent"], 1),
                "rank": list(rank(view)), "counts": counts(view), "left": left, "not_checked": unchecked(view),
-               "next": None if end == PASSED else self._next(), "escapes": s["escapes"], "learned": {"cured": s["mem"], "room": self._room()},
-               "cannot": s["cannot"], "larger_board_steps": s["grown"], "history": s["history"]}
+               "next": None if end == PASSED else self._next(end), "escapes": s["escapes"], "learned": {"cured": s["mem"], "room": self._room()},
+               "cannot": s["cannot"], "larger_board_steps": s["grown"], "history": s["history"],
+               "times": {k: round(v, 1) for k, v in s["times"].items()}}
         self._save()
         n = rec["counts"]
         self.log(f"loop: {end} after {rec['rounds']} round(s), {rec['seconds']:.1f} s: hard {sum(n['hard'].values())}, "

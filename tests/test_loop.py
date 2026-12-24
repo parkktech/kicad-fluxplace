@@ -58,7 +58,7 @@ def test_a_refused_step_is_undone_exactly():
     p = T.pieces()
     b = T.board([f])
     lp = L.Loop(p, seconds=1e9)
-    lp._open(b)
+    lp._open(b, None)
     lp.t0 = 0
     d = lp.s["digest"]
     assert lp._attempt(*lp._pick()) is False                                      # adjust: cures nothing -> not better
@@ -213,8 +213,8 @@ def test_a_stopped_run_continues_to_the_same_result(tmp_path):
 
 
 def test_same_input_same_sequence():
-    a, _ = run(T.board(T.planted()), placements=2, steps=1)
-    b, _ = run(T.board(T.planted()), placements=2, steps=1)
+    a, _ = run(T.board(T.planted()), placements=2, steps=1, clock=T.Clock())
+    b, _ = run(T.board(T.planted()), placements=2, steps=1, clock=T.Clock())
     assert a["history"] == b["history"] and a["board"] == b["board"]
 
 
@@ -235,3 +235,54 @@ def test_a_finding_of_an_unknown_kind_is_refused():
         L.finding("cosmetic", "x")
     with pytest.raises(ValueError):
         L.finding("drc", "x", action="pray")
+
+
+class Strict(T.Boards):
+    """Boards that are gone once discarded, like files."""
+
+    def __init__(self):
+        super().__init__()
+        self.gone = []
+
+    def digest(self, b):
+        assert not any(b is g for g in self.gone), "a discarded board was asked for"
+        return super().digest(b)
+
+    def discard(self, b):
+        assert not any(b is g for g in self.gone), "a board was discarded twice"
+        self.gone.append(b)
+
+
+def test_no_board_is_discarded_twice_or_used_after_it_is_gone():
+    p = T.pieces(placements=2, steps=1, moves=[{"name": "shorter", "gain": 2.0}, {"name": "worse", "gain": -1.0}])._replace(boards=Strict())
+    rec, _ = run(T.board(T.planted(), cost=10.0), p)
+    assert rec["state"] == L.PASSED and not any(rec["board"] is g for g in p.boards.gone)
+
+
+def test_a_fault_two_checks_both_report_counts_once_and_stays_hard():
+    f = L.finding("drc", "clearance", hard=False, at=(3, 2), nets=["A", "B"])
+    g = L.finding("drc", "clearance", hard=True, at=(3.4, 2.2), nets=["A", "B"])
+    other = L.finding("drc", "clearance", at=(30, 2), nets=["A", "B"])
+    view = {"own": {"findings": [f, f], "not_checked": [], "cost": 0}, "kicad": {"findings": [g, other], "not_checked": [], "cost": 0}}
+    assert [(x["hard"], x["at"]) for x in L.findings(view)] == [(True, [3.4, 2.2]), (True, [30, 2]), (False, [3, 2])]
+
+
+def test_a_repair_for_a_whole_group_or_board_is_tried_once_on_a_board_not_once_per_finding():
+    calls, seen = [], []
+
+    def group(b, f, v, room):
+        seen.append((f["rule"], [g["nets"] for g in f["like"]]))
+        return None if v else {"board": dict(b, tries=b["tries"] + 1), "changed": None}       # changes nothing that counts: refused
+
+    def whole(b, f, v, room):
+        calls.append(v)
+        return None if v else {"board": dict(b, tries=b["tries"] + 1), "changed": None}
+    p = T.pieces(without=("adjust",))
+    p = p._replace(repairs=[L.Repair("adjust", "all-of-a-rule", group, "group"), L.Repair("adjust", "whole", whole, "board")] + list(p.repairs))
+    faults = [T.fault("drc", "open", "unconnected_items", "parts", n, nets=[n], at=(x, 1)) for n, x in (("A", 1), ("B", 30), ("C", 12))]
+    rec, _ = run(T.board(faults), p)
+    first = [h for h in rec["history"] if h["round"] <= 2]
+    assert [h["step"] for h in first] == ["adjust:all-of-a-rule#0", "adjust:whole#0"] and not any(h["kept"] for h in first)
+    assert seen[0] == ("unconnected_items", [["C"], ["B"]])                              # the others of the rule, nearest first
+    boards = "".join("k" if h["kept"] else {"adjust:all-of-a-rule#0": "g", "adjust:whole#0": "w"}.get(h["step"], ".") for h in rec["history"])
+    assert rec["state"] == L.PASSED and all(part.count("g") <= 1 and part.count("w") <= 1 for part in boards.split("k"))
