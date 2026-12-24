@@ -5,6 +5,8 @@ import glob
 import json
 import os
 
+from . import critique
+
 RULE = ("fluxplace builds this board. Use its commands for every placement, routing, check and fab step. Do NOT write your own placement, routing or "
         "board-editing script, call a router directly, or edit .kicad_pcb text: later stages refuse such boards (custody, exit 3). "
         "If a command cannot do what is needed, say so and name the gap; do not work around it. "
@@ -74,5 +76,8 @@ def card(root=None, active=None):
     if in_project(root):
         st, nx = next_step(root, active)
         L += ["STATE: " + st, "NEXT: " + nx]
+        board = active or files(root)[0]
+        if board:
+            L += critique.card_lines(os.path.join(root, board))
     L.append("JOBS: " + "; ".join(f"{j} = {c}" for j, c in JOBS) + ".")
     return "\n".join(L)

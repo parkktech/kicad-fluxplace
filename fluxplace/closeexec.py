@@ -296,12 +296,13 @@ def next_task(units, done, stats):
     -> (unit, rung) | None. First pass: a unit with no attempt yet this round gets its first rung, in priority order, before any unit
     gets a second one. After that: the remaining (unit, rung) pairs by electrical priority, then the measured rate of closed
     connections per minute (a starved rung -- STARVE_S spent, nothing closed -- goes last) of the (kind, rung), then the rung's rank order."""
-    if any(r == "negotiate" for _, r in done):           # it lays every net at once: one try per round, whatever the kind
-        units = [dict(u, order=u.get("order") or u["rungs"], rungs=[r for r in u["rungs"] if r != "negotiate"]) for u in units]
-    else:                                                # and before any net-by-net rung puts copper in its way
-        whole = [u for u in units if "negotiate" in u["rungs"]]
-        if whole:
-            return min(whole, key=lambda u: (u["prio"], u["key"])), "negotiate"
+    for first in ("autoroute", "negotiate"):             # they lay every net at once: one try per round, whatever the kind
+        if any(r == first for _, r in done):
+            units = [dict(u, order=u.get("order") or u["rungs"], rungs=[r for r in u["rungs"] if r != first]) for u in units]
+        else:                                            # and before any net-by-net rung puts copper in their way
+            whole = [u for u in units if first in u["rungs"]]
+            if whole:
+                return min(whole, key=lambda u: (u["prio"], u["key"])), first
     tried = {k for k, _ in done}
     fresh = [u for u in units if u["rungs"] and u["key"] not in tried]
     if fresh:

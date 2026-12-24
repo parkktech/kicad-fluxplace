@@ -11,6 +11,7 @@ Everything a later stage would otherwise guess, or find out about after hours of
   fixed parts  anchors/mounting hardware locked or declared, or an answer
   outline      the board has an outline
   floors       design-rule floors exist ([fab]/[route], the project's rules, or an answer)
+  review       no open STOP or MAJOR master-review finding beside the board (critique.py); no review = UNCHECKED
 
 Output: a checklist, PASS / FAIL / OPEN (a question) / UNCHECKED per line, then the first blockers.  Exit 1 on a FAIL (distinct
 from exit 3 = open questions, which are listed and written to `<stem>.questions.json`).  `--allow-incomplete` continues with exit 0
@@ -571,6 +572,9 @@ def cmd_ready(a):
     from . import kickoff as KO                    # T4: inputs checklist (absolute manifest, .kicad_pro, derived_from, doctor)
     ko_lines, ko_man = KO.inputs_lines(board, a.spec, getattr(a, "constraints", None), cons, ds, (facts or {}).get("mpn_map_path"))
     lines += ko_lines
+    if board and os.path.exists(board):
+        from . import critique                     # open master-review findings beside the board (critique.py)
+        lines.append(_line("master review", *critique.check(board)))
     gate_fail = any(l["name"] == "parts gate" and l["status"] == FAIL for l in lines)
     nfail = sum(l["status"] == FAIL for l in lines)
     nopen = len(sess.open) + sum(l.get("open_items", 0) for l in lines)      # OPEN lines with no question behind them count too

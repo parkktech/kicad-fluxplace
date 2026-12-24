@@ -1682,6 +1682,12 @@ def _r_negotiate(base, out, gaps, ctx):
     return NG.repair(base, out, ctx["cons"], ctx["work"], budget_s=max(1.0, _left(ctx) - 60.0), log=ctx.get("log"))
 
 
+def _r_autoroute(base, out, gaps, ctx):
+    """The whole board routed in memory by the native engine: tracks, vias and supply areas (autoroute.py).  Opt-in: [flow.autoroute] enable."""
+    from . import autoroute as AR
+    return AR.repair(base, out, ctx["cons"], ctx["work"], budget_s=max(1.0, _left(ctx) - 60.0), log=ctx.get("log"))
+
+
 def _r_drcfix(base, out, gaps, ctx):
     from . import drcfix as DF
     return _brief(DF.loop(base, out, kicad_cli=ctx["kicad_cli"], cons=ctx["cons"], log=ctx["log"]))
@@ -3197,7 +3203,7 @@ RUNGS = {"joingaps": _r_joingaps, "pourisland": _r_pourisland, "edgesliver": _r_
          "handrepair": _r_handrepair, "krt": _r_krt, "region": _r_region, "drcfix": _r_drcfix, "launder": _r_launder,
          "snapiter": _r_snapiter, "krt_region": _r_krt_region, "krt_locked": _r_krt_locked, "ai": _r_ai, "prune": _r_prune,
          "pairgroup": _r_pairgroup, "relocate": _r_relocate, "maskcut": _r_maskcut, "powerwiden": _r_powerwiden, "padvias": _r_padvias, "railpour": _r_railpour,
-         "powervias": _r_powervias, "tune": _r_tune, "rfroute": _r_rfroute, "unseal": _r_unseal, "relay": _r_relay, "pairrip": _r_pairrip, "negotiate": _r_negotiate}
+         "powervias": _r_powervias, "tune": _r_tune, "rfroute": _r_rfroute, "unseal": _r_unseal, "relay": _r_relay, "pairrip": _r_pairrip, "negotiate": _r_negotiate, "autoroute": _r_autoroute}
 
 # pour-tie, planetie, pair and RF rungs join in phase 3 (FLOW-REDESIGN 5)
 DISPATCH = {
@@ -3223,12 +3229,13 @@ DISPATCH = {
 
 
 def dispatch(kind, cons):
-    """The rungs of a gap kind on this board: DISPATCH, with `negotiate` first for open connections when the constraints enable it."""
-    from . import negotiate as NG
-    return (["negotiate"] if kind in ("open-gap", "open-free") and NG.config(cons).get("enable") else []) + DISPATCH[kind]
+    """The rungs of a gap kind on this board: DISPATCH, with the whole-board engines first for open connections when the constraints enable them."""
+    from . import autoroute as AR, negotiate as NG
+    whole = [n for n, m in (("autoroute", AR), ("negotiate", NG)) if m.config(cons).get("enable")] if kind in ("open-gap", "open-free") else []
+    return whole + DISPATCH[kind]
 
 
-LEVEL = {"pairrip": "L1", "negotiate": "L1", "unseal": "L1", "relay": "L1", "relocate": "L1", "region": "L1", "patch_rip": "L1", "ai": "L1", "krt_region": "L1", "krt_locked": "L1", "krt": "L0", "pairgroup": "L1"}  # every other rung is L0
+LEVEL = {"pairrip": "L1", "negotiate": "L1", "autoroute": "L1", "unseal": "L1", "relay": "L1", "relocate": "L1", "region": "L1", "patch_rip": "L1", "ai": "L1", "krt_region": "L1", "krt_locked": "L1", "krt": "L0", "pairgroup": "L1"}  # every other rung is L0
 
 
 def _tool():
@@ -3433,7 +3440,7 @@ class _NoTime(Exception):
 
 ROUTER_RUNGS = ("krt", "krt_region", "krt_locked", "handrepair", "pairgroup", "rfroute", "patch_rip", "pairrip")   # w78: rungs that start KRT / a router
 ROUTER_FIXED_S = 150.0                           # w78: below this a router call cannot finish (W16 obstacle map + search 170-250 s): not launched
-WHOLE_BOARD = ("prune", "patch", "handrepair", "negotiate")        # w78: rungs that take no net list: one attempt per round for the whole kind, not one per blocker group
+WHOLE_BOARD = ("prune", "patch", "handrepair", "negotiate", "autoroute")        # w78: rungs that take no net list: one attempt per round for the whole kind, not one per blocker group
 GROUPED = ("open-gap", "open-pour", "open-free")          # B6a: kinds whose gaps are attempted per blocker group
 _ZONES = {}
 

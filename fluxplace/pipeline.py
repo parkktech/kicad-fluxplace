@@ -657,7 +657,8 @@ def _st_route(c, n, board):
     t0 = time.time()
     budget = float(a.route_budget)
     whole = None
-    if rname == "krt" and route_first(c.cons) and set(a.layers) == set(route_layers(board, None, c.cons)) and not getattr(a, "renet", None) and not _resume_finish(a, d, given, best):
+    from . import autoroute as AR, negotiate as NG
+    if rname == "krt" and not AR.config(c.cons).get("enable") and route_first(c.cons) and set(a.layers) == set(route_layers(board, None, c.cons)) and not getattr(a, "renet", None) and not _resume_finish(a, d, given, best):
         # the whole board in one call sees every net at once: faster and more complete than batches, which finish what it leaves
         from . import krtchain as KC
         try:
@@ -727,17 +728,20 @@ def _st_route(c, n, board):
                 _sidecar(board, best)
         return state["best"]
 
-    from . import negotiate as NG
-    if state["best"] and NG.config(c.cons).get("enable"):    # opt-in: all nets together first; the rounds get what it leaves (0 opens = nothing)
-        cand = os.path.join(d, "negotiate.kicad_pcb")
+    for name, engine in (("autoroute", AR), ("negotiate", NG)):     # opt-in: all nets together first; the rounds get what they leave (0 opens = nothing)
+        if not (state["best"] and engine.config(c.cons).get("enable")):
+            continue
+        cand = os.path.join(d, name + ".kicad_pcb")
+        if os.path.exists(cand):                         # of an earlier run in this folder
+            os.remove(cand)
         try:
-            r_ng = NG.repair(best, cand, c.cons, d, budget_s=0.7 * budget, log=print)
-        except (RuntimeError, OSError, ValueError) as e:
-            r_ng = {"status": f"error {type(e).__name__}"}
-        k_ng = keep(cand)
-        if k_ng < state["start"]:
+            r_ng = engine.repair(best, cand, c.cons, d, budget_s=0.7 * budget, log=print)
+        except Exception as e:                           # noqa: BLE001 - the rounds route the board as before
+            r_ng = {"status": f"error {type(e).__name__}: {e}"}
+        k_was, k_ng = state["best"], keep(cand, squeeze=False)
+        if k_ng < k_was:
             board = cand                               # the rounds, audits and the todo list start from it
-        print(f"  route: negotiate {json.dumps(r_ng)}, {state['start']} -> {k_ng} open connection(s)", flush=True)
+        print(f"  route: {name} {json.dumps(r_ng)}, {k_was} -> {k_ng} open connection(s)", flush=True)
 
     from . import routepost as RPO
     jgap = float(((c.cons or {}).get("route") or {}).get("join_gap_mm", 0.3))
@@ -2936,6 +2940,11 @@ def _run(a):
         done = i
     if rc == 0:
         SG.clear_stop(work)
+        if "route" in STAGES_[:done + 1]:                # a routed board: the engineer's review and its findings feed the next run
+            from . import critique as CQ
+            ask = os.path.splitext(board)[0] + ".review-request.md"
+            CQ.request(board, ask, beside=st.get("board0") or board)
+            print(f"pipeline: engineer review to run now: {ask}")
     inc = led.finish(done)
     if failed_on:
         note = "stage(s) FAILED on sealed pins, passed by --allow-incomplete: " + ", ".join(failed_on)

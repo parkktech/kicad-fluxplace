@@ -213,6 +213,17 @@ After Freerouting the per-net router finishes what is left (`route_batches(hybri
   not run Freerouting again: the finish step continues on that board, untried nets first, failed ones last. `--no-resume` runs everything again.
 - **Handed-over pairs.** Pairs the pairs stage leaves in state `c` (see `pairs.md`) are not on Freerouting's skip list; they are routed as ordinary nets of their class.
 
+## The whole board at once: `[flow.autoroute]`
+
+`[flow.autoroute] enable = true` lays every net and every supply area in one run of a native engine (`native/autoroute.rs`, needs `rustc`),
+before any net-by-net router and in place of the KiCadRoutingTools chain. Layers, widths, currents, pairs and hard-locked nets come from the
+board, its net classes and the constraints. The board is taken only when the engine's own check finds no rule error and KiCad then counts
+fewer opens and no more violations; what is left goes to the usual rounds. `"status"` in the route line: `ran` (every connection made),
+`partial` (the counts say what is open), `not clean` (nothing written), `not applicable` (the reason is named). Keys: head of
+`fluxplace/autoroute.py`. Unlocked tracks and areas are replaced. Locked tracks and nets of the hard lock level (RF, gated pairs, controlled)
+keep their copper. Supplies get areas on boards with more than two plane layers. Heavy supplies: compare the reported narrowest widths with the
+needed ones, the engine reports what does not fit.
+
 ## Dense 2-layer boards that stay open: `[flow.negotiate]`
 
 `[flow.negotiate] enable = true` in the constraints adds a whole-board step to the route and close stages: copper and movable parts are

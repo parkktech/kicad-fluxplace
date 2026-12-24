@@ -1,0 +1,555 @@
+// autoroute: whole-board router with negotiated congestion, any number of signal and plane layers, no crates.
+// autoroute IN OUT [threads=N] [secs=S] [iters=N] [seed=N]      input and output: see fluxplace/autoroute.py
+// Steps: 1 static maps  2 copper areas of the supplies on the plane layers  3 via groups of heavy pads  4 all nets at once  5 own exact check
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::{collections::{BinaryHeap, HashMap}, env, fmt::Write as _, fs, time::Instant};
+type P2 = [f32; 2];
+const FREE: u16 = 0; const WALL: u16 = u16::MAX; const EPS: f32 = 0.0005;
+struct Pad { part: String, num: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4] }
+struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, pads: Vec<usize> }
+struct Layer { name: String, kind: u8, oz: f32 }
+struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
+struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area> }
+
+fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
+fn seg_pt(a: P2, b: P2, p: P2) -> f32 { let (dx, dy) = (b[0] - a[0], b[1] - a[1]); let l = dx * dx + dy * dy; let t = if l > 0. { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0., 1.) } else { 0. }; ((a[0] + t * dx - p[0]).powi(2) + (a[1] + t * dy - p[1]).powi(2)).sqrt() }
+fn inside(poly: &[P2], p: P2) -> bool { let mut r = false; let mut j = poly.len() - 1; for i in 0..poly.len() { let (a, b) = (poly[i], poly[j]); if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { r = !r } j = i } r }
+fn rim(poly: &[P2], p: P2) -> f32 { let mut d = f32::MAX; let mut j = poly.len() - 1; for i in 0..poly.len() { d = d.min(seg_pt(poly[j], poly[i], p)); j = i } d }
+fn dist(poly: &[P2], p: P2) -> f32 { if inside(poly, p) { 0. } else { rim(poly, p) } }
+fn cross(a: P2, b: P2, c: P2, d: P2) -> bool { let o = |p: P2, q: P2, r: P2| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]); o(a, b, c) * o(a, b, d) < 0. && o(c, d, a) * o(c, d, b) < 0. }
+fn seg_seg(a: P2, b: P2, c: P2, d: P2) -> f32 { if cross(a, b, c, d) { 0. } else { seg_pt(a, b, c).min(seg_pt(a, b, d)).min(seg_pt(c, d, a)).min(seg_pt(c, d, b)) } }
+fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(poly, b) { return 0. } let mut d = f32::MAX; let mut j = poly.len() - 1; for i in 0..poly.len() { d = d.min(seg_seg(poly[j], poly[i], a, b)); j = i } d }
+
+fn load(path: &str) -> Input {
+    let t = fs::read_to_string(path).expect("input"); let f = |s: &str| s.parse::<f32>().unwrap();
+    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![] };
+    let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
+    let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
+    for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); match w[0] {
+        "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]) }
+        "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: f(w[3]) }),
+        "LOOP" => q.loops.push(poly(&w[1..])),
+        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), pads: vec![] }) }
+        "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
+            q.pads.push(Pad { part: w[1].into(), num: w[2].into(), net: n, mask: w[4].parse().unwrap(), hole: f(w[5]), big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), poly: p }) }
+        "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
+        _ => {} } }
+    for (i, m) in mates.iter().enumerate() { if let Some(&k) = id.get(m) { q.nets[i].mate = k } }
+    q
+}
+// width a current needs, mm (IPC-2221)
+fn width(a: f32, oz: f32, inner: bool, rise: f32) -> f32 { if a <= 0. { return 0. } (a / (if inner { 0.024 } else { 0.048 } * rise.powf(0.44))).powf(1. / 0.725) / (1.378 * oz) * 0.0254 }
+
+// ------------------------------------------------------------------ search engine: any grid, any layers
+fn foreign(v: u32, id: u32) -> u32 { let c = v >> 24; if c == 0 || (v & 0xffffff) == c * id { 0 } else { c } }
+fn disc(r: f32, p: f32) -> Vec<(i32, i32)> { let k = (r / p).ceil() as i32; let mut v = vec![]; for y in -k..=k { for x in -k..=k { if ((x * x + y * y) as f32).sqrt() * p < r - EPS { v.push((x, y)) } } } if v.is_empty() { v.push((0, 0)) } v }
+struct Eng { nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<u16>, occ: Vec<Vec<AtomicU32>>, ov: Vec<AtomicU32>, oh: Vec<AtomicU32>, own: Vec<AtomicU32>,
+    hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU32>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u8>>, land0: Vec<Vec<u16>>, dt: Vec<Vec<Vec<(i32, i32)>>>, dtv: Vec<Vec<(i32, i32)>>, dvv: Vec<(i32, i32)>, dvh: Vec<(i32, i32)> }
+#[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<u32>, hc: Vec<u32>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String }
+struct Thr { g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, lax: bool, missed: usize }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, lax: false, missed: 0 } } }
+const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]; const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+fn atoms(n: usize) -> Vec<AtomicU32> { (0..n).map(|_| AtomicU32::new(0)).collect() }
+impl Eng {
+    fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, rv: f32, hole: f32, hh: f32, via: f32) -> Eng {
+        let o = [(bb[0] / p).floor() * p, (bb[1] / p).floor() * p]; let (nx, ny) = (((bb[2] - o[0]) / p).ceil() as usize + 1, ((bb[3] - o[1]) / p).ceil() as usize + 1); let n = nx * ny;
+        let clmax = |a: (f32, f32), b: (f32, f32)| a.0 + b.0 + a.1.max(b.1);
+        let dt = cls.iter().map(|a| cls.iter().map(|b| disc(clmax(*a, *b), p)).collect()).collect(); let dtv = cls.iter().map(|a| disc(a.0 + rv + a.1, p)).collect(); let c0 = cls.iter().fold(0f32, |m, c| m.max(c.1));
+        Eng { nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![FREE; n], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: atoms(n), oh: atoms(n), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
+            soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, land: vec![], neck: vec![], land0: vec![], dt, dtv, dvv: disc((2. * rv + c0).max(hole + hh), p), dvh: disc(hole + hh, p), cls }
+    }
+    fn xy(&self, i: usize) -> P2 { [self.o[0] + (i % self.nx) as f32 * self.p, self.o[1] + (i / self.nx) as f32 * self.p] }
+    fn window(&self, b: [f32; 4], r: f32) -> (usize, usize, usize, usize) { let f = |v: f32, o: f32, m: usize| (((v - o) / self.p).max(0.) as usize).min(m - 1); (f(b[0] - r, self.o[0], self.nx), f(b[1] - r, self.o[1], self.ny), f(b[2] + r + self.p, self.o[0], self.nx), f(b[3] + r + self.p, self.o[1], self.ny)) }
+    fn put(m: &mut u16, id: u16) { if *m == FREE { *m = id } else if *m != id { *m = WALL } }
+    fn route(&self, t: &mut Thr, u: &Unit) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {      // connects all terminals of the unit; None = no way at all
+        let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let hs = if near2 { 0.4f32 } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let n = self.n; let nl = self.nl; let total = nl * n;
+        let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
+        let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
+        let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
+        let mut near: Vec<i32> = tb.iter().map(|b| gap(tb[0], *b)).collect(); let hh = self.dvh.len();
+        loop {
+            let goal = if u.plane { usize::MAX } else { match left.iter().enumerate().min_by_key(|(_, &k)| near[k]) { None => break, Some((i, _)) => left.swap_remove(i) } };
+            t.cur += 1; let cur = t.cur; t.heap.clear(); let gb = if u.plane { [0; 4] } else { for &q in &u.terms[goal] { t.goal[q as usize] = cur } tb[goal] };
+            let h = |k: usize| -> f32 { if u.plane { return 0. } let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); let dx = (gb[0] - x).max(x - gb[2]).max(0) as f32; let dy = (gb[1] - y).max(y - gb[3]).max(0) as f32; (dx.max(dy) + 0.4142 * dx.min(dy)) * hs };
+            for &q in &tree { let q = q as usize; t.g[q] = 0.; t.st[q] = cur; t.par[q] = 255; t.heap.push((std::cmp::Reverse((h(q % n) * 256.) as u32), q as u32)) }
+            let mut end = usize::MAX;
+            while let Some((std::cmp::Reverse(fq), q)) = t.heap.pop() {
+                let q = q as usize; let g = t.g[q]; if q >= total { end = q; break } let k = q % n; if fq as f32 > (g + h(k)) * 256. + 1. { continue } t.pops += 1;
+                if !u.plane && t.goal[q] == cur { end = q; break }
+                let l = q / n; let (x, y) = (k % self.nx, k / self.nx); let from = t.par[q]; let dp = self.dir[l];
+                for d in 0..8usize { if from < 8 { let turn = (d as i32 - from as i32).rem_euclid(8); if (3..=5).contains(&turn) { continue } }
+                    let (a, b) = (x as i32 + DX[d], y as i32 + DY[d]); if a < 0 || b < 0 || a >= self.nx as i32 || b >= self.ny as i32 { continue } let m = l * n + b as usize * self.nx + a as usize;
+                    let s = st[m]; if s != FREE && s != ids { continue }
+                    let step = match d { 0 | 4 => dp[0], 2 | 6 => dp[1], _ => 0.7071 * (dp[0] + dp[1]) };
+                    let f = foreign(occ[m].load(Relaxed), id); let mut c = 1. + self.hist[m].load(Relaxed) as f32 * 0.0625 + f as f32 * self.pres;
+                    if !self.soft.is_empty() { c += 1.5 * foreign(self.soft[m].load(Relaxed), id) as f32 } if !self.bias.is_empty() { c += self.bias[m] as f32 * 0.125 }
+                    if near2 && u.pull.contains(&(m as u32)) { c *= 0.4 } if area && f == 0 && occ[m].load(Relaxed) > 0 { c *= 0.3 } let ng = g + step * c + if from < 8 && from as usize != d { 0.15 } else { 0. };
+                    if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = d as u8; t.heap.push((std::cmp::Reverse(((ng + h(m % n)) * 256.) as u32), m as u32)) }
+                }
+                if from >= 8 && from != 255 { continue }
+                let s = self.sv[k]; if s != FREE && s != ids { continue }
+                let near_own = |k: usize| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); vias.iter().any(|&v| { let v = v as usize; let (a, b) = ((v % self.nx) as i32 - x, (v / self.nx) as i32 - y); (a, b) != (0, 0) && a.abs() < 40 && b.abs() < 40 && hh > 1 && self.dvh.contains(&(a, b)) }) };
+                let ow = self.own[k].load(Relaxed); let shared = ow > 0 && foreign(ow, id) == 0; let fv = foreign(self.ov[k].load(Relaxed), id).max(self.oh[k].load(Relaxed).saturating_sub(ow >> 24)); let vc = if shared && fv == 0 { 2. } else { self.via * (1. + self.hv[k].load(Relaxed) as f32 * 0.0625 + fv as f32 * self.pres) + self.vbias[k] as f32 };
+                if u.plane { if self.land.iter().any(|m| m[k] == ids) { let m = total + k; let ng = g + vc; if t.st[m] != cur || ng < t.g[m] { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
+                if nl > 1 && !near_own(k) { for j in 0..nl { if j == l { continue } let m = j * n + k; let s = st[m]; if s != FREE && s != ids { continue } let ng = g + vc * if u.plane { 2. } else { 1. }; if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse(((ng + h(k)) * 256.) as u32), m as u32)) } } }
+            }
+            if end == usize::MAX { if area && t.lax { t.missed += 1; continue } return None }
+            len += t.g[end]; let mut path = vec![]; let mut q = end;
+            loop { let p = t.par[q]; let k = q % n; if q < total { path.push(q as u32) } if p == 255 { break }
+                if p >= 8 { vias.push(k as u32); q = (p as usize - 8) * n + k } else { q = (q as i64 - (DY[p as usize] as i64 * self.nx as i64 + DX[p as usize] as i64)) as usize } }
+            path.reverse(); if u.plane { paths.push(path); break }
+            for &q in &path { let k = q as usize % n; let r = [(k % self.nx) as i32, (k / self.nx) as i32, (k % self.nx) as i32, (k / self.nx) as i32]; for &j in &left { near[j] = near[j].min(gap(r, tb[j])) } }
+            tree.extend(&path); tree.extend(&u.terms[goal]); if path.len() > 1 { paths.push(path) } else if u.terms.len() == 2 { paths.push(path) }
+            for &j in &left { near[j] = near[j].min(gap(tb[goal], tb[j])) }
+        }
+        vias.sort(); vias.dedup(); Some((paths, vias, len))
+    }
+    fn stamp(&self, t: &mut Thr, u: &mut Unit) {      // which nodes this unit's copper blocks, per class; then count it in
+        let nc = self.cls.len(); u.cells = vec![vec![]; nc]; u.vc.clear(); u.hc.clear(); u.sc.clear(); let n = self.n; let (nx, ny) = (self.nx as i32, self.ny as i32);
+        let mut nodes: Vec<u32> = u.paths.iter().flatten().copied().collect(); nodes.sort(); nodes.dedup();
+        let fill = |t: &mut Thr, out: &mut Vec<u32>, l: usize, k: usize, d: &Vec<(i32, i32)>| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); for &(a, b) in d { let (p, q) = (x + a, y + b); if p >= 0 && q >= 0 && p < nx && q < ny { let m = l * n + (q * nx + p) as usize; if t.mark[m] != t.mk { t.mark[m] = t.mk; out.push(m as u32) } } } };
+        for b in 0..nc { t.mk += 1; let mut out = vec![]; for &q in &nodes { fill(t, &mut out, q as usize / n, q as usize % n, &self.dt[u.cls][b]) } for &v in &u.vias { for l in 0..self.nl { fill(t, &mut out, l, v as usize, &self.dtv[b]) } } u.cells[b] = out }
+        t.mk += 1; let mut out = vec![]; for &q in &nodes { fill(t, &mut out, 0, q as usize % n, &self.dtv[u.cls]) } for &v in &u.vias { fill(t, &mut out, 0, v as usize, &self.dvv) } u.vc = out;
+        for &v in &u.vias { t.mk += 1; fill(t, &mut u.hc, 0, v as usize, &self.dvh) }
+        if !self.soft.is_empty() && u.want > 0. { t.mk += 1; let d = disc(u.want, self.p); let mut out = vec![]; for &q in &nodes { fill(t, &mut out, q as usize / n, q as usize % n, &d) } u.sc = out }
+        self.count(u, true)
+    }
+    fn count(&self, u: &Unit, add: bool) { let v = (1 << 24) + (u.net + 1) as u32; let f = |a: &AtomicU32| { if add { a.fetch_add(v, Relaxed); } else { a.fetch_sub(v, Relaxed); } };
+        for (b, c) in u.cells.iter().enumerate() { for &m in c { f(&self.occ[b][m as usize]) } } for &m in &u.vc { f(&self.ov[m as usize]) } for &m in &u.sc { f(&self.soft[m as usize]) } for &m in &u.vias { f(&self.own[m as usize]) } for &m in &u.hc { if add { self.oh[m as usize].fetch_add(1, Relaxed); } else { self.oh[m as usize].fetch_sub(1, Relaxed); } } }
+    fn clash(&self, u: &Unit, mark: bool) -> usize { let id = (u.net + 1) as u32; let mut c = 0;
+        for p in &u.paths { for &q in p { if foreign(self.occ[u.cls][q as usize].load(Relaxed), id) > 0 { c += 1; if mark { let h = &self.hist[q as usize]; if h.load(Relaxed) < 60000 { h.fetch_add(12, Relaxed); } } } } }
+        for &v in &u.vias { if foreign(self.ov[v as usize].load(Relaxed), id) > 0 || self.oh[v as usize].load(Relaxed) > self.own[v as usize].load(Relaxed) >> 24 { c += 1; if mark { let h = &self.hv[v as usize]; if h.load(Relaxed) < 60000 { h.fetch_add(8, Relaxed); } } } } c }
+    // all units at once: copper may overlap at first, overlap gets dearer until none is left
+    fn negotiate(&mut self, us: &mut Vec<Unit>, threads: usize, iters: usize, until: Instant, tag: &str, again: Option<Vec<usize>>) -> usize {
+        let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed).collect(); order.sort_by(|&a, &b| us[a].len.partial_cmp(&us[b].len).unwrap());
+        let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.lax = true; t }).collect(); let on = again.is_some(); match again { Some(v) => { for &i in &v { us[i].shove = true } order = v; self.pres = 2. } None => for u in us.iter_mut() { if u.fixed { self.stamp(&mut th[0], u) } } }
+        let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let t0 = Instant::now();
+        for it in 0..iters {
+            if it > 0 && !on { let mut twin = vec![]; for i in 0..us.len() { let m = us[i].mate; if m == usize::MAX || us[i].fixed || (it > 1 && !order.contains(&i)) || (it == 1 && m > i) { continue } if it == 1 { us[i].shove = true; if !order.contains(&i) { order.push(i) } } twin.push((i, m)) }
+                for (i, m) in twin { let (r0, r1) = (us[i].want, us[i].want + 1.45 * self.p); let k = (r1 / self.p).ceil() as i32; let mut far = std::collections::HashSet::new(); let mut bad = std::collections::HashSet::new(); let nodes: Vec<u32> = us[m].paths.iter().flatten().copied().collect();
+                    for y in -k..=k { for x in -k..=k { let d = ((x * x + y * y) as f32).sqrt() * self.p; if d > r1 { continue } let t = if d < r0 - 0.001 { &mut bad } else { &mut far }; for &q in &nodes { let k = q as usize % self.n; let (a, b) = ((k % self.nx) as i32 + x, (k / self.nx) as i32 + y); if a >= 0 && b >= 0 && a < self.nx as i32 && b < self.ny as i32 { t.insert((q as usize / self.n * self.n) as u32 + (b * self.nx as i32 + a) as u32); } } } }
+                    for b in bad { far.remove(&b); } us[i].pull = far } }
+            let next = AtomicUsize::new(0); let done = AtomicUsize::new(0); let pops = AtomicU64::new(0);
+            { let slots: Vec<std::sync::Mutex<&mut Unit>> = us.iter_mut().map(std::sync::Mutex::new).collect(); let e: &Eng = self; let (order, next, slots, done, pops) = (&order, &next, &slots, &done, &pops);
+              std::thread::scope(|s| { for t in th.iter_mut() { s.spawn(move || { t.pops = 0; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { break } let mut u = slots[order[i]].lock().unwrap();
+                if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
+                done.fetch_add(1, Relaxed);
+                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0 } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a } } } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
+            let mut bad = vec![]; let mut sealed = 0; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
+            // every unit, not only those just laid: three overlapping nets can hide one overlap from one of them (the sum of the ids fits), and it shows when the third has left
+            for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if us[i].sealed > 0 && moved[i] { sealed += 1 } if k > 0 { bad.push(i) } }
+            left = bad.len(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done.load(Relaxed), self.pres, pops.load(Relaxed) as f32 / 1e6, t0.elapsed().as_secs_f32()) }
+            if left == 0 && it > 0 { break } if left < best { best = left; since = 0 } else { since += 1 } if Instant::now() > until || since > 60 { break }
+            let k = it % bad.len().max(1); order = bad; if it >= 6 && it % 3 == 0 { let bin = |m: u32| { let k = m as usize % self.n; (k % self.nx / 24, k / self.nx / 24) }; let mut hot = std::collections::HashSet::new(); for &i in &order { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten().filter(|&&m| foreign(self.occ[u.cls][m as usize].load(Relaxed), id) > 0).chain(u.vias.iter()) { let b = bin(m); for y in 0..3 { for x in 0..3 { hot.insert((b.0 + x, b.1 + y)); } } } }
+                for i in 0..us.len() { if !us[i].fixed && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } self.pres = self.pres.min(3.) } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && us[i].sealed < 3 && !order.contains(&i) { order.push(i) } }
+            self.pres = (self.pres * 1.3).min(30.)
+        }
+        left
+    }
+}
+// ------------------------------------------------------------------ outlines of a cell mask
+fn outlines(e: &Eng, m: &dyn Fn(usize) -> bool) -> Vec<Vec<P2>> {
+    let (nx, ny) = (e.nx as i32, e.ny as i32); let on = |x: i32, y: i32| x >= 0 && y >= 0 && x < nx && y < ny && m((y * nx + x) as usize); let mut es: HashMap<(i32, i32), Vec<(i32, i32)>> = HashMap::new();
+    for y in 0..ny { for x in 0..nx { if on(x, y) { if !on(x, y - 1) { es.entry((x, y)).or_default().push((x + 1, y)) } if !on(x + 1, y) { es.entry((x + 1, y)).or_default().push((x + 1, y + 1)) } if !on(x, y + 1) { es.entry((x + 1, y + 1)).or_default().push((x, y + 1)) } if !on(x - 1, y) { es.entry((x, y + 1)).or_default().push((x, y)) } } } }
+    let mut keys: Vec<_> = es.keys().copied().collect(); keys.sort(); let mut r = vec![];
+    for s in keys { while es.get(&s).map_or(false, |v| !v.is_empty()) { let mut lp = vec![s]; let mut c = s; let mut d = (0, 0);
+        loop { let v = es.get_mut(&c).unwrap(); let i = if v.len() > 1 { v.iter().position(|q| { let f = (q.0 - c.0, q.1 - c.1); d.0 * f.1 - d.1 * f.0 > 0 }).unwrap_or(0) } else { 0 }; let q = v.swap_remove(i); let f = (q.0 - c.0, q.1 - c.1); if f == d { lp.pop(); } lp.push(q); d = f; c = q; if c == s { break } }
+        lp.pop(); let ar: i64 = (0..lp.len()).map(|i| { let (a, b) = (lp[i], lp[(i + 1) % lp.len()]); a.0 as i64 * b.1 as i64 - b.0 as i64 * a.1 as i64 }).sum(); if ar > 0 { r.push(lp.iter().map(|q| [e.o[0] + (q.0 as f32 - 0.5) * e.p, e.o[1] + (q.1 as f32 - 0.5) * e.p]).collect()) } } }
+    r
+}
+fn parea(p: &[P2]) -> f32 { (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1) % p.len()]); a[0] * b[1] - b[0] * a[1] }).sum::<f32>().abs() / 2. }
+
+fn main() {
+    let av: Vec<String> = env::args().collect(); let opt = |k: &str, d: f64| av.iter().find_map(|a| a.strip_prefix(&format!("{k}=")).and_then(|v| v.parse().ok())).unwrap_or(d);
+    let t0 = Instant::now(); let q = load(&av[1]); let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4); let threads = opt("threads", (cores * 5 / 8) as f64).max(1.) as usize; let secs = opt("secs", 300.); let iters = opt("iters", 400.) as usize;
+    let bb = bbox(&q.loops[0]); let nn = q.nets.len(); let sl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'S').collect(); let pl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'P').collect(); let last = q.layers.len() - 1; let inner = |l: usize| l != 0 && l != last;
+    // which nets get an area on the planes, and the track width of the others
+    let ground = (0..nn).filter(|&i| q.nets[i].kind == b'G').max_by_key(|&i| q.nets[i].pads.len());
+    let role: Vec<u8> = q.nets.iter().enumerate().map(|(i, n)| match n.kind { b'G' if !pl.is_empty() => if Some(i) == ground { b'0' } else { b'G' }, b'P' if n.amps >= 0.3 && pl.len() > 2 => b'P', b'P' if n.amps == 0. => b'O', _ => b'S' }).collect();
+    let need = |i: usize| -> f32 { let n = &q.nets[i]; let w = sl.iter().map(|&l| width(n.amps, q.layers[l].oz, inner(l), q.rise)).fold(n.w, f32::max); if role[i] == b'O' { w.max(0.5) } else { w } };
+    let mut ws: Vec<(f32, f32)> = vec![]; let snap = |w: f32| [0.0f32, 0.15, 0.2, 0.3, 0.5, 0.8].iter().copied().find(|v| *v >= w - 1e-3).unwrap_or(0.8);
+    let base = q.nets.iter().fold((f32::MAX, 0f32), |b, n| (b.0.min(n.w), b.1.max(n.cl)));
+    let mut class = |w: f32, cl: f32| -> usize { let w = if w <= base.0 + 1e-3 { base.0 } else { snap(w) }; match ws.iter().position(|c| (c.0 - w / 2.).abs() < 1e-4 && (c.1 - cl).abs() < 1e-4) { Some(i) => i, None => { ws.push((w / 2., cl)); ws.len() - 1 } } };
+    let thin = class(base.0, base.1); let wide = class(0.3f32.max(base.0), base.1); let ncls: Vec<usize> = (0..nn).map(|i| class(need(i), q.nets[i].cl)).collect();
+    let mut e = Eng::new(bb, q.grid, sl.len(), ws, q.vd / 2., q.vh, q.hh, opt("via", 14.) as f32);
+    let diag = q.grid * q.grid / 2.; let (n, nx) = (e.n, e.nx);
+    // 1 static maps
+    { let cls = e.cls.clone(); let (rv, rh) = (q.vd / 2., q.vh / 2.); let clv = base.1;
+      let mut st = std::mem::take(&mut e.st); let mut sv = std::mem::take(&mut e.sv); let er: &Eng = &e; let (qr, slr) = (&q, &sl);
+      let each = |b: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2)| { let (x0, y0, x1, y1) = er.window(b, r); for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; f(k, er.xy(k)) } } };
+      let edge = |p: P2, r: f32| -> bool { !inside(&qr.loops[0], p) || qr.loops.iter().any(|l| rim(l, p) < r - EPS) || qr.loops[1..].iter().any(|l| inside(l, p)) };
+      std::thread::scope(|s| { for (c, m) in st.iter_mut().enumerate() { let cls = &cls; s.spawn(move || { let (h, cl) = cls[c];
+            for k in 0..n { let p = er.xy(k); let far = p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3. && qr.loops.len() == 1 && qr.loops[0].len() == 4; if !far && edge(p, qr.edge + h) { for l in 0..slr.len() { m[l * n + k] = WALL } } }
+            for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = ((h + cl).powi(2) + diag).sqrt(); let rh2 = ((d.hole / 2. + qr.hc + h).powi(2) + diag).sqrt();
+                each(d.bb, r.max(rh2), &mut |k, p| { let dd = dist(&d.poly, p); let hole = d.hole > 0. && d.mask == 0 && dd + d.hole / 2. < rh2; for (l, &g) in slr.iter().enumerate() { if (d.mask >> g & 1 == 1 && dd < r - EPS) || hole { Eng::put(&mut m[l * n + k], id) } } }) }
+            for a in &qr.areas { if a.notrack { each(a.bb, h, &mut |k, p| if dist(&a.poly, p) < h { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } } }); }
+        s.spawn(|| { for k in 0..n { let p = er.xy(k); let far = p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3. && qr.loops.len() == 1 && qr.loops[0].len() == 4; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
+            for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + clv; let own = rv + 0.1; each(d.bb, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p| { let dd = dist(&d.poly, p);
+                if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
+                if dd < own && !d.big && d.hole == 0. { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
+            for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } } }); });
+      let mut neck = vec![vec![]; st.len()]; for c in 0..st.len() { if cls[c].0 <= cls[thin].0 + 1e-4 { continue } let (a, b) = if c > thin { let (x, y) = st.split_at_mut(c); (&x[thin], &mut y[0]) } else { let (x, y) = st.split_at_mut(thin); (&y[0], &mut x[c]) }; let mut m = vec![0u8; sl.len() * n];
+          for d in &q.pads { if d.net == usize::MAX || (role[d.net] == b'S' || role[d.net] == b'O') && ncls[d.net] != c { continue } let id = (d.net + 1) as u16; each(d.bb, 1.2, &mut |k, p| if dist(&d.poly, p) < 1.2 { for l in 0..slr.len() { if d.mask >> slr[l] & 1 == 0 && d.hole == 0. { continue } let i = l * n + k; if b[i] != FREE && b[i] != id && (a[i] == FREE || a[i] == id) { b[i] = id; m[i] = 1 } } }) } neck[c] = m }
+      e.st = st; e.sv = sv; e.neck = neck; }
+    let mut flip = false; for (i, &l) in sl.iter().enumerate() { if inner(l) { e.dir[i] = if flip { [1.35, 1.] } else { [1., 1.35] }; flip = !flip } }
+    println!("grid {}x{}x{} classes {:?} static {:.1} s", e.nx, e.ny, e.nl, e.cls.iter().map(|c| c.0 * 2.).collect::<Vec<_>>(), t0.elapsed().as_secs_f32());
+    // 2 copper areas on the planes: coarse grid, narrow corridors that must not touch, wanted width as a soft distance, then growth
+    let cp = 0.25f32; let mut regions: Vec<(usize, Vec<u16>)> = vec![]; let mut coarse: Option<Eng> = None; let mut zones: Vec<(usize, usize, Vec<P2>)> = vec![]; let mut spine: Vec<(usize, P2, f32)> = vec![]; let mut sv0: Vec<u16> = vec![]; let mut outer: Vec<(usize, Vec<u16>)> = vec![];
+    if let (Some(g0), false) = (ground, pl.is_empty()) {
+        let pn = plan(&q, &e, &role, &pl, threads, None);
+        for &(i, p) in &pn.change { let nv = (q.nets[i].amps / 0.8).ceil().clamp(1., 16.) as usize; ties(&mut e, p, nv, i) }
+        regions = pn.regions; spine = pn.spine; coarse = Some(pn.c);
+        let c = coarse.as_ref().unwrap(); for r in regions.iter_mut() { if r.1.is_empty() { r.1 = vec![0; c.n] } for v in r.1.iter_mut() { if *v == 0 { *v = (g0 + 1) as u16 } } }
+        // landing map: a via of net i may drop here when its whole ring lies on the area of net i
+        e.land = landing(&e, c, &regions); sv0 = e.sv.clone(); guard(&q, &mut e, &spine.iter().copied().filter(|s| q.nets[s.0].amps >= 1.5).collect::<Vec<_>>());
+        for &(i, p, h) in &spine { if q.nets[i].amps < 3. { continue } let (x0, y0, x1, y1) = e.window([p[0], p[1], p[0], p[1]], h); for y in y0..=y1 { for x in x0..=x1 { e.vbias[y * nx + x] = 10 } } }
+        let heavy = |i: usize| role[i] == b'G' || role[i] == b'O' || (role[i] == b'P' && q.nets[i].amps >= 1.5); let osz = [0usize, last];
+        for &l in &osz { let mut m = vec![0u16; c.n]; let mut d0 = vec![f32::MAX; c.n]; for d in &q.pads { if d.mask >> l & 1 == 0 { continue } let hv = d.net != usize::MAX && heavy(d.net); let lim = if hv { if role[d.net] == b'P' { (width(q.nets[d.net].amps, q.layers[l].oz, false, q.rise) / 2.).clamp(1.5, 5.) } else { 2.5 } } else { 5. }; let id = if hv { (d.net + 1) as u16 } else { 0 };
+                let (x0, y0, x1, y1) = c.window(d.bb, lim); for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; let p = c.xy(k); let a = dist(&d.poly, p); if a < lim && a < d0[k] && inside(&q.loops[0], p) { d0[k] = a; m[k] = id } } } } outer.push((l, m)) }
+        if let Some(s0) = sl.iter().position(|&l| l == 0) { e.bias = vec![0; sl.len() * n]; for (l, m) in &outer { let s = if *l == 0 { s0 } else { match sl.iter().position(|x| x == l) { Some(s) => s, None => continue } }; for i in 0..n { let p = e.xy(i); let k = ((p[1] - c.o[1]) / cp).round() as usize * c.nx + ((p[0] - c.o[0]) / cp).round() as usize; if k < c.n && m[k] > 0 { e.bias[s * n + i] = 12 } } } }
+        let mut got = 0; let mut ask = 0; let mut poor = vec![]; for (pi, d) in q.pads.iter().enumerate() { if d.net == usize::MAX || d.hole > 0. || role[d.net] == b'S' || role[d.net] == b'O' { continue } let ar = parea(&d.poly); let nt = &q.nets[d.net]; let share = |a: f32| (2. * nt.amps / nt.pads.iter().filter(|&&p| parea(&q.pads[p].poly) >= 1.2).count().max(2) as f32).min(a);
+            let want = if d.big { (ar / 1.0).ceil().clamp(2., 16.) } else if role[d.net] == b'P' && nt.amps >= 1.5 && ar >= 1.2 { (share(nt.amps) / 0.8).ceil().clamp(1., 10.) } else if role[d.net] == b'G' && ar >= 1.2 { (ar / 1.2).ceil().clamp(1., 6.) } else { continue } as usize;
+            let g = pads_ties(&mut e, d, want, d.net, c, &outer, cp); ask += want; got += g; if g * 2 < want { poor.push(format!("{}.{} {} {g}/{want}", d.part, d.num, nt.name)) } let _ = pi; }
+        for i in 0..nn { if role[i] != b'P' || q.nets[i].amps < 3. { continue } let id = (i + 1) as u16; let mut c0 = 0; let lim = (q.nets[i].amps * 1.5) as usize; let mut t = TIES.lock().unwrap(); let st = (3.0 / e.p) as usize; for y in (st / 2..e.ny).step_by(st) { for x in (st / 2..nx).step_by(st) { if c0 >= lim { break } let k = y * nx + x; if e.land.iter().filter(|m| m[k] == id).count() < 2 || (e.sv[k] != FREE && e.sv[k] != id) { continue } if t.iter().any(|&(_, m)| { let m = m as usize; ((m % nx) as i32 - x as i32).pow(2) + ((m / nx) as i32 - y as i32).pow(2) < 144 }) { continue } t.push((i, k as u32)); c0 += 1 } } }
+        println!("via groups: {got} of {ask} vias, thin at {}: {}", poor.len(), poor.iter().take(12).cloned().collect::<Vec<_>>().join(", "));
+        for (l, m) in &outer { let mut v = m.clone(); v.sort(); v.dedup(); for id in v { if id == 0 { continue } for p in outlines(c, &|k| m[k] == id) { if parea(&p) > 0.6 { zones.push((*l, id as usize - 1, p)) } } } zones.push((*l, g0, q.loops[0].clone())) }
+        e.land0 = e.land.clone(); println!("areas ready {:.1} s", t0.elapsed().as_secs_f32());
+    }
+    // 4 units: one per track net, one per pad of a net that has an area
+    let mut us: Vec<Unit> = vec![]; let fixed: Vec<(usize, u32)> = TIES.lock().unwrap().clone();
+    { let mut by: HashMap<usize, Vec<u32>> = HashMap::new(); for (i, v) in fixed { by.entry(i).or_default().push(v) } let mut k: Vec<_> = by.into_iter().collect(); k.sort(); for (i, v) in k { us.push(Unit { net: i, vias: v, fixed: true, ..Default::default() }) } }
+    let nodes = |p: usize, c: usize| -> Vec<u32> { let d = &q.pads[p]; let id = (d.net + 1) as u16; let (x0, y0, x1, y1) = e.window(d.bb, 0.); let mut v = vec![]; for pass in 0..2 { for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; let r = e.xy(k); if inside(&d.poly, r) && (pass == 1 || rim(&d.poly, r) >= 0.06) { for (l, &g) in sl.iter().enumerate() { if d.mask >> g & 1 == 1 { let s = e.st[c][l * n + k]; if s == FREE || s == id { v.push((l * n + k) as u32) } } } } } } if !v.is_empty() { break } } v };
+    let mut blind = 0;
+    for i in 0..nn { let net = &q.nets[i]; if matches!(role[i], b'0' | b'G' | b'P') { for &p in &net.pads { let d = &q.pads[p]; if d.hole > 0. { let k = ((((d.c[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1)) * nx + (((d.c[0] - e.o[0]) / e.p).round() as usize).min(nx - 1); if e.land.iter().any(|m| m[k] == (i + 1) as u16) { continue } }
+                let m = (d.bb[2] - d.bb[0]).min(d.bb[3] - d.bb[1]); let mut c = if m >= 0.29 { wide } else { thin }; let mut v = nodes(p, c); if v.is_empty() { c = thin; v = nodes(p, c) } if v.is_empty() { blind += 1; println!("no grid point on {}.{} {}", d.part, d.num, net.name); continue } us.push(Unit { net: i, cls: c, alt: if c != thin { Some(thin) } else { None }, terms: vec![v], plane: true, len: 1., label: format!("{}.{}", d.part, d.num), ..Default::default() }) } }
+        else { if net.pads.len() < 2 { continue } let mut c = ncls[i]; let mut t: Vec<Vec<u32>>; loop { t = net.pads.iter().map(|&p| nodes(p, c)).collect(); if t.iter().all(|v| !v.is_empty()) || c == thin { break } println!("{}: pads too close for {:.2} mm, laid at {:.2}", net.name, e.cls[c].0 * 2., e.cls[thin].0 * 2.); c = thin } let bad = t.iter().filter(|v| v.is_empty()).count(); blind += bad; for (&p, v) in net.pads.iter().zip(&t) { if v.is_empty() { println!("no grid point on {}.{} {}", q.pads[p].part, q.pads[p].num, net.name) } } t.retain(|v| !v.is_empty()); if t.len() < 2 { continue }
+            let b = net.pads.iter().fold([1e9f32, 1e9, -1e9, -1e9], |b, &p| { let c = q.pads[p].c; [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[0]), b[3].max(c[1])] }); us.push(Unit { net: i, cls: c, terms: t, len: 10. * (b[2] - b[0] + b[3] - b[1]), label: net.name.clone(), want: if net.mate != usize::MAX { net.w + net.pg.max(net.cl) } else { 0. }, ..Default::default() }) } }
+    for i in 0..us.len() { us[i].mate = usize::MAX; let m = q.nets[us[i].net].mate; if m != usize::MAX && !us[i].plane && !us[i].fixed { if let Some(j) = us.iter().position(|v| v.net == m && !v.plane && !v.fixed) { us[i].mate = j } } }
+    println!("units {} blind pads {blind}", us.len());
+    let left = e.negotiate(&mut us, threads, iters, t0 + std::time::Duration::from_secs_f64(secs), "route", None);
+    // supplies whose areas were cut in pieces by vias: only the main piece counts, pins on the others look for a new way down
+    let mut left = left; let mut pcs: Vec<Vec<u32>> = vec![]; let mut npc = 0; let mut pnet: Vec<u16> = vec![];
+    if let (Some(c), Some(g0)) = (coarse.as_ref(), ground) {
+        for round in 0..12 {
+            let (cutoff, w) = cut_off(&q, &e, c, &regions, &us); pcs = w.0; npc = w.1; pnet = w.3;
+            println!("areas {round}: {npc} pieces, {} pins cut off, {:.1} s", cutoff.len(), t0.elapsed().as_secs_f32());
+            if cutoff.is_empty() || t0.elapsed().as_secs_f64() > secs { break }
+            e.sv = sv0.clone(); let pn = plan(&q, &e, &role, &pl, threads, Some(&us)); regions = pn.regions;
+            for r in regions.iter_mut() { if r.1.is_empty() { r.1 = vec![0; c.n] } for v in r.1.iter_mut() { if *v == 0 { *v = (g0 + 1) as u16 } } }
+            let mut t = Thr::new(&e); for (i, p) in pn.change { let nv = (q.nets[i].amps / 0.8).ceil().clamp(1., 16.) as usize; let v = spots(&e, p, nv, i); let mut u = Unit { net: i, vias: v, fixed: true, mate: usize::MAX, ..Default::default() }; e.stamp(&mut t, &mut u); us.push(u) }
+            guard(&q, &mut e, &pn.spine); e.land = landing(&e, c, &regions); e.land0 = e.land.clone();
+            let (redo, w) = cut_off(&q, &e, c, &regions, &us);             { let mut by: HashMap<&str, usize> = HashMap::new(); for &i in &cutoff { *by.entry(q.nets[us[i].net].name.as_str()).or_default() += 1 } let mut b2: HashMap<&str, usize> = HashMap::new(); let (r2, _) = cut_off(&q, &e, c, &regions, &us); for i in r2 { *b2.entry(q.nets[us[i].net].name.as_str()).or_default() += 1 } println!("cut {by:?} -> {b2:?}") } println!("areas {round}: planned again, {} pieces, {} pins cut off, {:.1} s", w.1, redo.len(), t0.elapsed().as_secs_f32());
+            for (l, m) in e.land.iter_mut().enumerate() { for k in 0..n { if m[k] > 0 && !w.2.contains(&w.0[l][k]) { m[k] = 0 } } }
+            if !redo.is_empty() { left = e.negotiate(&mut us, threads, iters, t0 + std::time::Duration::from_secs_f64(secs), "again", Some(redo)); }
+        }
+        for (l, r) in &regions { let mut v: Vec<u16> = r.clone(); v.sort(); v.dedup(); for id in v { if id == 0 || id as usize == g0 + 1 { continue } for p in outlines(c, &|k| r[k] == id) { if parea(&p) > 1. { zones.push((*l, id as usize - 1, p)) } } } zones.push((*l, g0, q.loops[0].clone())) }
+    }
+    for u in &us { if u.sealed > 0 { println!("sealed {} {}", q.nets[u.net].name, u.label) } } let mut show = 0; for u in &us { if !u.fixed && u.sealed == 0 && e.clash(u, false) > 0 && show < 25 { show += 1; let id = (u.net + 1) as u32; let w = u.paths.iter().flatten().find(|&&m| foreign(e.occ[u.cls][m as usize].load(Relaxed), id) > 0).copied().or(u.vias.first().copied()).unwrap_or(0) as usize; let p = e.xy(w % n); println!("conflict {} {} at {:.1},{:.1} {}", q.nets[u.net].name, u.label, p[0], p[1], q.layers[sl[w / n]].name) } }
+    // 5 output, straight runs merged
+    let mut segs: Vec<(usize, usize, P2, P2, f32)> = vec![]; let mut vias: Vec<(usize, P2)> = vec![]; let mut at = std::collections::HashSet::new();
+    for u in &us { let nk = &e.neck[u.cls]; let wd = |m: u32| if !nk.is_empty() && nk[m as usize] == 1 { e.cls[thin].0 * 2. } else { e.cls[u.cls].0 * 2. }; for p in &u.paths { let mut i = 0; while i + 1 < p.len() { let (a, b) = (p[i] as i64, p[i + 1] as i64); if a / n as i64 != b / n as i64 { i += 1; continue } let d = b - a; let w = wd(p[i]).min(wd(p[i + 1])); let mut j = i + 1; while j + 1 < p.len() && p[j + 1] as i64 - p[j] as i64 == d && p[j + 1] as usize / n == p[j] as usize / n && wd(p[j]).min(wd(p[j + 1])) == w { j += 1 } segs.push((u.net, sl[a as usize / n], e.xy(a as usize % n), e.xy(p[j] as usize % n), w)); i = j } } for &v in &u.vias { if at.insert(v) { vias.push((u.net, e.xy(v as usize))) } } }
+    for u in &us { if u.mate == usize::MAX || q.nets[u.net].mate < u.net { continue } let v = &us[u.mate]; let l = |u: &Unit| -> f32 { segs.iter().filter(|s| s.0 == u.net).map(|s| ((s.2[0] - s.3[0]).powi(2) + (s.2[1] - s.3[1]).powi(2)).sqrt()).sum() };
+        let k = ((v.want + 2.5 * e.p) / e.p) as i64; let set: std::collections::HashSet<i64> = u.paths.iter().flatten().map(|&m| m as i64).collect(); let all: Vec<i64> = v.paths.iter().flatten().map(|&m| m as i64).collect(); let near = all.iter().filter(|&&m| (-k..=k).any(|y| (-k..=k).any(|x| set.contains(&(m + y * nx as i64 + x))))).count();
+        println!("pair {} {}: {:.1} / {:.1} mm, together {:.0} %, vias {} / {}", q.nets[u.net].name, q.nets[v.net].name, l(u), l(v), 100. * near as f32 / all.len().max(1) as f32, u.vias.len(), v.vias.len()) }
+    if let Some(c) = &coarse { reached(&q, &e, c, &regions, &outer, &pcs, &role, &vias, &sl, thin) }
+    let (errs, open) = check(&q, &segs, &vias, &e, &role, &pcs, npc, &pnet);
+    let mut o = String::new(); for s in &segs { let _ = writeln!(o, "SEG {} {} {:.4} {:.4} {:.4} {:.4} {:.4}", q.nets[s.0].name, q.layers[s.1].name, s.2[0], s.2[1], s.3[0], s.3[1], s.4); } for v in &vias { let _ = writeln!(o, "VIA {} {:.4} {:.4} {:.4} {:.4}", q.nets[v.0].name, v.1[0], v.1[1], q.vd, q.vh); }
+    zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, if inner(z.0) { q.gap } else { base.1 }, (role[z.1] != b'0') as u8, z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
+    fs::write(&av[2], o).unwrap(); let len: f32 = segs.iter().map(|s| ((s.2[0] - s.3[0]).powi(2) + (s.2[1] - s.3[1]).powi(2)).sqrt()).sum(); let sealed = us.iter().filter(|u| u.sealed > 0).count();
+    println!("result conflicts {left} sealed {sealed} blind {blind} rule_errors {errs} open {open} tracks {} vias {} length {:.0} mm areas {} time {:.1} s", segs.len(), vias.len(), len, zones.len(), t0.elapsed().as_secs_f32());
+}
+// ------------------------------------------------------------------ copper areas on the plane layers
+const CELL: f32 = 0.25;
+const HALF: [f32; 5] = [0.1, 0.3, 0.8, 1.6, 2.5]; // half widths a supply corridor may have
+struct Plan { c: Eng, regions: Vec<(usize, Vec<u16>)>, spine: Vec<(usize, P2, f32)>, change: Vec<(usize, P2)> }
+
+/// Corridors that must not touch, each as wide as fits, then growth into the free room.
+/// With `laid` the board is already routed: vias of other nets are walls and the net's own vias are what has to be joined.
+fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Option<&[Unit]>) -> Plan {
+    let nn = q.nets.len();
+    let bb = bbox(&q.loops[0]);
+    let mut outerp = vec![pl[0]];
+    if pl.len() > 1 { outerp.push(pl[pl.len() - 1]) }
+    let inp: Vec<usize> = pl.iter().copied().filter(|l| !outerp.contains(l)).collect();
+    let of = |r: u8| (0..nn).filter(|&i| role[i] == r).collect::<Vec<_>>();
+    let mut groups = vec![(outerp[..1].to_vec(), of(b'G'))];
+    if !inp.is_empty() { groups.push((inp, of(b'P'))) }
+    let mut regions: Vec<(usize, Vec<u16>)> = pl.iter().map(|&l| (l, vec![])).collect();
+    let (mut spine, mut change, mut grid) = (vec![], vec![], None);
+    for (ls, ids) in groups {
+        let mut c = Eng::new(bb, CELL, ls.len(), HALF.iter().map(|&h| (h, q.gap)).collect(), 0.4, 0.0, 0.4, 24.);
+        c.soft = atoms(c.nl * c.n);
+        let (cn, nl) = (c.n, c.nl);
+        // walls: board edge, holes, vias of other nets
+        for k in 0..cn {
+            let p = c.xy(k);
+            let d = if !inside(&q.loops[0], p) || q.loops[1..].iter().any(|l| inside(l, p)) { -1. } else { q.loops.iter().map(|l| rim(l, p)).fold(f32::MAX, f32::min) };
+            for (h, &half) in HALF.iter().enumerate() { if d < q.edge + half { for l in 0..nl { c.st[h][l * cn + k] = WALL } } }
+            c.sv[k] = WALL;
+            if d < q.edge + 0.3 { continue }
+            let (fx, fy) = (((p[0] - e.o[0]) / e.p).round() as i32, ((p[1] - e.o[1]) / e.p).round() as i32);
+            for y in (fy - 4).max(0)..=(fy + 4).min(e.ny as i32 - 1) { for x in (fx - 4).max(0)..=(fx + 4).min(e.nx as i32 - 1) {
+                let m = y as usize * e.nx + x as usize;
+                let s = e.sv[m];
+                if laid.is_some() && (e.ov[m].load(Relaxed) > 0 || e.oh[m].load(Relaxed) > 0) { continue }
+                if s == FREE { c.sv[k] = FREE } else if s != WALL && c.sv[k] == WALL { c.sv[k] = s }
+            } }
+        }
+        let block = |c: &mut Eng, b: [f32; 4], r: f32, id: u16, far: &dyn Fn(P2) -> f32| {
+            let (x0, y0, x1, y1) = c.window(b, r + HALF[HALF.len() - 1]);
+            for y in y0..=y1 { for x in x0..=x1 {
+                let k = y * c.nx + x;
+                let d = far(c.xy(k));
+                for (h, &half) in HALF.iter().enumerate() { if d < r + half { for l in 0..nl { Eng::put(&mut c.st[h][l * cn + k], id) } } }
+            } }
+        };
+        for d in &q.pads { if d.hole > 0. { block(&mut c, d.bb, q.gap, if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }, &|p| dist(&d.poly, p)) } }
+        for u in laid.unwrap_or(&[]) { for &v in &u.vias {
+            let a = e.xy(v as usize);
+            let far = |p: P2| ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
+            block(&mut c, [a[0], a[1], a[0], a[1]], q.vd / 2. + q.gap, (u.net + 1) as u16, &far);
+            let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], 0.3);
+            for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; if far(c.xy(k)) < 0.3 { c.sv[k] = (u.net + 1) as u16 } } }
+        } }
+        if laid.is_none() {
+            c.bias = vec![0; nl * cn];
+            for d in q.pads.iter().filter(|d| d.hole == 0.) { let (x0, y0, x1, y1) = c.window(d.bb, 0.7); for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; if dist(&d.poly, c.xy(k)) < 0.7 { for l in 0..nl { let b = &mut c.bias[l * cn + k]; *b = (*b + 6).min(30) } } } } }
+        }
+        // what has to be joined: pads of the net before routing, its vias afterwards
+        let want = |i: usize| width(q.nets[i].amps, q.layers[ls[0]].oz, true, q.rise).clamp(0.6, 12.);
+        let room = |c: &Eng, b: [f32; 4], id: u16, radii: &[f32], via: bool, far: &dyn Fn(P2) -> f32| -> Vec<u32> {
+            let mut v = vec![];
+            for &r in radii {
+                v.clear();
+                let (x0, y0, x1, y1) = c.window(b, r);
+                for y in y0..=y1 { for x in x0..=x1 {
+                    let k = y * c.nx + x;
+                    if far(c.xy(k)) >= r || (via && c.sv[k] != FREE && c.sv[k] != id) { continue }
+                    for l in 0..nl { let s = c.st[0][l * cn + k]; if s == FREE || s == id { v.push((l * cn + k) as u32) } }
+                } }
+                if v.len() >= 4 { break }
+            }
+            v
+        };
+        const WIDEN: [f32; 4] = [0.8, 1.4, 2.2, 3.2];
+        let mut us: Vec<Unit> = vec![];
+        for &i in &ids {
+            let id = (i + 1) as u16;
+            let mut terms: Vec<(Vec<u32>, bool)> = vec![];
+            for &p in &q.nets[i].pads {
+                let d = &q.pads[p];
+                if laid.is_some() && d.hole == 0. { continue }
+                let v = room(&c, d.bb, id, &WIDEN, d.hole == 0., &|p| dist(&d.poly, p));
+                if v.is_empty() { println!("plan: {} {}.{} has no room for its area", q.nets[i].name, d.part, d.num) } else { terms.push((v, d.hole > 0. || d.big || parea(&d.poly) >= 1.2)) }
+            }
+            for u in laid.unwrap_or(&[]).iter().filter(|u| u.net == i) {
+                let mut seen: Vec<P2> = vec![];
+                for &v in &u.vias {
+                    let a = e.xy(v as usize);
+                    let far = |p: P2| ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
+                    if seen.iter().any(|&s| far(s) < 1.) { continue }
+                    seen.push(a);
+                    let t = room(&c, [a[0], a[1], a[0], a[1]], id, &[0.36, 0.6], false, &far);
+                    if !t.is_empty() { terms.push((t, u.fixed)) }
+                }
+                if u.vias.is_empty() && u.plane {
+                    let a = e.xy(u.terms[0][0] as usize % e.n);
+                    let t = room(&c, [a[0], a[1], a[0], a[1]], id, &WIDEN, true, &|p| ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt());
+                    if !t.is_empty() { terms.push((t, false)) }
+                }
+            }
+            if terms.is_empty() { continue }
+            // a wide corridor may narrow close to what it joins
+            for (t, _) in &terms { let k0 = t[t.len() / 2] as usize % cn; let a = c.xy(k0); let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], 1.2); for h in 1..HALF.len() { for y in y0..=y1 { for x in x0..=x1 { for l in 0..nl { let m = l * cn + y * c.nx + x; let s = c.st[0][m]; if s == FREE || s == id { c.st[h][m] = id } } } } } }
+            let main: Vec<Vec<u32>> = terms.iter().filter(|t| t.1).map(|t| t.0.clone()).collect();
+            if main.len() > 1 && q.nets[i].amps >= 1.5 { us.push(Unit { net: i, terms: main, want: want(i) / 2., mate: usize::MAX, fixed: false, len: 0., ..Default::default() }) }
+            us.push(Unit { net: i, terms: terms.into_iter().map(|t| t.0).collect(), want: 0.3, mate: usize::MAX, len: 1e6, ..Default::default() })
+        }
+        if us.is_empty() { continue }
+        // widest corridor that exists at all, then narrower where supplies cross
+        let low = if laid.is_some() { 0 } else { 1 };
+        let mut t = Thr::new(&c);
+        for u in us.iter_mut() { let top = if u.len > 0. { low } else { (low..HALF.len()).rev().find(|&h| HALF[h] <= u.want).unwrap_or(low) }; for h in (0..=top).rev() { u.cls = h; if c.route(&mut t, u).is_some() { break } } if u.cls == 0 { t.lax = true; t.missed = 0; c.route(&mut t, u); t.lax = false; if t.missed > 0 { println!("corridor {}: {} of {} points walled in", q.nets[u.net].name, t.missed, u.terms.len()) } } }
+        let mut left = 0;
+        for _ in 0..12 {
+            c.pres = 0.5;
+            let nt = threads.min(us.len());
+            left = c.negotiate(&mut us, nt, 80, Instant::now() + std::time::Duration::from_secs(8), "corridors", None);
+            let bad: Vec<usize> = (0..us.len()).filter(|&i| us[i].cls > 0 && c.clash(&us[i], false) > 0).collect();
+            if left == 0 || bad.is_empty() { break }
+            for i in bad { us[i].cls -= 1 }
+            for u in us.iter_mut() { c.count(u, false); u.paths.clear(); u.vias.clear(); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
+        }
+        if left > 0 { println!("areas: {left} corridors still cross") }
+        // growth: every free cell goes to the net that needs it most, measured in its own width
+        let mut own = vec![0u16; nl * cn];
+        let mut cost = vec![f32::MAX; nl * cn];
+        // room beside every corridor (its half width and the gap) belongs to the nearest corridor:
+        // an area that grew up to a foreign spine would make that spine step back and cut itself
+        let mut keep = vec![(f32::MAX, 0u16); nl * cn];
+        for u in &us {
+            let id = (u.net + 1) as u16;
+            let r = HALF[u.cls] + q.gap + CELL / 2.;
+            for &m in u.paths.iter().flatten() {
+                let (l, a) = (m as usize / cn, c.xy(m as usize % cn));
+                let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], r);
+                for y in y0..=y1 { for x in x0..=x1 {
+                    let k = y * c.nx + x;
+                    let b = c.xy(k);
+                    let d = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    let t = &mut keep[l * cn + k];
+                    if d <= r && d - HALF[u.cls] < t.0 { *t = (d - HALF[u.cls], id) }
+                } }
+            }
+        }
+        let mut hp: BinaryHeap<(std::cmp::Reverse<u32>, u32)> = BinaryHeap::new();
+        for u in &us {
+            let id = (u.net + 1) as u16;
+            let mut put = |m: usize| if own[m] == 0 { own[m] = id; cost[m] = 0.; hp.push((std::cmp::Reverse(0), m as u32)) };
+            for &m in u.paths.iter().flatten() { put(m as usize) }
+            if u.paths.is_empty() { for t in &u.terms { put(t[0] as usize) } }
+        }
+        while let Some((std::cmp::Reverse(f), m)) = hp.pop() {
+            let m = m as usize;
+            if f as f32 > cost[m] * 4096. + 1. { continue }
+            let (id, i) = (own[m], own[m] as usize - 1);
+            let w = want(i);
+            let lim = 0.5f32.max(if role[i] == b'G' { 6. / w } else { 1.0 + 3.0 / w });
+            let (l, k) = (m / cn, m % cn);
+            let (x, y) = (k % c.nx, k / c.nx);
+            let here = cost[m];
+            let mut go = |j: usize, ng: f32| { let s = c.st[0][j]; if ng < lim && ng < cost[j] - 1e-5 && (s == FREE || s == id) && (keep[j].1 == 0 || keep[j].1 == id) { cost[j] = ng; own[j] = id; hp.push((std::cmp::Reverse((ng * 4096.) as u32), j as u32)) } };
+            if q.nets[i].amps >= 3. { for o in 0..nl { if o != l { go(o * cn + k, here + 0.1) } } }
+            for d in 0..8 { let (a, b) = (x as i32 + DX[d], y as i32 + DY[d]); if a >= 0 && b >= 0 && a < c.nx as i32 && b < c.ny as i32 { go(l * cn + b as usize * c.nx + a as usize, here + CELL * if d % 2 == 1 { 1.414 } else { 1. } / w) } }
+        }
+        // cells under walls join the area beside them, so outlines stay simple; the fill cuts the holes
+        for _ in 0..4 { let old = own.clone(); for l in 0..nl { for y in 1..c.ny - 1 { for x in 1..c.nx - 1 { let m = l * cn + y * c.nx + x; if old[m] != 0 || c.st[0][m] == FREE { continue } let near = [old[m - 1], old[m + 1], old[m - c.nx], old[m + c.nx]]; if let Some(&v) = near.iter().find(|&&v| v > 0 && near.iter().filter(|&&w| w == v).count() >= 2) { own[m] = v } } } } }
+        for u in &us {
+            for &m in u.paths.iter().flatten() { spine.push((u.net, c.xy(m as usize % cn), HALF[u.cls])) }
+            if u.len == 0. || q.nets[u.net].amps < 1.5 || laid.is_none() { println!("corridor {} {:.1} A: {:.1} mm wide of {:.1} wanted, {} points, {} layer changes", q.nets[u.net].name, q.nets[u.net].amps, HALF[u.cls] * 2., want(u.net), u.terms.len(), u.vias.len()) }
+            for &v in &u.vias { let p = c.xy(v as usize); if c.sv[v as usize] != (u.net + 1) as u16 || laid.is_none() { change.push((u.net, p)) } }
+        }
+        for (j, &l) in ls.iter().enumerate() { regions.iter_mut().find(|r| r.0 == l).unwrap().1 = own[j * cn..(j + 1) * cn].to_vec() }
+        grid = Some(c);
+    }
+    let c = grid.unwrap_or_else(|| Eng::new(bb, CELL, 1, vec![(0.3, q.gap)], 0.4, 0.0, 0.4, 24.));
+    Plan { c, regions, spine, change }
+}
+
+/// Where a via of a net may drop: one cell inside its own area (areas of other nets step back from the ring in the fill).
+fn landing(e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)]) -> Vec<Vec<u16>> {
+    let k = 1;
+    regions.iter().map(|(_, r)| (0..e.n).map(|i| {
+        let p = e.xy(i);
+        let (x, y) = (((p[0] - c.o[0]) / c.p).round() as i32, ((p[1] - c.o[1]) / c.p).round() as i32);
+        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= c.nx as i32 || y >= c.ny as i32 { 0 } else { r[(y * c.nx as i32 + x) as usize] };
+        let v = at(x, y);
+        if at(x + k, y) == v && at(x - k, y) == v && at(x, y + k) == v && at(x, y - k) == v { v } else { 0 }
+    }).collect()).collect()
+}
+
+/// Vias of other nets keep off the corridors.
+fn guard(q: &Input, e: &mut Eng, spine: &[(usize, P2, f32)]) {
+    let r = q.vd / 2. + q.gap + 0.12;
+    let mut m = vec![FREE; e.n];
+    for &(i, p, _) in spine {
+        let (x0, y0, x1, y1) = e.window([p[0], p[1], p[0], p[1]], r);
+        for y in y0..=y1 { for x in x0..=x1 { let k = y * e.nx + x; let s = e.xy(k); if (s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2) < r * r { Eng::put(&mut m[k], (i + 1) as u16) } } }
+    }
+    for k in 0..e.n { if m[k] != FREE { Eng::put(&mut e.sv[k], m[k]) } }
+}
+
+/// Copper pieces: number per node and plane layer, count, pieces that belong to the main part of their net, net + 1 of every piece.
+type Pieces = (Vec<Vec<u32>>, usize, std::collections::HashSet<u32>, Vec<u16>);
+
+/// Plane pins without a via on the main piece of their area, and the pieces themselves.
+fn cut_off(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit]) -> (Vec<usize>, Pieces) {
+    let w = pieces(q, e, c, regions, us);
+    // joined means: the centre of the via stands on copper of its own net after all cuts, and that copper is the main part
+    let on = |u: &Unit, v: usize| (0..regions.len()).any(|l| { let z = w.0[l][v]; z > 0 && w.3[z as usize] == (u.net + 1) as u16 && w.2.contains(&z) });
+    ((0..us.len()).filter(|&i| us[i].plane && (us[i].sealed > 0 || !us[i].vias.iter().any(|&v| on(&us[i], v as usize)))).collect(), w)
+}
+
+/// Up to `want` free via places near p on a board that is already routed.
+fn spots(e: &Eng, p: P2, want: usize, net: usize) -> Vec<u32> {
+    let id = (net + 1) as u16;
+    let (x0, y0, x1, y1) = e.window([p[0], p[1], p[0], p[1]], 1.5);
+    let mut v: Vec<(i32, usize)> = vec![];
+    for y in y0..=y1 { for x in x0..=x1 {
+        let k = y * e.nx + x;
+        if (e.sv[k] == FREE || e.sv[k] == id) && e.ov[k].load(Relaxed) == 0 && e.oh[k].load(Relaxed) == 0 { let a = e.xy(k); v.push((((a[0] - p[0]).hypot(a[1] - p[1]) * 1000.) as i32, k)) }
+    } }
+    v.sort();
+    let gap = (0.7 / e.p).round() as i32;
+    let mut got: Vec<u32> = vec![];
+    for (_, k) in v {
+        if got.len() >= want { break }
+        let far = |g: u32| ((g as usize % e.nx) as i32 - (k % e.nx) as i32).pow(2) + ((g as usize / e.nx) as i32 - (k / e.nx) as i32).pow(2);
+        if got.iter().all(|&g| far(g) >= gap * gap) { got.push(k as u32) }
+    }
+    got
+}
+
+// vias of one pad: inside an exposed pad, else beside it on the pad's own copper area; each must drop onto the area of its net
+fn pads_ties(e: &mut Eng, d: &Pad, want: usize, net: usize, c: &Eng, outer: &[(usize, Vec<u16>)], cp: f32) -> usize {
+    let id = (net + 1) as u16; let (x0, y0, x1, y1) = e.window(d.bb, if d.big { 0. } else { 3. }); let mut v = vec![]; for y in y0..=y1 { for x in x0..=x1 { let k = y * e.nx + x; let p = e.xy(k); let a = dist(&d.poly, p); if d.big != (a == 0. && rim(&d.poly, p) > 0.2) { continue } if !d.big { let j = ((p[1] - c.o[1]) / cp).round() as usize * c.nx + ((p[0] - c.o[0]) / cp).round() as usize; if j >= c.n || !outer.iter().any(|(l, m)| d.mask >> l & 1 == 1 && m[j] == id) { continue } }
+        if (e.sv[k] == FREE || e.sv[k] == id) && e.land.iter().any(|m| m[k] == id) { v.push(((if d.big { ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt() } else { a } * 1000.) as i32, k)) } } }
+    v.sort(); let sp = (0.7 / e.p).round() as i32; let mut got = 0; let mut t = TIES.lock().unwrap(); for (_, m) in v { if got >= want { break } if t.iter().any(|&(o, k)| { let k = k as usize; let (a, b) = ((k % e.nx) as i32 - (m % e.nx) as i32, (k / e.nx) as i32 - (m / e.nx) as i32); let s = if o == net { sp } else { sp + 3 }; a * a + b * b < s * s }) { continue } got += 1; t.push((net, m as u32)) } got }
+// copper pieces of every plane layer after all holes are cut: number per node (0 = none), count, main piece of every net
+fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit]) -> Pieces {
+    let half = 0.1f32; let (n, nx) = (e.n, e.nx); let mut num = 0u32; let mut out = vec![]; let mut size = vec![0usize]; let mut net = vec![0u16];
+    let cut = |m: &mut Vec<u16>, b: [f32; 4], r: f32, id: u16, f: &dyn Fn(P2) -> f32| { let (x0, y0, x1, y1) = e.window(b, r); for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; if m[k] != id && f(e.xy(k)) < r - EPS { m[k] = 0 } } } };
+    for (_, reg) in regions { let mut m = vec![0u16; n]; let at = |p: P2| -> u16 { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { reg[y as usize * c.nx + x as usize] } };
+// the smaller of two areas that meet keeps its outline, the larger one steps back by the gap (that is the priority they are written with)
+        let mut comp = vec![0u32; c.n]; let mut big = vec![0usize]; let mut st = vec![]; for k in 0..c.n { if reg[k] == 0 || comp[k] > 0 { continue } let z = big.len() as u32; comp[k] = z; st.push(k); let mut s = 0; while let Some(a) = st.pop() { s += 1; for j in [a + 1, a.wrapping_sub(1), a + c.nx, a.wrapping_sub(c.nx)] { if j < c.n && reg[j] == reg[k] && comp[j] == 0 { comp[j] = z; st.push(j) } } } big.push(s) }
+        let zone = |p: P2| -> usize { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { comp[y as usize * c.nx + x as usize] as usize } };
+        let dirs = [[1., 0.], [-1., 0.], [0., 1.], [0., -1.], [0.7071, 0.7071], [-0.7071, 0.7071], [0.7071, -0.7071], [-0.7071, -0.7071f32]];
+        for k in 0..n { let p = e.xy(k); let z = zone(p); if z == 0 { continue } if dirs.iter().enumerate().all(|(i, d)| { let a = zone([p[0] + d[0] * half * 0.9, p[1] + d[1] * half * 0.9]); let b = zone([p[0] + d[0] * (q.gap + half), p[1] + d[1] * (q.gap + half)]); (i > 3 || a == z || a == 0) && (b == z || b == 0 || big[b] >= big[z]) }) { m[k] = at(p) } }
+        for k in 0..n { let p = e.xy(k); if p[0] > e.xy(0)[0] + 3. && p[1] > e.xy(0)[1] + 3. && p[0] < e.xy(n - 1)[0] - 3. && p[1] < e.xy(n - 1)[1] - 3. && q.loops.len() == 1 && q.loops[0].len() == 4 { continue } if q.loops.iter().any(|l| rim(l, p) < q.edge + half) { m[k] = 0 } }
+        for u in us { for &v in &u.vias { let p = e.xy(v as usize); cut(&mut m, [p[0], p[1], p[0], p[1]], q.vd / 2. + q.gap + half, (u.net + 1) as u16, &|s| ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2)).sqrt()) } }
+        for d in &q.pads { if d.hole > 0. { cut(&mut m, d.bb, if d.mask == 0 { q.hc.max(q.gap) } else { q.gap } + half, if d.net == usize::MAX { 0 } else { (d.net + 1) as u16 }, &|s| dist(&d.poly, s)) } }
+        let mut z = vec![0u32; n]; let mut st = vec![]; for k in 0..n { if m[k] == 0 || z[k] > 0 { continue } num += 1; z[k] = num; st.push(k); let mut c = 0; while let Some(a) = st.pop() { c += 1; for j in [a + 1, a.wrapping_sub(1), a + nx, a.wrapping_sub(nx)] { if j < n && m[j] == m[k] && z[j] == 0 { z[j] = num; st.push(j) } } } size.push(c); net.push(m[k]) } out.push(z) }
+    // pieces joined through vias of the net and through-hole pads
+    let mut up: Vec<usize> = (0..=num as usize).collect(); fn find(u: &mut Vec<usize>, mut a: usize) -> usize { while u[a] != a { u[a] = u[u[a]]; a = u[a] } a }
+    let mut join = |k: usize, id: u16| { let v: Vec<usize> = out.iter().map(|z: &Vec<u32>| z[k] as usize).filter(|&z| z > 0 && net[z] == id).collect(); for w in v.windows(2) { let (a, b) = (find(&mut up, w[0]), find(&mut up, w[1])); up[a] = b } };
+    for u in us { for &v in &u.vias { join(v as usize, (u.net + 1) as u16) } } for d in &q.pads { if d.hole > 0. && d.net != usize::MAX { let k = ((d.c[1] - e.o[1]) / e.p).round() as usize * nx + ((d.c[0] - e.o[0]) / e.p).round() as usize; if k < n { join(k, (d.net + 1) as u16) } } }
+    let mut tot: HashMap<usize, usize> = HashMap::new(); for z in 1..=num as usize { *tot.entry(find(&mut up, z)).or_default() += size[z] } let mut top: HashMap<u16, (usize, usize)> = HashMap::new(); let mut ks: Vec<_> = tot.into_iter().collect(); ks.sort(); for (z, c) in ks { let t = top.entry(net[z]).or_insert((0, 0)); if c > t.0 { *t = (c, z) } }
+    let main = (1..=num as usize).filter(|&z| { let r = find(&mut up, z); top[&net[z]].1 == r }).map(|z| z as u32).collect(); (out, num as usize, main, net) }
+// narrowest cut between the largest pads of a supply, over all layers together, in mm of 2 oz copper (maximum flow on the coarse grid)
+fn reached(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], outer: &[(usize, Vec<u16>)], pcs: &[Vec<u32>], role: &[u8], vias: &[(usize, P2)], sl: &[usize], thin: usize) {
+    let fine = |k: usize| { let p = c.xy(k); (((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1) * e.nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(e.nx - 1) }; let kc = |p: P2| ((p[1] - c.o[1]) / c.p).round() as usize * c.nx + ((p[0] - c.o[0]) / c.p).round() as usize;
+    let nl = regions.len() + outer.len(); let oz: Vec<i32> = regions.iter().chain(outer).map(|r| (q.layers[r.0].oz * 1.).round() as i32).collect();
+    for (i, t) in q.nets.iter().enumerate() { if role[i] != b'P' || t.amps < 1.5 { continue } let id = (i + 1) as u16; let want = width(t.amps, 2., true, q.rise);
+        let mut on = vec![false; nl * c.n]; for k in 0..c.n { for (l, r) in regions.iter().enumerate() { if r.1[k] == id && pcs[l][fine(k)] > 0 { on[l * c.n + k] = true } } for (j, r) in outer.iter().enumerate() { if r.1[k] == id { let f = fine(k); if let Some(s) = sl.iter().position(|&x| x == r.0) { let a = e.st[thin][s * e.n + f]; if (a == FREE || a == id) && foreign(e.occ[thin][s * e.n + f].load(Relaxed), id as u32) == 0 { on[(regions.len() + j) * c.n + k] = true } } } } }
+        let mut parts: HashMap<&str, (f32, Vec<usize>)> = HashMap::new(); for &p in &t.pads { let a = parea(&q.pads[p].poly); if a >= 1.2 { let v = parts.entry(q.pads[p].part.as_str()).or_insert((0., vec![])); v.0 += a; v.1.push(p) } } let mut ps: Vec<_> = parts.into_iter().filter(|p| t.pads.iter().filter(|&&x| q.pads[x].part == p.0).count() > 0 && q.pads.iter().filter(|x| x.part == p.0).count() > 1).collect(); ps.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap().then(a.0.cmp(b.0))); if ps.len() < 2 { continue }
+        let cells = |v: &Vec<usize>| -> Vec<usize> { let mut r = vec![]; for &p in v { let d = &q.pads[p]; let (x0, y0, x1, y1) = c.window(d.bb, 0.3); for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; if dist(&d.poly, c.xy(k)) < 0.3 { for j in 0..outer.len() { if (d.mask >> outer[j].0 & 1 == 1) && on[(regions.len() + j) * c.n + k] { r.push((regions.len() + j) * c.n + k) } } if d.hole > 0. { for l in 0..regions.len() { if on[l * c.n + k] { r.push(l * c.n + k) } } } } } } } r };
+        let link: std::collections::HashSet<usize> = vias.iter().filter(|v| v.0 == i).map(|v| kc(v.1)).collect(); let near = |k: usize| link.contains(&k); let src = cells(&ps[0].1.1); let mut row = vec![];
+        for (name, (a, v)) in ps[1..].iter().take(3) { if *a < 0.25 * ps[0].1.0 { continue } let dst: std::collections::HashSet<usize> = cells(v).into_iter().collect(); let mut flow: HashMap<(u32, u8), i32> = HashMap::new(); let mut sum = 0; let mut seen = vec![0u32; on.len()]; let mut par = vec![0u8; on.len()]; let mut round = 0u32; let cap = (want / c.p * 2.) as i32 + 8;
+            while sum < cap { round += 1; let mut qu = std::collections::VecDeque::new(); for &s in &src { if seen[s] != round { seen[s] = round; par[s] = 255; qu.push_back(s) } } let mut end = usize::MAX;
+                while let Some(m) = qu.pop_front() { if dst.contains(&m) { end = m; break } let k = m % c.n; let l = m / c.n; for d in 0..(4 + nl as u8) { let (j, cp) = if d < 4 { let a = [1i64, -1, c.nx as i64, -(c.nx as i64)][d as usize]; let j = m as i64 + a; if j < 0 || j as usize / c.n != l { continue } (j as usize, oz[l]) } else { if d as usize - 4 == l || !near(k) { continue } ((d as usize - 4) * c.n + k, 3) }; if j >= on.len() || !on[j] || seen[j] == round { continue } if flow.get(&(m as u32, d)).copied().unwrap_or(0) >= cp { continue } seen[j] = round; par[j] = d; qu.push_back(j) } }
+                if end == usize::MAX { break } sum += 1; let mut m = end; while par[m] != 255 { let d = par[m]; let (p, back) = if d < 4 { ((m as i64 - [1i64, -1, c.nx as i64, -(c.nx as i64)][d as usize]) as usize, d ^ 1) } else { // came from another layer: the layer is found by the open link
+                        let k = m % c.n; let to = (m / c.n) as u8; let mut f = usize::MAX; for l in 0..nl { let j = l * c.n + k; if l as u8 != to && on[j] && seen[j] == round && flow.get(&(j as u32, 4 + to)).copied().unwrap_or(0) < 3 && (par[j] < 4 || par[j] == 255) { f = j; break } } if f == usize::MAX { break } (f, 4 + (f / c.n) as u8) }; *flow.entry((p as u32, d)).or_insert(0) += 1; *flow.entry((m as u32, back)).or_insert(0) -= 1; m = p } }
+            row.push(format!("{name} {:.1}{}", sum as f32 * c.p / 2., if sum >= cap { "+" } else { "" })) }
+        println!("width {} {:.1} A needs {:.1} mm (2 oz, {:.0} K); from {} to {}", t.name, t.amps, want, q.rise, ps[0].0, row.join(", ")) } }
+static TIES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(vec![]);
+fn ties(e: &mut Eng, p: P2, want: usize, net: usize) { // up to `want` vias of one net near p, apart enough to leave copper between them
+    let c = ((p[1] - e.o[1]) / e.p).round() as i32 * e.nx as i32 + ((p[0] - e.o[0]) / e.p).round() as i32; let r = (2.5 / e.p) as i32; let mut v = vec![]; for y in -r..=r { for x in -r..=r { v.push((x * x + y * y, x, y)) } } v.sort(); let mut got: Vec<(i32, i32)> = vec![]; let sp = (0.8 / e.p) as i32; let mut t = TIES.lock().unwrap();
+    for (_, x, y) in v { if got.len() >= want { break } let m = c + y * e.nx as i32 + x; if m < 0 || m as usize >= e.n { continue } if e.sv[m as usize] != FREE || got.iter().any(|g| (g.0 - x).pow(2) + (g.1 - y).pow(2) < sp * sp) { continue } if t.iter().any(|&(_, k)| { let (a, b) = (k as i32 % e.nx as i32 - m % e.nx as i32, k as i32 / e.nx as i32 - m / e.nx as i32); a * a + b * b < sp * sp }) { continue } got.push((x, y)); t.push((net, m as u32)) } }
+// exact check without the grid: distances between all copper, holes and edges; and whether every net is one piece
+fn check(q: &Input, segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], e: &Eng, role: &[u8], pcs: &[Vec<u32>], npc: usize, pnet: &[u16]) -> (usize, usize) {
+    let (ns, nv) = (segs.len(), vias.len()); let tot = ns + nv + q.pads.len(); let b = |i: usize| -> [f32; 4] { if i < ns { let s = &segs[i]; let h = s.4 / 2.; [s.2[0].min(s.3[0]) - h, s.2[1].min(s.3[1]) - h, s.2[0].max(s.3[0]) + h, s.2[1].max(s.3[1]) + h] } else if i < ns + nv { let p = vias[i - ns].1; let r = q.vd / 2.; [p[0] - r, p[1] - r, p[0] + r, p[1] + r] } else { q.pads[i - ns - nv].bb } };
+    let net = |i: usize| if i < ns { segs[i].0 } else if i < ns + nv { vias[i - ns].0 } else { q.pads[i - ns - nv].net }; let mask = |i: usize| -> u32 { if i < ns { 1 << segs[i].1 } else if i < ns + nv { u32::MAX } else { q.pads[i - ns - nv].mask } };
+    let gap = |i: usize, j: usize| -> f32 { let (i, j) = (i.min(j), i.max(j)); if i < ns { let s = &segs[i]; if j < ns { let t = &segs[j]; seg_seg(s.2, s.3, t.2, t.3) - (s.4 + t.4) / 2. } else if j < ns + nv { seg_pt(s.2, s.3, vias[j - ns].1) - s.4 / 2. - q.vd / 2. } else { seg_poly(&q.pads[j - ns - nv].poly, s.2, s.3) - s.4 / 2. } } else if i < ns + nv { let p = vias[i - ns].1; if j < ns + nv { let r = vias[j - ns].1; ((p[0] - r[0]).powi(2) + (p[1] - r[1]).powi(2)).sqrt() - q.vd } else { dist(&q.pads[j - ns - nv].poly, p) - q.vd / 2. } } else { 9. } };
+    let hole = |i: usize| -> Option<(P2, f32)> { if i < ns { None } else if i < ns + nv { Some((vias[i - ns].1, q.vh / 2.)) } else { let d = &q.pads[i - ns - nv]; if d.hole > 0. { Some((d.c, d.hole / 2.)) } else { None } } };
+    let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new(); let mut errs = 0; let mut up: Vec<usize> = (0..tot + npc + 1).collect(); fn find(u: &mut Vec<usize>, mut a: usize) -> usize { while u[a] != a { u[a] = u[u[a]]; a = u[a] } a }
+    let mut seen: Vec<u32> = vec![u32::MAX; tot]; let mut kinds: HashMap<&str, usize> = HashMap::new(); let mut say = |k: &'static str, i: usize, j: usize, g: f32| { let c = kinds.entry(k).or_insert(0); *c += 1; if *c <= 5 { let v = |i: usize| if i < tot && net(i) != usize::MAX { q.nets[net(i)].name.as_str() } else { "-" }; let p = b(i); println!("check {k} {} / {} gap {:.3} at {:.2},{:.2}", v(i), v(j), g, p[0], p[1]) } };
+    for i in 0..tot { let r = b(i); let (x0, y0, x1, y1) = ((r[0] - 0.5).floor() as i32, (r[1] - 0.5).floor() as i32, (r[2] + 0.5).floor() as i32, (r[3] + 0.5).floor() as i32);
+        for y in y0..=y1 { for x in x0..=x1 { let c = grid.entry((x, y)).or_default(); for &j in c.iter() { let j = j as usize; if seen[j] == i as u32 { continue } seen[j] = i as u32; if i >= ns + nv && j >= ns + nv { continue } let same = net(i) == net(j) && net(i) != usize::MAX;
+                if mask(i) & mask(j) != 0 { let g = gap(i, j); if same { if g < 0. { let (a, b) = (find(&mut up, i), find(&mut up, j)); up[a] = b } } else { let cl = [i, j].iter().map(|&k| if net(k) == usize::MAX { 0. } else { q.nets[net(k)].cl }).fold(0., f32::max); if g < cl - 0.0011 { errs += 1; say("clearance", i, j, g) } } }
+                if let (Some(a), Some(b)) = (hole(i), hole(j)) { let d = ((a.0[0] - b.0[0]).powi(2) + (a.0[1] - b.0[1]).powi(2)).sqrt() - a.1 - b.1; if d < q.hh - 0.0011 { errs += 1; say("hole-hole", i, j, d) } }
+                for (a, b) in [(i, j), (j, i)] { if let Some(h) = hole(a) { if !same && b < ns { let d = seg_pt(segs[b].2, segs[b].3, h.0) - segs[b].4 / 2. - h.1; if d < q.hc - 0.0011 { errs += 1; say("hole-copper", b, a, d) } } } } } c.push(i as u32) } } }
+    for i in 0..ns + nv { for l in &q.loops { for k in 0..l.len() { let (a, b) = (l[k], l[(k + 1) % l.len()]); let g = if i < ns { seg_seg(segs[i].2, segs[i].3, a, b) - segs[i].4 / 2. } else { seg_pt(a, b, vias[i - ns].1) - q.vd / 2. }; if g < q.edge - 0.0011 { errs += 1; say("edge", i, i, g) } } } }
+    let at = |p: P2| (((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1) * e.nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(e.nx - 1);
+    for i in ns..tot { let m = net(i); if m == usize::MAX { continue } if let Some(h) = hole(i) { if matches!(role[m], b'0' | b'G' | b'P') { for l in 0..pcs.len() { let z = pcs[l][at(h.0)]; if z > 0 && pnet[z as usize] == (m + 1) as u16 { let (a, b) = (find(&mut up, i), find(&mut up, tot + z as usize)); up[a] = b } } } } }
+    let mut open = 0; for (m, t) in q.nets.iter().enumerate() { let mut r: Vec<usize> = t.pads.iter().map(|&p| find(&mut up, ns + nv + p)).collect(); r.sort(); r.dedup(); if r.len() > 1 { open += r.len() - 1; if open < 40 { println!("open {} {} pieces", t.name, r.len()) } } }
+    println!("check {kinds:?}"); (errs, open) }
