@@ -172,10 +172,10 @@ def test_a_third_net_does_not_hide_an_overlap(tmp_path, seed):
 @needs_rust
 @needs_cli
 def test_pins_between_the_grid_points_get_a_finer_grid(tmp_path):
-    """0.3 mm pads in 0.5 mm steps with 0.2 mm track and gap: only a track near the pad's middle fits, and half of the middles lie
-    between the points of a 0.1 mm grid."""
+    """0.3 mm pads in 0.5 mm steps with 0.25 mm track and 0.2 mm gap: only a track through the pad's middle fits, and the middles
+    lie between the points of a 0.1 mm grid. (With a 0.2 mm track the next point beside the middle fits exactly, and is taken.)"""
     nets = [f"N{i}" for i in range(8)]
-    b = make(tmp_path, PG.ic("U1", 5, 5, nets) + PG.ic("U2", 15, 5, nets), (20, 10), layers=2)
+    b = rules(make(tmp_path, PG.ic("U1", 5, 5, nets) + PG.ic("U2", 15, 5, nets), (20, 10), layers=2), track_width=0.25, clearance=0.2)
     r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "ran" and r["blind"] == 0 and r["grid_mm"] == 0.05
     assert violations(out) == ({}, 0)
@@ -236,6 +236,23 @@ def test_a_teardrop_is_copper_of_its_locked_track_and_no_area_to_lay_again(tmp_p
     r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
     assert [z.GetNetname() for z in pcbnew.LoadBoard(out).Zones() if z.IsTeardropArea()] == ["A"]
+
+
+@needs_rust
+@needs_cli
+def test_a_track_fits_where_fixed_copper_leaves_exactly_its_width_and_its_two_clearances(tmp_path):
+    """Fixed copper kept the others half a grid diagonal further off than two tracks of the engine keep each other: a net taken out
+    of a clean board found its own way shut. Here the only way lies between two locked tracks and is exactly that wide."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.2, 0.2)])                               # noqa: E731
+    wall = lambda y, net: f'(segment (start 3 {y}) (end 13 {y}) (width 0.2) (locked yes) (layer "F.Cu") (net "{net}"))\n'  # noqa: E731
+    ends = one("R1", 3, 5.0, "A") + one("R2", 13, 5.0, "A") + one("R3", 3, 5.8, "B") + one("R4", 13, 5.8, "B")
+    b = make(tmp_path, ends + one("R5", 5, 5.4, "M") + one("R6", 11, 5.4, "M") + wall(5.0, "A") + wall(5.8, "B"), (16, 10), layers=2)
+    _, rows = lines(b, tmp_path, cons(), "NET")
+    assert [(float(w[3]), float(w[4])) for w in rows if w[1] == "M"] == [(0.2, 0.2)]
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    way = [t for t in pcbnew.LoadBoard(out).GetTracks() if t.GetNetname() == "M"]
+    assert way and all(t.GetStart().y == t.GetEnd().y == pcbnew.FromMM(5.4) for t in way)
 
 
 def test_areas_that_would_be_lost_are_refused(tmp_path):
@@ -375,12 +392,13 @@ def field(skip=lambda x, y: False):
 LIGHT = {"VA": 0.5, "VB": 0.5, "VC": 0.5}
 
 
-def engine(tmp_path, text, seconds=900, log=None):
-    """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}."""
+def engine(tmp_path, text, seconds=900, log=None, threads=2):
+    """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}. With one thread the
+    engine gives the same result every time: for a test that compares two runs."""
     txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
     with open(txt, "w") as f:
         f.write(text)
-    r = AR._run(AR.binary(), txt, sol, {"threads": 2, "seconds": seconds, "seed": 1}, None, log)
+    r = AR._run(AR.binary(), txt, sol, {"threads": threads, "seconds": seconds, "seed": 1}, None, log)
     w = {}
     for ln in r["notes"]:
         m = re.match(r"width (\S+) .*needs ([0-9.]+) mm, reaches ([0-9.]+) mm.*pads allow ([0-9.]+) mm", ln)
@@ -705,18 +723,20 @@ def test_an_area_keeps_the_clearance_of_the_net_it_passes(tmp_path):
 @pytest.mark.parametrize("amps", [9, 12])
 def test_a_small_net_with_a_wide_clearance_does_not_narrow_the_areas_of_the_others(tmp_path, amps):
     """Two small parts of one supply in a corner ask for a wider clearance. The gap counts between that net and its neighbours
-    only: the heavy supply across the board keeps its width, less at most the extra gap on both sides of one border."""
+    only: the heavy supply across the board keeps its width, less at most the extra gap on both sides of one border. The borders
+    lie on grid points and every clearance gives another plan of the corridors: four grid steps are allowed for that, and the
+    runs take one thread, so that the same input gives the same widths."""
     got = {}
     for cl in (0.2, 0.5, 0.8):
         parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP"), ("S1", 3, 3, 1.0, 0.8, "VS"), ("S2", 3, 7.2, 1.0, 0.8, "VS")]
         text = heavy((64, 33), dict(LIGHT, VP=amps, VS=0.5), parts + field()).replace("NET VS P 0.2 0.2 ", f"NET VS P 0.2 {cl} ")
         assert f"NET VS P 0.2 {cl} " in text
-        r, w, _ = engine(tmp_path, text)
+        r, w, _ = engine(tmp_path, text, threads=1)
         assert clean(r), (cl, r)
         got[cl] = w["VP"][1]
         gaps = {ln.split()[1]: float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ") and " In" in ln}
         assert gaps["VP"] == 0.2 and gaps.get("VS", cl) == cl, (cl, gaps)          # each area carries its own net's clearance
-    assert all(got[cl] >= got[0.2] - 2 * (cl - 0.2) - 0.05 for cl in got), got
+    assert all(got[cl] >= got[0.2] - 2 * (cl - 0.2) - 0.4 - 1e-6 for cl in got), got
 
 
 def ruled(tmp_path, text):
