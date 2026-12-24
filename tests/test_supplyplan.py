@@ -211,14 +211,129 @@ def test_the_planned_copper_passes_the_kicad_check_and_joins_every_pad(tmp_path,
     assert not [d for d in open_ if any(f"[{net}]" in d for net in p["nets"])]
 
 
-def test_the_large_board_meets_every_supply_when_the_parts_stand_together(tmp_path):
-    p, _, _ = solve(tmp_path, SB.big(tmp_path, near=True))
+def fitted(tmp_path, made, **opts):
+    """A generated board planned, laid and measured until the measurement gains nothing more.  -> (plan, log lines)."""
+    board, c = made[0], made[1]
+    txt, log = str(tmp_path / "in.txt"), []
+    AR.export(board, txt, c)
+    return SP.fit(txt, board, c, str(tmp_path), str(tmp_path / "fit.kicad_pcb"), log=log.append, **opts), log
+
+
+def test_the_large_board_is_measured_met_on_every_supply_when_the_parts_stand_together(tmp_path):
+    p, log = fitted(tmp_path, SB.big(tmp_path, near=True))
     loaded = {n: d for n, d in p["nets"].items() if d["amps"] > 0}
     assert len(loaded) == 6 and not p["short"] and not p["moves"] and not p["last_resort"]
-    assert p["nets"]["VBAT"]["carried"] == pytest.approx(48.0, abs=0.01)
+    assert p["nets"]["VBAT"]["carried"] == pytest.approx(13.0, abs=0.01)
     assert all(g["pieces"] == 1 for g in p["ground"])
     assert [n for n, _ in p["missing"]] == ["VD"]
     assert p["secs"] < 60
+    # the measurement on KiCad's fill, not the plan's figures, says met: every set of loads wide enough, every via inside its limit
+    assert p["met"] == sorted(loaded) and not p["fail"]
+    for net in loaded:
+        m = p["measured"][net]
+        assert m["carried"] == pytest.approx(loaded[net]["amps"], abs=0.01) and m["via_max"] <= m["via_limit"]
+        assert all(s["reached_mm"] >= s["need_mm"] for s in m["sets"])
+    feed = SP.tightest(p["measured"]["VBAT"])
+    assert feed["need_mm"] > PW.ipc2221_width_mm(13.0, 10, 2.0, True) + 0.3                  # 30 A for 0.1 s on top of 13 A
+    assert p["measured"]["VD"]["met"] is False and p["measured"]["VD"]["why"] == "no_load"
+    assert all((g["pieces_before"], g["pieces_after"]) == (1, 1) for g in p["ground_measured"])
+    # the first plan measured one supply's vias above their limit: it was planned again, and only what changed was measured
+    assert p["plans"] == 2 and p["asks"]["tight"].keys() == {"VB"} and not p["asks"]["wider"]
+    again = [line for line in log if line.startswith("supplies, plan 2:")]
+    assert again and "VB" in again[0] and "VBAT" not in again[0] and "VSW" not in again[0]
+
+
+def test_vias_that_measure_above_their_limit_are_planned_again_until_they_measure_inside(tmp_path):
+    made = SB.ground_in_file(tmp_path, gives=("In4.Cu",), walled=True)
+    first, m, _ = laid(tmp_path, made)
+    assert not first["short"] and not first["via_over"]                         # by its own figures the first plan is good
+    assert m["met"] is False and m["why"] == "vias" and m["via_max"] > 1.1 * m["via_limit"]
+    p, _ = fitted(tmp_path, made)
+    m = p["measured"]["VP"]
+    assert p["plans"] >= 2 and p["met"] == ["VP"] and m["via_max"] <= m["via_limit"] and not p["fail"]
+    assert p["asks"]["tight"]["VP"] > 1.1 and p["nets"]["VP"]["vias"] > first["nets"]["VP"]["vias"]
+    assert p["nets"]["VP"]["via_limit"] == pytest.approx(first["nets"]["VP"]["via_limit"] / p["asks"]["tight"]["VP"], rel=0.01)
+
+
+def test_a_width_the_fill_lost_is_asked_for_again_and_what_the_room_does_not_give_is_short(tmp_path):
+    p, board, c = solve(tmp_path, SB.two_parts(tmp_path))
+    e = branches(p)[0]
+    p["measured"] = {"VP": {"met": False, "why": "width", "sets": [{"loads": ["U2"], "need_mm": e["need"], "reached_mm": 0.8 * e["got"]}]}}
+    want = SP.asks(p)
+    assert want == {"wider": {("VP", "U2"): pytest.approx(1.03 / 0.8, abs=0.001)}, "tight": {}}
+    q = SP.plan(str(tmp_path / "in.txt"), board, c, str(tmp_path), asks=want)
+    wide = branches(q)[0]
+    assert wide["asked"] == pytest.approx(e["need"] * 1.2875, abs=0.02) and wide["got"] >= wide["asked"] - 0.02 and not q["short"]
+    assert "of the %.1f mm the measurement asks" % wide["asked"] in "\n".join(SP.report(q))
+    # 12 A through a channel of 3.5 mm fits; with 1.6 times the width asked it does not, and the plan says so and what has to move
+    made = SB.channel(tmp_path, wide=3.5)
+    room, board, c = solve(tmp_path, made)
+    tight, _, _ = solve(tmp_path, made, asks={"wider": {("VP", "U2"): 1.6}, "tight": {}})
+    assert not room["short"] and not room["moves"] and tight["short"] == ["VP"]
+    assert [(m["ref"], m["why"]) for m in tight["moves"]] == [("U2", "nearer_its_source")]              # handed back to the placer
+    assert branches(tight)[0]["got"] < branches(tight)[0]["asked"]
+
+
+def test_a_load_measured_short_alone_asks_the_branch_that_ends_at_it(tmp_path):
+    p, _, _ = solve(tmp_path, SB.tree(tmp_path))
+    assert [(e["from"], e["to"]) for e in branches(p)][0] == ("U1", "U2")               # U3 and U4 hang behind U2: no branch feeds U2 alone
+    p["measured"] = {"VP": {"met": False, "why": "width", "sets": [{"loads": ["U2"], "need_mm": 2.0, "reached_mm": 0.0},
+                                                                     {"loads": ["U3"], "need_mm": 2.0, "reached_mm": 2.5}]}}
+    assert SP.asks(p) == {"wider": {("VP", "U2"): SP.WIDEST}, "tight": {}}
+    p["measured"]["VP"]["sets"][0]["reached_mm"] = 1.6
+    assert SP.asks(p)["wider"] == {("VP", "U2"): pytest.approx(1.03 * 2.0 / 1.6, abs=0.001)}
+
+
+def fills(path):
+    """{(net, layer): [filled mm2 of each area]} of a board, as KiCad filled it."""
+    import pcbnew
+    out = {}
+    b = pcbnew.LoadBoard(path)
+    for z in b.Zones():
+        out.setdefault((z.GetNetname(), b.GetLayerName(z.GetFirstLayer())), []).append(round(z.GetFilledArea() / 1e12, 1))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+@needs_cli
+def test_an_area_in_the_hole_of_another_supplys_area_keeps_its_copper(tmp_path):
+    board, _ = SB.two_supplies(tmp_path)
+    ring = [(5, 5), (55, 5), (55, 36), (5, 36)]                     # written as its outer ring: the hole is not in the outline
+    inner, corner = [(20, 15), (30, 15), (30, 25), (20, 25)], [(30, 25), (36, 25), (36, 30), (30, 30)]
+    p = {"areas": [("VQ", "In3.Cu", inner), ("VP", "In3.Cu", ring), ("VQ", "In3.Cu", corner), ("VP", "In4.Cu", ring)],
+         "vias": [("VQ", 25, 20), ("VQ", 33, 27.5), ("VP", 10, 10)]}
+    rank = SP.ranks(p["areas"])
+    assert sorted(rank.values()) == [0, 1, 2, 3] and rank[1] < min(rank[0], rank[2])        # no two alike, the enclosed ones last
+    out = str(tmp_path / "nested.kicad_pcb")
+    SP._put(board, p, out)
+    got = fills(out)
+    assert got[("VQ", "In3.Cu")] == [pytest.approx(30, abs=0.5), pytest.approx(100, abs=0.5)]
+    assert got[("VP", "In3.Cu")] == [pytest.approx(50 * 31 - 10.4 * 10.4 - 6.4 * 5.4, abs=3)]       # clear of the two by its 0.2 mm
+    rules, open_ = kicad(out)
+    assert not {"zones_intersect", "clearance", "shorting_items"} & set(rules) and not [u for u in open_ if "[VQ]" in u and "Via" in u]
+
+
+def test_48_a_through_a_neck_cannot_be_met_and_the_result_says_so(tmp_path):
+    p, _ = fitted(tmp_path, SB.neck(tmp_path, amps=48.0))
+    m, e = p["measured"]["VP"], branches(p)[0]
+    assert p["met"] == [] and m["why"] == "width" and p["short"] == ["VP"] and p["plans"] == 1
+    assert SP.tightest(m)["reached_mm"] < 0.4 * SP.tightest(m)["need_mm"] and e["got"] < 0.4 * e["need"]
+    kinds = {r["kind"]: r for r in p["last_resort"]}
+    assert set(kinds) == {"copper", "board", "bar"} and float(kinds["board"]["grow_mm"]) > 5
+    text = "\n".join(SP.report(p))
+    assert "NOT MET (width)" in text and "plan SHORT" in text and "last resort" in text
+
+
+def test_only_the_supplies_named_are_measured_and_the_others_keep_their_result(tmp_path):
+    p, board, c = solve(tmp_path, SB.two_supplies(tmp_path))
+    out = str(tmp_path / "laid.kicad_pcb")
+    SP.lay(board, p, out, cons=c)
+    whole = {n: dict(d) for n, d in p["measured"].items()}
+    p["measured"]["VP"] = {"met": False, "why": "kept", "sets": []}
+    one = SP.judge(out, c, str(tmp_path), p, nets=["VQ"])
+    assert set(one) == {"VQ"} and one["VQ"] == whole["VQ"]
+    assert p["measured"]["VP"]["why"] == "kept" and p["met"] == (["VQ"] if whole["VQ"]["met"] else [])
+    with open(tmp_path / "supplymeasure.in") as f:
+        assert {line.split()[1] for line in f if line.split()[0] in ("NET", "SRC", "LOAD", "SET", "POLY", "VIA", "PAD")} == {"VQ"}
 
 
 # ---- "met" is measured on the copper, never read from the plan ----

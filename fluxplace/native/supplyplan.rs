@@ -1,5 +1,7 @@
 // supplyplan: the copper of the heavy supplies of a board, solved before any signal is routed.
 // supplyplan IN OUT [cell=0.25] [rounds=3] [network=1]      IN: the router's input plus SRC / LOAD rows, see fluxplace/supplyplan.py
+// WIDER net part f: the branch that ends at `part` has to reach f times its need; TIGHT net f: the via limit of the supply is f times lower.
+// Both come from the measurement of an earlier plan on the filled copper (supplyplan.py, fit).
 // Steps: 1 what is blocked on every layer  2 a way down for every small pad  3 the tree of each supply and the current of its branches
 //        4 every branch as a flow through the free copper, the heaviest first, layer after layer  5 another order while one is short
 //        6 the result as a resistor network: drop, densest place, current of every via  7 what has to move, or the last resorts
@@ -43,7 +45,7 @@ struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
-    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>,
+    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>,
     planes: Vec<(usize, u8)>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
@@ -108,7 +110,7 @@ fn via_load(q: &Input, amps: f32, peak: (f32, f32)) -> f32 {
     peak.0 * per_via / barrel
 }
 /// What one barrel may carry of the current that lasts, with the supply's peak on top.
-fn via_limit(q: &Input, j: &Job) -> f32 { via_amps(q.vh, q.plate, q.rise) * j.total / via_load(q, j.total, j.peak).max(1e-6) }
+fn via_limit(q: &Input, j: &Job) -> f32 { via_amps(q.vh, q.plate, q.rise) * j.total / (j.tight * via_load(q, j.total, j.peak)).max(1e-6) }
 /// The current a width carries: the same rule the other way round.
 fn amps_of(w: f32, oz: f32, inner: bool, rise: f32) -> f32 { (if inner { 0.024 } else { 0.048 }) * rise.powf(0.44) * (w * 1.378 * oz / 0.0254).powf(0.725) }
 fn perimeter(p: &[P2]) -> f32 { (0..p.len()).map(|i| far(p[i], p[(i + 1) % p.len()])).sum() }
@@ -143,6 +145,8 @@ fn load(path: &str) -> Input {
             "LOAD" => if let Some(&n) = id.get(w[1]) { q.load.push((n, w[2].into(), w[3].parse().ok())) },
             "PEAK" => if let Some(&n) = id.get(w[1]) { q.peaks.push((n, f(w[2]), f(w[3]))) },
             "HINT" => if let Some(&n) = id.get(w[1]) { q.hints.push((n, [f(w[2]), f(w[3])])) },
+            "WIDER" => if let Some(&n) = id.get(w[1]) { q.wider.push((n, w[2].into(), f(w[3]).max(1.))) },
+            "TIGHT" => if let Some(&n) = id.get(w[1]) { q.tight.push((n, f(w[2]).max(1.))) },
             "PLANE" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) { q.planes.push((l, w[2].as_bytes()[0])) },
             "GIVES" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) { q.gives.push(l) },
             "KEPT" => q.kept.push([f(w[1]), f(w[2]), f(w[3]), f(w[4]), f(w[5])]),
@@ -401,11 +405,15 @@ impl Flow {
 #[derive(Clone)]
 struct Term { part: String, pads: Vec<usize>, amps: f32, src: bool, c: P2, thru: bool, reach: f32 }
 #[derive(Default, Clone)]
-struct Edge { a: usize, b: usize, amps: f32, need: f32, got: f32, margin: f32, layers: u32, vias: usize, out: Vec<f32>, into: Vec<f32>, cut: P2, cut_layer: usize, blockers: Vec<usize>, at_edge: bool, peak: (f32, f32) }
+struct Edge { a: usize, b: usize, amps: f32, need: f32, got: f32, margin: f32, layers: u32, vias: usize, out: Vec<f32>, into: Vec<f32>, cut: P2, cut_layer: usize, blockers: Vec<usize>, at_edge: bool, peak: (f32, f32), more: f32, tight: f32 }
 #[derive(Default, Clone)]
-struct Job { net: usize, terms: Vec<Term>, edges: Vec<Edge>, notes: Vec<String>, total: f32, carried: f32, drop_mv: f32, dense: f32, dense_at: P2, dense_layer: usize, dense_mm2: f32, via_max: f32, via_over: usize, vias: usize, mm2: f32, peak: (f32, f32) }
+struct Job { net: usize, terms: Vec<Term>, edges: Vec<Edge>, notes: Vec<String>, total: f32, carried: f32, drop_mv: f32, dense: f32, dense_at: P2, dense_layer: usize, dense_mm2: f32, via_max: f32, via_over: usize, vias: usize, mm2: f32, peak: (f32, f32), tight: f32 }
 impl Edge {
-    fn short(&self) -> bool { self.got < self.need - 0.02 }
+    /// What the plan has to reach: the need, times what the measurement of an earlier plan found the fill to lose (`more`).
+    fn asked(&self) -> f32 { self.need * self.more }
+    fn short(&self) -> bool { self.got < self.asked() - 0.02 }
+    /// The lasting current its vias are counted for; `tight`: by how much a measurement found the barrels to share worse than planned.
+    fn via_amps(&self, q: &Input) -> f32 { via_load(q, self.amps, self.peak) * self.tight }
     fn wide(&self, oz: f32, inner: bool, rise: f32) -> f32 { need_mm(self.amps, self.peak, oz, inner, rise) }
 }
 impl Job { fn short(&self) -> bool { self.edges.iter().any(|e| e.short()) || self.carried < self.total - 0.01 } }
@@ -426,7 +434,8 @@ fn main_parts(q: &Input, t: &Net) -> Vec<String> {
 /// supply's current leaves after the loads that are known, and not more than the rim of its own pads carries.
 fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
     let t = &q.nets[net];
-    let mut j = Job { net, peak: q.peaks.iter().find(|p| p.0 == net).map_or((0., 0.), |p| (p.1, p.2)), ..Default::default() };
+    let tight = q.tight.iter().filter(|t| t.0 == net).map(|t| t.1).fold(1f32, f32::max);
+    let mut j = Job { net, tight, peak: q.peaks.iter().find(|p| p.0 == net).map_or((0., 0.), |p| (p.1, p.2)), ..Default::default() };
     if j.peak.0 > 0. && j.peak.1 <= 0. { j.notes.push(format!("peak of {:.2} A has no time: it is sized as a current that lasts", j.peak.0)) }
     let mut srcs: Vec<String> = q.src.iter().filter(|s| s.0 == net).map(|s| s.1.clone()).collect();
     let mut loads: Vec<(String, Option<f32>)> = q.load.iter().filter(|l| l.0 == net && !srcs.contains(&l.1)).map(|l| (l.1.clone(), l.2)).collect();
@@ -485,7 +494,10 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
     let mut flow: Vec<f32> = j.terms.iter().map(|t| t.amps).collect();
     for &c in order.iter().rev() { let f = flow[c]; flow[parent[c]] += f }
     j.total = j.terms.iter().map(|t| t.amps).sum();
-    j.edges = order.iter().map(|&c| Edge { a: parent[c], b: c, amps: flow[c], need: need_mm(flow[c], j.peak, ref_oz, true, q.rise), margin: MARGIN, peak: j.peak, ..Default::default() }).collect();
+    j.edges = order.iter().map(|&c| Edge { a: parent[c], b: c, amps: flow[c], need: need_mm(flow[c], j.peak, ref_oz, true, q.rise), margin: MARGIN, peak: j.peak, more: 1., tight, ..Default::default() }).collect();
+    for w in q.wider.iter().filter(|w| w.0 == net) {
+        for e in j.edges.iter_mut().filter(|e| j.terms[e.b].part == w.1) { e.more = e.more.max(w.2); e.margin = MARGIN * e.more }
+    }
     j.edges.sort_by(|a, b| b.amps.partial_cmp(&a.amps).unwrap());
     for &(n, p) in &q.hints {
         if n != net { continue }
@@ -587,7 +599,7 @@ fn junctions(q: &Input, b: &mut Board, j: &mut Job) {
         on.sort(); on.dedup();
         for &l in &on { net[l] -= tm.amps / on.len() as f32 }
         let change: f32 = net.iter().map(|a| a.max(0.)).sum();
-        let times = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| via_load(q, e.amps, e.peak) / e.amps.max(1e-6)).fold(1f32, f32::max);
+        let times = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| e.via_amps(q) / e.amps.max(1e-6)).fold(1f32, f32::max);
         let zone = zone_cells(q, b, id, tm);
         let have = b.vias.iter().filter(|v| v.0 == j.net && zone.binary_search(&v.2).is_ok()).count();
         let want = (1.4 * change * times / per_via).ceil() as usize;
@@ -759,13 +771,13 @@ fn flow_edge(q: &Input, b: &Board, net: usize, terms: &[Term], e: &mut Edge, who
     let last_run = hint.is_some() || k == 1;
     let hinted = |li: usize, i: usize| hint.map_or(false, |h| h.m.block(&g, m.mid(&g, i)).map_or(false, |r| h.used[li * h.m.wx * h.m.wy + r]));
     // the outer layers are open from the start where the current has to get from a pad to its vias
-    let reach = fan_reach(via_load(q, e.amps, e.peak), per_via) + 0.5 * k as f32 * g.h;
+    let reach = fan_reach(e.via_amps(q), per_via) + 0.5 * k as f32 * g.h;
     let near: Vec<bool> = (0..wn).map(|i| { let p = mid(i); ends.iter().any(|d| p[0] > d.bb[0] - reach && p[0] < d.bb[2] + reach && p[1] > d.bb[1] - reach && p[1] < d.bb[3] + reach && dist(&d.poly, p) < reach) }).collect();
     let planes: Vec<usize> = (0..lc).filter(|&li| b.role[cand[li]] == b'P').collect();
     let room = |li: usize| m.cnt[li].iter().map(|&c| c as usize).sum::<usize>();
     let single = planes.len() > 1 && planes.iter().all(|&li| e.wide(q.layers[cand[li]].oz, true, q.rise) <= SINGLE_MM);
     let best = planes.iter().copied().max_by_key(|&li| (room(li), std::cmp::Reverse(li)));
-    let via_cap = ((UNIT as f32 * per_via / via_load(q, e.amps, e.peak)).round() as i64).clamp(1, BIG as i64);
+    let via_cap = ((UNIT as f32 * per_via / e.via_amps(q)).round() as i64).clamp(1, BIG as i64);
     // the via places of a block are one column of nodes, one per layer, joined by as many barrels as the block has places
     let sites = via_sites(q, b, id, (x0, y0, (wx * k).min(g.nx - x0), (wy * k).min(g.ny - y0)));
     let mut cols: Vec<(usize, Vec<usize>)> = vec![];
@@ -1304,6 +1316,7 @@ fn remedy(q: &Input, b: &Board, cell: f32, j: &Job, e: &Edge, out: &mut String) 
     let (ta, tb) = (&j.terms[e.a], &j.terms[e.b]);
     let mut empty = statics(q, cell, Some(j.net));
     reserve(q, &mut empty, std::slice::from_ref(j));
+    let e = &Edge { need: e.asked(), more: 1., ..e.clone() };      // every figure below is of the width the plan has to reach
     let mut best = e.clone();
     (best.got, best.margin) = (0., 1.);
     solve_edge(q, &mut empty, j.net, &j.terms, &mut best, 0, true);
@@ -1371,7 +1384,7 @@ fn main() {
     let per_via = via_amps(q.vh, q.plate, q.rise);
     for j in &mut jobs { for ti in 0..j.terms.len() {
         let at = |e: &&Edge| e.a == ti || e.b == ti;
-        j.terms[ti].reach = fan_reach(j.edges.iter().filter(at).map(|e| via_load(&q, e.amps, e.peak)).fold(0f32, f32::max), per_via);
+        j.terms[ti].reach = fan_reach(j.edges.iter().filter(at).map(|e| e.via_amps(&q)).fold(0f32, f32::max), per_via);
         j.terms[ti].thru = !j.terms[ti].src && j.edges.iter().any(|e| e.a == ti);
     } }
     let mut base = statics(&q, cell, None);
@@ -1383,7 +1396,7 @@ fn main() {
     // step 5: heaviest first; while a supply is short, the short ones go first and the best board stays
     let net_check = opt("network", 1.) > 0.;
     let mut order: Vec<usize> = (0..jobs.len()).collect();
-    let lack = |j: &Job| if j.edges.is_empty() { 0. } else { j.edges.iter().map(|e| 1. - e.got / e.need).fold(1. - j.carried / j.total, f32::max).max(0.) };
+    let lack = |j: &Job| if j.edges.is_empty() { 0. } else { j.edges.iter().map(|e| 1. - e.got / e.asked()).fold(1. - j.carried / j.total, f32::max).max(0.) };
     let score = |jobs: &[Job]| ((1e3 * jobs.iter().map(lack).sum::<f32>()) as i64, jobs.iter().filter(|j| j.short()).count());
     let mut board = attempt(&q, &base, &mut jobs, &order);
     let mut best = (score(&jobs), board.clone(), jobs.clone());
@@ -1435,8 +1448,8 @@ fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
         for v in b.vias.iter().filter(|v| v.0 == j.net) { let _ = writeln!(out, "SVIA {name} {:.4} {:.4}", v.1[0], v.1[1]); }
         for e in &j.edges {
             let layers: Vec<&str> = (0..q.layers.len()).filter(|&l| e.layers >> l & 1 == 1).map(|l| q.layers[l].name.as_str()).collect();
-            let _ = writeln!(out, "EDGE net={name} from={} to={} amps={:.3} need={:.2} got={:.2} short={} layers={} vias={} cut={:.2},{:.2},{}",
-                j.terms[e.a].part, j.terms[e.b].part, e.amps, e.need, e.got, e.short() as u8, layers.join(","), e.vias, e.cut[0], e.cut[1], q.layers[e.cut_layer].name);
+            let _ = writeln!(out, "EDGE net={name} from={} to={} amps={:.3} need={:.2} got={:.2} short={} layers={} vias={} cut={:.2},{:.2},{} asked={:.2}",
+                j.terms[e.a].part, j.terms[e.b].part, e.amps, e.need, e.got, e.short() as u8, layers.join(","), e.vias, e.cut[0], e.cut[1], q.layers[e.cut_layer].name, e.asked());
         }
         let _ = writeln!(out, "SUPPLYNET net={name} amps={:.3} carried={:.3} short={} drop_mv={:.2} dense={:.2} dense_at={:.2},{:.2},{} dense_mm2={:.1} via_max={:.3} via_limit={:.3} via_over={} vias={} mm2={:.0} peak_a={:.3} peak_s={:.3}",
             j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, via_limit(&q, j), j.via_over, j.vias, j.mm2, j.peak.0, j.peak.1);

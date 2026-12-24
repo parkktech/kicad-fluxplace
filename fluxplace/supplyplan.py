@@ -4,7 +4,8 @@ The engine reads the router's input (autoroute.export) plus the declared sources
 vias, the numbers of every branch (needed / reached, in mm of the heaviest plane) and, where a branch is short, the parts that
 have to move or the last resorts.  Nothing here asks a person: the router takes the areas, the placer takes the moves.
 
-    plan(txt, board, cons, work)   the plan for the router input `txt`            -> dict, or None (no compiler, no heavy supply)
+    fit(txt, board, cons, work, out) plan, lay on `out`, measure; plan again what measures short, as long as that gains
+    plan(txt, board, cons, work)   one plan for the router input `txt`            -> dict, or None (no compiler, no heavy supply)
     terminals(board, cons)         SRC / LOAD rows from [power] and [[dcdrop]]
     weights(cons, names)           the copper weight of every layer, and which of them the constraints do not state
     router_rows(plan)              rows for the router's input: SUPPLY, SRECT, SVIA
@@ -19,6 +20,12 @@ after that many seconds: a trip limit, a start-up or a cranking peak.  The peak 
 lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
 leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
 without a time is sized as a current that lasts, and said so.
+
+Sized by the measurement.  A plan is a proposal: fit() lays it, lets KiCad fill it and measures every supply (judge).  A set of
+loads that measures narrower than it needs is planned again for the width the fill lost (`WIDER` row), a supply whose vias
+measure above their limit with a lower limit (`TIGHT` row), round after round while the measured lack of all supplies gets
+smaller.  In a round only the supplies whose copper changed are measured; at the end everything is measured once more on the
+copper that stays.  What the room does not give is then short in the plan as well, with its moves and last resorts.
 
 Missing facts.  What the constraints do not say, or say wrongly, is a line in plan["missing"] and in report(), never a guess that
 passes: a rail whose declared loads take less than its current, a load without a current, a peak that is no number, a layer
@@ -239,7 +246,7 @@ def read(path):
             elif w[0] == "SVIA":
                 p["vias"].append((w[1], float(w[2]), float(w[3])))
             elif w[0] == "EDGE":
-                e = num(_fields(w[1:]), ("amps", "need", "got"))
+                e = num(_fields(w[1:]), ("amps", "need", "got", "asked"))
                 p["edges"].append(dict(e, short=e["short"] == "1", vias=int(e["vias"])))
             elif w[0] == "SUPPLYNET":
                 d = _fields(w[1:])
@@ -268,9 +275,9 @@ def read(path):
     return p
 
 
-def plan(txt, board, cons, work, log=None, hints=(), **opts):
+def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     """Plan the heavy supplies of the router input `txt` (made from `board`).  `hints`: (net, x, y) places where a check found the
-    copper too hot or too narrow; the branch there gets more.  -> the plan (see read); None when there is nothing to plan (no
+    copper too hot or too narrow; the branch there gets more.  `asks`: what a measurement found short (see asks()).  -> the plan (see read); None when there is nothing to plan (no
     heavy supply, no compiler).  A heavy supply that could not be planned is in the plan's "missing" with the reason."""
     exe = binary()
     if not exe or not heavy(cons):
@@ -281,7 +288,7 @@ def plan(txt, board, cons, work, log=None, hints=(), **opts):
     rows += [f"OZ {n} {v}" for n, v in oz.items()] + ground_rows(board, cons)
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
     with open(txt) as f, open(inp, "w") as g:
-        g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {n.replace(' ', '_')} {x:.3f} {y:.3f}" for n, x, y in hints]) + "\n")
+        g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {n.replace(' ', '_')} {x:.3f} {y:.3f}" for n, x, y in hints] + _ask_rows(asks)) + "\n")
     r = subprocess.run(["nice", exe, inp, out] + [f"{k}={v}" for k, v in sorted(opts.items())], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         if log:
@@ -289,6 +296,7 @@ def plan(txt, board, cons, work, log=None, hints=(), **opts):
     if r.returncode or not os.path.exists(out):
         raise RuntimeError("supplyplan failed: " + (r.stderr or r.stdout)[-800:])
     p = read(out)
+    p["asks"] = asks or {"wider": {}, "tight": {}}
     said = set(p["missing"])
     p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(n.replace(" ", "_"), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
@@ -327,8 +335,8 @@ def links(p):
     return sorted(out, key=lambda r: -r[4])
 
 
-def _sets(plan):
-    """SET rows: the loads behind every branch of the plan, which one cut has to feed together."""
+def _behind(plan):
+    """[(branch of the plan, the loads behind it)]: what one cut through that branch has to feed together."""
     below = {}
     for e in plan["edges"]:
         below.setdefault((e["net"], e["from"]), []).append(e["to"])
@@ -339,7 +347,12 @@ def _sets(plan):
         for nxt in below.get((net, part), []):
             behind(net, nxt, seen)
         return seen
-    return sorted({f"SET {e['net']} {','.join(sorted(behind(e['net'], e['to'], set())))}" for e in plan["edges"]})
+    return [(e, behind(e["net"], e["to"], set())) for e in plan["edges"]]
+
+
+def _sets(plan):
+    """SET rows of the measurement's input: the loads behind every branch of the plan."""
+    return sorted({f"SET {e['net']} {','.join(sorted(loads))}" for e, loads in _behind(plan)})
 
 
 def _rings(poly, mm):
@@ -395,12 +408,13 @@ def copper(board, nets):
     return rows, [name[i] for i in ids], f"{mm(ds.GetBoardThickness())} {mm(gap)}"
 
 
-def judge_rows(board, cons, plan=None):
-    """The measurement's input for `board`: the rule, the layers, the heavy supplies with their ends, and their copper.
+def judge_rows(board, cons, plan=None, nets=None):
+    """The measurement's input for `board`: the rule, the layers, the heavy supplies (only `nets` when given, names with `_`
+    for a blank) with their ends, and their copper.
     -> (rows, {net: reason} of supplies that cannot be measured, {net: reason} of supplies that are not met whatever their
     copper measures: a fact of the constraints is missing or wrong)."""
     from . import power as PW
-    rails = heavy(cons)
+    rails = {n: r for n, r in heavy(cons).items() if nets is None or n.replace(" ", "_") in nets}
     shapes, names, board_rule = copper(board, rails)
     oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
@@ -412,18 +426,21 @@ def judge_rows(board, cons, plan=None):
     rows += [f"LAYER {n} {oz[n]} {int(n not in ('F.Cu', 'B.Cu'))}" for n in names]
     rows += [f"NET {n.replace(' ', '_')} {r['current_a'] or 0:.4f}" for n, r in sorted(rails.items())]
     ends, notes = _terminals(board, cons)
-    return rows + ends + (_sets(plan) if plan else []) + shapes, {}, {n: why for n, _, why in reversed(notes) if why}
+    mine = {n.replace(" ", "_") for n in rails}
+    ends = [r for r in ends + (_sets(plan) if plan else []) if r.split()[1] in mine]
+    return rows + ends + shapes, {}, {n: why for n, _, why in reversed(notes) if why and n in mine}
 
 
-def judge(board, cons, work, plan=None):
+def judge(board, cons, work, plan=None, nets=None):
     """What the copper ON the board carries, measured from the source pads to the load pads of every heavy supply by
     native/supplymeasure.rs: the narrowest cross-section for every load and group of loads, and the current of every via barrel.
     -> {net: {met, why, amps, carried, via_max, via_limit, via_over, sets: [{loads, amps, need_mm, reached_mm, at, layer, ..}]}},
-    or None without a compiler (then nothing is met).  With `plan`, the answer is also stored in it."""
+    or None without a compiler (then nothing is met).  With `plan`, the answer is also stored in it; with `nets`, only these
+    supplies are measured and the plan keeps what it had of the others."""
     exe = binary(src=JUDGE)
     if not exe:
         return None
-    rows, blank, wrong = judge_rows(board, cons, plan)
+    rows, blank, wrong = judge_rows(board, cons, plan, nets)
     out = {n: {"met": False, "why": why, "sets": []} for n, why in blank.items()}
     if rows:
         src, dst = os.path.join(work, "supplymeasure.in"), os.path.join(work, "supplymeasure.out")
@@ -434,7 +451,8 @@ def judge(board, cons, work, plan=None):
     for n, why in wrong.items():
         out[n] = dict(out.get(n) or {"sets": []}, met=False, why=why)
     if plan is not None:
-        plan["measured"], plan["met"] = out, sorted(n for n, d in out.items() if d["met"])
+        plan["measured"] = dict(plan.get("measured") or {}, **out) if nets is not None else out
+        plan["met"] = sorted(n for n, d in plan["measured"].items() if d["met"])
     return out
 
 
@@ -589,7 +607,7 @@ def report(p):
         lines.append(f"  measured on the copper: {_verdict((p.get('measured') or {}).get(net))}")
         for e in (e for e in p["edges"] if e["net"] == net):
             lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm, plan reaches {e['got']:.1f} mm on {e['layers']}"
-                         + (" SHORT" if e["short"] else ""))
+                         + (f" of the {e['asked']:.1f} mm the measurement asks" if e.get("asked", 0) > e["need"] + 0.01 else "") + (" SHORT" if e["short"] else ""))
     for g in p.get("ground_measured") or []:
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
                      f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after, as KiCad fills it")
@@ -606,20 +624,56 @@ def lay(board, p, out, clearance=0.2, cons=None):
     """Write `board` with the plan on it as filled areas and vias.  Areas of the plan come before every other area.  With the
     constraints, the copper KiCad filled is measured afterwards (judge): only that says which supplies are met; and the ground
     of every ground plane is counted before and after, and every pair looked under: p["ground_measured"], p["fail"]."""
-    import pcbnew
     judged = sorted(n for n, r in p.get("roles", {}).items() if r in ("G", "R"))
     before = ground(board, judged) if cons is not None else None
+    done = _put(board, p, out, clearance)
+    if cons is not None:
+        judge(out, cons, os.path.dirname(os.path.abspath(out)), p)
+        p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
+        p["fail"] += under_pairs(out, cons, p["roles"])
+    return done
+
+
+def _within(ring, x, y):
+    """Whether (x, y) lies inside the ring [(x, y), ..]."""
+    odd = False
+    for (ax, ay), (bx, by) in zip(ring, ring[1:] + ring[:1]):
+        if (ay > y) != (by > y) and x < ax + (bx - ax) * (y - ay) / (by - ay):
+            odd = not odd
+    return odd
+
+
+def ranks(areas):
+    """The order in which KiCad has to fill the planned areas, one number each.  An area is written as its outer ring only,
+    so one that stands in the hole of another supply's area lies under that ring: it comes later in the order (a higher
+    priority), or both would lose the copper where they overlap.  No two areas share a number: two of one supply that
+    touch at a corner are then no "zones intersect" of the KiCad check."""
+    boxes = [(min(x for x, _ in pts), min(y for _, y in pts), max(x for x, _ in pts), max(y for _, y in pts)) for _, _, pts in areas]
+
+    def depth(i):
+        layer, (x, y), box = areas[i][1], areas[i][2][0], boxes[i]
+        around = (k for k, (_, other, _) in enumerate(areas) if k != i and other == layer and
+                  boxes[k][0] <= box[0] and boxes[k][1] <= box[1] and boxes[k][2] >= box[2] and boxes[k][3] >= box[3])
+        return sum(_within(areas[k][2], x, y) for k in around)
+    order = sorted(range(len(areas)), key=lambda i: (depth(i), i))
+    return {i: n for n, i in enumerate(order)}
+
+
+def _put(board, p, out, clearance=0.2):
+    """`board` with the areas and vias of the plan, filled by KiCad, written to `out`."""
+    import pcbnew
     b = pcbnew.LoadBoard(board)
     names = {n.replace(" ", "_"): n for n in (str(k) for k in b.GetNetsByName().keys())}
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
     top = max([z.GetAssignedPriority() for z in b.Zones()] or [0]) + 1
-    for net, layer, pts in p["areas"]:
+    rank = ranks(p["areas"])
+    for i, (net, layer, pts) in enumerate(p["areas"]):
         z = pcbnew.ZONE(b)
         z.SetLayer(b.GetLayerID(layer))
         z.SetNet(b.FindNet(names[net]))
-        z.SetAssignedPriority(top)
+        z.SetAssignedPriority(top + rank[i])
         z.SetLocalClearance(pcbnew.FromMM(clearance))
         z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
         z.SetMinThickness(pcbnew.FromMM(0.2))
@@ -638,8 +692,109 @@ def lay(board, p, out, clearance=0.2, cons=None):
         b.Add(v)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     pcbnew.SaveBoard(out, b)
-    if cons is not None:
-        judge(out, cons, os.path.dirname(os.path.abspath(out)), p)
-        p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
-        p["fail"] += under_pairs(out, cons, p["roles"])
     return {"areas": len(p["areas"]), "vias": len(p["vias"])}
+
+
+ROUNDS = 6                                                # plans after the first, at most
+LOST = 1.03                                               # a width that measured short is asked for with this much on top
+WIDEST = 3.0                                              # and never for more than this many times the need
+
+
+def _ask_rows(asks):
+    wider, tight = (asks or {}).get("wider") or {}, (asks or {}).get("tight") or {}
+    return [f"WIDER {n} {part} {f:.4f}" for (n, part), f in sorted(wider.items())] + [f"TIGHT {n} {f:.4f}" for n, f in sorted(tight.items())]
+
+
+def asks(p):
+    """What the measurement of the laid plan `p` asks of the next plan, on top of what `p` was asked:
+    {"wider": {(net, part): factor}, "tight": {net: factor}}.  wider: the branch that ends at `part` has to reach its need times
+    the factor, because the fill kept only so much of what the plan reached; tight: the vias of the supply are counted for a
+    limit that many times lower, because the barrels measured share the current worse than planned.  A load that measures
+    short alone while other loads hang behind it has no branch of its own: the branch that ends at it is asked."""
+    wider, tight = dict(p["asks"]["wider"]), dict(p["asks"]["tight"])
+    ends = {(e["net"],) + tuple(sorted(loads)): e for e, loads in _behind(p)}
+    into = {(e["net"], e["to"]): e for e, _ in _behind(p)}
+    for net, m in (p.get("measured") or {}).items():
+        if m.get("via_over") and m.get("via_limit"):
+            tight[net] = round(tight.get(net, 1.0) * m["via_max"] / m["via_limit"] * LOST, 4)
+        for s in (s for s in m["sets"] if s["reached_mm"] < s["need_mm"]):
+            e, had = ends.get((net,) + tuple(sorted(s["loads"]))), None
+            if e:
+                had = e["got"]
+            elif len(s["loads"]) == 1:
+                e, had = into.get((net, s["loads"][0])), s["need_mm"]
+            if e:
+                lost = had / max(s["reached_mm"], had / WIDEST)
+                wider[(net, e["to"])] = round(min(WIDEST, max(wider.get((net, e["to"]), 1.0), lost * LOST)), 4)
+    return {"wider": wider, "tight": tight}
+
+
+def lack(p):
+    """How far the laid plan is from met, by the measurement alone: (supplies not met, the sum of what their narrowest set and
+    their most loaded via lack, as shares).  Smaller is better."""
+    total = 0.0
+    for m in (p.get("measured") or {}).values():
+        total += max([0.0] + [1.0 - s["reached_mm"] / s["need_mm"] for s in m["sets"] if s["need_mm"] > 0])
+        total += max(0.0, m["via_max"] / m["via_limit"] - 1.0) if m.get("via_limit") else 0.0
+    return len(p.get("measured") or {}) - len(p["met"]), round(total, 4)
+
+
+def _changed(p, q):
+    """The supplies whose areas or vias differ between two plans."""
+    def shape(x, net):                                    # noqa: E306
+        return sorted(a for a in x["areas"] if a[0] == net), sorted(v for v in x["vias"] if v[0] == net)
+    return sorted(n for n in set(p["nets"]) | set(q["nets"]) if shape(p, n) != shape(q, n))
+
+
+def _again(p, n, txt, board, cons, work, out, log, clearance, opts):
+    """One more plan from what the measurement of `p` asks.  -> that plan, laid on `out` and measured where its copper differs,
+    when it lacks less than `p`; None when nothing is left to ask or it gains nothing."""
+    want = asks(p)
+    if want in (p["asks"], p.get("refused")):
+        return None
+    q = plan(txt, board, cons, work, log, asks=want, **opts)
+    changed = _changed(p, q) if q else []
+    if not changed:
+        p["refused"] = want
+        return None
+    trial = os.path.join(work, f"supplies-{n}.kicad_pcb")
+    _put(board, q, trial, clearance)
+    q["measured"] = dict(p["measured"])
+    judge(trial, cons, work, q, nets=changed)
+    if log:
+        log(f"supplies, plan {n + 1}: {', '.join(changed)} measured again, {lack(q)[0]} not met (before {lack(p)[0]})")
+    if lack(q) >= lack(p):
+        p["refused"] = want
+        return None
+    shutil.copyfile(trial, out)
+    return q
+
+
+def fit(txt, board, cons, work, out, log=None, clearance=0.2, **opts):
+    """The heavy supplies of `board` planned, laid on `out` and measured; what measures short is planned again with what it
+    lacks, for as many rounds as the measured lack still gets smaller (at most ROUNDS).  In a round only the supplies whose
+    copper changed are measured; everything is measured once on the copper that stays.  -> the plan that is on `out`, with
+    "measured", "met", "ground_measured", "fail" and "plans" (how many were laid); None when there is nothing to plan."""
+    p = plan(txt, board, cons, work, log, **opts)
+    if p is None:
+        return None
+    judged = sorted(n for n, r in p["roles"].items() if r in ("G", "R"))
+    before = ground(board, judged)
+    _put(board, p, out, clearance)
+    judge(out, cons, work, p)
+    whole, plans = True, 1                                # whole: every supply was measured on the copper as it is on `out`
+    for n in range(1, ROUNDS + 1):
+        q = _again(p, n, txt, board, cons, work, out, log, clearance, opts)
+        if q is not None:
+            p, whole, plans = q, False, plans + 1
+        elif whole:
+            break
+        else:
+            judge(out, cons, work, p)
+            whole = True
+    if not whole:
+        judge(out, cons, work, p)
+    p["plans"] = plans
+    p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
+    p["fail"] += under_pairs(out, cons, p["roles"])
+    return p

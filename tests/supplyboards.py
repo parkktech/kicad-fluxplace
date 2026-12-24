@@ -80,7 +80,7 @@ def cons(supplies, layers=EIGHT, planes=PLANES, small=("V3",), seconds=60, peaks
 # net: (amps, source, its place, {load: (amps, place)});  a part that is the load of one supply and the source of the next
 # appears once, with both pads.  `SPREAD`: sources and loads far apart, as a placer without a supply term leaves them.
 BIG = {
-    "VBAT": ("J1", {"UA": 22.0, "UB": 9.0, "UC": 9.0, "QD": 8.0}),
+    "VBAT": ("J1", {"UA": 6.0, "UB": 3.0, "UC": 2.5, "QD": 1.5}),
     "VSW": ("UA", {"MA": 12.0, "MB": 10.0}),
     "VA": ("UB", {"LA": 3.0, "LB": 3.0, "UF": 3.0}),
     "VB": ("UC", {"UE": 4.5, "LC": 4.5}),
@@ -88,6 +88,7 @@ BIG = {
     "VD": ("UE", {"LF": 5.0}),
     "VE": ("UF", {"LG": 2.4, "LH": 2.0}),
 }
+PEAKS = {"VBAT": (30.0, 0.1), "VSW": (35.0, 0.05), "VA": (14.0, 0.2)}       # the short case of the three heaviest: amps, seconds
 SPREAD = {"J1": (14, 80), "UA": (97, 30), "UB": (60, 101), "UC": (97, 96), "QD": (42, 44), "MA": (142, 24), "MB": (142, 62),
           "LA": (62, 146), "LB": (92, 142), "UF": (30, 138), "UE": (130, 96), "LC": (136, 126), "LD": (22, 18), "LE": (62, 14),
           "LF": (148, 150), "LG": (14, 118), "LH": (14, 150)}
@@ -140,13 +141,14 @@ def filler(size, holes, seed=1, pitch=(6.0, 5.0), supply="V3"):
 
 
 def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb", at=None):
-    """160 x 160 mm, 8 layers (4 planes of 2 oz, 4 signal layers of 1 oz), seven supplies from 48 A to 4.4 A, some 680 parts.
+    """160 x 160 mm, 8 layers (4 planes of 2 oz, 4 signal layers of 1 oz), seven supplies: a feed of 13 A that lasts with 30 A for 0.1 s, one of
+    22 A and one of 9 A, each with a short case, and four smaller ones; some 680 parts.
     `at`: other places for the power parts.  -> (board, constraints, part count)"""
     at = at or (NEAR if near else SPREAD)
     body = big_parts(at)
     holes = [(x, y, 13 if ref != "J1" else 14, 9 if ref != "J1" else 20) for ref, (x, y) in at.items()]
     text, count = filler((160, 160), holes, seed) if fill else ("", 0)
-    return make(tmp_path, body + text, (160, 160), name=name), cons(BIG), count + len(at)
+    return make(tmp_path, body + text, (160, 160), name=name), cons(BIG, peaks=PEAKS), count + len(at)
 
 
 # ------------------------------------------------------------------ small boards, one decision each
