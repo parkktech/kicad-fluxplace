@@ -412,6 +412,19 @@ def two(size, nets, pads, outline=None):
     return "\n".join(t) + "\n"
 
 
+@needs_rust
+def test_an_input_without_a_net_ends_at_once(tmp_path):
+    """Pads without a NET row are walls. With no NET row at all there is nothing to lay: the engine says so and ends (it ran until
+    it was killed: the narrowest track of no net is endlessly wide)."""
+    text = two((20, 10), {"A": (0.2, 0.2, 0)}, [("R1", "A", 3, 3, 1, 1), ("R2", "A", 9, 3, 1, 1)])
+    txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
+    with open(txt, "w") as f:
+        f.write("".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("NET ")))
+    # the limit only turns the endless run of the fault into a failure; the answer takes milliseconds
+    out = subprocess.run([AR.binary(), txt, sol, "threads=2"], capture_output=True, text=True, timeout=120).stdout
+    assert "result conflicts 0 sealed 0 blind 0 rule_errors 0 open 0 width_short 0 tracks 0 vias 0" in out and open(sol).read() == ""
+
+
 def segs(tmp_path, net):
     return [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"SEG {net} ")]
 
