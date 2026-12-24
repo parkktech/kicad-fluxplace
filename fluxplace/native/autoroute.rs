@@ -630,21 +630,25 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
             let (x0, y0, x1, y1) = c.window([p[0], p[1], p[0], p[1]], q.rv(i) + q.keep(i) + CELL);
             for y in y0..=y1 { for x in x0..=x1 { Eng::put(&mut c.sv[0][y * c.nx + x], (i + 1) as u16) } }
         }
-        let block = |c: &mut Eng, b: [f32; 4], r: f32, id: u16, far: &dyn Fn(P2) -> f32| {
+        let block = |c: &mut Eng, b: [f32; 4], r: f32, id: u16, on: u32, far: &dyn Fn(P2) -> f32| {
             let (x0, y0, x1, y1) = c.window(b, r + HALF[HALF.len() - 1]);
             for y in y0..=y1 { for x in x0..=x1 {
                 let k = y * c.nx + x;
                 let d = far(c.xy(k));
-                for (h, &half) in HALF.iter().enumerate() { if d < r + half { for l in 0..nl { Eng::put(&mut c.st[h][l * cn + k], id) } } }
+                for (h, &half) in HALF.iter().enumerate() { if d < r + half { for l in (0..nl).filter(|l| on >> l & 1 == 1) { Eng::put(&mut c.st[h][l * cn + k], id) } } }
             } }
         };
         // one fine step more than the fill cuts: the fill is judged on the fine grid, and a corridor that only just
         // passes on the coarse one would be opened by the rounding
-        for d in &q.pads { if d.hole > 0. { block(&mut c, d.bb, q.keep(d.net) + e.p, if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }, &|p| dist(&d.poly, p)) } }
+        // copper without a hole lies on its own layers only: on a plane it is a wall there, for the areas of every other net
+        for d in &q.pads {
+            let on = if d.hole > 0. { u32::MAX } else { (0..nl).filter(|&l| d.mask >> ls[l] & 1 == 1).fold(0, |m, l| m | 1 << l) };
+            if on != 0 { block(&mut c, d.bb, q.keep(d.net) + e.p, if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }, on, &|p| dist(&d.poly, p)) }
+        }
         for u in laid.unwrap_or(&[]) { for &v in &u.vias {
             let a = e.xy(v as usize);
             let far = |p: P2| ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
-            block(&mut c, [a[0], a[1], a[0], a[1]], q.rv(u.net) + q.keep(u.net) + e.p, (u.net + 1) as u16, &far);
+            block(&mut c, [a[0], a[1], a[0], a[1]], q.rv(u.net) + q.keep(u.net) + e.p, (u.net + 1) as u16, u32::MAX, &far);
             let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], 0.3);
             for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; if far(c.xy(k)) < 0.3 { c.sv[0][k] = (u.net + 1) as u16 } } }
         } }
@@ -1257,7 +1261,7 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
     let far = gaps[gaps.len() - 1];
     let cut = |m: &mut Vec<u16>, b: [f32; 4], r0: f32, o: usize, bare: bool, f: &dyn Fn(P2) -> f32| hole_in(q, e, m, b, r0, o, bare, far, 0., f);
 
-    for (_, reg) in regions { let mut m = vec![0u16; n]; let at = |p: P2| -> u16 { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { reg[y as usize * c.nx + x as usize] } };
+    for (l, reg) in regions { let mut m = vec![0u16; n]; let at = |p: P2| -> u16 { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { reg[y as usize * c.nx + x as usize] } };
 // the smaller of two areas that meet keeps its outline, the larger one steps back by the gap (that is the priority they are written with)
         let mut comp = vec![0u32; c.n]; let mut big = vec![0usize]; let mut of = vec![0usize]; let mut st = vec![]; for k in 0..c.n { if reg[k] == 0 || comp[k] > 0 { continue } let z = big.len() as u32; of.push(reg[k] as usize - 1); comp[k] = z; st.push(k); let mut s = 0; while let Some(a) = st.pop() { s += 1; for j in [a + 1, a.wrapping_sub(1), a + c.nx, a.wrapping_sub(c.nx)] { if j < c.n && reg[j] == reg[k] && comp[j] == 0 { comp[j] = z; st.push(j) } } } big.push(s) }
         let zone = |p: P2| -> usize { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { comp[y as usize * c.nx + x as usize] as usize } };
@@ -1269,7 +1273,7 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
         for k in 0..n { let p = e.xy(k); let ck = cell(p); if ck == usize::MAX { continue } if deep[ck] { m[k] = reg[ck]; continue } let z = comp[ck] as usize; if z == 0 { continue } if dirs.iter().enumerate().all(|(i, d)| { let a = zone([p[0] + d[0] * half * 0.9, p[1] + d[1] * half * 0.9]); (i > 3 || a == z || a == 0) && gaps.iter().all(|&g| { let b = zone([p[0] + d[0] * (g + half), p[1] + d[1] * (g + half)]); b == z || b == 0 || big[b] >= big[z] || q.pair(of[z], of[b]) < g - EPS }) }) { m[k] = at(p) } }
         for k in 0..n { let p = e.xy(k); if plain && p[0] > e.xy(0)[0] + 3. && p[1] > e.xy(0)[1] + 3. && p[0] < e.xy(n - 1)[0] - 3. && p[1] < e.xy(n - 1)[1] - 3. { continue } if q.loops.iter().any(|l| rim(l, p) < q.edge + half) || !inside(&q.loops[0], p) { m[k] = 0 } }
         for u in us { for &v in &u.vias { let p = e.xy(v as usize); cut(&mut m, [p[0], p[1], p[0], p[1]], q.rv(u.net) + half, u.net, false, &|s| ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2)).sqrt()) } }
-        for d in &q.pads { if d.hole > 0. { cut(&mut m, d.bb, half, d.net, d.mask == 0, &|s| dist(&d.poly, s)) } }
+        for d in &q.pads { if d.hole > 0. || d.mask >> *l & 1 == 1 { cut(&mut m, d.bb, half, d.net, d.hole > 0. && d.mask == 0, &|s| dist(&d.poly, s)) } }
         let mut z = vec![0u32; n]; let mut st = vec![]; for k in 0..n { if m[k] == 0 || z[k] > 0 { continue } num += 1; z[k] = num; st.push(k); let mut c = 0; while let Some(a) = st.pop() { c += 1; for j in [a + 1, a.wrapping_sub(1), a + nx, a.wrapping_sub(nx)] { if j < n && m[j] == m[k] && z[j] == 0 { z[j] = num; st.push(j) } } } size.push(c); net.push(m[k]) } out.push(z) }
     // pieces joined through vias of the net and through-hole pads
     let mut up: Vec<usize> = (0..=num as usize).collect(); fn find(u: &mut Vec<usize>, mut a: usize) -> usize { while u[a] != a { u[a] = u[u[a]]; a = u[a] } a }

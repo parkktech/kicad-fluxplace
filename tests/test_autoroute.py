@@ -1101,3 +1101,82 @@ def test_pairs_carry_their_return_distance_into_the_engine(tmp_path):
     b = rules(make(tmp_path, PG.two("R1", 3, 2, "D+", "D-") + PG.two("R2", 10, 8, "D+", "D-") + PG.two("R3", 3, 8, "A", "A"), (14, 10), layers=2))
     rows = {w[1]: w for w in lines(b, tmp_path, dict(cons(), review={"return_via_mm": 1.5}), "NET")[1]}
     assert float(rows["D+"][8]) == float(rows["D-"][8]) == 1.5 and float(rows["A"][8]) == 0
+
+
+class Planned:
+    """Stands for the planner of heavy supplies (fluxplace.supplyplan): the supply VP as one area on both inner planes from part to
+    part, with one place left open in it beside a small part of another supply, as the planner leaves it for that part's via."""
+    BOX, GAP = (4.0, 8.0, 36.0, 22.0), (20.7, 14.4, 21.9, 15.6)
+
+    def __init__(self, fail=(), short=False):
+        self.fail, self.short = [{"text": t} for t in fail], short
+
+    def fit(self, txt, base, cons, work, out, log):
+        (x0, y0, x1, y1), ring = self.BOX, lambda x0, y0, x1, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return {"areas": [("VP", n, ring(*self.BOX)) for n in ("In3.Cu", "In4.Cu")], "vias": [("VP", 6.0, 15.0), ("VP", 34.0, 15.0)],
+                "fail": self.fail, "measured": {"VP": {"met": True}}}
+
+    def rects(self, plan):
+        (x0, y0, x1, y1), (a, b, c, d) = self.BOX, self.GAP
+        return [("VP", n, *r) for n in ("In3.Cu", "In4.Cu") for r in [(x0, y0, x1, b), (x0, d, x1, y1), (x0, b, a, d), (c, b, x1, d)]]
+
+    def ranks(self, areas):
+        return list(range(len(areas)))
+
+    def final(self, out, cons, work, plan):
+        plan["measured"]["VP"]["met"] = not self.short
+
+    def verdicts(self, plan):
+        return {"VP": "met" if plan["measured"]["VP"]["met"] else "SHORT: 9.0 A needs 8.3 mm, 6.0 mm measured"}
+
+
+def planned(tmp_path, monkeypatch, plan):
+    """The route of a small board with `plan` as the planner: VA has one part beside the place the plan left open and two outside."""
+    import fluxplace
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
+    monkeypatch.setattr(fluxplace, "supplyplan", plan, raising=False)
+    def part(ref, x, y, w, h, net):
+        return PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w, h), PG.pad("2", 0, h / 2 + 1.2, "GND", 0.8, 0.8)])
+    parts = [("Q1", 6, 15, 4, 3, "VP"), ("Q2", 34, 15, 4, 3, "VP"), ("C2", 20, 3, 1, 0.8, "VA"), ("C3", 12, 26, 1, 0.8, "VA"),
+             ("C4", 28, 3, 1, 0.8, "VB"), ("C5", 28, 26, 1, 0.8, "VB")]
+    body = "".join(part(*p) for p in parts) + PG.fp("C1", 20, 15, [PG.pad("1", 0, 0, "VA", 1, 0.8)])
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True)
+    c["power"]["VP"] = {"load_a": 9.0}
+    return run(rules(make(tmp_path, body, (40, 30))), tmp_path, c)
+
+
+@needs_rust
+@needs_cli
+def test_planned_supply_copper_is_fixed_copper_on_the_planes_too(tmp_path, monkeypatch):
+    """`[flow.autoroute] supplies`: the planned areas and vias are on the board, and the area of another supply ends at them. A via
+    in the place the plan left open would stand on no copper of its net: the part beside it is joined outside the planned area."""
+    r, out, _ = planned(tmp_path, monkeypatch, Planned())
+    assert r["status"] == "ran" and r["supplies"] == {"VP": "met"} and r["supply_fail"] == [], r
+    assert violations(out) == ({}, 0)
+    b = pcbnew.LoadBoard(out)
+    laid = [z for z in b.Zones() if z.GetNetname() == "VP"]
+    assert sorted(b.GetLayerName(z.GetFirstLayer()) for z in laid) == ["In3.Cu", "In4.Cu"]
+    rest = [o for o in b.Zones() if o.GetNetname() != "VP" and not o.GetIsRuleArea()]
+    assert rest and all(z.GetAssignedPriority() > o.GetAssignedPriority() for z in laid for o in rest)
+    at = {n: [(pcbnew.ToMM(t.GetPosition().x), pcbnew.ToMM(t.GetPosition().y)) for t in b.GetTracks()
+              if t.GetClass() == "PCB_VIA" and t.GetNetname() == n] for n in ("VP", "VA")}
+    assert sorted(round(x, 1) for x, _ in at["VP"]) == [6.0, 34.0]
+    x0, y0, x1, y1 = Planned.BOX
+    assert at["VA"] and not [p for p in at["VA"] if x0 < p[0] < x1 and y0 < p[1] < y1], "a via of VA where its area cannot reach"
+
+
+@needs_rust
+def test_a_plan_that_fails_or_measures_short_is_no_passed_route(tmp_path, monkeypatch):
+    """Only the measurement on the laid board says that a supply is met; a plan that fails lays no board at all."""
+    r, out, _ = planned(tmp_path, monkeypatch, Planned(fail=["ground is cut in 2 pieces at 12.0,9.0"]))
+    assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 12.0,9.0"] and not os.path.exists(out)
+    r, out, _ = planned(tmp_path, monkeypatch, Planned(short=True))
+    assert r["status"] == "supplies short" and r["supplies"]["VP"].startswith("SHORT: 9.0 A needs 8.3 mm"), r
+
+
+def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
+    def never(*a):
+        raise AssertionError("planned without being asked")
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", type("M", (), {"fit": never})())
+    assert AR._supplies("b", "t", cons(), str(tmp_path), None) is None
+    assert AR._supplies("b", "t", cons(supplies=False), str(tmp_path), None) is None
