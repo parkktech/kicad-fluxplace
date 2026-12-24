@@ -575,6 +575,22 @@ def test_a_pad_with_room_for_one_spoke_only_is_left_out_of_the_area_there(tmp_pa
     assert violations(str(tmp_path / "again.kicad_pcb")) == ({}, 0)
 
 
+@needs_rust
+@needs_cli
+def test_an_area_outline_without_a_pad_or_via_of_its_net_goes_to_ground(tmp_path):
+    """A heavy supply crosses a field of small parts on three light ones: laying the areas again through the vias leaves scraps of
+    area that hold no via and no pad of their net. KiCad keeps such an outline filled and reports it as isolated copper."""
+    def part(ref, x, y, w, h, net):
+        return PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w, h), PG.pad("2", 0, h / 2 + 1.2, "GND", 0.8, 0.8)])
+    body = "".join(part(*p) for p in [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field())
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    c["power"]["VP"] = {"load_a": 9.0}
+    r, out, log = run(rules(make(tmp_path, body, (64, 33))), tmp_path, c)
+    assert r["status"] == "ran" and r["open"] == 0, r
+    assert any("without a via or pad of their net" in ln for ln in log), "the fixture no longer makes such an outline"
+    assert violations(out) == ({}, 0)
+
+
 def test_the_way_a_pad_joins_areas_goes_to_the_engine(tmp_path):
     pads = ['(pad "1" smd rect (at 0 0 30) (size 1 0.6) (layers "F.Cu") (net "GND"))',
             '(pad "2" smd rect (at 2 0) (size 1 0.6) (layers "F.Cu") (net "GND") (zone_connect 2))',

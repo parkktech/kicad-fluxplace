@@ -383,6 +383,8 @@ fn main() {
                 }
                 println!("areas {round}: planned through the vias, {:.1} s", t0.elapsed().as_secs_f32());
             }
+            let gone = lone(&q, &e, c, &mut regions, &us, (g0 + 1) as u16);
+            if gone > 0 { e.land = landing(&e, c, &regions); println!("areas {round}: {gone} outlines without a via or pad of their net go to ground") }
             let (mut cutoff, mut w) = cut_off(&q, &e, c, &regions, &us);
             println!("areas {round}: {} pieces, {} pins cut off, {:.1} s", w.1, cutoff.len(), t0.elapsed().as_secs_f32());
             // first on the planes themselves: a bridge of copper from the cut pin to the main piece of its net
@@ -725,6 +727,24 @@ fn holes(q: &Input, c: &Eng, role: &[u8], net: usize, paths: &[Vec<u32>], half: 
         && spine.iter().any(|p| (p[0] - d.c[0]).hypot(p[1] - d.c[1]) < half);
     let n: f32 = q.pads.iter().filter(|d| d.hole == 0. && d.net != net && d.net != usize::MAX).filter(on).map(|d| if role[d.net] == b'S' { 0.5 } else { 1. }).sum();
     n * hole * hole / (spine.len() as f32 * CELL)
+}
+
+/// Area copper that holds no via and no drilled pad of its net joins nothing: KiCad keeps such an outline filled and calls it
+/// isolated copper. Its cells go to ground. Returns how many outlines went.
+fn lone(q: &Input, e: &Eng, c: &Eng, regions: &mut [(usize, Vec<u16>)], us: &[Unit], ground: u16) -> usize {
+    let cell = |p: P2| -> usize { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { usize::MAX } else { y as usize * c.nx + x as usize } };
+    let mut at: Vec<(usize, u16)> = us.iter().flat_map(|u| u.vias.iter().map(|&v| (cell(e.xy(v as usize)), (u.net + 1) as u16))).collect();
+    at.extend(q.pads.iter().filter(|d| d.hole > 0. && d.net != usize::MAX && d.spoke > -1.5).map(|d| (cell(d.c), (d.net + 1) as u16)));
+    let mut gone = 0;
+    for (_, r) in regions.iter_mut() {
+        let mut z = vec![0u32; c.n]; let mut num = 0u32; let mut st = vec![];
+        for k in 0..c.n { if r[k] == ground || r[k] == 0 || z[k] > 0 { continue } num += 1; z[k] = num; st.push(k);
+            while let Some(a) = st.pop() { for j in [a + 1, a.wrapping_sub(1), a + c.nx, a.wrapping_sub(c.nx)] { if j < c.n && r[j] == r[k] && z[j] == 0 && (j / c.nx == a / c.nx || j % c.nx == a % c.nx) { z[j] = num; st.push(j) } } } }
+        let mut held = vec![false; num as usize + 1]; for &(k, id) in &at { if k < c.n && r[k] == id { held[z[k] as usize] = true } }
+        for k in 0..c.n { if z[k] > 0 && !held[z[k] as usize] { r[k] = ground } }
+        gone += held.iter().skip(1).filter(|h| !**h).count();
+    }
+    gone
 }
 
 /// Where a via of a net may drop: one cell inside its own area (areas of other nets step back from the ring in the fill).
