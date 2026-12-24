@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 from fluxplace import procs as _procs
+from fluxplace import drclibs
 from collections import Counter
 
 ZONE_MARK = "Zone"
@@ -134,7 +135,8 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
         for attempt in (1, 2):                         # kicad-cli sometimes exits without a report under load (critroute: 10 of 13 tries); once more
             try:
                 r = _procs.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-all", "--all-track-errors",
-                                    *(["--refill-zones"] if refill else []), "--output", out, b], capture_output=True, text=True, timeout=timeout)
+                                    *(["--refill-zones"] if refill else []), "--output", out, b], capture_output=True, text=True, timeout=timeout,
+                               env=drclibs.env())
             except subprocess.TimeoutExpired as e:
                 raise RuntimeError(f"DRC timed out after {timeout} s") from e
             rc = getattr(r, "returncode", 0)
@@ -150,8 +152,7 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
                                "or the board has no footprints or tracks)")
         if dtext is not None:                                                  # our canary is a probe, never a finding
             d["violations"] = [v for v in d.get("violations", []) if "rule 'fxcanary'" not in str(v.get("description", ""))]
-        if isinstance(d.get("violations"), list):                              # the copy has no library table beside it: these two checks say nothing about the board
-            d["violations"] = [v for v in d["violations"] if v.get("type") not in ("lib_footprint_issues", "lib_footprint_mismatch")]
+        drclibs.without_checks(d)                      # the copy has no library table beside it: the two library checks say nothing about the board
         if complete:
             from . import drcfull as DF
             d = DF.complete(b, d, fill=True)
