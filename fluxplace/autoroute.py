@@ -93,6 +93,45 @@ def _poly(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
 
+NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew")   # other stages keep these
+LEAST = {"clearance": "m_MinClearance", "track_width": "m_TrackMinWidth", "hole_clearance": "m_HoleClearance", "hole_to_hole": "m_HoleToHoleMin",
+         "edge_clearance": "m_CopperEdgeClearance", "via_diameter": "m_ViasMinSize", "annular_width": "m_ViasMinAnnularWidth"}
+UNIT = {"mm": 1.0, "um": 0.001, "mil": 0.0254, "in": 25.4}
+
+
+def unread_rules(board, least):
+    """Custom rules beside the board (.kicad_dru) that the engine would break. It knows the board's own least values (`least`, mm by
+    kind) and the net classes, nothing else: a rule that only lowers a minimum is kept anyway, every other rule on copper is named.
+    -> names, or None when the file cannot be read."""
+    path = os.path.splitext(board)[0] + ".kicad_dru"
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = "".join(ln for ln in f if not ln.lstrip().startswith("#"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', text)
+    if bare.count("(") != bare.count(")") or bare.count('"') % 2:
+        return None
+
+    def kept(kind, rest):
+        if kind in NOT_COPPER:
+            return True
+        vals = re.findall(r"\(\s*(\w+)\s+([^()]*)\)", rest)
+        nums = [re.fullmatch(r"\s*([0-9.]+)\s*(mm|um|mil|in)\s*", v) for _, v in vals]
+        return (kind in least and bool(vals) and all(k == "min" for k, _ in vals) and all(nums)
+                and all(float(m.group(1)) * UNIT[m.group(2)] <= least[kind] + 1e-6 for m in nums))
+
+    names = []
+    for part in re.split(r"\(\s*rule\b", text)[1:]:
+        name = re.match(r'\s*("(?:[^"\\]|\\.)*"|[^\s()]+)', part)
+        found = re.findall(r"\(\s*constraint\s+([a-z_]+)((?:[^()]|\([^()]*\))*)\)", part)
+        if not name or not found or not all(kept(k, rest) for k, rest in found):
+            names.append(name.group(1).strip('"') if name else "?")
+    return names
+
+
 def export(board, txt, cons):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}."""
     import pcbnew
@@ -117,6 +156,10 @@ def export(board, txt, cons):
     b.GetBoardPolygonOutlines(out, False)
     if out.OutlineCount() != 1:
         return {"refuse": f"{out.OutlineCount()} board outlines"}
+    unread = unread_rules(board, {k: mm(getattr(ds, a)) for k, a in LEAST.items()})
+    if unread is None or unread:
+        dru = os.path.basename(os.path.splitext(board)[0] + ".kicad_dru")
+        return {"refuse": f"{dru} cannot be read" if unread is None else f"rules in {dru} the engine does not keep: " + ", ".join(unread)[:120]}
     if any(z.IsLocked() and not z.GetIsRuleArea() for z in b.Zones()):
         return {"refuse": "locked copper areas: the engine lays all areas itself"}
     held = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname()}

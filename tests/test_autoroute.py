@@ -497,3 +497,25 @@ def test_an_area_keeps_the_clearance_of_the_net_it_passes(tmp_path):
     engine(tmp_path, fenced(0.2, own=0.5))
     gaps = [float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE VP In")]
     assert gaps and min(gaps) >= 0.5
+
+
+def ruled(tmp_path, text):
+    b = rules(crossing(tmp_path))
+    with open(b[:-len("kicad_pcb")] + "kicad_dru", "w") as f:
+        f.write("(version 1)\n# (rule \"off\" (constraint clearance (min 9mm)))\n" + text)
+    return run(b, tmp_path, cons())
+
+
+def test_a_custom_rule_the_engine_would_break_is_refused(tmp_path):
+    r, out, _ = ruled(tmp_path, '(rule "wide (a)" (condition "A.NetName == \'A\'") (constraint clearance (min 0.5mm)))\n')
+    assert r["status"] == "not applicable" and "wide (a)" in r["why"] and not os.path.exists(out)
+    for text in ('(rule few (constraint via_count (max 2)))', '(rule "torn" (constraint clearance (min 0.05mm))'):
+        r, out, _ = ruled(tmp_path, text)
+        assert r["status"] == "not applicable" and "kicad_dru" in r["why"] and not os.path.exists(out)
+
+
+@needs_rust
+def test_custom_rules_that_ask_no_more_than_the_board_are_kept(tmp_path):
+    r, out, _ = ruled(tmp_path, '(rule "loose" (condition "A.insideArea(\'x\')") (constraint clearance (min 2mil)) (constraint track_width (min 0.1mm)))\n'
+                                '(rule "ink" (constraint silk_clearance (min 0.2mm)))\n(rule "long" (constraint length (max 40mm)))\n')
+    assert r["status"] == "ran" and r["open"] == 0 and os.path.exists(out)
