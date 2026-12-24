@@ -121,6 +121,41 @@ def test_the_board_text_reads_the_same(both, monkeypatch):
             BF.parse(broken)
 
 
+def fake_compiler(tmp_path, monkeypatch, script):
+    rustc = tmp_path / "rustc"
+    rustc.write_text("#!/bin/sh\n" + script)
+    rustc.chmod(0o755)
+    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "libs"))
+    monkeypatch.setattr(NP, "_LIB", None)
+    monkeypatch.setattr(NP.shutil, "which", lambda c: str(rustc))
+
+
+def test_a_source_the_compiler_does_not_take_means_python_and_says_so(tmp_path, monkeypatch, capsys):
+    fake_compiler(tmp_path, monkeypatch, "echo no such feature >&2; exit 1\n")
+    assert NP.lib() is None and NP.lib() is None
+    said = capsys.readouterr().err
+    assert said.count("the slower Python ones are") == 1 and "no such feature" in said
+    assert os.listdir(tmp_path / "libs") == []
+    F = PK.Field(board(random.Random(1)), (0, 0), 1.0)
+    assert F.pack is None and F.dist["F.Cu"].shape == (40, 40)
+
+
+def test_a_library_that_does_not_load_means_python(tmp_path, monkeypatch, capsys):
+    fake_compiler(tmp_path, monkeypatch, 'while [ "$1" != -o ]; do shift; done; echo damaged > "$2"\n')
+    assert NP.lib() is None and "the slower Python ones are" in capsys.readouterr().err
+
+
+def test_the_library_is_tied_to_the_compiler_and_the_processor(tmp_path, monkeypatch):
+    rustc = tmp_path / "rustc"
+    rustc.write_text("one")
+    here = NP._key(str(rustc))
+    assert NP._key(str(rustc)) == here
+    rustc.write_text("another")
+    other = NP._key(str(rustc))
+    monkeypatch.setattr(NP.platform, "machine", lambda: "another")
+    assert len({here, other, NP._key(str(rustc))}) == 3
+
+
 def test_without_a_compiler_the_numpy_versions_run(tmp_path, monkeypatch):
     monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "none"))
     monkeypatch.setattr(NP, "_LIB", None)

@@ -1,6 +1,6 @@
 """The inner loops of the checks and planners before routing, in Rust (native/plan), called on numpy arrays.
 
-`lib()` compiles the library once into the cache directory and loads it.  No rustc, no cache directory, or FLUXPLACE_NATIVE=0:
+`lib()` compiles the library once into the cache directory and loads it.  No rustc, a source it does not take, no cache directory, or FLUXPLACE_NATIVE=0:
 `lib()` is None and the caller runs its numpy version, which stays the reference (tests/test_nativeplan.py).  numpy is imported where arrays are used: boardfile.py loads this without it."""
 import ctypes as C
 import gc
@@ -9,8 +9,11 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
+import sys
+import tempfile
 from array import array
 from itertools import chain
 
@@ -44,24 +47,52 @@ class Costs(C.Structure):
     _fields_ = [(n, C.c_size_t) for n in ("layers", "ny", "nx", "most")] + [(n, C.c_double) for n in ("pitch", "via", "shove", "shove_via")]
 
 
-def _build():
-    rustc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
+def _rustc():
+    return shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
+
+
+def _key(rustc):
+    """One key for the sources, the compiler and this processor: the library is compiled for the instructions of the machine it was
+    built on, and one from another machine (a shared home directory, a moved container) would end Python with an illegal instruction."""
     h = hashlib.sha1()
     for p in sorted(glob.glob(os.path.join(SRC, "*.rs"))):
         with open(p, "rb") as f:
             h.update(os.path.basename(p).encode() + b"\0" + f.read() + b"\0")
+    real = os.path.realpath(rustc)
+    st = os.stat(real)
+    h.update(f"{real} {st.st_size} {st.st_mtime_ns} {platform.machine()} ".encode())
+    try:
+        with open("/proc/cpuinfo", "rb") as f:
+            h.update(next((line for line in f if line.startswith((b"flags", b"Features"))), b""))
+    except OSError:
+        pass
+    return h.hexdigest()[:12]
+
+
+def _built():
+    """Path of the compiled library, made when it is not there; None without a compiler."""
+    rustc = _rustc()
+    if not rustc:
+        return None
     d = os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
-    so = os.path.join(d, f"plan-{h.hexdigest()[:12]}.so")
-    if not os.path.exists(so):
-        if not rustc:
-            return None
-        os.makedirs(d, exist_ok=True)
-        tmp = f"{so}.{os.getpid()}"
-        r = subprocess.run([rustc, "--edition", "2021", "--crate-name", "plan", "--crate-type", "cdylib", "-C", "opt-level=3", "-C", "target-cpu=native", "-o", tmp,
+    so = os.path.join(d, f"plan-{_key(rustc)}.so")
+    if os.path.exists(so):
+        return so
+    os.makedirs(d, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=d) as own:         # two builds at once, or one that is killed, leave nothing half written behind
+        new = os.path.join(own, "plan.so")
+        r = subprocess.run([rustc, "--edition", "2021", "--crate-name", "plan", "--crate-type", "cdylib", "-C", "opt-level=3", "-C", "target-cpu=native", "-o", new,
                             os.path.join(SRC, "lib.rs")], capture_output=True, text=True)
         if r.returncode:
-            raise SyntaxError("native/plan does not compile: " + r.stderr[-2000:])
-        os.replace(tmp, so)
+            raise RuntimeError("native/plan does not compile: " + r.stderr[-2000:])
+        os.replace(new, so)
+    return so
+
+
+def _load():
+    so = _built()
+    if not so:
+        return None
     L = C.CDLL(so)
     p, n, x = C.c_void_p, C.c_size_t, C.c_double
     for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p]),
@@ -81,8 +112,9 @@ def lib():
         return None
     if _LIB is None:
         try:
-            _LIB = _build() or False
-        except (OSError, RuntimeError, subprocess.SubprocessError):      # RuntimeError: a test sandbox refuses the cache directory
+            _LIB = _load() or False
+        except (OSError, RuntimeError, AttributeError, subprocess.SubprocessError) as e:     # AttributeError: a library without one of the functions
+            print(f"fluxplace: the Rust planners are not used, the slower Python ones are: {e}", file=sys.stderr)
             _LIB = False
     return _LIB or None
 
