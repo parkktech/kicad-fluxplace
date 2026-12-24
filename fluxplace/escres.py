@@ -102,11 +102,12 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
     # most crowded first: fewest free pad-side cells would be ideal; the ratsnest-short ones are rarely stuck, so order by corridor distance
     todo.sort(key=lambda t: (min((CL.RD._seg_dist(t["pad"]["x"], t["pad"]["y"], a[0], a[1], b[0], b[1]) for a, b, _n in corr), default=99), t["ref"], t["pin"]))
     res, bad = [], []
+    pack = PK.NP.Pack(B) if todo and PK.NP.lib() else None
     for t in todo:
         pad, net = t["pad"], t["net"]
         half = max(pad["ex"], pad["ey"])                    # sites are searched around the pad's edge: the middle of a power tab is all pad
         win = max(ep["window"], half + ep["radius"] + ep["lane"])
-        F = PK.Field(B, (pad["x"], pad["y"]), win, step, own={net}, clearance=R["clearance"])
+        F = PK.Field(B, (pad["x"], pad["y"]), win, step, own={net}, clearance=R["clearance"], pack=pack)
         hpitch = R["drill"] + max(R.get("hole_to_hole", 0.0), h2h)
         if snv == "freerouting":                        # Freerouting keeps its via clearance between same-net vias too
             hpitch = max(hpitch, vd + R["clearance"])
@@ -168,7 +169,7 @@ def _exit(F, j, i, via_layer, tw, step, lane):
     seed[j, i] = True
     best = None
     for M in F.copper:
-        d = PK.dist(F.free(M, tw) | seed, seed, step)
+        d = PK.dist(F.free(M, tw) | seed, seed, step, limit=lane + 2 * step)
         far = np.where((d < PK.INF / 2) & (d <= lane + step), d, -1)
         jj, ii = np.unravel_index(int(np.argmax(far)), far.shape)
         if far[jj, ii] >= lane - 2 * step:

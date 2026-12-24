@@ -1,0 +1,143 @@
+"""The inner loops of the checks and planners before routing, in Rust (native/plan), called on numpy arrays.
+
+`lib()` compiles the library once into the cache directory and loads it.  No rustc, no cache directory, or FLUXPLACE_NATIVE=0:
+`lib()` is None and the caller runs its numpy version, which stays the reference (tests/test_nativeplan.py)."""
+import ctypes as C
+import glob
+import hashlib
+import math
+import os
+import shutil
+import subprocess
+
+import numpy as np
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "plan")
+_LIB = None
+
+
+class Window(C.Structure):
+    _fields_ = [(n, C.c_double) for n in ("x0", "y0", "step", "edge_grow")] + [("mask_margin", C.c_float)] + [(n, C.c_size_t) for n in ("nx", "ny", "layers")]
+
+
+class Items(C.Structure):
+    _fields_ = ([(n, C.c_size_t) for n in ("pads", "segs", "vias", "keepouts", "openings", "edges", "points")]
+                + [(n, C.c_void_p) for n in ("pad", "seg", "via", "edge", "point", "first_point", "layers", "skip", "pad_net")])
+
+
+def _build():
+    rustc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
+    h = hashlib.sha1()
+    for p in sorted(glob.glob(os.path.join(SRC, "*.rs"))):
+        with open(p, "rb") as f:
+            h.update(os.path.basename(p).encode() + b"\0" + f.read() + b"\0")
+    d = os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
+    so = os.path.join(d, f"plan-{h.hexdigest()[:12]}.so")
+    if not os.path.exists(so):
+        if not rustc:
+            return None
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{so}.{os.getpid()}"
+        r = subprocess.run([rustc, "--edition", "2021", "--crate-name", "plan", "--crate-type", "cdylib", "-C", "opt-level=3", "-C", "target-cpu=native", "-o", tmp,
+                            os.path.join(SRC, "lib.rs")], capture_output=True, text=True)
+        if r.returncode:
+            raise SyntaxError("native/plan does not compile: " + r.stderr[-2000:])
+        os.replace(tmp, so)
+    L = C.CDLL(so)
+    p, n, x = C.c_void_p, C.c_size_t, C.c_double
+    for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p])):
+        f = getattr(L, name)
+        f.argtypes, f.restype = args, C.c_int64
+    return L
+
+
+def lib():
+    """the compiled library, or None (the Python versions run then)."""
+    global _LIB
+    if os.environ.get("FLUXPLACE_NATIVE") == "0":
+        return None
+    if _LIB is None:
+        try:
+            _LIB = _build() or False
+        except (OSError, RuntimeError, subprocess.SubprocessError):      # RuntimeError: a test sandbox refuses the cache directory
+            _LIB = False
+    return _LIB or None
+
+
+def _ptr(a):
+    return a.ctypes.data
+
+
+def _done(r):
+    if r < 0:
+        raise RuntimeError("native/plan failed (see the message above)")
+    return r
+
+
+def dist(L, mask, seeds, step, limit=math.inf):
+    """pocket.dist; with `limit` only the values up to it are final, the rest is some value above it."""
+    m, s = np.ascontiguousarray(mask, np.uint8), np.ascontiguousarray(seeds, np.uint8)
+    out = np.empty(mask.shape, np.float32)
+    _done(L.plan_dist(*mask.shape, _ptr(m), _ptr(s), step, limit, _ptr(out)))
+    return out
+
+
+class Pack:
+    """The items of a parsed board (routediag.load) as arrays, for many fields on the same board state."""
+
+    def __init__(self, B):
+        from . import routeaudit as RA
+        bit = {l: 1 << k for k, l in enumerate(B["copper"])}
+        every = (1 << len(B["copper"])) - 1
+        on = lambda ls: sum(bit[l] for l in set(ls) if l in bit)
+        pads, segs, vias, edges = B["pads"], B["segs"], B["vias"], B.get("edge", [])
+        zones = [z for z in B["zones"] if z["keepout"] and z["no_tracks"] and len(z["pts"]) >= 3]
+        opens = [z for z in B.get("mask_open", []) if len(z["pts"]) >= 3]
+        turn = [math.radians(-(p.get("angle") or 0.0)) for p in pads]
+        self.pad = np.array([(p["x"], p["y"], p["ex"], p["ey"], p["w"] / 2, p["h"] / 2, math.cos(r), math.sin(r), p.get("shape") in ("oval", "circle"))
+                             for p, r in zip(pads, turn)], float).reshape(-1, 9)
+        self.seg = np.array([(*s["a"], *s["b"], s["w"]) for s in segs], float).reshape(-1, 5)
+        self.via = np.array([(v["x"], v["y"], v["d"]) for v in vias], float).reshape(-1, 3)
+        self.edge = np.array([(*a, *b, 0.0) for a, b in edges], float).reshape(-1, 5)
+        self.point = np.array([q[:2] for z in zones + opens for q in z["pts"]], float).reshape(-1, 2)
+        self.first_point = np.cumsum([0] + [len(z["pts"]) for z in zones + opens], dtype=np.int64)
+        self.layers = np.array([every if p.get("np") else on(p["layers"]) for p in pads] + [on([s["layer"]]) for s in segs]
+                               + [on(RA._expand_layers(v, B["copper"])) for v in vias] + [on(z["layers"] or B["copper"]) for z in zones]
+                               + [on(z["layers"]) for z in opens] + [every] * len(edges), np.uint32)
+        # the nets that may leave an item out: a pad or opening without a net never counts as anyone's own
+        nets = [p["net"] or None for p in pads] + [s["net"] for s in segs] + [v["net"] for v in vias] + [None] * len(zones) + [z["owner"] or None for z in opens] + [None] * len(edges)
+        self.net_id = {n: k for k, n in enumerate(dict.fromkeys(nets))}
+        self.net = np.array([self.net_id[n] for n in nets], np.int64)
+        self.pad_net = np.array([self.net_id[p["net"] or None] for p in pads], np.int64)
+        self.first = {"seg": len(pads), "via": len(pads) + len(segs)}
+        self.counts = (len(pads), len(segs), len(vias), len(zones), len(opens), len(edges), len(self.point))
+        self.label = ([("pad", (p["ref"], p["num"]), p["net"], f"{p['ref']}.{p['num']}") for p in pads] + [("seg", k, s["net"], "") for k, s in enumerate(segs)]
+                      + [("via", k, v["net"], "") for k, v in enumerate(vias)]
+                      + [("keepout", z.get("name") or z.get("owner") or "keep-out", "", "keep-out") for z in zones]
+                      + [("keepout", z["name"], "", "mask opening") for z in opens] + [("edge", None, "", "board edge")] * len(edges))
+
+    def _items(self, skip):
+        return Items(*self.counts, *map(_ptr, (self.pad, self.seg, self.via, self.edge, self.point, self.first_point, self.layers, skip, self.pad_net)))
+
+
+def field(L, F, pack, edge_clearance, margin):
+    """Fill F (pocket.Field) from `pack`: dist, owner, maskd and items as pocket.Field._build leaves them."""
+    skip = np.isin(pack.net, [pack.net_id[n] for n in F.own if n is not None and n in pack.net_id]).astype(np.uint8)
+    for kind, k in F.ignore:
+        if 0 <= k < {"seg": pack.counts[1], "via": pack.counts[2]}.get(kind, 0):
+            skip[pack.first[kind] + k] = 1
+    F.window = Window(F.x0, F.y0, F.step, edge_clearance - F.clr, margin, F.nx, F.ny, len(F.copper))
+    shape = (len(F.copper), F.ny, F.nx)
+    d, o = np.full(shape, F.maskd[0, 0], np.float32), np.full(shape, -1, np.int32)
+    used = np.empty(len(pack.net), np.int64)
+    n = _done(L.plan_field(C.byref(F.window), C.byref(pack._items(skip)), _ptr(d), _ptr(o), _ptr(F.maskd), _ptr(used)))
+    F.dist, F.owner = dict(zip(F.copper, d)), dict(zip(F.copper, o))
+    F.items = [pack.label[k] for k in used[:n]]
+
+
+def net_pads(L, F, net, grow):
+    """bool array: the cells of F within `grow` of a pad of `net`."""
+    out = np.zeros((F.ny, F.nx), np.uint8)
+    skip = np.zeros(len(F.pack.net), np.uint8)
+    _done(L.plan_net_pads(C.byref(F.window), C.byref(F.pack._items(skip)), F.pack.net_id.get(net or None, -1), grow, _ptr(out)))
+    return out.view(bool)
