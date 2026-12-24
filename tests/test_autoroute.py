@@ -679,6 +679,20 @@ def test_the_wider_clearance_of_two_nets_holds_at_a_pad(tmp_path):
 
 
 @needs_rust
+def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearance(tmp_path):
+    """Copper of a net that this run leaves alone had no way to say its clearance: without a NET row it was a wall that a track
+    passed at the track's own clearance. A fence of such pads with openings of 1 mm: the track fits them at its own 0.15 mm, not
+    at the 0.5 mm of the fence, and goes round through the wide opening below it."""
+    fence = [(f"K{i}", "H", 20, 1.0 + 1.8 * i, 0.8, 0.8) for i in range(5)]
+    text = two((40, 14), {"A": (0.15, 0.15, 0), "H": (0.3, 0.5, 0)}, [("J1", "A", 5, 5.5, 1, 1), ("J2", "A", 35, 5.5, 1, 1)] + fence)
+    r, _, _ = engine(tmp_path, text.replace("NET H S ", "NET H F "))
+    cross = [(a[1] + b) / 2 for a in segs(tmp_path, "A") for b in [a[3]] if min(a[0], a[2]) <= 20 <= max(a[0], a[2])]
+    assert clean(r) and not segs(tmp_path, "H") and cross and min(cross) > 8.6 + 0.5, (r, cross)
+    r, _, _ = engine(tmp_path, "".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("NET A")).replace("NET H S ", "NET H F "))
+    assert clean(r) and r["tracks"] == 0       # nothing but such nets: nothing to lay
+
+
+@needs_rust
 def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
     pads = [("J1", "A", 6, 6, 1, 1), ("J2", "A", 34, 6, 1, 1), ("J3", "B", 8, 9, 1, 1), ("J4", "B", 32, 9, 1, 1)]
     r, _, _ = engine(tmp_path, two((40, 30), {"A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads, outline="4 0 0 20 10 40 0 20 30"))
