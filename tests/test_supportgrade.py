@@ -33,3 +33,52 @@ def test_ic_whose_facts_say_no_bulk_is_not_a_bulk_owner():
 def test_no_bulk_is_a_recordable_fact():
     from fluxplace import elec as EL
     assert "no_bulk" in EL.FACT_KEYS
+
+
+def _divider_board(tmp_path, r_xy=(20, 20)):
+    """a divider from the supply: its two chips stand beside it, a third chip only shares the supply, far away."""
+    import pcbgen as G
+    from fluxplace import routediag as RD
+    nets = lambda s: [s, "+5V", "GND", "A", "B", "C"]      # noqa: E731
+    return RD.load(G.board(tmp_path, G.ic("U1", 23, 20, ["DIV", "N1", "GND", "N2", "N3", "N4"], 1.0) + G.ic("U2", 23, 30, ["DIV", "M1", "GND", "M2", "M3", "M4"], 1.0)
+                           + G.ic("U9", 80, 60, nets("X"), 1.0) + G.two("R1", *r_xy, "+5V", "DIV") + G.two("R2", 20, 24, "+5V", "GND")
+                           + G.two("R3", 20, 40, "+5V", "GATE") + G.fp("Q1", 24, 40, [G.pad("1", 0, 0, "GATE", 0.6, 0.6), G.pad("2", 1, 0, "GND", 0.6, 0.6), G.pad("3", 2, 0, "D", 0.6, 0.6)])
+                           + G.two("FB1", 40, 60, "+5V", "+3V3") + G.ic("U7", 50, 60, ["+3V3", "K1", "GND", "K2", "K3", "K4"], 1.0)))
+
+
+CONS = {"power": {"+5V": {"nominal_v": 5.0, "max_current_ma": 100}, "+3V3": {"nominal_v": 3.3, "max_current_ma": 50}}}
+
+
+def test_the_supply_never_names_the_chip_of_a_divider_a_load_or_a_gate_resistor(tmp_path):
+    B = _divider_board(tmp_path)
+    own, links = CL.ownership(B, None, CONS, None)
+    assert own["R1"]["net"] == "DIV" and own["R1"]["ic"] in ("U1", "U2")           # was the far chip that only shares the supply
+    assert "R2" not in own and "R3" not in own                                     # a load; the pull-up of a transistor
+    assert "FB1" in links                                                          # a ferrite between two supplies stays a link between their chips
+    assert not [x for x in PR.support_far(B, CONS, None) if x["level"] == "FAIL"]
+
+
+def test_a_hard_near_rule_grades_its_part_and_a_missed_one_fails(tmp_path):
+    import pcbgen as G
+    from fluxplace import routediag as RD
+    B = RD.load(G.board(tmp_path, G.ic("U1", 20, 20, ["S", "N1", "GND", "N2", "N3", "N4"], 1.0) + G.two("R1", 32, 20, "S", "OUT")))
+    far = lambda c: [x for x in PR.support_far(B, c, None) if x["level"] == "FAIL"]      # noqa: E731
+    assert len(far({})) == 1                                                        # the default limit
+    near = lambda mm, hard=True: {"intent": {"near": [{"name": "k", "refs": ["R1"], "to": "U1", "max_mm": mm, "hard": hard}]}}      # noqa: E731
+    assert far(near(20.0)) == []                                                    # its own hard rule is met: the default says nothing
+    assert "near rule missed" in far(near(2.0))[0]["msg"]
+    assert len(far(near(20.0, False))) == 1                                         # a soft wish does not replace the limit
+
+
+def test_the_congestion_map_does_not_stop_the_engine_that_answers_it():
+    rep = {"overflow": 3.0, "worst": [(1.0, 5, 5)], "overflow_cells": 1, "cells": 10, "cell_mm": 2.0, "layers": 2, "layer_names": []}
+    assert PR.congestion_findings(rep, {})[0]["level"] == "FAIL"
+    assert PR.congestion_findings(rep, {"flow": {"autoroute": {"enable": True}}})[0]["level"] == "WARN"
+
+
+def test_a_large_power_tab_finds_its_via_site_beside_the_tab(tmp_path):
+    import pcbgen as G
+    from fluxplace import escres as ER, routediag as RD
+    B = RD.load(G.board(tmp_path, G.fp("Q1", 30, 30, [G.pad("1", 0, 0, "+5V", 6.0, 6.0), G.pad("2", 6, 0, "S", 1.0, 1.0)])))
+    r = ER.plan(B, CONS, None)
+    assert r["needy"] == 1 and not r["unreserved"]                                  # 2.5 mm around the middle of the tab is all tab

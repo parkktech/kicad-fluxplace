@@ -104,18 +104,20 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
     res, bad = [], []
     for t in todo:
         pad, net = t["pad"], t["net"]
-        F = PK.Field(B, (pad["x"], pad["y"]), ep["window"], step, own={net}, clearance=R["clearance"])
+        half = max(pad["ex"], pad["ey"])                    # sites are searched around the pad's edge: the middle of a power tab is all pad
+        win = max(ep["window"], half + ep["radius"] + ep["lane"])
+        F = PK.Field(B, (pad["x"], pad["y"]), win, step, own={net}, clearance=R["clearance"])
         hpitch = R["drill"] + max(R.get("hole_to_hole", 0.0), h2h)
         if snv == "freerouting":                        # Freerouting keeps its via clearance between same-net vias too
             hpitch = max(hpitch, vd + R["clearance"])
         hole_block = np.zeros((F.ny, F.nx), bool)
         for v in B["vias"]:                             # a via of the net already on the board (a breakout via): same hole pitch, and no site inside its copper
-            if v["net"] == net and abs(v["x"] - pad["x"]) < ep["window"] + 1 and abs(v["y"] - pad["y"]) < ep["window"] + 1:
+            if v["net"] == net and abs(v["x"] - pad["x"]) < win + 1 and abs(v["y"] - pad["y"]) < win + 1:
                 hole_block |= np.hypot(F.X - v["x"], F.Y - v["y"]) < max(hpitch, v["d"] / 2 + 0.01) - 1e-6
         for r in res:
-            if r["net"] == net and hpitch > 0 and abs(r["site"][0] - pad["x"]) < ep["window"] + 1 and abs(r["site"][1] - pad["y"]) < ep["window"] + 1:
+            if r["net"] == net and hpitch > 0 and abs(r["site"][0] - pad["x"]) < win + 1 and abs(r["site"][1] - pad["y"]) < win + 1:
                 hole_block |= np.hypot(F.X - r["site"][0], F.Y - r["site"][1]) < hpitch - 1e-6
-            if r["net"] != net and abs(r["site"][0] - pad["x"]) < ep["window"] + 1 and abs(r["site"][1] - pad["y"]) < ep["window"] + 1:
+            if r["net"] != net and abs(r["site"][0] - pad["x"]) < win + 1 and abs(r["site"][1] - pad["y"]) < win + 1:
                 F.block_via(r["site"][0], r["site"][1], vd, r["net"])
                 pts = [r["pad_xy"]] + r["lane"]
                 for a, b in zip(pts, pts[1:]):
@@ -124,7 +126,7 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
         pl = sorted(pad["layers"], key=F.copper.index)
         seeds = F.shape_mask(pad)
         ok = F.via_ok(vd) & ~F.shape_mask(pad, vd / 2 + F.clr) & ~CL._own_pad_zone(ctx, F, net, vd / 2 + F.clr)
-        ok &= np.hypot(F.X - pad["x"], F.Y - pad["y"]) <= ep["radius"]
+        ok &= F.shape_mask(pad, ep["radius"]) if half > ep["radius"] / 2 else np.hypot(F.X - pad["x"], F.Y - pad["y"]) <= ep["radius"]
         ok &= ~hole_block
         best = None
         for l in pl:

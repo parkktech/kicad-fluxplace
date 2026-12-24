@@ -10,6 +10,7 @@ Ownership of a 2-pin passive/crystal/ferrite (C R L FB Y X):
     reference (U410), and any remaining tie is broken so caps spread evenly over
     the rail's ICs by supply-pin count. A rail capacitor is never given to an
     arbitrary far IC;
+  * a resistor, inductor or ferrite between a supply and a signal net belongs to the signal net's ICs; the supply never names its IC;
   * a part whose two pads reach two DIFFERENT ICs is a chain link (series R,
     ferrite), not support.
 The spec JSON adds nothing here beyond pin names; it carries no grouping.
@@ -99,6 +100,14 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
         if rf and not any(s[1] for s in rf):
             continue        # in line with an RF net that reaches no IC (bias inductor, DC block, matching part at the antenna):
             #                 the part belongs to the RF line and its net budget, not to the IC on its DC side
+        supply = [s for s in sides if s[2] != "gnd" and (cls.get(s[0]["net"]) or {}).get("class") == "rail"]
+        signal = [s for s in sides if s[2] != "gnd" and s not in supply]
+        if len(supply) == 1 and not ref.startswith("C") and not (signal and signal[0][1]):
+            # a divider or pull-up hangs on the supply but works for the chips on its signal net; with no chip there it serves a transistor
+            # or a connector, and between a supply and ground it is a load: the supply net alone never names its chip
+            if signal and signal[0][2] == "rail":
+                rail_caps.append((ref, signal[0][0]))
+            continue
         owners = {s[1] for s in sides if s[1]}
         if len(owners) > 1:
             links.add(ref)

@@ -152,17 +152,26 @@ def support_far(B, cons, spec):
     limit and its source in the message)."""
     cl, _ = CL.build(B, cons, spec)
     # FAIL only at a sourced limit: a default the table itself calls unverified (bulk distance) is a WARN (realistic-limits rule)
+    # a part with a hard [[intent.near]] rule is graded by that rule (as intent.support_rows does), and a missed rule fails here
+    placed, missed = set(), []
+    if ((cons or {}).get("intent") or {}).get("near"):
+        from . import intent as IT
+        hard = [n for n in IT.items(B, cons)["near"] if n["hard"]]
+        placed = IT.near_refs({"near": hard})
+        missed = [_f(FAIL, "SUPPORT_PART_FAR", f"hard near rule missed: {r['name']} is {r['value']:g} mm (limit {r['limit']:g} mm)",
+                     refs=list(r.get("refs") or ()), value=r["value"], limit=r["limit"])
+                  for r in IT.check(B, cons, spec, only_kinds={"near"}) if r["hard"] and r["met"] is False]
     lvl = lambda s: WARN if "unverified" in str(s.get("source", "")) and s.get("klass") != "REQ" else FAIL      # noqa: E731
     far = [_f(lvl(s), "SUPPORT_PART_FAR",
               f"{s['ref']} is {s['dist']:.1f} mm from {ic} pin {s['pad']} "
               f"({s['net']}, {s['cls']}, {s['role']}; limit {s['limit']:g} mm: {s['source']})",
               refs=[s["ref"], ic], value=round(s["dist"], 2), limit=s["limit"])
-           for ic, s in sorted(CL.far_parts(cl), key=lambda x: -x[1]["dist"])]
+           for ic, s in sorted(CL.far_parts(cl), key=lambda x: -x[1]["dist"]) if s["ref"] not in placed]
     soft = [_f(INFO, "SUPPORT_PART_FAR",
                f"{s['ref']} is {s['dist']:.1f} mm from {c['ic']} pin {s['pad']} ({s['net']}, {s['role']}; over target {s['target']:g} mm, "
                f"within max {s['limit']:g} mm: {s['source']})", refs=[s["ref"], c["ic"]], value=round(s["dist"], 2), limit=s["target"])
             for c in cl for s in c["supports"] if s["sure"] and s["target"] < s["dist"] <= s["limit"]]
-    return far + soft
+    return missed + far + soft
 
 
 def keepout_trapped(B):
@@ -548,7 +557,8 @@ def congestion_findings(rep, cons=None):
     if rep["overflow"] <= lim:
         return []
     w = rep["worst"][0] if rep["worst"] else None
-    return [_f(FAIL, "CONGESTION",
+    from . import autoroute as AR                 # the whole-board engine answers in seconds what this map estimates, and KiCad judges its copper
+    return [_f(WARN if AR.config(cons).get("enable") is True else FAIL, "CONGESTION",
                f"coarse route over capacity: {rep['overflow_cells']} of {rep['cells']} cells "
                f"({rep['cell_mm']:g} mm cells, {rep['layers']} signal layers: {', '.join(rep.get('layer_names') or [])}), overflow {rep['overflow']:g} "
                f"track-cells > {lim:g}; worst {w[0]:g} at ({w[1]}, {w[2]})" if w else "over capacity",
