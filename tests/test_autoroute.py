@@ -702,6 +702,25 @@ def test_a_search_that_goes_round_in_a_circle_starts_again(tmp_path, how):
 
 
 @needs_rust
+def test_a_slanted_fixed_track_costs_what_an_upright_one_of_its_length_costs(tmp_path):
+    """Fixed copper is put on the maps node by node. Every node of the box round an outline was measured against the whole outline:
+    a long slanted track cost its length squared, a board with much fixed copper spent its time before the first net was laid.
+    Only the nodes the outline reaches are visited: twenty slanted tracks cost about what twenty upright ones cost. The count the
+    engine prints is compared, not the time."""
+    def measured(dx):
+        text = two((120, 120), {"A": (0.2, 0.2, 0), "K": (0.2, 0.2, 0)}, [("J1", "A", 3, 3, 1, 1), ("J2", "A", 9, 3, 1, 1)])
+        for i in range(20):
+            x, n = 10 + 2.5 * i, math.hypot(dx, 100) / 0.1
+            pts = [(x - 100 / n, 10 + dx / n), (x + dx - 100 / n, 110 + dx / n), (x + dx + 100 / n, 110 - dx / n), (x + 100 / n, 10 - dx / n)]
+            text += f"PAD @lock _ K 2 0 0 {x + dx / 2:.3f} 60 4 " + " ".join(f"{a:.3f} {b:.3f}" for a, b in pts) + "\n"
+        said = []
+        r, _, _ = engine(tmp_path, text.replace("NET K S ", "NET K F "), log=said.append)
+        return clean(r), int(re.search(r"(\d+) nodes measured at pads", " ".join(said)).group(1))
+    (ok2, slanted), (ok, upright) = measured(50), measured(0)
+    assert ok and ok2 and slanted < 2 * upright, (upright, slanted)
+
+
+@needs_rust
 def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearance(tmp_path):
     """Copper of a net that this run leaves alone had no way to say its clearance: without a NET row it was a wall that a track
     passed at the track's own clearance. A fence of such pads with openings of 1 mm: the track fits them at its own 0.15 mm, not

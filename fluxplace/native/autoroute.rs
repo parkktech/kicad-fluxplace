@@ -130,6 +130,22 @@ fn reach(r: f32, p: f32) -> Vec<(i32, i32)> {
         if (x.abs() - y.abs()).abs() == 1 && m * p * 2f32.sqrt() < r - EPS && !v.contains(&(x, y)) { v.push((x, y)) } } }
     v
 }
+/// Every node within `r` of an outline or inside it, with its distance to the outline (0 inside; right wherever it is below `r`).
+/// Row by row only the spans the outline reaches are visited and only the sides near the row are measured: a long slanted piece
+/// or a large outline of many corners costs its own size, not that of the box round it.
+fn nearby(e: &Eng, poly: &[P2], bb: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2, f32)) {
+    let (x0, y0, x1, y1) = e.window(bb, r); let n = poly.len(); let (mut act, mut sp, mut cr): (Vec<(P2, P2)>, Vec<(f32, f32)>, Vec<f32>) = (vec![], vec![], vec![]);
+    for y in y0..=y1 { let yw = e.o[1] + y as f32 * e.p; act.clear(); sp.clear(); cr.clear();
+        for i in 0..n { let (a, b) = (poly[i], poly[(i + 1) % n]); let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1])); if lo > yw + r || hi < yw - r { continue } act.push((a, b));
+            let at = |t: f32| a[0] + (b[0] - a[0]) * (t - a[1]) / (b[1] - a[1]);      // where the side is at height t
+            let (u, v) = if hi - lo < 1e-6 { (a[0], b[0]) } else { (at(lo.max(yw - r)), at(hi.min(yw + r))) }; sp.push((u.min(v) - r, u.max(v) + r));
+            if (a[1] > yw) != (b[1] > yw) { cr.push(at(yw)) } }
+        cr.sort_by(f32::total_cmp); for c in cr.chunks_exact(2) { sp.push((c[0], c[1])) } sp.sort_by(|a, b| a.0.total_cmp(&b.0)); let mut next = x0;
+        for &(a, b) in &sp { let col = |v: f32| ((v - e.o[0]) / e.p).max(0.); let (i0, i1) = ((col(a) as usize).max(next), (col(b).ceil() as usize).min(x1));
+            for x in i0..=i1 { let k = y * e.nx + x; let p = e.xy(k); let within = cr.chunks_exact(2).any(|c| p[0] >= c[0] && p[0] <= c[1]);
+                f(k, p, if within { 0. } else { act.iter().fold(f32::MAX, |m, &(a, b)| m.min(seg_pt(a, b, p))) }) }
+            next = next.max(i1 + 1) } }
+}
 // a start of its own per seed: 0 for seed 1, else a fixed value in 0..1 per unit
 fn jitter(seed: u32, i: usize) -> f32 { if seed < 2 { return 0. } let mut h = (i as u32 + 1).wrapping_mul(0x9E3779B1) ^ seed.wrapping_mul(0x85EBCA6B); h ^= h >> 15; h = h.wrapping_mul(0xC2B2AE35); h ^= h >> 13; (h % 1000) as f32 / 1000. }
 struct Eng { seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU32>>, ov: Vec<Vec<AtomicU32>>, oh: Vec<Vec<AtomicU32>>, own: Vec<AtomicU32>,
@@ -312,9 +328,13 @@ fn main() {
     let mut e = Eng::new(bb, q.grid, sl.len(), ws, vs, q.hh, opt("via", 14.) as f32); e.nvk = nvk; e.seed = opt("seed", 1.) as u32; e.lower = lower; e.thin = thin;
     let diag = q.grid * q.grid / 2.; let (n, nx) = (e.n, e.nx);
     // 1 static maps
-    { let cls = e.cls.clone(); let clv = base.1;
+    let seen = AtomicU64::new(0);
+    { let cls = e.cls.clone(); let clv = base.1; let seen = &seen;
       let mut st = std::mem::take(&mut e.st); let mut sv = std::mem::take(&mut e.sv); let er: &Eng = &e; let (qr, slr) = (&q, &sl);
       let each = |b: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2)| { let (x0, y0, x1, y1) = er.window(b, r); for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; f(k, er.xy(k)) } } };
+      // a drilled pad keeps the whole box: its hole counts from its middle, whatever the outline
+      let over = |d: &Pad, r: f32, f: &mut dyn FnMut(usize, P2, f32)| { let mut c = 0u64;
+          if d.hole > 0. { each(d.bb, r, &mut |k, p| { c += 1; f(k, p, dist(&d.poly, p)) }) } else { nearby(er, &d.poly, d.bb, r, &mut |k, p, dd| { c += 1; f(k, p, dd) }) } seen.fetch_add(c, Relaxed); };
       let plain = upright(qr);
       let edge = |p: P2, r: f32| -> bool { !inside(&qr.loops[0], p) || qr.loops.iter().any(|l| rim(l, p) < r - EPS) || qr.loops[1..].iter().any(|l| inside(l, p)) };
       std::thread::scope(|s| { for (c, m) in st.iter_mut().enumerate() { let cls = &cls; s.spawn(move || { let (h, cl) = cls[c];
@@ -324,7 +344,7 @@ fn main() {
                 // behind it a step to a free neighbour can still pass a corner too closely: there the step itself is measured.
                 let (r0, r) = (h + cl, ((h + cl).powi(2) + diag).sqrt()); let rh2 = ((d.hole / 2. + qr.hc + h).powi(2) + diag).sqrt();
                 let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&d.poly, t) >= r0 - EPS && poly_seg(&d.poly, p, t) < r0 - EPS });
-                each(d.bb, r.max(rh2), &mut |k, p| { let dd = dist(&d.poly, p); let hole = d.hole > 0. && d.mask == 0 && dd + d.hole / 2. < rh2; let near = dd < r0 - EPS || dd < r - EPS && pinch(p);
+                over(d, r.max(rh2), &mut |k, p, dd| { let hole = d.hole > 0. && d.mask == 0 && dd + d.hole / 2. < rh2; let near = dd < r0 - EPS || dd < r - EPS && pinch(p);
                     for (l, &g) in slr.iter().enumerate() { if (d.mask >> g & 1 == 1 && near) || hole { Eng::put(&mut m[l * n + k], id) } } }) }
             for a in &qr.areas { if a.notrack { each(a.bb, h, &mut |k, p| if dist(&a.poly, p) < h { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } }
             // a window in the mask: no copper of another net may lie bare in it, so no track of another net reaches into it
@@ -332,7 +352,7 @@ fn main() {
                 let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&o.poly, t) >= h - EPS && poly_seg(&o.poly, p, t) < h - EPS });
                 each(o.bb, r, &mut |k, p| { let dd = dist(&o.poly, p); if dd < h - EPS || dd < r - EPS && pinch(p) { for (l, &g) in slr.iter().enumerate() { if o.mask >> g & 1 == 1 { Eng::put(&mut m[l * n + k], id) } } } }) } }); }
         for (v, sv) in sv.iter_mut().enumerate() { let (rv, rh) = er.vcl[v]; s.spawn(move || { for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
-            for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + qr.nets.get(d.net).map_or(clv, |t| t.cl.max(clv)); let own = rv + 0.1; each(d.bb, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p| { let dd = dist(&d.poly, p);
+            for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + qr.nets.get(d.net).map_or(clv, |t| t.cl.max(clv)); let own = rv + 0.1; over(d, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p, dd| {
                 if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
                 if dd < own && !d.big && d.hole == 0. { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
             for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } }
@@ -357,7 +377,7 @@ fn main() {
         }
     }
     let mut flip = false; for (i, &l) in sl.iter().enumerate() { if inner(l) { e.dir[i] = if flip { [1.35, 1.] } else { [1., 1.35] }; flip = !flip } }
-    println!("grid {}x{}x{} classes {:?} static {:.1} s", e.nx, e.ny, e.nl, e.cls.iter().map(|c| c.0 * 2.).collect::<Vec<_>>(), t0.elapsed().as_secs_f32());
+    println!("grid {}x{}x{} classes {:?} static {:.1} s, {} nodes measured at pads", e.nx, e.ny, e.nl, e.cls.iter().map(|c| c.0 * 2.).collect::<Vec<_>>(), t0.elapsed().as_secs_f32(), seen.load(Relaxed));
     // a supply pin may also drop on free plane of the layers its areas are laid on: the area comes to the via afterwards
     let loose = |i: usize| -> u32 { match role[i] { b'G' if !pl.is_empty() => 1, b'P' => (1..pl.len().saturating_sub(1)).fold(0, |m, l| m | 1 << l), _ => 0 } };
     // 2 copper areas on the planes: coarse grid, narrow corridors that must not touch, wanted width as a soft distance, then growth
