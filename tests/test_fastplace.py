@@ -242,6 +242,67 @@ def test_a_spring_start_lays_the_parts_out_by_their_nets(tmp_path):
     assert held and all(r not in s["at"] for s in sols for r in held)                    # what is held stays where it is
 
 
+def planned(B, cons, tmp_path, starts, text=None, tag="plan"):
+    t, refs = F.export(B, cons, starts=[(k, 1.0, 0.0, 1.0) for k in starts])
+    return F.solve(text(t) if text else t, refs, F.config(cons), str(tmp_path), tag=tag)[0]
+
+
+@needs_rust
+def test_the_trace_planner_lays_every_connection_and_the_exact_check_agrees(tmp_path):
+    """What the grid calls clean is clean when the laid traces themselves are measured; the same input gives the same plan.
+    Spring starts without one move of the search: the parts lie spread out."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    cons = cons_of(fast={"seconds": 0, "threads": 3, "plan": 3_000_000})
+    sols = planned(B, cons, tmp_path, (2, 3, 3))
+    for s in sols:
+        p = s["plan"]
+        assert p["stop"] == "clean" and p["jammed"] == p["open"] == p["close"] == p["exact"] == 0, p
+        assert p["length_mm"] > 0.9 * s["wire_mm"] and p["work"] > 0
+    assert planned(B, dict(cons, flow={"fastplace": dict(F.config(cons), threads=1)}), tmp_path, (2, 3, 3), tag="again") == sols
+    bare = planned(B, cons_of(fast={"seconds": 0, "threads": 3}), tmp_path, (2, 3, 3), tag="bare")
+    assert all("plan" not in s for s in bare) and [s["at"] for s in bare] == [s["at"] for s in sols]     # a plan changes no placement
+    assert (F.plan_work({"plan": True}, 10), F.plan_work({"plan": 500}, 10), F.plan_work({}, 10)) == (10 * F.PLAN_WORK, 500, 0)
+
+
+@needs_rust
+def test_the_exact_check_finds_what_the_grid_lets_through(tmp_path):
+    """A grid that keeps no clearance round the pads (the seventh value of the PLAN record, for this test) sees no trace collide.
+    The check that measures the traces is not misled: it uses the board's clearance."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": 3_000_000})
+    blind = lambda t: "\n".join(ln + " 0" if ln.startswith("PLAN ") else ln for ln in t.split("\n"))     # noqa: E731
+    p = planned(B, cons, tmp_path, (3,), text=blind)[0]["plan"]
+    assert p["jammed"] == 0 and p["exact"] > 0 and p["hot"], p
+    assert p["stop"] == "clean on the grid, but the exact check faults a trace or a via"
+
+
+def gate(opening):
+    """Eight connections from the left of a 12 mm high board to the right, through a wall of drilled pads that leaves at least `opening` mm at the bottom."""
+    nets = [f"N{k}" for k in range(8)]
+    side = lambda ref, x: g.fp(ref, x, 6, [g.pad(str(k + 1), 0, -3.5 + k, n, 0.5, 0.5) for k, n in enumerate(nets)], locked=True, court=(-0.5, -4, 0.5, 4))   # noqa: E731
+    posts = [g.pad(str(k + 1), 0, k * 1.1, "", 1.0, 1.0, typ="thru_hole") for k in range(int((11.5 - opening) / 1.1) + 1)]
+    return side("J1", 3) + side("J2", 17) + g.fp("W1", 10, 0.6, posts, locked=True, court=(-0.6, -0.6, 0.6, 11))
+
+
+@needs_rust
+def test_where_traces_have_no_room_the_plan_counts_it_and_says_why_it_stopped(tmp_path):
+    """Nothing may move.  Through a wide opening all eight traces pass; through one of 1 mm they cannot, on three layers."""
+    cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": 3_000_000}, lock={"refs": ["J1", "J2", "W1"]})
+    plan = {}
+    for name, opening in (("wide", 6.0), ("narrow", 0.6)):
+        d = tmp_path / name
+        d.mkdir()
+        B = RD.load(g.board(d, gate(opening) + chip("R1", 5, 10.5, "X", "Y"), outline=(0, 0, 20, 12)))
+        plan[name] = planned(B, cons, d, (0,))[0]["plan"]
+    assert plan["wide"]["stop"] == "clean" and plan["wide"]["jammed"] + plan["wide"]["exact"] + plan["wide"]["open"] == 0, plan["wide"]
+    p = plan["narrow"]
+    assert p["jammed"] + p["open"] > 0 and p["exact"] > 0 and p["stop"] == "no fewer faults for the rounds it may wait", p
+    assert all(8 < x < 12 for x, _y, _w in p["hot"]), p["hot"]                             # where it jams: at the wall
+    B = RD.load(str(tmp_path / "narrow" / "b.kicad_pcb"))
+    short = planned(B, cons_of(fast={"seconds": 0, "threads": 1, "plan": 1}, lock={"refs": ["J1", "J2", "W1"]}), tmp_path, (0,), tag="short")[0]["plan"]
+    assert short["stop"] == "the work it may do is used" and short["jammed"] + short["open"] > 0
+
+
 @needs_rust
 def test_the_smallest_outline_is_reported_and_the_outline_stays(tmp_path):
     p = g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40))

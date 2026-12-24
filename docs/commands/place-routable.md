@@ -29,6 +29,22 @@ and the line `fastplace: ...` says why. Optional: `seconds` (20, search effort p
 (at most 8, a quarter of the cores), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
 Held in place: fixed and locked parts, edge connectors, rigid groups, parts that carry a rule area. Record: `<board>.fastplace.json`.
 
+**Trace plan: `[flow.fastplace] plan = true`** (or a number: the cells the planner may look at; `true` = 30 000 per part; without the key
+nothing is planned and nothing changes). After its search the engine lays the traces of every start's placement: a grid of one track pitch
+(track + clearance of the board's rules) on every signal layer, each pad with its clearance, vias with the board's via size, drill and
+hole-to-hole distance, a via for every pad that needs one to its plane, wide nets with their width. Nets that collide are taken up and laid
+again at a rising price, the others stay; the best round is kept. It stops when no cell is shared (`clean`), when the faults have not
+fallen for 100 rounds, when the work is used, or when nothing collides but a pad is not reached, and says which (`stop`). A separate check
+then measures the laid traces and vias as copper against pads, holes, each other, the outline and what must be joined (`exact`): a plan is
+only `clean` when that check finds nothing. Figures per start (`judged[].plan` of the record, `engine.plan` of every candidate of a
+tournament): `jammed` (cells two nets take), `open` (pads not reached), `close` (vias of one net too near each other), `exact`, `vias`,
+`length_mm`, `rounds`, `work`, `stop`, `hot` (x, y, weight: where the faults are). The same input gives the same plan with any number of
+threads. The plan changes no placement and does not decide a tournament. Measured on 96 placements of 64 and 150 synthetic parts, each also
+routed: its length follows the routed length as well as the wire estimate does, its vias are about 1.3 times the router's, and as the rank
+for the finalists it found the best routed placement less often than wire length and crossings do (2 of 6 groups against 4 of 6 with four
+finalists). 6 of the 96 plans had a fault where the router had none: the plan lays traces only on its grid, so a fault in it is a place to
+look at, not a verdict.
+
 **Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
 whole-board router (`[flow.autoroute]`) is the judge. Candidates = weights (`plain`, `uncrossed` = crossed connections cost wire, `open` = more channel
 and pin escape room, `tight` = less) x beginnings (`board` = the board as it is, `fresh` = every free part scattered, `spring` = the free parts laid out by their nets and the room on each

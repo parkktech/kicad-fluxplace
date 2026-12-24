@@ -7,7 +7,8 @@ import pytest
 import boardgen as G
 from fluxplace import autoroute as AR, fastplace as F, routediag as RD, placejudge as T
 
-pytestmark = pytest.mark.skipif(F.binary() is None or AR.binary() is None, reason="no Rust compiler (rustc)")
+# asked of the machine, not of the engines: building them here, while the tests are collected, would write outside the temp directory
+pytestmark = pytest.mark.skipif(not (shutil.which("rustc") or os.path.exists(os.path.expanduser("~/.cargo/bin/rustc"))), reason="no Rust compiler (rustc)")
 
 FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 2, "rounds": 1}}
 
@@ -83,10 +84,12 @@ def test_the_spring_start_is_a_beginning_of_the_tournament(small, tmp_path):
     assert {e[0].split("/")[1] for e in T.starts_of({"begin": ["nothing"]})} == set(T.BEGINS)     # an unknown name: the usual ones
     assert {e[0].split("/")[1] for e in T.starts_of({"begin": list(T.BEGIN), "seeds": 2}, small=True)} == set(T.BEGIN)
     board, _ = fresh(small, tmp_path)
-    rec = T.run(board, G.cons(fast=dict(FAST, tournament=dict(FAST["tournament"], begin=["spring"], variants=["plain", "open"]))))
+    rec = T.run(board, G.cons(fast=dict(FAST, plan=True, tournament=dict(FAST["tournament"], begin=["spring"], variants=["plain", "open"]))))
     rows = [rec["tournament"]["winner"]] + rec["tournament"]["losers"]
     sprung = [r for r in rows if "/spring/" in r["name"]]
     assert len(sprung) >= 2 and not any("/fresh/" in r["name"] for r in rows)
+    for r in sprung:                                                   # with `plan` every candidate of the engine carries its plan of traces
+        assert r["engine"]["plan"]["stop"] in F.STOPS and r["engine"]["plan"]["work"] > 0
     assert any(r.get("routed") for r in sprung) or all(r.get("reason") for r in sprung)
 
 

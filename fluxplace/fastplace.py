@@ -165,8 +165,8 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
                 GM.flip(p)
                 L.M.intent._for.pop(r, None)
     out += pads + forbid
-    joint = {}
-    for nd in needs(B, cons, spec, planes, turn):                       # room for spokes and vias: counted as a rule, like a collision
+    joint, taps = {}, []
+    for nd in needs(B, cons, spec, planes, turn, taps):                       # room for spokes and vias: counted as a rule, like a collision
         (px, py), net = P[nd["ref"]]["pos"], nid.get(nd["net"], -1)
         group = -1 if nd["group"] is None else joint.setdefault(nd["group"], len(joint))
         out.append(f"NEED {idx[nd['ref']]} {net} {nd['need']} {nd['layers']} {group} {nd['side']} {len(nd['rects'])} "
@@ -176,6 +176,9 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
         out.append(f"WAY {idx[w['a']]} {f(w['pa'][0] - ax, w['pa'][1] - ay)} {w['la']} {idx[w['b']]} {f(w['pb'][0] - bx, w['pb'][1] - by)} {w['lb']} "
                    f"{nid.get(w['net'], -1)} {f(w['width'])} 1")
     num = lambda r, q: next((pad_no[r, k] for k, x in enumerate(P[r]["pads"]) if x is q and (r, k) in pad_no), None)       # noqa: E731
+    X, pr = _file(B), EP.plan_params(cons)                              # what the trace planner lays by: the board's own rules
+    out.append(f"PLAN {f(track, clr, X['via'] or pr['via_mm'], X['drill'] or pr['drill_mm'], X['holes'] or 0.0, L.cem)}")
+    out += [f"TAP {k}" for k in sorted({num(r, q) for r, q in taps} - {None})]
     out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
     for a in IT.items(B, cons)["away"]:
         if a["a"] and a["b"]:
@@ -245,7 +248,7 @@ def _file(B):
     root = BF.parse(open(path, errors="replace").read())
     copper = [a[1] for a in (BF._first(root, "layers") or [])[1:] if isinstance(a, list) and len(a) > 1 and a[1].endswith(".Cu")]
     num = lambda node, tag: (BF._nums(BF._first(node or [], tag) or []) or [None])[0]             # noqa: E731
-    X = {"zones": [], "ties": {}, "via": None, "drill": None, "spokes": SPOKES}
+    X = {"zones": [], "ties": {}, "via": None, "drill": None, "holes": None, "spokes": SPOKES}
     for z in BF._kids(root, "zone"):
         pts = [BF._nums(xy)[:2] for xy in BF._kids(BF._first(BF._first(z, "polygon") or [], "pts") or [], "xy")]
         cp, fill = BF._first(z, "connect_pads") or [], BF._first(z, "fill") or []
@@ -268,6 +271,7 @@ def _file(B):
             doc = json.load(fh)
         rules = ((doc.get("board") or {}).get("design_settings") or {}).get("rules") or {}
         X["spokes"] = int(rules.get("min_resolved_spokes", SPOKES))
+        X["holes"] = float(rules.get("min_hole_to_hole") or 0) or None
         c = next((c for c in (doc.get("net_settings") or {}).get("classes") or [] if c.get("name") == "Default"), {})
         X["via"] = max(float(c.get("via_diameter") or 0), float(rules.get("min_via_diameter") or 0)) or None
         X["drill"] = max(float(c.get("via_drill") or 0), float(rules.get("min_through_hole_diameter") or 0)) or None
@@ -281,7 +285,7 @@ def _cut(a, b):
     return min(a[2], b[2]) - max(a[0], b[0]) > 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-6
 
 
-def needs(B, cons, spec=None, planes=None, turn=None):
+def needs(B, cons, spec=None, planes=None, turn=None, taps=None):
     """[{ref, pad, net, kind, need, layers, rects, group, side}]: of `rects` (board coordinates) at least `need` must stay free of the
     copper of other nets and of other parts' holes on `layers` (1 front, 2 back, 3 through the board), or the placement cannot be routed
     and poured:
@@ -366,6 +370,8 @@ def needs(B, cons, spec=None, planes=None, turn=None):
                 bar = [_box(o) for o in pads if o["num"] in tied[q["num"]]]                       # what lies between the tied pads
                 far.append((min(b[0] for b in bar) - keep, min(b[1] for b in bar) - keep, max(b[2] for b in bar) + keep, max(b[3] for b in bar) + keep))
             got.add(net)
+            if taps is not None and not tie:
+                taps.append((ref, q))
             if rects := sites(pads, holes, q, far):
                 out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "tie" if tie else "via", "need": 1, "layers": 3, "rects": rects,
                             "group": None, "side": 0})
@@ -535,12 +541,26 @@ def narrowed(B, cons, rows=None):
 
 
 # ---------------------------------------------------------------- solve
+PLAN_WORK = 30_000                                                     # cells the trace planner may look at for each part: its whole budget
+PLAN = ("jammed", "open", "close", "exact", "vias", "length_mm", "rounds", "work")        # the figures of a plan of traces, see `solve`
+STOPS = ("clean", "no fewer faults for the rounds it may wait", "the work it may do is used", "no trace collides, but a pad is not reached",
+         "clean on the grid, but the exact check faults a trace or a via")
+
+
 def threads(cfg):
     return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
 
 
+def plan_work(cfg, parts):
+    """`plan` of `[flow.fastplace]`: true = the usual budget for this many parts, a number = that many cells, nothing = no plan."""
+    v = cfg.get("plan")
+    return PLAN_WORK * parts if v is True else max(0, int(v or 0))
+
+
 def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
-    """Runs the engine. -> ([{start, hard, cost, at: {ref: (x, y, quarter turns, flipped)}}] cheapest first, {the engine's totals})."""
+    """Runs the engine. -> ([{start, hard, cost, at: {ref: (x, y, quarter turns, flipped)}}] cheapest first, {the engine's totals}).
+    With `plan` every start also carries `plan`: the figures of the traces laid over its placement (PLAN), why the planner stopped and
+    where the faults are (`hot`: x, y, weight)."""
     exe = binary()
     if exe is None:
         raise RuntimeError("no Rust compiler")
@@ -550,7 +570,8 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     starts, n = text.count("\nSTART ") or max(1, int(cfg.get("starts", 8))), threads(cfg)
     secs = float(cfg.get("seconds", 20))
     cap = 60 + 6 * secs * -(-starts // n)                              # only for a machine that is badly overloaded
-    p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}"],
+    p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}",
+                          f"plan={plan_work(cfg, len(refs))}"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=lambda: os.nice(19))
     stop = threading.Timer(cap + 60, p.kill)
     stop.start()
@@ -574,6 +595,10 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
             w = line.split()
             if w[0] == "SOL":
                 sols.append({"start": int(w[1]), "hard": float(w[2]), "cost": float(w[3]), "crossings": int(w[4]), "wire_mm": float(w[5]), "at": {}})
+            elif w[0] == "PLAN":
+                sols[-1]["plan"] = dict(zip(PLAN, (float(v) if "." in v else int(v) for v in w[2:])), stop=STOPS[int(w[-1])], hot=[])
+            elif w[0] == "HOT":
+                sols[-1]["plan"]["hot"].append(tuple(float(v) for v in w[1:]))
             else:
                 sols[-1]["at"][refs[int(w[1])]] = (float(w[2]), float(w[3]), int(w[4]), w[5] == "1")
     return sols, res
@@ -814,7 +839,8 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
             tried.append((bool(why), new["score"] if new["score"] is not None else math.inf, s["start"], mv, bool(crowd), why))
             models[s["start"]] = new
         tried.sort(key=lambda t: (t[0], any(not w.startswith("PLAN_SCORE") for w in t[5]), t[1], t[2]))   # of the refused, first those no rule holds back
-        rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5]} for t in tried]
+        plans = {s["start"]: s["plan"] for s in sols if "plan" in s}
+        rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5], **({"plan": plans[t[2]]} if t[2] in plans else {})} for t in tried]
         if not legal and tried and all(t[4] for t in tried):           # (a hard limit nobody can meet is not a lack of room: legality decides)
             return dict(rec, status="no room", why=f"none of {len(sols)} starts seats all {rec['movable']} movable parts legally; best start: {', '.join(tried[0][5])}")
         for bad, _score, start, mv, _crowd, why in tried:
