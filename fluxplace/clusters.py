@@ -121,6 +121,10 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
             own[ref] = {"ic": ic, "net": p["net"], "pad": tgt["num"], "via": p["num"], "how": "net"}
             continue
         rails = [s[0] for s in sides if s[2] == "rail"]
+        if len(rails) > 1 and not ref.startswith("C"):
+            # a resistor or ferrite between two shared supplies (a divided reference is one too) works for the chip it stands beside,
+            # on either net: the order of its pads says nothing
+            rails.sort(key=lambda q: min(math.hypot(x["x"] - q["x"], x["y"] - q["y"]) for x in pads[q["net"]] if x["ref"] in ic_refs))
         if rails:
             rail_caps.append((ref, rails[0]))
     # shared-rail parts: block, then nearest reference, then spread by pin count

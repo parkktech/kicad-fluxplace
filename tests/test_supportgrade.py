@@ -82,3 +82,15 @@ def test_a_large_power_tab_finds_its_via_site_beside_the_tab(tmp_path):
     B = RD.load(G.board(tmp_path, G.fp("Q1", 30, 30, [G.pad("1", 0, 0, "+5V", 6.0, 6.0), G.pad("2", 6, 0, "S", 1.0, 1.0)])))
     r = ER.plan(B, CONS, None)
     assert r["needy"] == 1 and not r["unreserved"]                                  # 2.5 mm around the middle of the tab is all tab
+
+
+def test_a_resistor_between_two_shared_supplies_is_graded_at_the_chip_beside_it(tmp_path):
+    import pcbgen as G
+    from fluxplace import routediag as RD
+    n = lambda s, x: [s, x + "1", "GND", x + "2", x + "3", x + "4"]                    # noqa: E731
+    B = RD.load(G.board(tmp_path, G.ic("U1", 23, 20, n("+2V5", "A"), 1.0) + G.ic("U2", 23, 30, n("+2V5", "B"), 1.0) + G.two("R1", 20, 20, "+5V", "+2V5")
+                           + G.ic("U8", 80, 60, n("+5V", "C"), 1.0) + G.ic("U9", 80, 40, n("+5V", "D"), 1.0)))
+    cons = {"power": {"+5V": {"nominal_v": 5.0, "max_current_ma": 100}, "+2V5": {"nominal_v": 2.5, "max_current_ma": 5}}}
+    own, _ = CL.ownership(B, None, cons, None)
+    assert own["R1"]["net"] == "+2V5"                                               # was +5V, the net of its first pad
+    assert not [x for x in PR.support_far(B, cons, None) if x["level"] == "FAIL"]
