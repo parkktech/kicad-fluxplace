@@ -338,7 +338,7 @@ fn main() {
     let supplies = match &coarse { Some(c) => widths(&q, &e, c, &Copper { regions: &regions, outer: &outer, pcs: &pcs }, &role, &vias, &sl, thin), None => vec![] };
     for s in &supplies {
         let why = if !s.short() { "" } else if s.pads < s.need - 0.05 { ": SHORT, not possible at these pads" } else { ": SHORT" };
-        let cut = if s.short() { format!(", narrowest around {:.1},{:.1} through {} vias and {:.1} mm of copper", s.at[0], s.at[1], s.cut_vias, s.cut_mm) } else { String::new() };
+        let cut = if s.short() { format!(", narrowest around {:.1},{:.1} on {}: {} vias and {:.1} mm of copper", s.at[0], s.at[1], q.layers[s.layer].name, s.cut_vias, s.cut_mm) } else { String::new() };
         println!("width {} {:.1} A: needs {:.1} mm, reaches {:.1} mm from {} to {}{cut}, pads allow {:.1} mm{why}", q.nets[s.net].name, q.nets[s.net].amps, s.need, s.got, s.from, s.to, s.pads);
     }
     let short = supplies.iter().filter(|s| s.short()).count();
@@ -352,7 +352,8 @@ fn main() {
 const CELL: f32 = 0.25;
 const HEAVY_A: f32 = 1.5;     // a pour supply from this current on gets wide corridors, via groups and a measured width
 const VIA_PITCH: f32 = 0.7;   // mm between the vias of one group
-const HALF: [f32; 5] = [0.1, 0.3, 0.8, 1.6, 2.5]; // half widths a supply corridor may have
+const BRANCH: f32 = 0.8;       // half width of the branch from a supply's corridor to a large pad that is no main part
+const HALF: [f32; 8] = [0.1, 0.3, 0.8, 1.6, 2.0, 3.0, 4.0, 6.0]; // half widths a supply corridor may have
 struct Plan { c: Eng, regions: Vec<(usize, Vec<u16>)>, spine: Vec<(usize, P2, f32)>, change: Vec<(usize, P2)>, heavy: Vec<Vec<Unit>> }
 
 /// Corridors that must not touch, each as wide as fits, then growth into the free room. Two calls:
@@ -444,11 +445,12 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
         for &i in &ids {
             let id = (i + 1) as u16;
             let mut terms: Vec<(Vec<u32>, bool)> = vec![];
+            let mut of_pad: Vec<usize> = vec![];
             for &p in &q.nets[i].pads {
                 let d = &q.pads[p];
                 if laid.is_some() && d.hole == 0. { continue }
                 let v = room(&c, d.bb, id, &WIDEN, d.hole == 0., &|p| dist(&d.poly, p));
-                if v.is_empty() { println!("plan: {} {}.{} has no room for its area", q.nets[i].name, d.part, d.num) } else { terms.push((v, d.hole > 0. || d.big || parea(&d.poly) >= 1.2)) }
+                if v.is_empty() { println!("plan: {} {}.{} has no room for its area", q.nets[i].name, d.part, d.num) } else { terms.push((v, d.hole > 0. || d.big || parea(&d.poly) >= MAIN_PAD)); of_pad.push(p) }
             }
             for u in laid.unwrap_or(&[]).iter().filter(|u| u.net == i) {
                 let mut seen: Vec<P2> = vec![];
@@ -470,7 +472,15 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
             // a wide corridor may narrow close to what it joins
             for (t, _) in &terms { let k0 = t[t.len() / 2] as usize % cn; let a = c.xy(k0); let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], 1.2); for h in 1..HALF.len() { for y in y0..=y1 { for x in x0..=x1 { for l in 0..nl { let m = l * cn + y * c.nx + x; let s = c.st[0][m]; if s == FREE || s == id { c.st[h][m] = id } } } } } }
             let main: Vec<Vec<u32>> = terms.iter().filter(|t| t.1).map(|t| t.0.clone()).collect();
-            if before { if main.len() > 1 && q.nets[i].amps >= 1.5 { us.push(Unit { net: i, terms: main, want: want(i) / 2., mate: usize::MAX, ..Default::default() }) } }
+            if before && main.len() > 1 && q.nets[i].amps >= HEAVY_A {
+                // the current flows between the main parts: their corridor gets the whole width. The other large pads
+                // (capacitors, diodes) hang on it with a branch of moderate width, so the board is not walled up.
+                let parts: Vec<usize> = main_parts(q, &q.nets[i]).into_iter().flat_map(|p| p.1).collect();
+                let path: Vec<Vec<u32>> = terms.iter().zip(&of_pad).filter(|(t, p)| t.1 && parts.contains(p)).map(|(t, _)| t.0.clone()).collect();
+                let all = if path.len() > 1 { us.push(Unit { net: i, terms: path, want: want(i) / 2., mate: usize::MAX, ..Default::default() }); BRANCH.min(want(i) / 2.) } else { want(i) / 2. };
+                us.push(Unit { net: i, terms: main, want: all, mate: usize::MAX, ..Default::default() })
+            }
+            else if before {}
             else { us.push(Unit { net: i, terms: terms.into_iter().map(|t| t.0).collect(), want: 0.3, mate: usize::MAX, len: 1e6, ..Default::default() }) }
         }
         if tight > 0 { println!("areas: {tight} vias stand too close to other nets for an area to reach them") }
@@ -484,7 +494,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
         order.sort_by(|&a, &b| q.nets[us[b].net].amps.partial_cmp(&q.nets[us[a].net].amps).unwrap());
         for &i in &order {
             if before {
-                let top = (1..HALF.len()).rev().find(|&h| HALF[h] <= us[i].want).unwrap_or(1);
+                let top = (1..HALF.len()).find(|&h| HALF[h] >= 0.95 * us[i].want).unwrap_or(HALF.len() - 1);
                 let mut got = None;
                 for h in (0..=top).rev() { us[i].cls = h; got = c.route(&mut t, &us[i]); if got.is_some() { break } }
                 if got.is_none() { t.lax = true; t.missed = 0; got = c.route(&mut t, &us[i]); t.lax = false; println!("corridor {}: {} of {} large pads walled in", q.nets[us[i].net].name, t.missed, us[i].terms.len()) }
@@ -840,7 +850,7 @@ impl Flow {
 
 /// One supply: the width its current needs, the narrowest cut of all copper between its main parts, and what its pads allow at most.
 /// All three in mm of the reference copper (the heaviest inner plane layer).
-struct Supply { net: usize, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, cut_vias: usize, cut_mm: f32 }
+struct Supply { net: usize, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, layer: usize, cut_vias: usize, cut_mm: f32 }
 impl Supply { fn short(&self) -> bool { self.got < self.need - 0.05 } }
 
 /// Layers a supply may lie on, as the measure sees them: the plane layers, then the outer areas around its pads.
@@ -942,7 +952,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], vias: &[(usize,
         for &n in &from { g.arc(src, n, i32::MAX); g.arc(n, src, 0) }
         let fresh = (g.first.clone(), g.next.len(), g.left.clone());
         let limit = (CUT_UNIT * need / c.p).ceil() as i64;
-        let mut s = Supply { net: i, need, got: f32::MAX, pads: allow(&parts[0].1), from: parts[0].0.to_string(), to: String::new(), at: [0.; 2], cut_vias: 0, cut_mm: 0. };
+        let mut s = Supply { net: i, need, got: f32::MAX, pads: allow(&parts[0].1), from: parts[0].0.to_string(), to: String::new(), at: [0.; 2], layer: 0, cut_vias: 0, cut_mm: 0. };
         for (name, pads) in &parts[1..] {
             g.first = fresh.0.clone(); g.next.truncate(fresh.1); g.to.truncate(fresh.1); g.left = fresh.2.clone();
             for n in at(pads) { g.arc(n, dst, i32::MAX); g.arc(dst, n, 0) }
@@ -950,24 +960,25 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], vias: &[(usize,
             if got < s.got {
                 s.got = got;
                 s.to = name.to_string();
-                // the cut itself: how many vias and how much copper it goes through, and where its middle lies
+                // the cut itself: how many vias and how much copper it goes through, and where most of it lies
                 let side = g.reach(src);
-                let (mut sum, mut count) = ([0f32; 2], 0);
+                let mut by = vec![([0f32; 2], 0usize); layers.len()];
                 (s.cut_vias, s.cut_mm) = (0, 0.);
                 for (n, &m) in cells.iter().enumerate() {
                     let mut i = g.first[n];
                     while i != NONE {
                         let b = g.to[i as usize] as usize;
                         if side[n] != side[b] && b < cells.len() + own.len() {
-                            let p = c.xy(m as usize % c.n);
-                            sum = [sum[0] + p[0], sum[1] + p[1]];
-                            count += 1;
+                            let (p, l) = (c.xy(m as usize % c.n), &mut by[m as usize / c.n]);
+                            *l = ([l.0[0] + p[0], l.0[1] + p[1]], l.1 + 1);
                             if b >= cells.len() { s.cut_vias += 1 } else if side[n] { s.cut_mm += c.p }
                         }
                         i = g.next[i as usize];
                     }
                 }
-                s.at = [sum[0] / count.max(1) as f32, sum[1] / count.max(1) as f32];
+                let top = (0..layers.len()).max_by_key(|&l| by[l].1).unwrap_or(0);
+                let count = by[top].1.max(1) as f32;
+                (s.at, s.layer) = ([by[top].0[0] / count, by[top].0[1] / count], layers[top]);
             }
             s.pads = s.pads.min(allow(pads));
         }
