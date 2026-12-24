@@ -90,16 +90,20 @@ def run(board, tmp_path, c):
     return AR.repair(board, out, c, str(tmp_path), log=log.append), out, log
 
 
+# {type: reason}: what KiCad reports that the copper laid here cannot cause. Every other type counts, errors and warnings alike.
+# Empty: no fixture of this file needs an exception, and a new entry needs its reason.
+NOT_ROUTING = {}
+
+
 def violations(path):
-    """KiCad's verdict on copper: {type: count} of rule errors, and the open connections."""
+    """KiCad's verdict on the laid board: {type: count} of everything it reports, errors and warnings, and the open connections."""
     rep = path + ".json"
-    subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "--severity-error", "--output", rep, path], check=True, capture_output=True)
+    subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "--severity-error", "--severity-warning", "--output", rep, path],
+                   check=True, capture_output=True)
     d = json.load(open(rep))
-    copper = ("clearance", "shorting_items", "hole_clearance", "hole_to_hole", "tracks_crossing", "copper_edge_clearance", "annular_width",
-              "drill_out_of_range", "via_diameter", "track_width", "zones_intersect")
     n = {}
     for v in d["violations"]:
-        if v["type"] in copper:
+        if v["type"] not in NOT_ROUTING:
             n[v["type"]] = n.get(v["type"], 0) + 1
     return n, len(d["unconnected_items"])
 
@@ -182,10 +186,11 @@ def test_what_cannot_be_joined_is_reported_and_adds_no_rule_error(tmp_path):
     """Both layers closed by a wall of locked copper."""
     wall = "".join(f'(segment (start 6 0.8) (end 6 9.2) (width 0.3) (locked yes) (layer "{n}") (net "W"))\n' for n in ("F.Cu", "B.Cu"))
     b = make(tmp_path, PG.two("R1", 3, 5, "A", "B") + PG.two("R2", 10, 5, "A", "B") + wall, (14, 10), layers=2)
-    r, out, _ = run(b, tmp_path, cons(seconds=5))
+    before = violations(b)[0]                 # the wall of the fixture: two tracks that end nowhere, and nothing else
+    r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "partial" and r["sealed"] == 2
     bad, opens = violations(out)
-    assert bad == {} and opens >= 2
+    assert bad == before == {"track_dangling": 2} and opens >= 2
 
 
 def lines(board, tmp_path, c, word):
