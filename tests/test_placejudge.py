@@ -202,19 +202,21 @@ def test_no_winner_that_kicad_has_not_read(small, tmp_path, monkeypatch):
 
 
 def test_kicad_passes_none_the_best_read_one_wins(small, tmp_path, monkeypatch):
-    """KiCad finds an error in every clean route: all were read, the first by the router's numbers wins with its findings on record."""
+    """KiCad finds errors in every clean route: all were read, the one with the fewest wins with its findings on record."""
     board, cons = fresh(small, tmp_path)
     calls = []
 
     def check(judge, cand, *a):
         calls.append(cand)
-        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": 1}, "bad": 1, "vias": 0, "length_mm": 0.0,
-                "why": "KiCad's check of the routed board: 0 unconnected, 1 starved_thermal"}
+        n = 1 if len(calls) == 2 else 3
+        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": n}, "bad": n, "vias": 0, "length_mm": 0.0,
+                "why": f"KiCad's check of the routed board: 0 unconnected, {n} starved_thermal"}
     monkeypatch.setattr(T, "kicad_check", check)
     tn = F.stage_step(board, cons)["tournament"]
     rows = [tn["winner"]] + tn["losers"]
     clean = [x for x in rows if x.get("routed") and x["routed"]["faults"] == 0 and "refused" not in x.get("reason", "") and x["name"] != "the board as it is"]
     assert len(calls) > 3 and tn["winner"]["kicad"]["bad"] == 1 and "routed_board" not in tn
+    assert sum("3 starved_thermal" in x["reason"] for x in tn["losers"]) == len(calls) - 1
     assert all(x.get("kicad") for x in clean), [x["name"] for x in clean if not x.get("kicad")]
 
 

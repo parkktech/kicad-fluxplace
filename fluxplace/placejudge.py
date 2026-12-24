@@ -541,8 +541,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
                     why = [c["kicad"]["why"]]
-                elif c["kicad"]["bad"]:                                # the outline as it is: kept in reserve for when KiCad passes none
-                    if second is None:
+                elif c["kicad"]["bad"]:                                # the outline as it is: the one with the fewest findings is kept in reserve
+                    if second is None or c["kicad"]["bad"] < second[0]["kicad"]["bad"]:
                         second = (c, as_written)
                         shutil.copyfile(cand, spare)
                     continue
@@ -555,7 +555,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             if c.get("kicad") and not c["kicad"]["bad"] and os.path.exists(os.path.splitext(cand)[0] + ".routed.kicad_pcb"):
                 kept = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
             break
-        if second and (winner is None or winner is here):              # KiCad passed none: the best by the router's numbers, findings on record
+        if second and (winner is None or winner is here):              # KiCad passed none: the one with the fewest findings, on record
             winner, as_written = second
             shutil.copyfile(spare, board)
             winner["grade"] = as_written
