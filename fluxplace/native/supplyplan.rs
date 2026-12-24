@@ -624,15 +624,27 @@ fn closes(q: &Input, b: &Board, net: usize, p: P2, with: &[Site]) -> bool {
         let rims = rims(q, b, l, p, n as f32 * FINE_MM);
         let solid: Vec<bool> = (0..w * w).map(|i| at(i)).map(|x| on_board(x) && stands_ground(q, b, l, g.at(x))).collect();
         let cells: Vec<bool> = (0..w * w).map(|i| solid[i] && rims.iter().all(|&(c, r)| off_square(at(i), c, g.h / 2.) > r)).collect();
-        let was: Vec<bool> = (0..w * w).map(|i| cells[i] && holes.iter().all(|&(c, r)| far(at(i), c) > r + 1e-3)).collect();
-        let now: Vec<bool> = (0..w * w).map(|i| was[i] && new.iter().all(|&c| far(at(i), c) > own + 1e-3)).collect();
+        let (mut was, lo) = (cells.clone(), [p[0] - n as f32 * FINE_MM, p[1] - n as f32 * FINE_MM]);
+        for &(c, r) in &holes { punch(&mut was, w, lo, c, r) }
+        let mut now = was.clone();
+        for &c in &new { punch(&mut now, w, lo, c, own) }
         // a piece that ends at a pad or the edge is left to the cells: only holes and areas are known this finely
         let ends = |i: usize| [(i % w > 0).then(|| i - 1), (i % w + 1 < w).then(|| i + 1), (i >= w).then(|| i - w), (i + w < w * w).then(|| i + w)].into_iter().flatten().any(|m| !solid[m]);
         let tied: Vec<bool> = (0..w * w).map(|i| cells[i] && (ends(i) || b.firm[l][g.at(at(i))] != FREE || barrels.iter().any(|&c| far(at(i), c) < q.vd / 2.))).collect();
-        let (hung, hangs) = (hanging(&was, &tied, w), hanging(&now, &tied, w));
-        if (0..w * w).any(|i| now[i] && hung[i] && !hangs[i]) { return true }
+        let hangs = hanging(&now, &tied, w);
+        let cut: Vec<usize> = (0..w * w).filter(|&i| now[i] && !hangs[i]).collect();
+        if !cut.is_empty() && { let hung = hanging(&was, &tied, w); cut.iter().any(|&i| hung[i]) } { return true }
     }
     false
+}
+
+/// Takes the hole of radius `r` round `c` out of a square of `w` by `w` points of ground that starts at `lo`.
+fn punch(ground: &mut [bool], w: usize, lo: P2, c: P2, r: f32) {
+    let span = |v: f32, o: f32| ((((v - r - o) / FINE_MM).floor() - 1.).max(0.) as usize, ((((v + r - o) / FINE_MM).ceil() + 1.).max(0.) as usize).min(w - 1));
+    let ((x0, x1), (y0, y1)) = (span(c[0], lo[0]), span(c[1], lo[1]));
+    for y in y0..=y1 { for x in x0..=x1 {
+        if far([lo[0] + x as f32 * FINE_MM, lo[1] + y as f32 * FINE_MM], c) <= r + 1e-3 { ground[y * w + x] = false }
+    } }
 }
 
 /// The cells of supply area on plane `l` that keep ground off the square of half side `half` round `p`: the middle of
