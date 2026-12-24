@@ -592,6 +592,18 @@ def test_an_input_without_a_net_ends_at_once(tmp_path):
     assert "result conflicts 0 sealed 0 blind 0 rule_errors 0 open 0 width_short 0 tracks 0 vias 0" in out and open(sol).read() == ""
 
 
+def test_an_input_without_an_outline_is_refused_with_a_sentence(tmp_path, capfd):
+    """The engine ended with an abort and no word on an input without outline or track layer, or with a word that is no number:
+    it says what is wrong and ends with code 2."""
+    head = "RULE 0.1 0.6 0.3 0.2 0.25 0.3 0.2 10\n"
+    for text, word in ((head + "LAYER F.Cu S 1\nNET A S 0.2 0.2 0 - 0 0\n", "no outline"),
+                       (head + "LOOP 4 0 0 9 0 9 9 0 9\nNET A S 0.2 0.2 0 - 0 0\n", "no layer for tracks"),
+                       (head + "LAYER F.Cu S 1\nLOOP 4 0 0 9 0 9 nine 0 9\nNET A S 0.2 0.2 0 - 0 0\n", '"nine" in the input is not a number')):
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, text)
+        assert word in capfd.readouterr().err
+
+
 def segs(tmp_path, net):
     return [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"SEG {net} ")]
 

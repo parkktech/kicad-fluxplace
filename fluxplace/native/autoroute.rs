@@ -42,8 +42,12 @@ fn cross(a: P2, b: P2, c: P2, d: P2) -> bool { let o = |p: P2, q: P2, r: P2| (q[
 fn seg_seg(a: P2, b: P2, c: P2, d: P2) -> f32 { if cross(a, b, c, d) { 0. } else { seg_pt(a, b, c).min(seg_pt(a, b, d)).min(seg_pt(c, d, a)).min(seg_pt(c, d, b)) } }
 fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(poly, b) { return 0. } let mut d = f32::MAX; let mut j = poly.len() - 1; for i in 0..poly.len() { d = d.min(seg_seg(poly[j], poly[i], a, b)); j = i } d }
 
+/// An input the engine cannot work on ends the run with a sentence and exit code 2, never with a crash.
+fn refuse(why: &str) -> ! { eprintln!("autoroute: {why}"); std::process::exit(2) }
+
 fn load(path: &str) -> Input {
-    let t = fs::read_to_string(path).expect("input"); let f = |s: &str| s.parse::<f32>().unwrap();
+    let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
+    let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
     let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
@@ -301,7 +305,11 @@ fn parea(p: &[P2]) -> f32 { (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1)
 
 fn main() {
     let av: Vec<String> = env::args().collect(); let opt = |k: &str, d: f64| av.iter().find_map(|a| a.strip_prefix(&format!("{k}=")).and_then(|v| v.parse().ok())).unwrap_or(d);
-    let t0 = Instant::now(); let q = load(&av[1]); let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4); let threads = opt("threads", (cores * 5 / 8) as f64).max(1.) as usize; let secs = opt("secs", 300.); let until = t0 + std::time::Duration::from_secs_f64(secs); let iters = opt("iters", 400.) as usize;
+    if av.len() < 3 { refuse("use: autoroute INPUT OUTPUT [threads=N] [secs=N] [seed=N]") }
+    let t0 = Instant::now(); let q = load(&av[1]);
+    if q.loops.is_empty() { refuse("the input has no outline") }
+    if !q.layers.iter().any(|l| l.kind == b'S') { refuse("the input has no layer for tracks") }
+ let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4); let threads = opt("threads", (cores * 5 / 8) as f64).max(1.) as usize; let secs = opt("secs", 300.); let until = t0 + std::time::Duration::from_secs_f64(secs); let iters = opt("iters", 400.) as usize;
     // nothing to lay: with no net at all (a scope whose nets are all left out) the narrowest track would be endlessly wide
     if q.nets.iter().all(|n| n.kind == b'F') { std::fs::write(&av[2], "").unwrap(); println!("result conflicts 0 sealed 0 blind 0 rule_errors 0 open 0 width_short 0 tracks 0 vias 0 length 0 mm areas 0 time 0.0 s stopped 0"); return }
     let bb = bbox(&q.loops[0]); let nn = q.nets.len(); let sl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'S').collect(); let pl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'P').collect(); let last = q.layers.len() - 1; let inner = |l: usize| l != 0 && l != last;
