@@ -150,6 +150,13 @@ def test_the_first_failure_in_order_is_raised_after_the_lines_before_it():
 
 # ---------------------------------------------------------------- the document fetches
 @pytest.fixture
+def folder(tmp_path):
+    """A folder of the test's own: the first import of pcbnew puts a cache in tmp_path."""
+    (tmp_path / "docs").mkdir()
+    return tmp_path / "docs"
+
+
+@pytest.fixture
 def web(monkeypatch):
     """DigiKey offers a URL for every part but P7 and P8; the host of P3 and P4 blocks; LCSC has P7; nobody has P8."""
     net = Hosts()
@@ -202,8 +209,8 @@ def test_datasheets_are_the_same_for_any_number_of_workers(web, tmp_path, monkey
     assert [m for m, e in one[0].items() if not e] == ["P4", "P8"]
 
 
-def test_the_next_source_is_asked_only_when_the_ones_before_it_failed(web, tmp_path, monkeypatch):
-    _fetch(tmp_path, 6, monkeypatch)
+def test_the_next_source_is_asked_only_when_the_ones_before_it_failed(web, folder, monkeypatch):
+    _fetch(folder, 6, monkeypatch)
     assert sorted(u[-2:] for u in web.asked if "api.mouser" in u) == ["P3", "P4", "P7", "P8"]
     assert sorted(u for u in web.asked if u.startswith("search")) == ["search P4", "search P8"]
 
@@ -393,9 +400,9 @@ def test_a_part_on_disk_is_known_while_other_parts_are_recorded(tmp_path, monkey
 
 
 @pytest.mark.parametrize("write", [DF._write, S.write_json, procs.write_json])
-def test_a_reader_never_sees_half_a_file(tmp_path, slow_disk, write):
+def test_a_reader_never_sees_half_a_file(folder, slow_disk, write):
     """Also with several writers in one process."""
-    path, stop, bad = str(tmp_path / "x.json"), threading.Event(), []
+    path, stop, bad = str(folder / "x.json"), threading.Event(), []
     write(path, {"n": [0] * 500})
 
     def read():
@@ -413,14 +420,14 @@ def test_a_reader_never_sees_half_a_file(tmp_path, slow_disk, write):
         t.join()
     stop.set()
     reader.join()
-    assert bad == [] and os.listdir(tmp_path) == ["x.json"]
+    assert bad == [] and os.listdir(folder) == ["x.json"]
 
 
-def test_a_failed_write_leaves_the_old_file_and_a_link_stays_a_link(tmp_path):
-    real, link = tmp_path / "real.json", tmp_path / "link.json"
+def test_a_failed_write_leaves_the_old_file_and_a_link_stays_a_link(folder):
+    real, link = folder / "real.json", folder / "link.json"
     link.symlink_to(real)
     procs.write_json(link, {"a": 1})
     with pytest.raises(TypeError):
         procs.write_json(link, {"a": object()})
     assert link.is_symlink() and json.loads(real.read_text()) == {"a": 1}
-    assert sorted(os.listdir(tmp_path)) == ["link.json", "real.json"]
+    assert sorted(os.listdir(folder)) == ["link.json", "real.json"]
