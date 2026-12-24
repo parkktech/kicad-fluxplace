@@ -630,6 +630,17 @@ def test_a_wide_track_that_stays_in_conflict_gets_narrower_and_is_counted_short(
 
 
 @needs_rust
+@pytest.mark.parametrize("gap, least", [(1.4, 0.5), (1.8, 0.8), (2.2, 1.2)])
+def test_a_wide_track_gives_up_its_width_one_step_at_a_time(tmp_path, gap, least):
+    """The narrower class was the next one that some net had asked for: 0.3 mm or the thin track, whatever the opening would have
+    held. The opening holds the thin track, three clearances and `least`."""
+    r, _, _ = engine(tmp_path, gate(gap))
+    said = [ln for ln in r["notes"] if ln.startswith("width W ")]
+    assert clean(r) and r["width_short"] == 1 and len(said) == 1 and said[0].endswith("SHORT"), r
+    assert max(s[4] for s in segs(tmp_path, "W")) >= least, said
+
+
+@needs_rust
 def test_a_result_cut_by_the_time_limit_says_so(tmp_path):
     r, _, _ = engine(tmp_path, gate(2.2), seconds=0)
     said = [ln for ln in r["notes"] if ln.startswith("stopped ")]
