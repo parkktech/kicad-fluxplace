@@ -41,6 +41,7 @@ GAP_MM = 0.25               # what a pushed part keeps beyond touching
 FIRST_SHARE = 0.4           # the first whole-board lay may take this part of the loop's time, when that is more than its own
 LOOK_POOR = 0.5             # a number of the look nearer to a poor board than to a good one is a finding
 VIA_MM = 2.0                # one hole counts like this much track when two passing boards are compared
+COPPER = ("open", "drc", "electrical", "heat", "making", "look")     # what laying copper again can cure; a text is not among them
 
 _NET = re.compile(r"\[([^\]]+)\]")
 _REF = re.compile(r"(?:^Footprint | of )([A-Za-z_]+[0-9]+\w*)")
@@ -267,6 +268,8 @@ def _scoped(files, cons, seed, budget, board, **scope):
 
 
 def _laid_nets(files, cons, seed, budget, board, nets):
+    if not nets:
+        return None                                                    # a finding that names no net: nothing to take out
     out, r = _scoped(files, cons, seed, budget, board, nets=nets)
     if out and not r["free"]:
         files.discard(out)
@@ -281,7 +284,7 @@ def lay_nets(files, cons, seed, budget):
         if not f["nets"] or v >= VARIATIONS:
             return None
         return _laid_nets(files, cons, seed + v, budget, board, f["nets"])
-    return L.Repair("net", "scoperoute-nets", run)
+    return L.Repair("net", "scoperoute-nets", run, kinds=COPPER)
 
 
 def lay_group(files, cons, seed, budget):
@@ -298,7 +301,7 @@ def lay_group(files, cons, seed, budget):
                 return res
             k //= 2
         return None
-    return L.Repair("net", "scoperoute-group", run, "group")
+    return L.Repair("net", "scoperoute-group", run, "group", COPPER)
 
 
 def lay_area(files, cons, seed, budget):
@@ -313,7 +316,7 @@ def lay_area(files, cons, seed, budget):
         if not out or not r["ripped"]:
             return None
         return {"board": out, "changed": {"nets": r["free"], "box": list(box)}, "note": f"{len(r['ripped'])} item(s) laid again, {r['status']}"}
-    return L.Repair("area", "scoperoute-area", run)
+    return L.Repair("area", "scoperoute-area", run, kinds=COPPER)
 
 
 def _whole(files, cons, seed, budget, board):
@@ -330,14 +333,14 @@ def lay_all(files, cons, seed, budget, rung, top=VARIATIONS):
             return None
         out, r = _whole(files, cons, seed + 1 + v, budget, board)
         return {"board": out, "changed": None, "note": f"seed {seed + 1 + v}, {r['status']}"} if out else None
-    return L.Repair(rung, "autoroute-seed", run, "board")
+    return L.Repair(rung, "autoroute-seed", run, "board", COPPER)
 
 
 def fit_silk(files, cons):
     """The reference texts put where they are legal; parts and copper stay as they are."""
     def run(board, f, v, room):
         from . import silk as SK, gaps as GP
-        if v or f is None or f["kind"] != "silk":
+        if v:
             return None
         out = files.new()
         GP._sidecars(board, out)
@@ -346,7 +349,7 @@ def fit_silk(files, cons):
         except RuntimeError:
             return None
         return {"board": out, "changed": {"refs": res["moved"]}, "note": f"{len(res['moved'])} text(s) moved, {len(res['hidden'])} hidden"}
-    return L.Repair("adjust", "silk-fit", run, "board")
+    return L.Repair("adjust", "silk-fit", run, "board", ("silk",))
 
 
 def _bare(board, out):
@@ -508,7 +511,11 @@ def _first(files, cons, board, budget, log):
         c = copy.deepcopy(cons)
         secs = max(float(AR.config(cons).get("seconds", 120)), budget.left() * FIRST_SHARE)     # a lay that is clean earlier ends earlier
         c["flow"]["autoroute"]["seconds"] = secs
-        out, r = _whole(files, c, int(L.config(cons).get("seed", 1)), budget, board)
+        try:
+            out, r = _whole(files, c, int(L.config(cons).get("seed", 1)), budget, board)
+        except L.FAILS as e:                             # the repairs start from the input: every open net is a finding of it
+            log(f"loop: first lay failed to run: {e}")
+            return board
         log(f"loop: first lay, {secs:.0f} s allowed: {json.dumps({k: v for k, v in r.items() if k != 'notes'}, default=str)}")
         rough = None if out else _rough(files, board, r)
         if rough:

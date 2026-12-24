@@ -246,6 +246,8 @@ input it needs, for example `[flow.signoff] enable`), `IMPOSSIBLE` (every fault 
 further to offer). `O.loop/` holds the state (`state.json`: the same command continues there; another board, other constraints or another
 seed start anew), what the run learned (`learned.json`: which rung cured which rule, places that kept failing) and the candidate boards.
 The same input and seed give the same steps as long as no time limit cuts an engine short.
+A piece that cannot run does not end the run: a repair that falls over is listed under `failed` in the record and the next step is tried;
+a check that falls over has not checked, which is `NOT_CHECKED` and never a pass.
 
 `place` with the switch on repairs the placement the same way before copper exists: parts KiCad finds too close are pushed apart, then the
 placer is run with another seed (`[flow.fastplace]`); exit 1 with what is left when that does not cure it. Pieces and stand-ins: head of

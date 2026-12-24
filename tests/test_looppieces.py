@@ -232,6 +232,15 @@ def test_without_a_clean_first_lay_the_start_is_the_rough_lay_only_when_it_is_ne
     assert [n for n in os.listdir(files.work) if n.endswith(".kicad_pcb")] == [os.path.basename(start)]
 
 
+def test_a_first_lay_whose_engine_is_killed_leaves_the_input_as_the_start(tmp_path, monkeypatch):
+    def killed(*a):
+        raise RuntimeError("autoroute engine failed (exit -9)")
+    bare, log = TA.crossing(tmp_path), []
+    monkeypatch.setattr(LP, "_whole", killed)
+    assert LP._first(LP.Files(str(tmp_path / "w")), cons(), bare, LP.Budget(100), log.append)() == bare
+    assert log == ["loop: first lay failed to run: autoroute engine failed (exit -9)"]
+
+
 def test_a_poor_number_of_the_look_is_a_soft_finding_at_its_worst_place():
     m = {"numbers": {"short_segments": {"value": 0.25, "of": 90, "worst": [{"at": [12.0, 3.5], "what": "A 0.1 mm"}]}, "detour": {"value": 1.2, "of": 40}}}
     got = LP.look_findings(m, {"short_segments": 0.18, "detour": 1.0})

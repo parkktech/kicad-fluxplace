@@ -284,6 +284,40 @@ def test_findings_of_other_rules_that_ask_for_the_same_cure_go_to_a_group_repair
     assert all("courtyards_overlap" not in s or s == ["courtyards_overlap"] for s in seen)
 
 
+def test_a_repair_that_falls_over_is_written_down_and_the_next_step_cures_the_fault():
+    def dies(b, f, v, room):
+        raise RuntimeError("engine failed (exit -9)")
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("adjust", "dies", dies)] + list(p.repairs))
+    rec, _ = run(T.board([T.fault("drc", "drc", "clearance", "net", "c", nets=["A", "B"], at=(1, 1))]), p)
+    assert rec["state"] == L.PASSED
+    assert [(x["step"], x["why"]) for x in rec["failed"]] == [("adjust:dies#0", "engine failed (exit -9)")]      # once, never again
+
+
+def test_a_check_that_falls_over_has_not_checked_and_its_board_never_passes():
+    def dies(b, scope):
+        raise RuntimeError("no licence")
+    p = T.pieces()
+    p = p._replace(checks=list(p.checks) + [L.Check("heat2", dies)])
+    rec, _ = run(T.board([]), p)
+    assert rec["state"] == L.NOT_CHECKED and rec["exit"] == 1
+    assert rec["not_checked"] == [{"check": "heat2", "missing_input": "the check failed to run: no licence"}]
+
+
+def test_a_repair_is_only_asked_about_the_kinds_it_can_cure_and_stays_untried_for_them():
+    asked = []
+
+    def texts(b, f, v, room):
+        asked.append(f["kind"])
+        return None if v else {"board": dict(b, faults={n: x for n, x in b["faults"].items() if x["kind"] != "silk"}), "changed": None}
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("adjust", "texts", texts, "board", ("silk",))] + list(p.repairs))
+    faults = [T.fault("drc", "drc", "clearance", "net", "c", nets=["A", "B"], at=(1, 1)),
+              T.fault("drc", "silk", "silk_over_copper", "none", "s", refs=["R1"], at=(9, 1), missing=0.5)]
+    rec, _ = run(T.board(faults), p)
+    assert rec["state"] == L.PASSED and asked == ["silk"]                                # not asked for the clearance that came first
+
+
 def test_a_group_repair_is_also_asked_for_what_is_only_soft_once_the_board_passes():
     seen = []
 
