@@ -11,7 +11,8 @@ the candidates are ranked by what was measured:
 
 Candidates = ways to weigh the price (VARIANTS) x where the search begins (the board as it is, or parts scattered) x seeds x outlines.
 The engine runs them at once; what breaks a rule is dropped by the engine's own count, then by the cheap part of the gate; the best few
-get the whole gate and the router.  The placement on the board is a candidate too: the result is never worse than what came in.
+are laid by the router, one thread each (so its numbers repeat); the whole gate, the slow part, judges only what can win.  The placement
+on the board is a candidate too: the result is never worse than what came in.
 
 With `smallest = true` the outline may shrink (a plain rectangle only): towards the smallest box that still holds everything that may
 not move (held parts with their copper, keep-outs, regions, height regions, rule areas).  A smaller outline wins only when a placement
@@ -24,7 +25,7 @@ in it passed every rule AND was routed with zero hard faults; a size that was no
   [flow.fastplace.tournament]
   variants = ["plain", "uncrossed", "open", "tight"]
   seeds = 1                  # per variant and beginning
-  finalists = 3              # how many placements per outline are routed
+  finalists = 8              # how many placements per outline are routed at most (default: `threads`, one thread each)
   seconds = 8                # the engine's search per outline (default: 0.08 s per movable part, 1 s at least, `seconds` above at most)
   route_seconds = 20         # the router's budget for one of them
   sizes = 5                  # how many smaller outlines are tried
@@ -362,18 +363,25 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         old = F.grade(B, cons, spec)
         rec.update(before=old, after=old, movable=len(B["parts"]) - len(held))
         full = tuple(B["bbox"])
-        finalists, secs = max(1, int(tc.get("finalists", 3))), float(tc.get("route_seconds", 20))
+        finalists, secs = max(1, int(tc.get("finalists", n))), float(tc.get("route_seconds", 20))
         search = float(tc.get("seconds") or min(float(cfg.get("seconds", 20)), max(1.0, 0.08 * rec["movable"])))
-        losers, judged, sizes = [], [], []
+        losers, judged, sizes, count = [], [], [], []
         lost = lambda c, why: losers.append(dict(numbers(c), reason=why))                         # noqa: E731
 
-        def routed(cands, workers):
-            """The router on each candidate, `workers` at a time within the thread budget."""
-            per = max(1, n // max(1, min(workers, len(cands))))
-            with CF.ThreadPoolExecutor(max(1, min(workers, len(cands)))) as pool:
-                jobs = [pool.submit(judge.route, judge.text(c["mv"], c["box"]), f"{len(judged)}-{k}", secs, per) for k, c in enumerate(cands)]
+        def routed(cands):
+            """The router on each candidate: one thread each (its result then repeats), as many at a time as the thread budget has."""
+            with CF.ThreadPoolExecutor(max(1, min(n, len(cands)))) as pool:
+                jobs = [pool.submit(judge.route, judge.text(c["mv"], c["box"]), f"{len(judged)}-{k}", secs, 1) for k, c in enumerate(cands)]
                 for c, j in zip(cands, jobs):
                     c["routed"] = j.result()
+            count.append(len(cands))
+
+        def exact(c):
+            """The whole gate for a candidate that only had its cheap part (once). -> [why it is refused]"""
+            if c["grade"]["score"] is None:
+                M = F.moved_board(B, c["mv"])
+                c["grade"] = F.grade(with_outline(M, c["box"]) if c["box"] != full else M, cons, spec)
+            return F.worse(c["grade"], old)
 
         def contest(box, small):
             """One outline: engine, cheap checks, whole gate, router. -> the candidates that were routed."""
@@ -401,6 +409,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             first = F.grades(B, cons, spec, [c["mv"] for c in cands], n, quick=True, outline=shape)
             alive = []
             for c, g in zip(cands, first):
+                c["grade"] = g
                 bad = [f"{k} {v}" for k, v in g["rules"].items() if v and k.startswith("legality")] or F.worse(g, old)
                 if bad:
                     lost(c, "dropped by the cheap checks: " + "; ".join(bad[:3]))
@@ -410,20 +419,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             for c in alive[finalists:]:
                 lost(c, f"not among the best {finalists} by wire and crossings ({c['engine']['wire_mm']:.0f} mm, {c['engine']['crossings']} crossings)")
             alive = alive[:finalists]
-            ok = []
-            for c, g in zip(alive, F.grades(B, cons, spec, [c["mv"] for c in alive], n, outline=shape)):
-                c["grade"] = g
-                bad = F.worse(g, old)
-                if bad:
-                    lost(c, "refused by the gate: " + "; ".join(bad[:3]))
-                else:
-                    ok.append(c)
-            routed(ok, finalists)
-            return ok
+            routed(alive)                                              # the whole gate comes later, only for what can win (it is the slow part)
+            return alive
 
         # --- the outline as it is: the board itself and the engine's candidates
         here = {"name": "the board as it is", "box": full, "mv": {}, "grade": old}
-        routed([here], 1)
+        routed([here])
         judged.append(here)
         sizes.append({"outline_mm": numbers(here)["outline_mm"], "routed_clean": here["routed"]["faults"] == 0})
         got = contest(full, False)
@@ -449,10 +450,17 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                     box = at(mid)
                     if box == at(hi) or box[2] - box[0] < 1.0 or box[3] - box[1] < 1.0:
                         break
-                    got = contest(box, True)
-                    clean = [c for c in got if c["routed"]["faults"] + misses(c["grade"]) == 0]
-                    for c in got:
-                        if c not in clean:                              # a smaller outline is only claimed with a clean route
+                    got = sorted(contest(box, True), key=lambda c: (key(c), c["name"]))
+                    clean = []
+                    for c in got:                                      # a smaller outline is only claimed with a clean route and the whole gate
+                        if c["routed"]["faults"] + misses(c["grade"]) == 0 and not clean:
+                            bad = exact(c)
+                            if bad:
+                                lost(c, "refused by the gate: " + "; ".join(bad[:3]))
+                                continue
+                        if c["routed"]["faults"] + misses(c["grade"]) == 0:
+                            clean.append(c)
+                        else:
                             lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s), {misses(c['grade'])} rule miss(es)")
                     judged += clean
                     sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": bool(clean)})
@@ -463,22 +471,31 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         judged.sort(key=lambda c: (key(c), c["name"]))
         rec["search_s"] = round(time.time() - t0, 1)
         cand, spare = os.path.join(wd, "cand.kicad_pcb"), os.path.join(wd, "spare.kicad_pcb")
-        winner, second, tries = None, None, 0
-        for c in judged:
+        winner, second, tries, ranked = None, None, 0, list(judged)
+        while judged:
+            c = judged[0]
             if c is here:
                 winner = c
                 break
+            if c["grade"]["score"] is None:                            # the whole gate now, and its place in the order again
+                bad = exact(c)
+                if bad:
+                    lost(c, "refused by the gate: " + "; ".join(bad[:3]))
+                    judged.pop(0)
+                else:
+                    judged.sort(key=lambda c: (key(c), c["name"]))
+                continue
+            judged.pop(0)
             box = None if c["box"] == full else c["box"]
             written(board, cand, c["mv"], box, pro)
             W = RD.load(cand, project=pro)
             M = F.moved_board(B, c["mv"])
-            exact = F.same_placement(W, with_outline(M, c["box"]) if box else M)
-            as_written = c["grade"] if exact else F.grade(W, cons, spec)
+            as_written = c["grade"] if F.same_placement(W, with_outline(M, c["box"]) if box else M) else F.grade(W, cons, spec)
             why = F.worse(as_written, old)
             if not why:                                                # the router's input of the written file against the one that was judged
                 real = judge.exported(c["mv"], keep=cand)
                 if not judge.exact and not same_text(real, judge.text(c["mv"], c["box"])):
-                    c["routed"] = judge.route(real, "written", secs, n)
+                    c["routed"] = judge.route(real, "written", secs, 1)
                     c["judged_again"] = True
                     if box and c["routed"]["faults"]:
                         why = [f"the written board does not route clean: {c['routed']['faults']} fault(s)"]
@@ -491,7 +508,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 why = [w for w in [refuse(board, cand)] if w]
             if not why and tc.get("kicad", True) and (box or (c["routed"]["faults"] == 0 and tries < 3)):
                 tries += 1
-                c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), n)
+                c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1)
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
                     why = [c["kicad"]["why"]]
@@ -511,7 +528,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             winner, as_written = second
             shutil.copyfile(spare, board)
             winner["grade"] = as_written
-        for c in judged:
+        for c in ranked:
             if c is not winner and not any(x["name"] == c["name"] and x["area_mm2"] == area(c["box"]) for x in losers):
                 more = [f"{a} {u} > {v}" for a, u, v in zip(("hard faults (router and placement rules)", "supply widths missed", "area", "vias", "length"), key(c), key(winner)) if u != v][:1]
                 if c.get("kicad", {}).get("bad"):
@@ -521,7 +538,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         w = numbers(winner)
         r = winner["routed"]
         smaller = winner["box"] != full
-        rec["tournament"] = {"winner": w, "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": len(judged),
+        rec["tournament"] = {"winner": w, "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": sum(count),
                              "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean and passed as written")),
                              "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
                                       + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")

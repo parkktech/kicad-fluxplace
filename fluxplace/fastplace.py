@@ -28,6 +28,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -321,6 +322,7 @@ def grade(B, cons, spec=None, quick=False):
 
 
 _JOBS = None
+GRADE_WAIT = (120.0, 60.0)                                             # seconds the copies of grades() may take: at least, and more per candidate
 
 
 def _job(k):
@@ -329,26 +331,66 @@ def _job(k):
 
 
 def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
-    """grade() of the board after each of `moves`, several at a time in forked processes (the checks are plain Python and take one core
-    each).  `outline(model)` -> the model to judge, for a candidate with another outline.  Same answers as one after the other."""
-    import multiprocessing as MP
+    """grade() of the board after each of `moves`, several at a time in forked copies of this process (the checks are plain Python and
+    take one core each).  `outline(model)` -> the model to judge, for a candidate with another outline.  Same answers as one after the
+    other.  A copy writes its answers to a pipe and leaves at once; one that hangs or dies is killed (not asked: a loaded board library
+    catches the polite signal) and its share is done here."""
+    import pickle
+    import select
+    import signal
     import warnings
     from . import budget, intent, legality, planplace, preroute, wlrefine  # noqa: F401  (loaded here: the copies must not import)
     global _JOBS
     moves = list(moves)
     _JOBS = (B, cons, spec, moves, quick, outline)
+    out, kids = {}, {}
     try:
-        if workers > 1 and len(moves) > 1 and "fork" in MP.get_all_start_methods():
-            try:
+        k = min(workers, len(moves))
+        if k > 1 and hasattr(os, "fork"):
+            sys.stdout.flush(), sys.stderr.flush()
+            for w in range(k):
+                r, s = os.pipe()
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", DeprecationWarning)  # the copies run plain Python on their own data
-                    with MP.get_context("fork").Pool(min(workers, len(moves))) as pool:
-                        return pool.map_async(_job, range(len(moves)), chunksize=1).get(120 + 60 * len(moves))
-            except MP.TimeoutError:                                    # a copy that hangs: one after the other, here
-                pass
-        return [_job(k) for k in range(len(moves))]
+                    pid = os.fork()
+                if pid == 0:                                           # the copy: its share, the answers, gone (no cleanup of the parent's things)
+                    code = 1
+                    try:
+                        os.close(r)
+                        data = pickle.dumps({j: _job(j) for j in range(w, len(moves), k)})
+                        with os.fdopen(s, "wb") as f:
+                            f.write(data)
+                        code = 0
+                    finally:
+                        os._exit(code)
+                os.close(s)
+                kids[r] = (pid, bytearray())
+            end, live = time.time() + GRADE_WAIT[0] + GRADE_WAIT[1] * len(moves), set(kids)
+            while live and time.time() < end:
+                for r in select.select(list(live), [], [], 1.0)[0]:
+                    part = os.read(r, 1 << 20)
+                    if part:
+                        kids[r][1].extend(part)
+                    else:
+                        live.discard(r)
+            for r, (pid, data) in kids.items():
+                os.close(r)
+                if r in live:
+                    os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                try:
+                    out.update(pickle.loads(bytes(data)) if r not in live else {})
+                except Exception:                                      # a copy that died half way: its share is done below
+                    pass
+            kids = {}
+        return [out[j] if j in out else _job(j) for j in range(len(moves))]
     finally:
         _JOBS = None
+        for r, (pid, _d) in kids.items():                              # only after an error above: no copy is left behind
+            try:
+                os.kill(pid, signal.SIGKILL), os.waitpid(pid, 0), os.close(r)
+            except OSError:
+                pass
 
 
 def same_placement(A, B, tol=2e-4):

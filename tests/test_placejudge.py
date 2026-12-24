@@ -27,10 +27,10 @@ def fresh(small, tmp_path):
 
 
 def routed(board, cons, tmp_path):
-    """The router's own numbers for a board file."""
+    """The router's own numbers for a board file (one thread, as the judge: the numbers then repeat)."""
     txt, sol = str(tmp_path / "check.txt"), str(tmp_path / "check.sol")
     assert not AR.export(board, txt, cons).get("refuse")
-    return AR.solve(txt, sol, dict(AR.config(cons), seconds=10), budget_s=10)
+    return AR.solve(txt, sol, dict(AR.config(cons), seconds=10, threads=1), budget_s=10)
 
 
 def test_off_without_the_key(small, tmp_path, monkeypatch):
@@ -78,6 +78,7 @@ def test_rank_is_faults_widths_area_vias_length():
 
 def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
     board, cons = fresh(small, tmp_path)
+    cons = G.cons(fast=dict(FAST, tournament=dict(FAST["tournament"], finalists=2)))
     before = RD.load(board)
     rec = F.stage_step(board, cons)
     tn = rec["tournament"]
@@ -86,7 +87,8 @@ def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
     assert tn["winner"]["kicad"]["bad"] == 0 and tn["winner"]["kicad"]["unconnected"] == 0 and "KiCad's check" in rec["line"]
     assert tn["losers"] and all(x["reason"] for x in tn["losers"])
     assert any(x["name"] == "the board as it is" and x.get("routed") for x in tn["losers"])
-    assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 3   # only the finalists reach the router
+    assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 2   # only the finalists reach the router
+    assert sum(1 for x in tn["losers"] if "not among the best 2" in x["reason"]) >= 1
     after = RD.load(board)
     assert after["bbox"] == before["bbox"] and after["parts"]["J1"]["pos"] == before["parts"]["J1"]["pos"]
     r = routed(board, cons, tmp_path)                                  # the file routes as the record says
@@ -154,6 +156,26 @@ def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatc
     assert RD.load(board)["bbox"] == before["bbox"] and tn["winner"]["kicad"]["bad"] == 0
     assert any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"] == "no smaller outline was routed clean and passed as written"
     assert any("1 starved_thermal" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
+
+
+def test_the_whole_gate_judges_what_can_win_and_has_the_last_word(small, tmp_path, monkeypatch):
+    """The slow checks run for the candidate that would win, not for every finalist; what they refuse does not win."""
+    board, cons = fresh(small, tmp_path)
+    txt, real, calls = open(board).read(), F.grade, []
+
+    def grade(B, c, s=None, quick=False):
+        g = real(B, c, s, quick)
+        if not quick:
+            calls.append(1)
+            if len(calls) > 1:                                         # every placement but the one on the board breaks a rule of the slow part
+                g["rules"]["PIN_ESCAPE_BLOCKED"] = 3
+        return g
+    monkeypatch.setattr(F, "grade", grade)
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    assert rec["status"] == "kept the old placement" and open(board).read() == txt and tn["winner"]["name"] == "the board as it is"
+    gate = [x for x in tn["losers"] if x["reason"].startswith("refused by the gate: PIN_ESCAPE_BLOCKED")]
+    assert gate and len(calls) == 1 + len(gate) <= tn["routed"]
 
 
 def test_core_box_keeps_what_may_not_move(small):
@@ -235,3 +257,37 @@ def test_grades_together_are_the_grades_one_by_one(small, tmp_path):
     for q, g in zip(quick, one):                                       # the cheap part: the same counts for the rules it knows
         assert q["score"] is None and all(g["rules"].get(k) == v for k, v in q["rules"].items())
     assert F.same_placement(B, F.moved_board(B, {})) and not F.same_placement(B, F.moved_board(B, moves[0]))
+
+
+HANG = []
+
+
+def hang(k):
+    """Candidate 1 never comes back in a copy of the process, and the copy does not listen to the polite signal."""
+    import signal
+    import time
+    if k == 1 and os.getpid() != HANG[0]:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(600)
+    return HANG[1](k)
+
+
+def test_a_copy_that_hangs_is_killed_and_its_share_done_here(small, monkeypatch):
+    """A loaded board library catches the polite signal, so a copy of the process that hangs is killed outright: grades() comes back
+    with every answer and leaves no copy behind."""
+    import signal
+    board, cons = small
+    B = RD.load(board)
+    moves = [{"C1": (*B["parts"]["C1"]["pos"], B["parts"]["C1"]["angle"], False)}, {"R1": (12.0, 12.0, 90.0, False)}, {}]
+    one = [F.grade(F.moved_board(B, mv), cons, None, True) for mv in moves]
+    HANG[:] = [os.getpid(), F._job]
+    monkeypatch.setattr(F, "_job", hang)
+    monkeypatch.setattr(F, "GRADE_WAIT", (3.0, 0.0), raising=False)
+    old = signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError("grades() waits for a copy that hangs")))
+    signal.alarm(90)
+    try:
+        assert F.grades(B, cons, None, moves, workers=3, quick=True) == one
+        with pytest.raises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)                                 # none of the copies is left
+    finally:
+        signal.alarm(0), signal.signal(signal.SIGALRM, old)
