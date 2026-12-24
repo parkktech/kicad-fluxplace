@@ -29,6 +29,28 @@ and the line `fastplace: ...` says why. Optional: `seconds` (20, search effort p
 (at most 8, a quarter of the cores), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
 Held in place: fixed and locked parts, edge connectors, rigid groups, parts that carry a rule area. Record: `<board>.fastplace.json`.
 
+**Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
+whole-board router (`[flow.autoroute]`) is the judge. Candidates = weights (`plain`, `uncrossed` = crossed connections cost wire, `open` = more channel
+and pin escape room, `tight` = less) x beginnings (the board as it is, or every free part scattered) x `seeds` x outlines; the board as it came in is a
+candidate too. Dropped early, cheapest test first: the engine's own count of broken rules, then the cheap part of the gate (legality, collision gate,
+intent, separations), then all but the best `finalists` by wire length and crossings. The finalists get the whole gate (a rule worse than before =
+refused) and a short run of the router on its input made in memory (no board file). Rank: hard faults (the router's conflicts, sealed pins, open
+connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. The winner is
+written and checked as a file: the gate, the router's export of the file against what was judged, a full route, and KiCad's design rule check on that
+routed copy (the board keeps no tracks). PLAN_SCORE is reported but does not decide.
+
+With `smallest = true` the outline is made smaller, only when it is one rectangle along the axes: sizes between the outline as it is and the smallest
+box that still holds everything that may not move (held parts with their copper and the edge clearances, keep-outs, regions, height regions, rule
+areas) are tried by halving. A size counts only when a placement in it passes every rule, is routed with zero hard faults and passes KiCad's check as
+written; the smallest such size is written (Edge.Cuts becomes that rectangle). A size that was not routed is never reported, and without a clean route
+in the outline as it is no smaller one is tried.
+
+Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `seeds` (1), `finalists` (3), `seconds` (search per outline: 0.08 s
+per movable part, 1 s at least, `seconds` of the step at most), `route_seconds` (20, the judge's budget for one placement), `sizes` (5 smaller outlines
+at most), `kicad` (true), `check_seconds` (3 x `route_seconds`). At most `threads` threads run at any time. The record gains `tournament`: the winner
+with its measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline
+tried with `routed_clean`. A board the router refuses (no layer to route on, no compiler) gets the plain step, and the record says so.
+
 ### 4d. Local refinement - `place --strategy routable --refine [--seed N] [--time-limit S]`
 
 For an already good, dense placement the global rounds of `routable` can score worse than the input and
