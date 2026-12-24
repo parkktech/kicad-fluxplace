@@ -181,7 +181,8 @@ def export(board, txt, cons):
     laid = {t.GetNetname() for t in b.GetTracks()}
     hard = {n for n in every if LP.level(n, cons, every) == LP.HARD}
     fixed = hard & laid                                              # RF, gated pairs, controlled nets: copper that is there stays
-    name = lambda n: "-" if not n or n in fixed else n.replace(" ", "_")                          # noqa: E731
+    word = words(every)
+    name = lambda n: "-" if not n or n in fixed else word[n]                                      # noqa: E731
     pairs = {}
     for a, c in G.diff_pairs(sorted(n for n in count if n and size(n) > 1 and n not in fixed), exclude=C.not_pairs(cons)).items():
         pairs[a], pairs[c] = c, a
@@ -200,7 +201,7 @@ def export(board, txt, cons):
         gap = 0
         if n in pairs and c.HasDiffPairWidth() and c.HasDiffPairGap():
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
-        lines.append(f"NET {n.replace(' ', '_')} {kind} {w:.4f} {cl:.4f} {amps:.3f} {pairs.get(n, '-').replace(' ', '_')} {gap:.4f} "
+        lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
                      f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}")
     big_min = 2 * vd
     for f, p in pads:
@@ -255,6 +256,19 @@ def export(board, txt, cons):
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
             "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1)}
+
+
+def words(names):
+    """Net name -> the one word the engine reads it by. Blanks become '_'; a name that would then read like another net, or like the
+    '-' of no net, gets '~' behind it until it stands alone ("A B" beside "A_B" were one net to the engine, and so shorted)."""
+    out, used = {}, {"-"}
+    for n in sorted(set(names), key=lambda n: (re.sub(r"\s", "_", n) != n, n)):          # a name that is a word already keeps it
+        w = re.sub(r"\s", "_", n)
+        while w in used:
+            w += "~"
+        used.add(w)
+        out[n] = w
+    return out
 
 
 FINEST_MM = 0.05
@@ -331,7 +345,8 @@ def apply(board, sol, out, keep=()):
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
-    nets = {str(k).replace(" ", "_"): v for k, v in b.GetNetsByName().items()}
+    word = words(str(k) for k in b.GetNetsByName().keys() if str(k))
+    nets = {word[str(k)]: v for k, v in b.GetNetsByName().items() if str(k)}
     layer = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
     for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
         b.Delete(t)

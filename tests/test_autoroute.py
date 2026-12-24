@@ -201,6 +201,20 @@ def lines(board, tmp_path, c, word):
     return r, [ln.split() for ln in open(txt) if ln.startswith(word + " ")]
 
 
+@needs_rust
+@needs_cli
+def test_two_nets_whose_names_differ_by_a_blank_only_stay_two_nets(tmp_path):
+    """The engine reads a net by one word: "A B" and "A_B" became the same word and were laid as one net."""
+    assert AR.words(["A B", "A_B", "A_B~", "-", "X"]) == {"A_B": "A_B", "A_B~": "A_B~", "X": "X", "-": "-~", "A B": "A_B~~"}
+    b = make(tmp_path, PG.two("R1", 3, 2, "A B", "A_B") + PG.two("R2", 3, 8, "A_B", "A B") + PG.two("R3", 10, 5, "A B", "A_B"), (14, 10), layers=2)
+    _, rows = lines(b, tmp_path, cons(), "NET")
+    assert [w[1] for w in rows] == ["A_B~", "A_B"]
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    laid = {t.GetNetname() for t in pcbnew.LoadBoard(out).GetTracks()}
+    assert laid == {"A B", "A_B"}
+
+
 def test_areas_that_would_be_lost_are_refused(tmp_path):
     """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
