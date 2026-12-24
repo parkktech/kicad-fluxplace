@@ -1,4 +1,6 @@
 import json, os, subprocess, sys
+
+import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import preroute as PR, routediag as RD, netclass as NC, review as R
 import pcbgen as g
@@ -240,3 +242,34 @@ def test_ratsnest_crossings_is_info_once_nothing_is_open(tmp_path):
                                 for a, c in zip(pts, pts[1:]))
     routed = b + sg([(9.5, 10), (9.5, 30), (49.5, 30), (49.5, 50)], "A") + sg([(49.5, 10), (30, 10), (30, 45), (9.5, 45), (9.5, 50)], "B")
     assert lvl(g.board(tmp_path, routed, name="r.kicad_pcb")) == ["INFO"]
+
+
+def _escape_check_fails_with(monkeypatch, error):
+    from fluxplace import escres as ER
+
+    def broken(*a, **k):
+        raise error
+    monkeypatch.setattr(ER, "findings", broken)
+
+
+def test_an_escape_check_that_could_not_run_fails_and_cannot_be_waived(tmp_path, monkeypatch, capsys):
+    import cli
+    b = g.board(tmp_path, g.two("R1", 10, 10, "A", "B") + g.two("R2", 14, 10, "A", "C"))
+    cli.main(["route-ready", str(b)])                                              # the board itself is ready
+    _escape_check_fails_with(monkeypatch, ValueError("odd board"))
+    waive = ["PLACE_ESCAPE_UNRESERVED"]
+    f, card = PR.run(RD.load(b), {"review": {"waive": waive}}, waivers=waive)
+    assert [(x["level"], x["msg"]) for x in f if x["code"] == waive[0]] == [("FAIL", "escape reservation could not run: ValueError: odd board")]
+    assert card["fail"] == 1
+    with pytest.raises(SystemExit) as e:
+        cli.main(["route-ready", str(b), "--waive", waive[0]])
+    assert e.value.code == 1
+    left = [x for x in R.check_preroute({"board_path": str(b), "parts": {}, "net_pads": {}}, None, {}) if x["code"] == waive[0]]
+    assert left and not R._waived(left[0], waive)
+
+
+def test_a_module_that_does_not_load_is_no_finding_of_the_board(tmp_path, monkeypatch):
+    b = g.board(tmp_path, g.two("R1", 10, 10, "A", "B"))
+    _escape_check_fails_with(monkeypatch, ImportError("libopenblas.so.0"))
+    with pytest.raises(ImportError):
+        PR.run(RD.load(b), {})

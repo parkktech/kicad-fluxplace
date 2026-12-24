@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 from fluxplace import procs as _procs
+from fluxplace import drclibs
 import sys
 import tempfile
 import time
@@ -100,12 +101,12 @@ def _drc_raw(board, kicad_cli="kicad-cli", timeout=600):
     os.close(fd)
     try:
         _procs.run([kicad_cli, "pcb", "drc", "--format", "json", "--severity-all", "--all-track-errors", "--refill-zones", "-o", out, board],
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout, env=drclibs.env())
         if os.path.getsize(out) == 0:
             raise RuntimeError("kicad-cli produced no DRC report for " + board)
         from . import drcfull as DF
         with open(out) as fh:
-            return DF.complete(board, json.load(fh), fill=True)
+            return DF.complete(board, drclibs.without_checks(json.load(fh)), fill=True)   # as drcguard's report, which drc_raw also returns
     finally:
         _unlink_quiet(out)
 

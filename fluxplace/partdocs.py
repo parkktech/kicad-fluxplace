@@ -29,6 +29,7 @@ manufacturer hosts that refuse scripts accept a browser fingerprint, so no
 human has to click through for a public document.
 """
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -38,6 +39,7 @@ from fluxplace import procs as _procs
 import time
 import urllib.request
 
+from .hostlane import each as _each, lane as _lane
 from .redact import urlopen as _redact_urlopen
 
 from . import blockdef as _BD
@@ -94,15 +96,16 @@ def _get(url, timeout=60):
     to a browser's; the document is public either way. Falls back to urllib."""
     try:
         from curl_cffi import requests as cffi
-        r = cffi.get(url, impersonate="chrome", timeout=timeout, allow_redirects=True,
-                     headers={"Accept": "application/pdf,*/*"})
+        with _lane(url):
+            r = cffi.get(url, impersonate="chrome", timeout=timeout, allow_redirects=True,
+                         headers={"Accept": "application/pdf,*/*"})
         return r.status_code, r.headers.get("content-type", ""), r.content
     except ImportError:
         pass
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0",
         "Accept": "application/pdf,*/*"})
-    with _redact_urlopen(req, timeout=timeout, slow=True) as r:
+    with _lane(url), _redact_urlopen(req, timeout=timeout, slow=True) as r:
         return r.status, r.headers.get("Content-Type", ""), r.read()
 
 
@@ -118,7 +121,11 @@ def _browser_get(url, timeout=60):
     import urllib.parse
     if not BROWSER_FETCH or re.search(r"log-?in|sign-?in|auth|account|consent", url, re.I):
         return None
-    host = urllib.parse.urlsplit(url).netloc
+    with _lane(url):
+        return _spaced_browser_get(url, urllib.parse.urlsplit(url).netloc, timeout)
+
+
+def _spaced_browser_get(url, host, timeout):
     wait = BROWSER_GAP_S - (time.time() - _last_browser.get(host, 0))
     if wait > 0:
         time.sleep(wait)
@@ -178,17 +185,23 @@ def _more_sources(mpn, dest, creds, detail, url, log):
     carries the part (dsfetch.validate_pdf); a distributor / LCSC listing keyed on this MPN is the part's own sheet.
     -> (ok, detail, url)."""
     from . import dsfetch as DF, dossier as DS
-    seen, cands = set(), []
-    for name, fn in DF.SOURCES:
+    seen, failed = set(), None
+
+    def cands():                                         # a source is asked (and a web search paid for) only when those before it failed
+        nonlocal detail
+        for name, fn in DF.SOURCES:
+            try:
+                for _n, u in fn(mpn, creds):
+                    yield name, u
+            except Exception as e:                       # noqa: BLE001 - a source failing is an outcome
+                detail = type(e).__name__
         try:
-            cands += [(name, u) for _n, u in fn(mpn, creds)]
-        except Exception as e:                           # noqa: BLE001 - a source failing is an outcome
-            detail = type(e).__name__
-    try:
-        cands += [("web search", u) for u, _w in DS.doc_urls(mpn, ["datasheet"], media=lambda m: [])]
-    except Exception:                                    # noqa: BLE001 - offline / no model
-        pass
-    for name, u in cands:
+            found = DS.doc_urls(mpn, ["datasheet"], media=lambda m: [])
+        except Exception:                                # noqa: BLE001 - offline / no model
+            found = []
+        yield from (("web search", u) for u, _w in found)
+
+    for name, u in cands():
         if u in seen:
             continue
         seen.add(u)
@@ -203,68 +216,76 @@ def _more_sources(mpn, dest, creds, detail, url, log):
         if not ok:
             ok, d = _download(u, dest + ".part")
         if not ok:
-            detail, url = d, u
+            failed, url = d, u
             continue
         level, why = DF.validate_pdf(dest + ".part", mpn) if name in ("manufacturer", "web search") else ("listed", "")
         if level:                                          # a listing keyed on this MPN (LCSC, distributors) is the part's own sheet
             os.replace(dest + ".part", dest)
             return True, "%s (%s, %s)" % (d, name, level), u
-        detail, url = "rejected: " + why, u
+        failed, url = "rejected: " + why, u
         os.remove(dest + ".part")
-    return False, detail, url
+    return False, failed or detail, url
 
 
 def fetch(mpns, ds_dir, creds=None, refresh=False, log=print, urls=None):
-    """Fetch datasheets for `mpns` into ds_dir and update the manifest.
+    """Fetch datasheets for `mpns` into ds_dir and update the manifest; several parts at once (hostlane).
     urls: optional {mpn: url} overrides (a URL the engineer found by hand).
     Returns {mpn: {"file", "sha256", "source", "fetched"} | None}."""
     from .models import credentials
-    from . import sourcing as S
     os.makedirs(ds_dir, exist_ok=True)
     man = load_manifest(ds_dir)
     creds = creds if creds is not None else credentials()
-    out = {}
-    for mpn in sorted(set(m for m in mpns if m)):
+
+    def one(mpn, say):
         ent = man.get(mpn)
         if ent and not refresh:
             f = os.path.join(ds_dir, ent.get("file", ""))
             if os.path.exists(f) and _sha(f) == ent.get("sha256"):
-                out[mpn] = ent
-                continue
-            log(f"    {mpn}: manifest entry stale (file missing or changed) — refetching")
-        cands = [(urls or {}).get(mpn)] if (urls or {}).get(mpn) else []
-        cands += S.datasheet_urls(mpn, creds)
-        # TI hides the PDF behind a distributor redirect page; its own
-        # symlink host serves it plainly
-        for u in list(cands):
-            m = re.search(r"gotoUrl=([^&]+)", u or "")
-            if m and "ti.com" in u:
-                import urllib.parse
-                cands.append(urllib.parse.unquote(m.group(1)))
-        dest = os.path.join(ds_dir, _safe_name(mpn) + ".pdf")
-        ok, detail, url = False, "", None
-        if not cands:
-            log(f"    {mpn}: no datasheet URL from DigiKey or Mouser; trying LCSC, element14, the manufacturer and a web search")
-            detail = "no URL"
-        for url in cands:
-            ok, detail = _download(url, dest)
-            if ok:
-                break
-        if not ok:
-            ok, detail, url = _more_sources(mpn, dest, creds, detail, url, log)
-        if not ok:
-            log(f"    {mpn}: {detail} ({(url or '')[:60]}) — fetch it in a browser and drop "
-                f"it in as {os.path.basename(dest)}")
-            out[mpn] = None
-            continue
-        ent = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": url,
-               "fetched": time.strftime("%Y-%m-%d")}
-        man[mpn] = ent
-        out[mpn] = ent
-        log(f"    {mpn}: {ent['file']} ({detail})")
-    with open(manifest_path(ds_dir), "w") as fh:
-        json.dump(man, fh, indent=1, sort_keys=True)
+                return ent
+            say(f"    {mpn}: manifest entry stale (file missing or changed) — refetching")
+        return _fetch_one(mpn, ds_dir, creds, (urls or {}).get(mpn), say)
+
+    out = _each(sorted(set(m for m in mpns if m)), one, key=_safe_name, log=log)      # same file name: one after the other
+    man.update({m: ent for m, ent in out.items() if ent})
+    _procs.write_json(manifest_path(ds_dir), man, indent=1, sort_keys=True)
     return out
+
+
+def _offers(mpn, creds, given):
+    """Yield the engineer's URL, the distributors' URLs, then the PDFs behind them: TI hides its PDF behind a distributor redirect
+    page, and its own symlink host serves it plainly."""
+    import urllib.parse
+    from . import sourcing as S
+    wrapped = []
+    for u in itertools.chain([given] if given else [], S.datasheet_urls(mpn, creds)):
+        yield u
+        m = re.search(r"gotoUrl=([^&]+)", u or "")
+        if m and "ti.com" in u:
+            wrapped.append(urllib.parse.unquote(m.group(1)))
+    yield from wrapped
+
+
+def _fetch_one(mpn, ds_dir, creds, given, log):
+    """The part's datasheet into ds_dir. -> manifest entry | None."""
+    dest = os.path.join(ds_dir, _safe_name(mpn) + ".pdf")
+    ok, detail, url = False, "", None
+    for url in _offers(mpn, creds, given):
+        ok, detail = _download(url, dest)
+        if ok:
+            break
+    if url is None:
+        log(f"    {mpn}: no datasheet URL from DigiKey or Mouser; trying LCSC, element14, the manufacturer and a web search")
+        detail = "no URL"
+    if not ok:
+        ok, detail, url = _more_sources(mpn, dest, creds, detail, url, log)
+    if not ok:
+        log(f"    {mpn}: {detail} ({(url or '')[:60]}) — fetch it in a browser and drop "
+            f"it in as {os.path.basename(dest)}")
+        return None
+    ent = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": url,
+           "fetched": time.strftime("%Y-%m-%d")}
+    log(f"    {mpn}: {ent['file']} ({detail})")
+    return ent
 
 
 def adopt(ds_dir, files, log=print):
@@ -278,8 +299,7 @@ def adopt(ds_dir, files, log=print):
         man[mpn] = {"file": name, "sha256": _sha(p), "source": "manual",
                     "fetched": time.strftime("%Y-%m-%d")}
         log(f"    {mpn}: registered {name}")
-    with open(manifest_path(ds_dir), "w") as fh:
-        json.dump(man, fh, indent=1, sort_keys=True)
+    _procs.write_json(manifest_path(ds_dir), man, indent=1, sort_keys=True)
     return man
 
 

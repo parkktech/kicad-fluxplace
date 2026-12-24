@@ -26,7 +26,8 @@ import json
 import math
 import os
 
-import numpy as np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 from . import constraints as C
 from . import geom as GM

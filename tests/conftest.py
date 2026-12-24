@@ -25,7 +25,7 @@ def _isolated(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _events_isolated(monkeypatch, tmp_path):
+def _events_isolated(monkeypatch, tmp_path, _shared_cache_isolated):
     """Keep the event stream and ETA history out of the user's home during tests."""
     from fluxplace import eta
     for k in ("FLUXPLACE_EVENTS", "FLUXPLACE_RUN", "FLUXPLACE_STAGE", "FLUXPLACE_NESTED"):
@@ -44,7 +44,8 @@ def _runs_log_isolated(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _shared_cache_isolated(monkeypatch, tmp_path):
-    """The shared per-user lookup cache (~/.cache/fluxplace) is a tmp dir in tests; no test calls the model (dossier.online)."""
+    """The shared per-user lookup cache (~/.cache/fluxplace) is a tmp dir in tests; no test calls the model (dossier.online).
+    A fixture that imports fluxplace asks for this one, so that no import writes to the real cache."""
     monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "_shared_cache"))
     monkeypatch.setenv("FLUXPLACE_AI", "0")
     yield
@@ -59,7 +60,7 @@ def _knowledge_isolated(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _pair_rows_cache_reset():
+def _pair_rows_cache_reset(_shared_cache_isolated):
     """gaps._PAIR_ROWS is keyed by copper content: a test that mocks a failing measure must not see a row cached by another test."""
     from fluxplace import gaps
     gaps._PAIR_ROWS.clear()
@@ -67,7 +68,7 @@ def _pair_rows_cache_reset():
 
 
 @pytest.fixture(autouse=True)
-def _http_breaker_reset():
+def _http_breaker_reset(_shared_cache_isolated):
     """redact.urlopen remembers a dead host per process; a test that fails a host must not poison the next one."""
     from fluxplace import redact
     redact._DOWN.clear()
@@ -78,7 +79,7 @@ def _http_breaker_reset():
 
 
 @pytest.fixture(autouse=True)
-def _drc_gate_off_for_synthetic_boards(monkeypatch, request):
+def _drc_gate_off_for_synthetic_boards(monkeypatch, request, _shared_cache_isolated):
     """The floorplan's KiCad DRC gate fails closed; the synthetic fixtures are not boards kicad-cli loads. Only test_legalgate runs it for real."""
     if request.module.__name__.endswith("test_legalgate"):
         yield

@@ -293,11 +293,12 @@ def cmd_from_tool(name):
     return name[len("fluxplace_"):].replace("_", "-")
 
 
-def build_tools(expose_long=False):
+def build_tools(expose_long=False, ap=None):
     """The MCP tool list, derived from the live CLI parser: curated commands get their own
     (short) schema, everything else is reachable through fluxplace_run."""
-    import cli
-    ap = cli.build_parser()
+    if ap is None:
+        import cli
+        ap = cli.build_parser()
     subs = _subparsers(ap)
     tools, via_run = [], []
     for cmd, parser in subs.items():
@@ -368,8 +369,8 @@ def _argv_for(cmd, args, parser):
     return argv
 
 
-def call_tool(name, args, expose_long=False):
-    """Run one tool. Returns (text, is_error)."""
+def call_tool(name, args, expose_long=False, ap=None):
+    """Run one tool. Returns (text, is_error). ap: the CLI parser, when the caller keeps one."""
     if name == RUN_TOOL:
         cmd = (args or {}).get("command", "")
         args = (args or {}).get("args") or {}
@@ -395,7 +396,7 @@ def call_tool(name, args, expose_long=False):
         if any(isinstance(v, (list, dict)) or str(v).startswith("-") for v in args.values()):
             return ("Invalid argument in restricted mode", True)
     import cli
-    ap = cli.build_parser()
+    ap = ap or cli.build_parser()
     parser = _subparsers(ap).get(cmd)
     if parser is None:
         return ("command %r not found in the CLI" % cmd, True)
@@ -404,7 +405,7 @@ def call_tool(name, args, expose_long=False):
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            cli.main(argv)
+            cli.main(argv, ap)
     except SystemExit as e:
         # argparse errors and deliberate exits both land here
         code = e.code if isinstance(e.code, int) else 0
@@ -428,10 +429,17 @@ class Server:
         self.out = out or sys.stdout
         self.err = err or sys.stderr
         self._tools = None
+        self._ap = None
+
+    def parser(self):
+        if self._ap is None:
+            import cli
+            self._ap = cli.build_parser()
+        return self._ap
 
     def tools(self):
         if self._tools is None:
-            self._tools = self.project.tools() if self.project else build_tools(self.expose_long)
+            self._tools = self.project.tools() if self.project else build_tools(self.expose_long, self.parser())
         return self._tools
 
     # ---- protocol methods ------------------------------------------------
@@ -465,7 +473,7 @@ class Server:
             except Exception as exc:
                 text, is_err = str(exc), True
         else:
-            text, is_err = call_tool(name, args, self.expose_long)
+            text, is_err = call_tool(name, args, self.expose_long, self.parser())
         text, spilled = budget(text, tool=name)
         res = {"content": [{"type": "text", "text": text}],
                "isError": bool(is_err)}

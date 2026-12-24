@@ -21,6 +21,7 @@ and a signalled process uses SIGNAL_GRACE_S < GRACE_S so it is done before its p
 A disposition somebody else set is kept (nohup's ignored SIGHUP, tune.Budget's handlers).
 """
 import atexit
+import json
 import os
 import signal
 import subprocess
@@ -272,7 +273,7 @@ def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem
     """subprocess.run in its own process group; the whole group is reaped on timeout / interrupt / error / memory cap.
     A `kicad-cli pcb drc` of a board already answered is answered from drccache.py."""
     from . import drccache as DC
-    q = DC.question(cmd, kw.get("cwd")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
+    q = DC.question(cmd, kw.get("cwd"), kw.get("env")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
     if q:
         hit = DC.fetch(q, cmd)
         if hit is not None:
@@ -398,6 +399,19 @@ def install():
                        (signal.SIGINT, signal.default_int_handler)):
         if signal.getsignal(s) is default:
             signal.signal(s, _on_signal)
+
+
+def write_json(path, obj, **dump):
+    """`obj` as JSON to `path`; a reader, also in another thread or process, sees the old file or the complete new one."""
+    path = os.path.realpath(path)                              # a linked file stays linked
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.part"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(obj, fh, **dump)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def atomic_copy(src, dst):

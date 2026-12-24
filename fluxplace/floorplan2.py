@@ -21,6 +21,7 @@ highest band utilisation per mm of edge), up to `--max-grow` per edge; edge-hugg
 zones grow with the board. Reports the minimal passing size and the first failing reason at every smaller size.
 """
 import argparse
+import functools
 import json
 import math
 import os
@@ -30,15 +31,21 @@ import sys
 import time
 from collections import Counter, defaultdict
 
-import numpy as np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 from . import geom as GM
 from . import modules as MD
 from . import ratsnest as RN
 from . import blockdef as _BD
 THETA = (0, 90, 180, 270)
-COS4, SIN4 = np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
 CS = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}      # (cos, sin) of KiCad rotation
+
+
+@functools.lru_cache(maxsize=None)
+def quarter_turns():
+    """(cos, sin) of 0, 90, 180, 270 as arrays; a call, not a constant, so that importing this module does not import numpy."""
+    return np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
 
 
 # ---------------------------------------------------------------- model
@@ -249,7 +256,8 @@ class Plan:
     def world(self, m, x, y):
         """world coords of rel points (arrays) of module indices m."""
         q = (self.T[m] // 90) % 4
-        c, s = COS4[q], SIN4[q]
+        cos4, sin4 = quarter_turns()
+        c, s = cos4[q], sin4[q]
         return self.X[m] + x * c + y * s, self.Y[m] + (-x * s + y * c)
 
     def cost_parts(self, w_cross=4.0):
@@ -297,8 +305,9 @@ class Plan:
         self.court = None
         if rows and both:                                       # the box of every courtyard at each of the four turns: [part, turn]
             m, x0, y0, x1, y1, f, k = (np.array(v) for v in zip(*rows))
-            ax, ay = np.outer(x0, COS4) + np.outer(y0, SIN4), -np.outer(x0, SIN4) + np.outer(y0, COS4)
-            bx, by = np.outer(x1, COS4) + np.outer(y1, SIN4), -np.outer(x1, SIN4) + np.outer(y1, COS4)
+            cos4, sin4 = quarter_turns()
+            ax, ay = np.outer(x0, cos4) + np.outer(y0, sin4), -np.outer(x0, sin4) + np.outer(y0, cos4)
+            bx, by = np.outer(x1, cos4) + np.outer(y1, sin4), -np.outer(x1, sin4) + np.outer(y1, cos4)
             self.court = (m, np.minimum(ax, bx), np.minimum(ay, by), np.maximum(ax, bx), np.maximum(ay, by), f, k)
 
     def twists(self, nets=None):

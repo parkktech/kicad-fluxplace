@@ -123,7 +123,7 @@ def brief(cmd, ap=None):
     return "\n".join(l[:150] for l in out[:MAX_LINES])
 
 
-def main_text(cmd=None):
+def main_text(cmd=None, ap=None):
     if cmd:
-        return brief(cmd)
-    return "\n".join(index_lines())
+        return brief(cmd, ap)
+    return "\n".join(index_lines(ap))

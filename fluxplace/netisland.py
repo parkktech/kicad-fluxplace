@@ -7,7 +7,8 @@ Guard: KiCad's DRC may not find one open, short or error more than before; a net
 islands that pass stay."""
 import shutil
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 
 from .freshproc import in_fresh_process
 
