@@ -284,18 +284,54 @@ def test_findings_of_other_rules_that_ask_for_the_same_cure_go_to_a_group_repair
     assert all("courtyards_overlap" not in s or s == ["courtyards_overlap"] for s in seen)
 
 
+def test_a_group_repair_is_told_how_often_in_a_row_it_was_kept():
+    seen = []
+
+    def group(b, f, v, room):
+        seen.append(f["streak"])
+        if len(seen) == 3:                                                                # the third try makes a short: refused
+            short = T.fault("drc", "drc", "shorting_items", "none", "n", nets=["X", "Y"], at=(50, 1))
+            return {"board": dict(b, faults=dict(b["faults"], n=short), tries=b["tries"] + 1), "changed": {"nets": f["nets"]}}
+        return {"board": dict(b, faults={n: x for n, x in b["faults"].items() if x["nets"] != f["nets"]}), "changed": {"nets": f["nets"]}}
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", "group", group, "group")] + list(p.repairs))
+    faults = [T.fault("drc", "open", "unconnected_items", "net", n, nets=[n], at=(i, 1), says="net") for i, n in enumerate("ABCDE")]
+    rec, _ = run(T.board(faults), p)
+    assert rec["state"] == L.PASSED and seen[:5] == [0, 1, 2, 0, 1]
+
+
 def test_a_refused_try_hands_the_fault_it_made_to_the_next_try_of_the_same_repair():
     seen = []
 
     def lay(b, f, v, room):
         seen.append([m["nets"] for m in f["made"]])
         short = T.fault("drc", "drc", "shorting_items", "net", "n", nets=["B", "C"], at=(2, 1))
-        return {"board": dict(b, faults={} if f["made"] else {"n": short}, tries=b["tries"] + 1), "changed": None}
+        return {"board": dict(b, faults={} if f["made"] else {"n": short}, tries=b["tries"] + 1), "changed": {"nets": ["A", "B"]}}
     p = T.pieces()
     p = p._replace(repairs=[L.Repair("net", "lay", lay)] + [r for r in p.repairs if r.rung != "net"])
     rec, _ = run(T.board([T.fault("drc", "drc", "clearance", "none", "c", nets=["A", "B"], at=(1, 1))]), p)
     steps = [(h["step"], h["kept"]) for h in rec["history"] if h["step"].startswith("net:")]
     assert rec["state"] == L.PASSED and seen == [[], [["B", "C"]]] and steps == [("net:lay#0", False), ("net:lay#0", True)]
+
+
+def test_a_step_that_did_not_help_a_finding_is_not_asked_again_until_a_kept_step_touches_it():
+    asked = []
+
+    def lay(b, f, v, room):
+        if v:
+            return None
+        asked.append(f["nets"][0])
+        if f["nets"] == ["H", "I"]:                                                       # the hard spot: its lay leaves a net open
+            gap = T.fault("drc", "open", "unconnected_items", "net", "o", nets=["I"], at=(1, 1))
+            return {"board": dict(b, faults=dict(b["faults"], o=gap), tries=b["tries"] + 1), "changed": {"nets": ["H", "I"]}}
+        return {"board": dict(b, faults={n: x for n, x in b["faults"].items() if x["nets"] != f["nets"]}), "changed": {"nets": f["nets"]}}
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", "lay", lay)])
+    faults = [T.fault("drc", "drc", "clearance", "none", "h", nets=["H", "I"], at=(1, 1), missing=0.9)]
+    faults += [T.fault("drc", "drc", "clearance", "none", n, nets=[n, n + "2"], at=(30 + i, 1), missing=0.2) for i, n in enumerate("ABC")]
+    rec, _ = run(T.board(faults), p)
+    assert asked.count("H") == 1 and asked[:4] == ["H", "A", "B", "C"]                    # not once more after each kept step
+    assert [f["nets"] for f in rec["left"]] == [["H", "I"]]
 
 
 def test_steps_that_offer_nothing_do_not_run_past_the_time():

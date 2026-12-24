@@ -37,6 +37,7 @@ from . import loop as L
 
 VARIATIONS = 3              # alternatives a local rung offers for one finding on one board
 GROUP_NETS = 32             # findings asking for the same cure whose nets are laid again in one go
+GROUP_GROWS = 4             # times that number doubles while the group lay keeps being kept
 AREA_MM = 2.0               # the box of a finding grows by this much per variation
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
 FIRST_SHARE = 0.25           # the first whole-board lay may take this part of the loop's time, when that is more than its own
@@ -313,9 +314,9 @@ def lay_nets(files, cons, seed, budget):
 
 def lay_group(files, cons, seed, budget):
     """The nets of a finding and of the nearest findings that ask for the same cure laid again in one go: up to GROUP_NETS findings,
-    half as many while the lay does not come out clean.  The variation is another seed."""
+    twice as many after every such lay that was kept, half as many while the lay offers nothing.  The variation is another seed."""
     def run(board, f, v, room):
-        group = ([f] + f["like"])[:GROUP_NETS]
+        group = ([f] + f["like"])[:GROUP_NETS << min(f.get("streak", 0), GROUP_GROWS)]
         if len(group) < 2 or v >= VARIATIONS:
             return None
         k = len(group)

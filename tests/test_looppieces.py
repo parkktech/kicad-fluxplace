@@ -325,3 +325,14 @@ def test_the_route_command_runs_the_loop_only_when_the_constraints_switch_it_on(
     assert "route: not checked: signoff: needs " in text and "route: loop NOT_CHECKED after " in text
     assert faults(str(tmp_path / "o.kicad_pcb")) == [] and os.path.exists(str(tmp_path / "o.loop" / "learned.json"))
     assert not silk_fails(str(tmp_path / "o.kicad_pcb"))                             # the texts were on the pads: fitted on the way
+
+
+def test_a_group_lay_that_keeps_being_kept_takes_twice_as_many_findings(monkeypatch):
+    took = []
+    monkeypatch.setattr(LP, "_laid_nets", lambda files, cons, seed, budget, board, nets: took.append(len(nets)) or {"board": "b", "changed": {"nets": nets}})
+    monkeypatch.setattr(LP, "_to_lay", lambda files, board, f: f["nets"])
+    lay = LP.lay_group(None, {}, 1, None)
+    like = [{"nets": [f"N{i}"]} for i in range(2000)]
+    for streak in (0, 1, 2, 9):
+        lay.run("b", {"nets": ["N"], "like": like, "streak": streak}, 0, [])
+    assert took == [LP.GROUP_NETS, 2 * LP.GROUP_NETS, 4 * LP.GROUP_NETS, LP.GROUP_NETS << LP.GROUP_GROWS]

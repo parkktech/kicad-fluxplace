@@ -19,10 +19,13 @@ This module only orders calls.  It knows no board format and no rule; the pieces
                                finding None and make a new start; rung "optimize" gets finding None once everything has passed.
                                scope says what one try covers, so that nothing is tried twice on one board: "finding" (the one
                                handed in), "group" (it and finding["like"], the other findings that ask for the same cure,
-                               nearest first), or "board" (the whole board whatever the finding).  kinds = the kinds of finding
+                               nearest first; finding["streak"] = how often in a row this repair was kept for this cure, so
+                               that it may take more at once), or "board" (the whole board whatever the finding).  kinds = the kinds of finding
                                it can cure (None: all); it is never asked about another.  finding["made"] = the hard faults
-                               ({key, nets, refs, box, at}) that refused tries for this finding made on this board: they belong
-                               to the cure, and with a new one among them the same repair is asked once more.
+                               ({key, nets, refs, box, at}) that refused tries for this finding made with a net or a part
+                               they did not take: they belong to the cure, and with a new one among them the same repair is
+                               asked once more.  A step that did not help a finding is not asked for it again until a kept step changes
+                               its nets, its parts or its place, and such a finding is not put into the group of another.
   boards                       digest(board) -> id of the content, discard(board), save(board, path).  A board handle is a value
                                that json can write (a path, a dict).
 
@@ -47,7 +50,7 @@ KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
 PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
 FAILS = (RuntimeError, OSError, subprocess.SubprocessError)      # how a piece says that it could not run at all
 MADE_MAX = 4                # so many faults of refused tries are handed on with one finding
-STATE = 4                   # layout of the stored state: a state of another layout is not continued
+STATE = 5                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
@@ -103,6 +106,11 @@ def touches(f, scope):
     if set(f["nets"]) & set(scope.get("nets") or ()) or set(f["refs"]) & set(scope.get("refs") or ()):
         return True
     return bool(scope.get("box") and f.get("box") and not _apart(f["box"], scope["box"]))
+
+
+def _beyond(f, scope):
+    """Whether a finding names a net or a part outside what a repair changed."""
+    return bool(set(f["nets"]) - set(scope.get("nets") or ()) or set(f["refs"]) - set(scope.get("refs") or ()))
 
 
 def _worst_first(f):
@@ -197,7 +205,7 @@ class Loop:
         return {"ident": ident, "round": 0, "spent": 0.0, "phase": "repair", "board": board, "digest": d, "view": view,
                 "best": {"board": board, "digest": d, "rank": list(rank(view))}, "final_ok": None,
                 "variation": 0, "stalls": 0, "dry": 0, "offers": 0, "starts": {}, "seen": [d], "grown": 0, "tried": [],
-                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "failed": self.fails, "made": {}, "history": [], "end": None, "times": {"start": 0.0, "repair": 0.0, "judge": 0.0}}
+                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "failed": self.fails, "stuck": {}, "streak": {}, "history": [], "end": None, "times": {"start": 0.0, "repair": 0.0, "judge": 0.0}}
 
     def _open(self, board, input):
         names = [c.name for c in self.checks] + [f"{p.rung}:{p.name}" for r in self.repairs.values() for p in r]
@@ -324,29 +332,41 @@ class Loop:
         """What one try covers: tried once on a board, whichever finding leads to it."""
         if f is None or r.scope == "board":
             return f"{r.name}|{v}"
-        more = f"|+{len(self.s['made'].get(_ident(f), ()))}"                  # with the faults of a refused try it is another try
-        return (_family(f) if r.scope == "group" else _ident(f)) + f"|{r.name}|{v}{more}"
+        return (_family(f) if r.scope == "group" else _ident(f)) + "|" + self._step(f, r, v)
+
+    def _stuck(self, f):
+        return self.s["stuck"].get(_ident(f)) or {"steps": [], "refused": 0, "made": []}
+
+    def _step(self, f, r, v):
+        """A step as the memory of a finding names it; with the faults of a refused try it is another step."""
+        return f"{r.name}|{v}|+{len(self._stuck(f)['made'])}"
 
     def _handed(self, f, r):
         """The finding as a repair gets it."""
         if f is None:
             return None
-        g = dict(f, made=self.s["made"].get(_ident(f), []))
-        return dict(g, like=self._like(f)) if r.scope == "group" else g
+        g = dict(f, made=self._stuck(f)["made"])
+        return dict(g, like=self._like(f), streak=self.s["streak"].get(f"{_family(f)}|{r.name}", 0)) if r.scope == "group" else g
 
-    def _blame(self, f, view):
-        """The hard faults a refused try made join its finding."""
+    def _note(self, f, step, res=None, view=None):
+        """A step that did not help `f`.  With the view of a refused try: the hard faults it made with a net or a part it did not
+        take join the finding."""
         if f is None:
             return
-        have = self.s["made"].setdefault(_ident(f), [])
-        for g in made(self.s["view"], view):
-            if len(have) < MADE_MAX and key(g) not in {m["key"] for m in have}:
-                have.append({"key": key(g), "nets": g["nets"], "refs": g["refs"], "box": g["box"], "at": g["at"]})
+        m = self.s["stuck"].setdefault(_ident(f), {"steps": [], "refused": 0, "made": [], "nets": f["nets"], "refs": f["refs"], "box": f["box"]})
+        m["steps"].append(step)
+        if view is None:
+            return
+        m["refused"] += 1
+        for g in made(self.s["view"], view) if res.get("changed") else ():
+            if len(m["made"]) < MADE_MAX and _beyond(g, res["changed"]) and key(g) not in {x["key"] for x in m["made"]}:
+                m["made"].append({"key": key(g), "nets": g["nets"], "refs": g["refs"], "box": g["box"], "at": g["at"]})
 
     def _like(self, f):
         """The other open findings that ask for the same cure as `f`, the nearest first."""
         far = lambda g: (math.dist(f["at"], g["at"]) if f["at"] and g["at"] else math.inf, _ident(g))      # noqa: E731
-        same = [g for g in self._targets() if g is not None and g is not f and _family(g) == _family(f)]
+        fit = lambda g: g is not None and g is not f and _family(g) == _family(f) and not self._stuck(g)["refused"]      # noqa: E731
+        same = [g for g in self._targets() if fit(g)]
         return sorted(same, key=far)
 
     def _steps(self, f):
@@ -354,7 +374,7 @@ class Loop:
         for v in range(self.s["variation"] + 1):
             for rung in rungs:
                 for r in self.repairs[rung]:
-                    able = f is None or r.kinds is None or f["kind"] in r.kinds
+                    able = f is None or ((r.kinds is None or f["kind"] in r.kinds) and self._step(f, r, v) not in self._stuck(f)["steps"])
                     if able and self._sig(f, r, v) not in self.tried:
                         yield r, v
 
@@ -380,10 +400,11 @@ class Loop:
         self.log(f"loop: round {row['round']} {row['t']:.1f}s hard {per(n['hard'])} soft {per(n['soft'])} not-checked {row['not_checked']}"
                  f" | {what} {target} -> {'kept' if kept else 'undone'}{': ' + why if why else ''}")
 
-    def _take(self, board, view):
-        """`board` becomes the board of the run."""
+    def _take(self, board, view, changed=None):
+        """`board` becomes the board of the run.  What was learned about a finding stays while `changed` does not touch it."""
         s, old = self.s, self.s["board"]
-        s.update(board=board, digest=self.boards.digest(board), view=view, variation=0, stalls=0, made={})
+        stuck = {} if changed is None else {i: m for i, m in s["stuck"].items() if not touches(m, changed)}
+        s.update(board=board, digest=self.boards.digest(board), view=view, variation=0, stalls=0, stuck=stuck)
         self.tried.clear()
         if tuple(rank(view)) < tuple(s["best"]["rank"]):
             was, s["best"] = s["best"]["board"], {"board": board, "digest": s["digest"], "rank": list(rank(view))}
@@ -394,11 +415,13 @@ class Loop:
     def _attempt(self, f, r, v):
         """One repair tried and judged. -> True kept, False undone, None when the piece has nothing to offer here."""
         s = self.s
+        step = None if f is None else self._step(f, r, v)
         self.tried.add(self._sig(f, r, v))
         t = self.clock()
         res = self._asked(r, f, v)
         s["times"]["repair"] += self.clock() - t
         if res is None:
+            self._note(f, step)
             s["cannot"][f"{r.rung}:{r.name}"] = s["cannot"].get(f"{r.rung}:{r.name}", 0) + 1
             return None
         s["offers"] += 1
@@ -410,12 +433,14 @@ class Loop:
         if self.boards.digest(s["board"]) != s["digest"]:
             raise RuntimeError(f"loop: repair {r.name} changed the board it was given; undo would not be exact")
         self._learn(f, r.rung, why is None)
+        if f is not None and r.scope == "group":                     # a group repair that keeps curing may take more at once
+            s["streak"][f"{_family(f)}|{r.name}"] = s["streak"].get(f"{_family(f)}|{r.name}", 0) + 1 if why is None else 0
         if why is None:
-            self._take(res["board"], view)
+            self._take(res["board"], view, res.get("changed"))
             if s["phase"] == "optimize":                 # the final judge was part of the view: this board has passed too
                 s["final_ok"] = s["digest"]
         else:
-            self._blame(f, view)
+            self._note(f, step, res, view)
             self.boards.discard(res["board"])
         self._row(f"{r.rung}:{r.name}#{v}", _ident(f), why is None, why or res.get("note") or "")
         return why is None
