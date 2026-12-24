@@ -9,6 +9,8 @@
 //
 // A tournament names its own starts (START records): where each one begins and how it weighs channel room, pin escape room and crossed
 // connections.  Without them start 0 improves the input and the others begin warm or scattered, all with the plain price.
+// A spring start (kind 3) lays the free parts out by their nets and the room on each face first; the search that follows is cool
+// and moves short, so that it seats that layout and does not dissolve it.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -21,6 +23,7 @@ const BACK: u8 = 2;
 const ALLOWANCE: f64 = 1.0; // price of 1 mm2 of another part in the escape room of a pin row
 const FAR: f64 = 40.0; // price per mm beyond a hard limit
 const LATE: f64 = 4.0; // the same for a soft limit
+const SPRUNG: (f64, f64) = (4.0, 0.03); // after a spring start: how warm the search begins, and its longest move as a part of the board
 const CROWD: f64 = 10.0; // price per mm of track pitch above what a cell can carry in one direction
 
 /// A pad (or a drilled hole, with `ex` = radius) relative to the origin of its part, as the part stands on the input board.
@@ -144,7 +147,7 @@ struct Board {
     slots: usize,
     free: HashSet<(usize, usize)>,
     movable: Vec<usize>,
-    starts: Vec<(u8, Tune)>, // START records: 0 = improve the input, 1 = warm, 2 = scattered
+    starts: Vec<(u8, Tune)>, // START records: 0 = improve the input, 1 = warm, 2 = scattered, 3 = spring
     edges: Vec<(usize, usize, usize)>, // the straight connections of the small signal nets: pad, pad, net
     bin: f64,
     bx: usize,
@@ -305,18 +308,22 @@ impl Board {
         if hits > 0 {
             return 2.0 + (hits as f64).min(8.0) * 0.25 + 0.1 * (r[2] - r[0]).min(r[3] - r[1]);
         }
-        let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+        if self.within((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0) {
+            0.0
+        } else {
+            6.0 + 0.3 * (r[2] - r[0]) * (r[3] - r[1])
+        }
+    }
+
+    /// True when a point lies inside the outline.
+    fn within(&self, cx: f64, cy: f64) -> bool {
         let mut inside = false;
         for s in &self.segs {
             if (s[1] > cy) != (s[3] > cy) && cx < s[0] + (cy - s[1]) * (s[2] - s[0]) / (s[3] - s[1]) {
                 inside = !inside;
             }
         }
-        if inside {
-            0.0
-        } else {
-            6.0 + 0.3 * (r[2] - r[0]) * (r[3] - r[1])
-        }
+        inside
     }
 }
 
@@ -1410,6 +1417,234 @@ fn around(n: i32) -> Vec<(f64, f64)> {
     out
 }
 
+/// Calls `f` with every cell of a `gx` x `gy` grid a rectangle touches and the part of the cell it covers.
+fn shares(r: &Rect, o: (f64, f64), cell: f64, gx: usize, gy: usize, mut f: impl FnMut(usize, f64)) {
+    let at = |v: f64, n: usize| (v / cell).floor().clamp(0.0, n as f64 - 1.0) as usize;
+    for j in at(r[1] - o.1, gy)..=at(r[3] - o.1, gy) {
+        let (lo, hi) = (o.1 + j as f64 * cell, o.1 + (j + 1) as f64 * cell);
+        let dy = r[3].min(hi) - r[1].max(lo);
+        for i in at(r[0] - o.0, gx)..=at(r[2] - o.0, gx) {
+            let (lo, hi) = (o.0 + i as f64 * cell, o.0 + (i + 1) as f64 * cell);
+            let dx = r[2].min(hi) - r[0].max(lo);
+            if dx > 0.0 && dy > 0.0 {
+                f(j * gx + i, dx * dy / (cell * cell));
+            }
+        }
+    }
+}
+
+/// The derivative of the smooth width of a net along one axis by each of its pads (`v`: where they are, `soft`: the smoothing length).
+fn pull(v: &[f64], soft: f64, out: &mut Vec<f64>) {
+    let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    let (mut sp, mut xp, mut sn, mut xn) = (0.0, 0.0, 0.0, 0.0);
+    for &x in v {
+        let (p, n) = (((x - hi) / soft).exp(), ((lo - x) / soft).exp());
+        (sp, xp, sn, xn) = (sp + p, xp + x * p, sn + n, xn + x * n);
+    }
+    let (xp, xn) = (xp / sp, xn / sn);
+    out.clear();
+    out.extend(v.iter().map(|&x| {
+        let (p, n) = (((x - hi) / soft).exp(), ((lo - x) / soft).exp());
+        p * (1.0 + (x - xp) / soft) / sp - n * (1.0 - (x - xn) / soft) / sn
+    }));
+}
+
+/// The spring start: every free part begins somewhere on the board, its nets and links draw it to what it is connected to, and
+/// the copper and bodies of each face push apart where a face is fuller than it can be (the held parts and what lies outside the
+/// outline are full from the beginning).  The push grows until the parts are spread; each part takes the quarter turn that points
+/// its pads at their nets.  A fixed number of steps: the same input and seed give the same poses.  Nothing here is legal yet;
+/// the search that follows seats the parts.
+fn spring(b: &Board, rng: &mut Rng, room: f64) -> Vec<Pose> {
+    const STEPS: usize = 320;
+    const DRAW: usize = 60; // steps in which the nets alone draw the parts together
+    let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
+    let n = b.movable.len();
+    let (o, w, h) = ((b.bbox[0], b.bbox[1]), b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
+    let mean = b.movable.iter().map(|&i| area(&b.parts[i].court)).sum::<f64>() / n as f64;
+    let cell = (1.5 * mean.sqrt()).clamp(w.max(h) / 96.0, w.max(h) / 12.0);
+    let (gx, gy) = ((w / cell).ceil().max(2.0) as usize, (h / cell).ceil().max(2.0) as usize);
+    let faces = |p: &Part| [(p.body | p.sides) & FRONT != 0, (p.body | p.sides) & BACK != 0];
+    // what is full before any free part stands: outside the outline, and the held parts
+    let mut full = [vec![0f64; gx * gy], vec![0f64; gx * gy]];
+    for k in 0..gx * gy {
+        let (x, y) = (o.0 + (k % gx) as f64 * cell + cell / 2.0, o.1 + (k / gx) as f64 * cell + cell / 2.0);
+        if x > b.bbox[2] || y > b.bbox[3] || !(b.plain || b.within(x, y)) {
+            (full[0][k], full[1][k]) = (1.0, 1.0);
+        }
+    }
+    for (i, p) in b.parts.iter().enumerate().filter(|(_, p)| p.fixed) {
+        for s in (0..2).filter(|&s| faces(p)[s]) {
+            shares(&placed(&p.court, pose[i]), o, cell, gx, gy, |k, f| full[s][k] = (full[s][k] + f).min(1.0));
+        }
+    }
+    // the free parts: middle of the courtyard, half sizes, turn; the charge of a part is its courtyard with room for its traces
+    let mid: Vec<(f64, f64)> = b.movable.iter().map(|&i| &b.parts[i].court).map(|c| ((c[0] + c[2]) / 2.0, (c[1] + c[3]) / 2.0)).collect();
+    let half: Vec<(f64, f64)> = b.movable.iter().map(|&i| &b.parts[i].court).map(|c| ((c[2] - c[0]) / 2.0, (c[3] - c[1]) / 2.0)).collect();
+    let mut grow = 1.5 * room.max(0.25).sqrt();
+    for s in 0..2 {
+        let want: f64 = b.movable.iter().filter(|&&i| faces(&b.parts[i])[s]).map(|&i| area(&b.parts[i].court)).sum();
+        let free: f64 = full[s].iter().map(|f| (1.0 - f) * cell * cell).sum();
+        if want > 0.0 {
+            grow = grow.min(0.85 * free / want);
+        }
+    }
+    let grow = grow.max(0.5);
+    let mut at: Vec<(f64, f64)> = (0..n).map(|_| (o.0 + rng.unit() * w, o.1 + rng.unit() * h)).collect();
+    let mut turn = vec![0u8; n];
+    let slot: Vec<usize> = {
+        let mut v = vec![usize::MAX; b.parts.len()];
+        for (m, &i) in b.movable.iter().enumerate() {
+            v[i] = m;
+        }
+        v
+    };
+    let size = |m: usize, t: u8| if t & 1 == 1 { (half[m].1, half[m].0) } else { half[m] };
+    let spot = |k: usize, at: &[(f64, f64)], turn: &[u8]| -> (f64, f64) {
+        let (c, i) = (&b.pads[k], b.pads[k].part);
+        let m = slot[i];
+        if m == usize::MAX {
+            return (b.parts[i].x + c.x, b.parts[i].y + c.y);
+        }
+        let (x, y) = turned(c.x - mid[m].0, c.y - mid[m].1, Pose { x: 0.0, y: 0.0, turn: turn[m], flip: false });
+        (at[m].0 + x, at[m].1 + y)
+    };
+    // every pull: the pads of a net, or the two pads of a link step, and its weight
+    let mut pulls: Vec<(Vec<usize>, f64)> = b.nets.iter().filter(|t| t.weight > 0.0).map(|t| (t.pads.clone(), t.weight)).collect();
+    for l in &b.links {
+        pulls.extend(l.steps.iter().flatten().map(|&(p, q)| (vec![p, q], l.weight.max(1.0))));
+    }
+    let mut psi = [vec![0f64; gx * gy], vec![0f64; gx * gy]];
+    let (mut g, mut m1, mut m2) = (vec![(0f64, 0f64); n], vec![(0f64, 0f64); n], vec![(0f64, 0f64); n]);
+    let (mut push, mut scale) = (0f64, 0f64);
+    let over = 2.0 / (1.0 + (std::f64::consts::PI / gx.max(gy) as f64).sin());
+    let (mut xs, mut ys, mut dx, mut dy) = (vec![], vec![], vec![], vec![]);
+    for step in 0..STEPS {
+        let f = step as f64 / (STEPS - 1) as f64;
+        let soft = cell * (4.0 - 3.5 * f);
+        let mut wire = vec![(0f64, 0f64); n];
+        for (pads, weight) in &pulls {
+            xs.clear();
+            ys.clear();
+            for &k in pads {
+                let (x, y) = spot(k, &at, &turn);
+                xs.push(x);
+                ys.push(y);
+            }
+            pull(&xs, soft, &mut dx);
+            pull(&ys, soft, &mut dy);
+            for (j, &k) in pads.iter().enumerate() {
+                let m = slot[b.pads[k].part];
+                if m != usize::MAX {
+                    wire[m] = (wire[m].0 + weight * dx[j], wire[m].1 + weight * dy[j]);
+                }
+            }
+        }
+        // how full each face is, and the potential that pushes away from the full places
+        let mut fill = full.clone();
+        let rects: Vec<Rect> = (0..n)
+            .map(|m| {
+                let (hw, hh) = size(m, turn[m]);
+                let (hw, hh) = ((hw * grow.sqrt()).max(cell / 2.0), (hh * grow.sqrt()).max(cell / 2.0));
+                [at[m].0 - hw, at[m].1 - hh, at[m].0 + hw, at[m].1 + hh]
+            })
+            .collect();
+        let charge = |m: usize| 4.0 * half[m].0 * half[m].1 * grow / (cell * cell);
+        for m in 0..n {
+            let thin = charge(m) * cell * cell / area(&rects[m]);
+            for s in (0..2).filter(|&s| faces(&b.parts[b.movable[m]])[s]) {
+                shares(&rects[m], o, cell, gx, gy, |k, f| fill[s][k] += f * thin);
+            }
+        }
+        let mut spill = 0.0;
+        for s in 0..2 {
+            let mean = fill[s].iter().sum::<f64>() / (gx * gy) as f64;
+            spill += fill[s].iter().map(|f| (f - 1.0).max(0.0)).sum::<f64>();
+            for _ in 0..(gx.max(gy) / 3).max(8) {
+                for j in 0..gy {
+                    for i in 0..gx {
+                        let (k, mut sum, mut cnt) = (j * gx + i, 0.0, 0.0);
+                        for (ok, q) in [(i > 0, k.wrapping_sub(1)), (i + 1 < gx, k + 1), (j > 0, k.wrapping_sub(gx)), (j + 1 < gy, k + gx)] {
+                            if ok {
+                                sum += psi[s][q];
+                                cnt += 1.0;
+                            }
+                        }
+                        psi[s][k] += over * ((sum + fill[s][k] - mean) / cnt - psi[s][k]);
+                    }
+                }
+            }
+        }
+        let spill = spill / (0..n).map(charge).sum::<f64>().max(1e-9);
+        let mut dense = vec![(0f64, 0f64); n];
+        for m in 0..n {
+            for s in (0..2).filter(|&s| faces(&b.parts[b.movable[m]])[s]) {
+                let (p, q) = (&psi[s], charge(m) * cell * cell / area(&rects[m]));
+                shares(&rects[m], o, cell, gx, gy, |k, f| {
+                    let (i, j) = (k % gx, k / gx);
+                    let ex = p[if i + 1 < gx { k + 1 } else { k }] - p[if i > 0 { k - 1 } else { k }];
+                    let ey = p[if j + 1 < gy { k + gx } else { k }] - p[if j > 0 { k - gx } else { k }];
+                    dense[m] = (dense[m].0 + f * q * ex / 2.0, dense[m].1 + f * q * ey / 2.0);
+                });
+            }
+        }
+        if step == DRAW {
+            let sum = |v: &[(f64, f64)]| v.iter().map(|d| d.0.abs() + d.1.abs()).sum::<f64>();
+            scale = sum(&wire) / sum(&dense).max(1e-9);
+            push = 0.05;
+        } else if step > DRAW {
+            push = (push * if spill > 0.1 { 1.05 } else { 0.97 }).clamp(0.05, 200.0);
+        }
+        let rate = cell * if step < DRAW { 1.0 } else { 0.7 - 0.6 * (step - DRAW) as f64 / (STEPS - DRAW) as f64 };
+        for m in 0..n {
+            g[m] = (wire[m].0 + push * scale * dense[m].0, wire[m].1 + push * scale * dense[m].1);
+            m1[m] = (0.9 * m1[m].0 + 0.1 * g[m].0, 0.9 * m1[m].1 + 0.1 * g[m].1);
+            m2[m] = (0.99 * m2[m].0 + 0.01 * g[m].0 * g[m].0, 0.99 * m2[m].1 + 0.01 * g[m].1 * g[m].1);
+            let (c1, c2) = (1.0 - 0.9f64.powi(step as i32 + 1), 1.0 - 0.99f64.powi(step as i32 + 1));
+            let go = |a: f64, v: f64| rate * (a / c1) / ((v / c2).sqrt() + 1e-9);
+            let (hw, hh) = size(m, turn[m]);
+            at[m].0 = (at[m].0 - go(m1[m].0, m2[m].0)).clamp(b.bbox[0] + hw.min(w / 2.0), b.bbox[2] - hw.min(w / 2.0));
+            at[m].1 = (at[m].1 - go(m1[m].1, m2[m].1)).clamp(b.bbox[1] + hh.min(h / 2.0), b.bbox[3] - hh.min(h / 2.0));
+        }
+        if step >= DRAW && step % 20 == 0 {
+            // the quarter turn that brings the pads of a part closest to the rest of their nets
+            let mut aim: Vec<Vec<(usize, f64, f64, f64)>> = vec![vec![]; n];
+            for (pads, weight) in &pulls {
+                let all: Vec<(f64, f64)> = pads.iter().map(|&k| spot(k, &at, &turn)).collect();
+                let (sx, sy) = all.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+                for (j, &k) in pads.iter().enumerate() {
+                    let (m, rest) = (slot[b.pads[k].part], (pads.len() - 1) as f64);
+                    if m != usize::MAX && rest > 0.0 {
+                        aim[m].push((k, (sx - all[j].0) / rest, (sy - all[j].1) / rest, *weight));
+                    }
+                }
+            }
+            for m in 0..n {
+                let mut best = (f64::MAX, turn[m]);
+                for t in 0..4u8 {
+                    let t = (turn[m] + t) & 3;
+                    let far: f64 = aim[m]
+                        .iter()
+                        .map(|&(k, x, y, weight)| {
+                            let (px, py) = turned(b.pads[k].x - mid[m].0, b.pads[k].y - mid[m].1, Pose { x: 0.0, y: 0.0, turn: t, flip: false });
+                            weight * ((at[m].0 + px - x).abs() + (at[m].1 + py - y).abs())
+                        })
+                        .sum();
+                    if far < best.0 - 1e-9 {
+                        best = (far, t);
+                    }
+                }
+                turn[m] = best.1;
+            }
+        }
+    }
+    for (m, &i) in b.movable.iter().enumerate() {
+        let q = Pose { x: 0.0, y: 0.0, turn: turn[m], flip: false };
+        let (x, y) = turned(mid[m].0, mid[m].1, q);
+        pose[i] = Pose { x: ((at[m].0 - x) / b.grid).round() * b.grid, y: ((at[m].1 - y) / b.grid).round() * b.grid, ..q };
+    }
+    pose
+}
+
 struct Result {
     start: usize,
     cost: Cost,
@@ -1420,7 +1655,8 @@ struct Result {
     wire: f64,
 }
 
-/// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even).
+/// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even); a START record
+/// names its own beginning, the spring start among them.
 fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Result {
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
     let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
@@ -1429,7 +1665,10 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
         Some(&(k, t)) => (k as usize, t),
         None => (if start == 0 { 0 } else { 2 - start % 2 }, PLAIN),
     };
-    let warm = [2.0, 12.0, 40.0][kind.min(2)];
+    let (warm, stride) = [(2.0, 0.5), (12.0, 0.5), (40.0, 0.5), SPRUNG][kind.min(3)];
+    if kind == 3 {
+        pose = spring(b, &mut rng, tune.crowd);
+    }
     if kind == 2 {
         for &i in &b.movable {
             let (c, turn) = (&b.parts[i].court, rng.below(4) as u8);
@@ -1454,7 +1693,7 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
     for round in 0..rounds {
         let f = round as f64 / (rounds - 1) as f64;
         let (heat, now) = (warm * (0.05f64 / warm).powf(f), price(f));
-        let span = (w.max(h) * 0.5 * (1.0 - f).powi(2)).max(0.4);
+        let span = (w.max(h) * stride * (1.0 - f).powi(2)).max(0.4);
         for _ in 0..moves / rounds {
             s.propose(&mut rng, span, &mut plan);
             if plan.is_empty() {

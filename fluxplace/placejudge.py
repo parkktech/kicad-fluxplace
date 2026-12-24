@@ -24,6 +24,7 @@ in it passed every rule AND was routed with zero hard faults; a size that was no
   smallest = true            # allow a smaller outline
   [flow.fastplace.tournament]
   variants = ["plain", "uncrossed", "open", "tight"]
+  begin = ["board", "fresh"] # where the searches begin; "spring" may be named
   seeds = 1                  # per variant and beginning
   rounds = 3                 # further rounds (other seeds, longer search) while no placement is routed clean and passes the whole gate
   finalists = 8              # how many placements per outline are routed at most (default: `threads`, one thread each)
@@ -51,7 +52,10 @@ from . import fastplace as F
 
 # name: (channel room, mm per crossed pair of connections, pin escape room) as multiples of the plain price
 VARIANTS = {"plain": (1.0, 0.0, 1.0), "uncrossed": (1.0, 3.0, 1.0), "open": (2.0, 1.5, 3.0), "tight": (0.5, 0.0, 0.5)}
-BEGIN = {"board": 0, "fresh": 2}                # improve the placement on the board / scatter every free part first
+# where a start begins: it improves the placement on the board / scatters every free part first / lays the free parts out by
+# their nets and the room on each face first (the engine's spring start)
+BEGIN = {"board": 0, "fresh": 2, "spring": 3}
+BEGINS = ("board", "fresh")                     # the beginnings of a tournament that names none (`begin`)
 FAULTS = ("conflicts", "sealed", "open", "rule_errors", "blind")
 PLAIN = "plain step"                            # what the step writes without the tournament: always a finalist
 OF_THE_ROUTE = {"starved_thermal"}              # KiCad errors that one route makes and another of the same placement need not
@@ -411,12 +415,13 @@ def starts_of(tc, small=False):
     """[(name, kind, crowd, cross, allow)] of the engine's starts."""
     names = [v for v in tc.get("variants") or VARIANTS if v in VARIANTS] or list(VARIANTS)
     seeds = max(1, int(tc.get("seeds", 1)))
+    begins = [v for v in tc.get("begin") or BEGINS if v in BEGIN] or list(BEGINS)
     out = []
     for s in range(seeds):
-        for begin, kind in BEGIN.items():
+        for begin in begins:
             for v in names:
-                out.append((f"{v}/{begin}/{s + 1}", kind, *VARIANTS[v]))
-    if small and len(out) > 4:                                         # a smaller outline: half of them, both beginnings
+                out.append((f"{v}/{begin}/{s + 1}", BEGIN[begin], *VARIANTS[v]))
+    if small and len(out) > 4:                                         # a smaller outline: half of them, every beginning
         half = len(out) // 2
         out = out[:half:2] + out[half + 1::2]
     return out

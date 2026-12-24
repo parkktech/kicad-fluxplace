@@ -31,7 +31,8 @@ Held in place: fixed and locked parts, edge connectors, rigid groups, parts that
 
 **Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
 whole-board router (`[flow.autoroute]`) is the judge. Candidates = weights (`plain`, `uncrossed` = crossed connections cost wire, `open` = more channel
-and pin escape room, `tight` = less) x beginnings (the board as it is, or every free part scattered) x `seeds` x outlines; the board as it came in is a
+and pin escape room, `tight` = less) x beginnings (`board` = the board as it is, `fresh` = every free part scattered, `spring` = the free parts laid out by their nets and the room on each
+face, see below) x `seeds` x outlines; the board as it came in is a
 candidate too. Dropped early, cheapest test first: the engine's own count of broken rules, then the cheap part of the gate (legality, collision gate,
 intent, separations), then all but the best `finalists` by wire length and crossings. The finalists get a short run of the router on its input made
 in memory (no board file), one thread each so that the numbers repeat, several at a time. The whole gate (the slow part; a rule worse than before =
@@ -53,13 +54,21 @@ router's `enable`, `seconds`, `threads`, `seed`), the router's source and KiCad'
 whole-board router runs (`placejudge.route_stage`): when all five are the same for its board, the routed copy is taken as it is and the
 line says so; when one differs, or the copy was changed after KiCad read it, the board is routed again and the line names what changed.
 
+The spring start (`begin = ["board", "spring"]`; engine start kind 3): every free part begins somewhere on the board, its nets and links draw
+it to what it is connected to (held parts and edge connectors do not move, so the layout grows from them), parts on one face push each other apart
+by their size and the room asked for, and the draw gets stronger step by step until the parts lie against each other. Only then the engine seats
+them by the rules and searches, cooler and with shorter moves than after a scattered start, so the layout found is kept. It is not among the
+beginnings a tournament takes when it names none (`board`, `fresh`): measured against `fresh` on the same five seeds and search work at 64
+synthetic parts, its winner had fewer vias in two seeds and more in three (all ten routed clean and passed KiCad); the search alone ends with a
+lower price from it, the more so the larger the board (697 parts: about 40 % lower, a third of the crossings).
+
 With `smallest = true` the outline is made smaller, only when it is one rectangle along the axes: sizes between the outline as it is and the smallest
 box that still holds everything that may not move (held parts with their copper and the edge clearances, keep-outs, regions, height regions, rule
 areas) are tried by halving. A size counts only when a placement in it passes every rule, is routed with zero hard faults and passes KiCad's check as
 written; the smallest such size is written (Edge.Cuts becomes that rectangle). A size that was not routed is never reported, and without a clean route
 in the outline as it is no smaller one is tried.
 
-Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `seeds` (1), `finalists` (as many as `threads`), `rounds` (3), `seconds` (search per outline: 0.08 s
+Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `begin` (`["board", "fresh"]`; `"spring"` may be named), `seeds` (1), `finalists` (as many as `threads`), `rounds` (3), `seconds` (search per outline: 0.08 s
 per movable part, 1 s at least, `seconds` of the step at most), `route_seconds` (20, the judge's budget for one placement), `sizes` (5 smaller outlines
 at most), `kicad` (true), `check_seconds` (3 x `route_seconds`), `route_tries` (3). At most `threads` threads run at any time. The record gains `tournament`: the winner
 and the plain step (`plain`) with their measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline

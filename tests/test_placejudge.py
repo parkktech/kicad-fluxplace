@@ -76,6 +76,20 @@ def test_rank_is_faults_widths_area_vias_length():
     assert T.misses(cand(misses=3)["grade"]) == 3                      # a soft wish is no hard fault
 
 
+def test_the_spring_start_is_a_beginning_of_the_tournament(small, tmp_path):
+    names = [e[0] for e in T.starts_of({"begin": ["board", "spring"], "variants": ["plain", "open"]})]
+    assert names == ["plain/board/1", "open/board/1", "plain/spring/1", "open/spring/1"]
+    assert [e[1] for e in T.starts_of({"begin": ["spring"]})] == [3] * len(T.VARIANTS)
+    assert {e[0].split("/")[1] for e in T.starts_of({"begin": ["nothing"]})} == set(T.BEGINS)     # an unknown name: the usual ones
+    assert {e[0].split("/")[1] for e in T.starts_of({"begin": list(T.BEGIN), "seeds": 2}, small=True)} == set(T.BEGIN)
+    board, _ = fresh(small, tmp_path)
+    rec = T.run(board, G.cons(fast=dict(FAST, tournament=dict(FAST["tournament"], begin=["spring"], variants=["plain", "open"]))))
+    rows = [rec["tournament"]["winner"]] + rec["tournament"]["losers"]
+    sprung = [r for r in rows if "/spring/" in r["name"]]
+    assert len(sprung) >= 2 and not any("/fresh/" in r["name"] for r in rows)
+    assert any(r.get("routed") for r in sprung) or all(r.get("reason") for r in sprung)
+
+
 def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
     board, cons = fresh(small, tmp_path)
     cons = G.cons(fast=dict(FAST, tournament=dict(FAST["tournament"], finalists=2)))

@@ -226,6 +226,23 @@ def test_same_seed_same_result_with_any_number_of_threads(tmp_path):
 
 
 @needs_rust
+def test_a_spring_start_lays_the_parts_out_by_their_nets(tmp_path):
+    """Three scattered starts and three spring starts without one move of the search: only the engine's seating follows."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    cons = cons_of(fast={"seconds": 0, "threads": 3})
+    text, refs = F.export(B, cons, starts=[(k, 1.0, 0.0, 1.0) for k in (2, 2, 2, 3, 3, 3)])
+    sols, _ = F.solve(text, refs, F.config(cons), str(tmp_path))
+    wire = {s["start"]: s["wire_mm"] for s in sols}
+    assert all(s["hard"] == 0 for s in sols if s["start"] >= 3)                         # seated: no rule is broken
+    assert max(wire[k] for k in (3, 4, 5)) < 0.5 * min(wire[k] for k in (0, 1, 2))
+    assert len({tuple(sorted(s["at"].items())) for s in sols if s["start"] >= 3}) == 3   # each start its own layout
+    again, _ = F.solve(text, refs, dict(F.config(cons), threads=1), str(tmp_path), tag="again")
+    assert again == sols                                                                 # and the same one every time
+    held = [r for r in refs if r not in sols[0]["at"]]
+    assert held and all(r not in s["at"] for s in sols for r in held)                    # what is held stays where it is
+
+
+@needs_rust
 def test_the_smallest_outline_is_reported_and_the_outline_stays(tmp_path):
     p = g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40))
     rec = F.stage_step(p, cons_of(fast={"smallest": True, "seconds": 1}))
