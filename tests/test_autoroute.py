@@ -1180,3 +1180,98 @@ def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", type("M", (), {"fit": never})())
     assert AR._supplies("b", "t", cons(), str(tmp_path), None) is None
     assert AR._supplies("b", "t", cons(supplies=False), str(tmp_path), None) is None
+
+
+def dense(n, size, seed, apart=()):
+    """n nets of two pads each on the front of a square two-layer board, on seats 2 mm apart that `seed` picks; the nets `apart`
+    have their second pad on a net of its own, so nothing is laid for them. -> the input, the seats (two per net, in order)."""
+    rng = random.Random(seed)
+    seats = sorted(((2 + 2 * i, 2 + 2 * j) for i in range(size // 2 - 1) for j in range(size // 2 - 1)), key=lambda s: rng.random())
+    net = lambda k: f"N{k // 2}" + "b" * (k % 2 and k // 2 in apart)                              # noqa: E731
+    nets = {net(k): (0.2, 0.2, 0) for k in range(2 * n)}
+    return two((size, size), nets, [(f"R{k}", net(k), *seats[k], 0.8, 0.8) for k in range(2 * n)]), seats
+
+
+def as_planned(sol):
+    """The tracks and vias of a result as planned rows."""
+    rows = [ln.split() for ln in open(sol)]
+    t = [f"TRACE {w[1]} {w[7]} {w[2]} {w[3]} {w[4]} {w[2]} {w[5]} {w[6]}" for w in rows if w[0] == "SEG"]
+    return "\n".join(t + [f"TRACE {w[1]} 0.2 F.Cu {w[2]} {w[3]} B.Cu {w[2]} {w[3]}" for w in rows if w[0] == "VIA"]) + "\n"
+
+
+@needs_rust
+def test_a_planned_set_with_two_crossings_ends_clean_in_fewer_rounds(tmp_path):
+    """Planned traces are the first laying. The set here is the board as it was laid while two of its nets were not there, and
+    these two straight across on the back, over what lies there: all of it is laid as planned, the nets that cross are searched
+    anew like any track, and the board is clean in fewer rounds than from nothing."""
+    two_more = (3, 17)
+    text, seats = dense(40, 30, 1)
+    cold = engine(tmp_path, text)[0]
+    assert clean(engine(tmp_path, dense(40, 30, 1, apart=two_more)[0])[0])
+    plan = as_planned(tmp_path / "h.sol")
+    for i in two_more:
+        (ax, ay), (bx, by) = seats[2 * i], seats[2 * i + 1]
+        plan += f"TRACE N{i} 0.2 F.Cu {ax} {ay} F.Cu {ax + 1} {ay + 1} B.Cu {bx + 1} {by + 1} F.Cu {bx + 1} {by + 1} F.Cu {bx} {by}\n"
+    log = []
+    warm = engine(tmp_path, text + plan, log=log.append)[0]
+    first = next(ln for ln in log if "route 0:" in ln)
+    assert "planned 40 nets: 40 laid as planned, 0 lead the first search" in warm["notes"][0], warm["notes"]
+    assert "laid 0 in conflict" in first and int(first.split("in conflict ")[1].split()[0]) >= 4, first      # the two and what they cross
+    assert clean(cold) and clean(warm) and warm["rounds"] < cold["rounds"], (cold["rounds"], warm["rounds"])
+
+
+@needs_rust
+def test_a_board_given_as_its_own_plan_stays_as_it_is(tmp_path):
+    text = dense(30, 24, 4)[0]
+    cold = engine(tmp_path, text)[0]
+    rows = sorted(open(tmp_path / "h.sol"))
+    warm = engine(tmp_path, text + as_planned(tmp_path / "h.sol"))[0]
+    assert clean(cold) and clean(warm) and sorted(open(tmp_path / "h.sol")) == rows and warm["rounds"] < 3 < cold["rounds"]
+    # rows of a net that is not on the board change nothing
+    engine(tmp_path, text + "TRACE X 0.2 F.Cu 2 2 F.Cu 5 5\n")
+    assert sorted(open(tmp_path / "h.sol")) == rows
+
+
+@needs_rust
+def test_a_plan_is_kept_where_it_is_legal_and_leads_the_search_where_not(tmp_path):
+    """Without a plan the net goes under the wall with two vias. A plan round the end of the wall on the front is laid as it is. The
+    same plan with a foreign pad in its way is not laid: it leads the search, which follows it on the front and goes round the pad.
+    A plan that ends short of its pad leads too."""
+    way = "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10\n"
+    r, layers, length, vias = laid(tmp_path, wall("-1 0"))
+    assert layers == {"F.Cu", "B.Cu"} and vias == 2 and r["notes"] == []
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + way)
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and length == pytest.approx(38, abs=0.01), (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + f"PAD F2 1 W 1 0 0 12 2 {rect(12, 2, 0.6, 0.6)}\n" + way)
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and 38 < length < 40, (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 6\n")
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and r["notes"][0].startswith("planned 1 nets: 0 laid as planned, 1 lead")
+    # a net that is laid first keeps no plan; with no net left to take one the price of an overlap is still a number
+    log = []
+    r = engine(tmp_path, wall("-1 1") + way, log=log.append)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 0 lead the first search, 1 not used"] and "NaN" not in "".join(log)
+
+
+@needs_rust
+def test_a_planned_row_that_is_cut_short_or_on_no_layer_is_refused(tmp_path, capfd):
+    for row, word in (("TRACE A 0.2 F.Cu 4 10 F.Cu 4", "cut short: TRACE A 0.2 F.Cu 4 10 F.Cu 4"), ("TRACE A 0.2 F.Cu 4 10", "cut short"),
+                      ("TRACE A 0.2 F.Cu 4 10 In9.Cu 4 2", "In9.Cu, which is no layer of the input")):
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, wall("-1 0") + row + "\n")
+        assert word in capfd.readouterr().err
+
+
+@needs_rust
+@needs_cli
+def test_planned_traces_of_a_board_are_the_start_of_its_laying(tmp_path):
+    """Through the method: the planned way of a net by its name on the board, in the board's coordinates. Laid as planned, it is
+    the long way that no search would take, and KiCad finds nothing on the board."""
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, net, w=0.8, h=0.8)]) for ref, net, x in (("R1", "A B", 5), ("R2", "A B", 25), ("R3", "C", 15)))
+    b, c = rules(make(tmp_path, body, (30, 20), layers=2)), cons()
+    out, way = str(tmp_path / "out.kicad_pcb"), [("F.Cu", 5, 10), ("F.Cu", 5, 4), ("F.Cu", 25, 4), ("F.Cu", 25, 10)]
+    r = AR.repair(b, out, c, str(tmp_path), traces=[("A B", 0.2, way), ("not there", 0.2, way)])
+    ys = [float(ln.split()[4]) for ln in open(tmp_path / "autoroute.sol") if ln.startswith("SEG ")]
+    assert r["status"] == "ran" and clean(r) and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    assert min(ys) == pytest.approx(4, abs=0.06) and violations(out) == ({}, 0)

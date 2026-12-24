@@ -19,6 +19,10 @@ Every number comes from the board file and the constraints:
 Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
 result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
+
+Planned ways (repair(..., traces=...), TRACE rows of the input) are a start, never a lock: a net whose plan joins all its pads over
+free ground is laid as planned and is from then on a track like any other, searched anew where it lies across another net; a plan
+that does not leads the first search of its net.  `planned N nets: ...` says how many of each.  Without them nothing changes.
 """
 import collections
 import hashlib
@@ -201,8 +205,9 @@ def rf_rules(board, cons, nets, outer, home):
     return out
 
 
-def export(board, txt, cons):
-    """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}."""
+def export(board, txt, cons, traces=None):
+    """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}.  `traces`: planned ways to start from,
+    [(net, width mm, [(layer, x mm, y mm), ...]), ...] in the board's own coordinates."""
     import pcbnew
     cfg, mm = config(cons), pcbnew.ToMM
     b = pcbnew.LoadBoard(board)
@@ -343,6 +348,9 @@ def export(board, txt, cons):
     # the same board gives the same input: KiCad hands out parts, tracks and shapes in an order that a mere save can change, and
     # the engine's result follows the order of its rows
     lines[first:] = sorted(lines[first:])
+    # a planned way of a net that is laid here, in the order given; a net that keeps its copper or is not on the board has none
+    lines += [f"TRACE {word[n]} {w:.4f} " + " ".join(f"{layer} {x:.4f} {y:.4f}" for layer, x, y in pts)
+              for n, w, pts in traces or () if n in word and n not in fixed and len(pts) > 1]
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
@@ -426,7 +434,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped"):
+        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned"):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -582,15 +590,16 @@ def _supply_verdict(r, out, cons, work, plan):
     return r
 
 
-def repair(base, out, cons, work, budget_s=None, log=None):
+def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
-    some are left (the numbers say how many) for the rungs that follow."""
+    some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
+    them; without them every net is searched from nothing."""
     from . import gaps as GP
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
-    r = export(base, txt, cons)
+    r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
     plan = _supplies(base, txt, cons, work, log)
