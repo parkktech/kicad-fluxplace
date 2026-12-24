@@ -1,5 +1,6 @@
 """autoroute: off by default, first on the ladder when enabled, clean boards by KiCad's own rule check, one test per rule learned."""
 import json
+import math
 import os
 import random
 import shutil
