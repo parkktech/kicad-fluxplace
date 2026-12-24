@@ -208,7 +208,7 @@ def test_the_old_placement_stays_when_the_score_is_no_better(tmp_path, monkeypat
     p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
     txt = open(p).read()
     real = F.grade
-    monkeypatch.setattr(F, "grade", lambda B, c, s=None: dict(real(B, c, s), score=7.0))
+    monkeypatch.setattr(F, "grade", lambda B, c, s=None, quick=False: dict(real(B, c, s, quick), score=7.0))
     rec = F.stage_step(p, cons_of())
     assert rec["status"] == "kept the old placement" and "PLAN_SCORE" in rec["why"] and open(p).read() == txt
     monkeypatch.setattr(F, "grade", real)
@@ -291,7 +291,7 @@ def test_both_placements_are_judged_by_the_rules_of_the_source_project(tmp_path,
     out = str(tmp_path / "elsewhere.kicad_pcb")
     shutil.copyfile(src, out)
     seen, real = [], F.grade
-    monkeypatch.setattr(F, "grade", lambda B, c, s=None: seen.append((B["track"], B["clearance"])) or real(B, c, s))
+    monkeypatch.setattr(F, "grade", lambda B, c, s=None, quick=False: seen.append((B["track"], B["clearance"])) or real(B, c, s, quick))
     rec = F.stage_step(out, cons_of(placement={"side": {"flip_cost": 0.0}}), project=pro)
     assert rec["status"] == "placed" and rec["flipped"] and set(seen) == {(0.21, 0.17)}
 

@@ -14,6 +14,7 @@ board only when PLAN_SCORE is lower and no rule is worse; otherwise the board st
   starts = 8        # start 0 improves the placement on the board, the others begin warm or scattered
   seed = 1
   smallest = true   # also report the smallest outline the parts fit in (the board outline is never changed)
+  tournament = true # several placements compete and the router judges them (placejudge.py); with `smallest` the outline is made smaller
 
 Everything else is read from the board and the constraints: [placement] / [lock.at] / [[keepout]] / [[intent.*]] / [power] / [stackup].
 Parts change side only with `[placement.side] flip_cost` (the switch of the other placers) and never against `[placement.side] override`.
@@ -99,8 +100,9 @@ def _forbidden(B, cons, L, ref):
     return out
 
 
-def export(B, cons, spec=None, fixed=None, box=None):
-    """The engine's input for the board model `B`. -> (text, [ref of part 0, 1, ...]).  `box` = a smaller outline to try."""
+def export(B, cons, spec=None, fixed=None, box=None, starts=None):
+    """The engine's input for the board model `B`. -> (text, [ref of part 0, 1, ...]).  `box` = a smaller outline to try;
+    `starts` = [(kind, crowd, cross, allow)] of a tournament: where each start begins (0 the board, 1 warm, 2 scattered) and its weights."""
     from . import clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, netclass as NC, power as PW, preroute as PR
     cons, P = cons or {}, B["parts"]
     refs = sorted(P)
@@ -170,6 +172,7 @@ def export(B, cons, spec=None, fixed=None, box=None):
         own = sorted({s["ref"] for s in c["supports"]} - held - {c["ic"]})
         if own and c["ic"] not in held:
             out.append(f"CLUSTER {len(own) + 1} {idx[c['ic']]} " + " ".join(str(idx[r]) for r in own))
+    out += [f"START {int(k)} {f(crowd, cross, allow)}" for k, crowd, cross, allow in starts or []]
     return "\n".join(out) + "\n", refs
 
 
@@ -224,7 +227,7 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     txt, sol = os.path.join(workdir, tag + ".txt"), os.path.join(workdir, tag + ".sol")
     with open(txt, "w") as fh:
         fh.write(text)
-    starts, n = max(1, int(cfg.get("starts", 8))), threads(cfg)
+    starts, n = text.count("\nSTART ") or max(1, int(cfg.get("starts", 8))), threads(cfg)
     secs = float(cfg.get("seconds", 20))
     cap = 60 + 6 * secs * -(-starts // n)                              # only for a machine that is badly overloaded
     p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}"],
@@ -250,7 +253,7 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
         for line in fh:
             w = line.split()
             if w[0] == "SOL":
-                sols.append({"start": int(w[1]), "hard": float(w[2]), "cost": float(w[3]), "at": {}})
+                sols.append({"start": int(w[1]), "hard": float(w[2]), "cost": float(w[3]), "crossings": int(w[4]), "wire_mm": float(w[5]), "at": {}})
             else:
                 sols[-1]["at"][refs[int(w[1])]] = (float(w[2]), float(w[3]), int(w[4]), w[5] == "1")
     return sols, res
@@ -281,15 +284,17 @@ def smallest(B, cons, spec, fixed, cfg, workdir):
 
 
 # ---------------------------------------------------------------- judge and apply
-def grade(B, cons, spec=None):
-    """What the flow's own checks say about a placement: {"rules": {name: count, 0 = fine}, "score": PLAN_SCORE}."""
+def grade(B, cons, spec=None, quick=False):
+    """What the flow's own checks say about a placement: {"rules": {name: count, 0 = fine}, "score": PLAN_SCORE}.
+    `quick` = only the checks that cost little (legality, collision gate, intent, separations) and no score: a placement these refuse is
+    refused by the whole gate too, so many candidates can be thinned out before the slow checks run on the few that are left."""
     from . import budget as BG, intent as IT, legality as LGL, planplace as PP, preroute as PR, wlrefine as WL
     rules = {}
 
     def add(name, n=1):
         rules[name] = rules.get(name, 0) + n
 
-    for x in PR.run(B, cons, spec)[0]:
+    for x in [] if quick else PR.run(B, cons, spec)[0]:
         if x["level"] == "FAIL" or x["code"] in ("SIDE_POLICY", "HEIGHT_REGION", "PLACE_ESCAPE_UNRESERVED"):
             add(x["code"], math.ceil(x.get("value") or 1) if x["code"] in ("SIDE_POLICY", "PLACEMENT_ILLEGAL", "PIN_ESCAPE_BLOCKED", "CONGESTION") else 1)
     for kind, v in LGL.Legal(B, cons, ()).issues().items():
@@ -304,6 +309,8 @@ def grade(B, cons, spec=None):
     for r in BG.separation_rows(B, cons):
         if r["verdict"] == "fail":
             add("separation")
+    if quick:
+        return {"rules": rules, "score": None}
     ps = PP.PlanState(B, cons, spec)
     for k in ("sealed", "oversub", "no_via_site", "unreached"):
         add("plan " + k, ps.comp[k])
@@ -311,6 +318,53 @@ def grade(B, cons, spec=None):
     add("decoupling beyond its limit", m["decap_over"])
     add("support beyond its limit", m["support_over"])
     return {"rules": rules, "score": round(ps.score, 2), "hpwl_mm": m["hpwl_all_mm"], "decap_mean_mm": m["decap_mean_mm"]}
+
+
+_JOBS = None
+
+
+def _job(k):
+    B, cons, spec, moves, quick, outline = _JOBS
+    return grade(outline(moved_board(B, moves[k])) if outline else moved_board(B, moves[k]), cons, spec, quick)
+
+
+def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
+    """grade() of the board after each of `moves`, several at a time in forked processes (the checks are plain Python and take one core
+    each).  `outline(model)` -> the model to judge, for a candidate with another outline.  Same answers as one after the other."""
+    import multiprocessing as MP
+    import warnings
+    from . import budget, intent, legality, planplace, preroute, wlrefine  # noqa: F401  (loaded here: the copies must not import)
+    global _JOBS
+    moves = list(moves)
+    _JOBS = (B, cons, spec, moves, quick, outline)
+    try:
+        if workers > 1 and len(moves) > 1 and "fork" in MP.get_all_start_methods():
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)  # the copies run plain Python on their own data
+                    with MP.get_context("fork").Pool(min(workers, len(moves))) as pool:
+                        return pool.map_async(_job, range(len(moves)), chunksize=1).get(120 + 60 * len(moves))
+            except MP.TimeoutError:                                    # a copy that hangs: one after the other, here
+                pass
+        return [_job(k) for k in range(len(moves))]
+    finally:
+        _JOBS = None
+
+
+def same_placement(A, B, tol=2e-4):
+    """True when two models have every part and pad at the same place on the same side: what the checks say of one holds for the other."""
+    if set(A["parts"]) != set(B["parts"]) or A["bbox"] != B["bbox"]:
+        return False
+    for r, p in A["parts"].items():
+        q = B["parts"][r]
+        if p["side"] != q["side"] or len(p["pads"]) != len(q["pads"]) or any(abs(u - v) > tol for u, v in zip((*p["pos"], *p["court"]), (*q["pos"], *q["court"]))):
+            return False
+        if abs((p["angle"] - q["angle"] + 180.0) % 360.0 - 180.0) > 1e-3:
+            return False
+        for a, b in zip(p["pads"], q["pads"]):
+            if a["layers"] != b["layers"] or any(abs(a[k] - b[k]) > tol for k in ("x", "y", "ex", "ey")):
+                return False
+    return True
 
 
 def worse(new, old):
@@ -378,15 +432,20 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         if cfg.get("smallest"):
             rec["smallest_mm"] = smallest(B, cons, spec, fixed, cfg, wd)
         legal = [s for s in sols if s["hard"] < 1e-6]
-        tried = []
-        for s in (legal or sols)[:JUDGED]:
-            mv = poses(B, s["at"])
-            if not mv:
-                continue
-            new = grade(moved_board(B, mv), cons, spec)
-            crowd = [k for k in new["rules"] if k.startswith("legality")]
+        tried, models = [], {}
+        cands = [(s, mv) for s in (legal or sols)[:JUDGED] if (mv := poses(B, s["at"]))]
+        # the cheap checks first, on all of them at once; the slow ones only for what these let through (the verdict is the same:
+        # a rule that is worse in the cheap part is worse in the whole)
+        first = grades(B, cons, spec, [mv for _s, mv in cands], threads(cfg), quick=True)
+        crowded = lambda g: [k for k in g["rules"] if k.startswith("legality")]                   # noqa: E731
+        stay = [k for k, g in enumerate(first) if not crowded(g) and not worse(g, old)]
+        full = dict(zip(stay, grades(B, cons, spec, [cands[k][1] for k in stay], threads(cfg))))
+        for k, (s, mv) in enumerate(cands):
+            new = full.get(k) or first[k]
+            crowd = crowded(new)
             why = [f"still {k[9:]}: {new['rules'][k]}" for k in crowd] or worse(new, old) or ([] if new["score"] < old["score"] - 0.005 else [f"PLAN_SCORE {old['score']:.1f} -> {new['score']:.1f}"])
-            tried.append((bool(why), new["score"], s["start"], mv, bool(crowd), why))
+            tried.append((bool(why), new["score"] if new["score"] is not None else math.inf, s["start"], mv, bool(crowd), why))
+            models[s["start"]] = new
         tried.sort(key=lambda t: t[:3])
         rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5]} for t in tried]
         if not legal and tried and all(t[4] for t in tried):           # (a hard limit nobody can meet is not a lack of room: legality decides)
@@ -402,7 +461,8 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
                     shutil.copy(rules, own)
                 elif os.path.exists(own):                              # pcbnew saves a default project with a flipped part: not this board's rules
                     os.remove(own)
-            as_written = grade(RD.load(cand, project=pro), cons, spec)  # the file, not the model, is what the flow goes on with
+            W = RD.load(cand, project=pro)                              # the file, not the model, is what the flow goes on with:
+            as_written = models[start] if same_placement(W, moved_board(B, mv)) else grade(W, cons, spec)   # judged again when they differ
             why = worse(as_written, old) or ([] if as_written["score"] < old["score"] else ["the written board scores no better"])
             if not why and check:
                 b0, b1 = check(board), check(cand)
@@ -424,7 +484,12 @@ def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, proj
         return None
     t0 = time.time()
     try:
-        rec = place(board, cons, spec, fixed, check, refuse, log=lambda m: print("  " + m, flush=True), project=project)
+        say = lambda m: print("  " + m, flush=True)                                               # noqa: E731
+        if config(cons).get("tournament"):
+            from . import placejudge as TN
+            rec = TN.run(board, cons, spec, fixed, check, refuse, log=say, project=project)
+        else:
+            rec = place(board, cons, spec, fixed, check, refuse, log=say, project=project)
     except Exception as e:                                             # noqa: BLE001 - an optional step never loses a placement
         rec = {"status": "failed", "why": f"{type(e).__name__}: {str(e)[:200]}", "moved": 0}
     rec["total_s"] = round(time.time() - t0, 1)
@@ -434,6 +499,8 @@ def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, proj
                        f"{len(rec['flipped'])} to the other side, start {rec['start']}, {rec['total_s']:g} s")
     else:
         rec["line"] = f"fastplace: {rec['status']} ({rec['why']}); the placement is unchanged, {rec['total_s']:g} s"
+    if rec.get("tournament"):
+        rec["line"] += "; " + rec["tournament"]["line"]
     if rec.get("smallest_mm"):
         rec["line"] += "; the parts also fit in {:g} x {:g} mm (outline not changed)".format(*rec["smallest_mm"])
     if rec.get("repeatable") is False:

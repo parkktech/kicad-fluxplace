@@ -6,6 +6,9 @@
 // Overlaps are priced, not forbidden, while the search is warm: on a full board two parts can only trade places through each other.
 // The price rises as the search cools, and `settle` seats what still collides.  A start is bound by its number of moves, never by the
 // clock, and has its own random stream: the same input and seed give the same result with any number of threads.
+//
+// A tournament names its own starts (START records): where each one begins and how it weighs channel room, pin escape room and crossed
+// connections.  Without them start 0 improves the input and the others begin warm or scattered, all with the plain price.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -32,6 +35,16 @@ struct Pad {
     net: i64,
 }
 
+/// How one start weighs the soft prices (1 = the plain price; `cross` = mm per crossed pair of connections, 0 = not counted).
+#[derive(Clone, Copy)]
+struct Tune {
+    crowd: f64,
+    cross: f64,
+    allow: f64,
+}
+
+const PLAIN: Tune = Tune { crowd: 1.0, cross: 0.0, allow: 1.0 };
+
 struct Part {
     fixed: bool,
     can_flip: bool,
@@ -48,6 +61,7 @@ struct Part {
     nets: Vec<usize>,
     links: Vec<usize>,
     aways: Vec<usize>,
+    edges: Vec<usize>,
 }
 
 struct Net {
@@ -92,6 +106,11 @@ struct Board {
     clusters: Vec<Vec<usize>>,
     free: HashSet<(usize, usize)>,
     movable: Vec<usize>,
+    starts: Vec<(u8, Tune)>, // START records: 0 = improve the input, 1 = warm, 2 = scattered
+    edges: Vec<(usize, usize, usize)>, // the straight connections of the small signal nets: pad, pad, net
+    bin: f64,
+    bx: usize,
+    by: usize,
     cell: f64,
     share: f64, // part of a cell's width that tracks in one direction can use on one layer
     nx: usize,
@@ -218,6 +237,15 @@ fn crosses(s: &Rect, r: &Rect) -> bool {
     lo < hi
 }
 
+/// True when two segments (x0, y0, x1, y1) cross each other away from their ends.
+fn cut(a: &Rect, b: &Rect) -> bool {
+    if a[0].min(a[2]) > b[0].max(b[2]) || b[0].min(b[2]) > a[0].max(a[2]) || a[1].min(a[3]) > b[1].max(b[3]) || b[1].min(b[3]) > a[1].max(a[3]) {
+        return false;
+    }
+    let side = |s: &Rect, x: f64, y: f64| (s[2] - s[0]) * (y - s[1]) - (s[3] - s[1]) * (x - s[0]);
+    side(a, b[0], b[1]) * side(a, b[2], b[3]) < -1e-9 && side(b, a[0], a[1]) * side(b, a[2], a[3]) < -1e-9
+}
+
 impl Board {
     /// Price of a rectangle that must lie inside the outline, `margin` away from it.
     fn outside(&self, r: &Rect) -> f64 {
@@ -266,10 +294,17 @@ struct State<'a> {
     nets: Vec<usize>,
     links: Vec<usize>,
     aways: Vec<usize>,
+    tune: Tune,
+    line: Vec<Rect>,       // every connection as it lies now
+    bins: Vec<Vec<u32>>,   // connections by the cells their box covers (kept only when crossings are priced)
+    seen_edge: Vec<u32>,
+    seen_pair: Vec<u32>,
+    query: u32,
+    edges: Vec<usize>,
 }
 
 impl<'a> State<'a> {
-    fn new(b: &'a Board, pose: Vec<Pose>) -> State<'a> {
+    fn new(b: &'a Board, pose: Vec<Pose>, tune: Tune) -> State<'a> {
         let n = b.parts.len();
         let mut s = State {
             b,
@@ -288,10 +323,20 @@ impl<'a> State<'a> {
             nets: vec![],
             links: vec![],
             aways: vec![],
+            tune,
+            line: vec![[0.0; 4]; b.edges.len()],
+            bins: vec![vec![]; if tune.cross > 0.0 { b.bx * b.by } else { 0 }],
+            seen_edge: vec![0; b.edges.len()],
+            seen_pair: vec![0; b.edges.len()],
+            query: 0,
+            edges: vec![],
         };
         for i in 0..n {
             s.put(i, pose[i]);
             s.cover(i, 1.0);
+        }
+        for e in 0..b.edges.len() {
+            s.lay(e);
         }
         for k in 0..b.nets.len() {
             s.boxes[k] = s.net_box(k);
@@ -321,6 +366,75 @@ impl<'a> State<'a> {
         let (q, (x, y)) = (&self.b.pads[k], self.pad[k]);
         let (ex, ey) = if self.pose[q.part].turn & 1 == 1 { (q.ey, q.ex) } else { (q.ex, q.ey) };
         [x - ex, y - ey, x + ex, y + ey]
+    }
+
+    /// The cells a segment's box covers.
+    fn cells(&self, s: &Rect) -> (usize, usize, usize, usize) {
+        let b = self.b;
+        let at = |v: f64, lo: f64, n: usize| (((v - lo) / b.bin).max(0.0) as usize).min(n - 1);
+        (at(s[0].min(s[2]), b.bbox[0], b.bx), at(s[1].min(s[3]), b.bbox[1], b.by), at(s[0].max(s[2]), b.bbox[0], b.bx), at(s[1].max(s[3]), b.bbox[1], b.by))
+    }
+
+    /// Lays connection `e` where its pads are now.
+    fn lay(&mut self, e: usize) {
+        let (p, q, _) = self.b.edges[e];
+        self.line[e] = [self.pad[p].0, self.pad[p].1, self.pad[q].0, self.pad[q].1];
+        if !self.bins.is_empty() {
+            let (x0, y0, x1, y1) = self.cells(&self.line[e]);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    self.bins[y * self.b.bx + x].push(e as u32);
+                }
+            }
+        }
+    }
+
+    fn lift(&mut self, e: usize) {
+        let (x0, y0, x1, y1) = self.cells(&self.line[e]);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let v = &mut self.bins[y * self.b.bx + x];
+                let k = v.iter().position(|&f| f as usize == e).expect("a connection in its cell");
+                v.swap_remove(k);
+            }
+        }
+    }
+
+    /// How many connections of other nets the connections in `self.edges` cross; a pair inside the list counts once.
+    fn crossed(&mut self) -> f64 {
+        let mut n = 0usize;
+        for k in 0..self.edges.len() {
+            let e = self.edges[k];
+            self.query += 1;
+            let (x0, y0, x1, y1) = self.cells(&self.line[e]);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    for &f in &self.bins[y * self.b.bx + x] {
+                        let f = f as usize;
+                        if self.seen_pair[f] == self.query {
+                            continue;
+                        }
+                        self.seen_pair[f] = self.query;
+                        if (self.seen_edge[f] == self.stamp && f <= e) || self.b.edges[f].2 == self.b.edges[e].2 {
+                            continue;
+                        }
+                        n += cut(&self.line[e], &self.line[f]) as usize;
+                    }
+                }
+            }
+        }
+        n as f64
+    }
+
+    /// Every crossed pair of connections on the board, counted once.
+    fn crossings(&self) -> usize {
+        let (e, mut n) = (&self.b.edges, 0);
+        for i in 0..e.len() {
+            for j in i + 1..e.len() {
+                n += (e[i].2 != e[j].2 && cut(&self.line[i], &self.line[j])) as usize;
+            }
+        }
+        n
     }
 
     /// Price of the holes of `i` in the courtyard, the copper and the holes of `j`.
@@ -365,7 +479,7 @@ impl<'a> State<'a> {
             c.hard += clash(&self.court[i], &self.court[j]);
             let (x, y) = reach(&self.room[i], &self.room[j]);
             if x > 0.0 && y > 0.0 {
-                c.soft += ALLOWANCE * x * y;
+                c.soft += ALLOWANCE * self.tune.allow * x * y;
             }
             let near = self.b.pad_gap;
             for &p in &a.pads {
@@ -452,7 +566,8 @@ impl<'a> State<'a> {
     fn load(&mut self, y: usize, x0: usize, x1: usize, add: [f64; 2]) -> f64 {
         let room = self.b.share * self.b.cell * self.b.layers;
         let free = 0.9 * room;
-        let price = |d: f64| if d > free { CROWD * (d - free) * (1.0 + (d - free) / room) } else { 0.0 };
+        let crowd = CROWD * self.tune.crowd;
+        let price = |d: f64| if d > free { crowd * (d - free) * (1.0 + (d - free) / room) } else { 0.0 };
         let mut change = 0.0;
         for d in &mut self.demand[y * self.b.nx + x0..=y * self.b.nx + x1] {
             let new = [d[0] + add[0], d[1] + add[1]];
@@ -586,6 +701,22 @@ impl<'a> State<'a> {
         }
         let old = self.local(moves);
         let mut crowd = 0.0;
+        let priced = self.tune.cross > 0.0;
+        if priced {
+            self.edges.clear();
+            for m in moves {
+                for &e in &self.b.parts[m.0].edges {
+                    if self.seen_edge[e] != self.stamp {
+                        self.seen_edge[e] = self.stamp;
+                        self.edges.push(e);
+                    }
+                }
+            }
+            crowd -= self.tune.cross * self.crossed();
+            for k in 0..self.edges.len() {
+                self.lift(self.edges[k]);
+            }
+        }
         for n in 0..self.nets.len() {
             crowd += self.smear(self.nets[n], -1.0);
         }
@@ -593,6 +724,12 @@ impl<'a> State<'a> {
             crowd += self.cover(m.0, -1.0);
             self.put(m.0, m.1);
             crowd += self.cover(m.0, 1.0);
+        }
+        if priced {
+            for k in 0..self.edges.len() {
+                self.lay(self.edges[k]);
+            }
+            crowd += self.tune.cross * self.crossed();
         }
         for n in 0..self.nets.len() {
             let k = self.nets[n];
@@ -607,6 +744,9 @@ impl<'a> State<'a> {
     fn full(&mut self) -> Cost {
         self.demand.iter_mut().for_each(|d| *d = [0.0; 2]);
         let mut c = Cost::default();
+        if self.tune.cross > 0.0 {
+            c.soft += self.tune.cross * self.crossings() as f64;
+        }
         for i in 0..self.b.parts.len() {
             c.soft += self.cover(i, 1.0);
         }
@@ -795,6 +935,9 @@ struct Result {
     cost: Cost,
     pose: Vec<Pose>,
     cut: bool,
+    crossings: usize,
+    drift: f64,
+    wire: f64,
 }
 
 /// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even).
@@ -802,15 +945,19 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
     let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
     let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
-    let warm = [2.0, 12.0, 40.0][if start == 0 { 0 } else { 2 - start % 2 }];
-    if start > 0 && start % 2 == 0 {
+    let (kind, tune) = match b.starts.get(start) {
+        Some(&(k, t)) => (k as usize, t),
+        None => (if start == 0 { 0 } else { 2 - start % 2 }, PLAIN),
+    };
+    let warm = [2.0, 12.0, 40.0][kind.min(2)];
+    if kind == 2 {
         for &i in &b.movable {
             let (c, turn) = (&b.parts[i].court, rng.below(4) as u8);
             let mid = Pose { x: b.bbox[0] + rng.unit() * w, y: b.bbox[1] + rng.unit() * h, turn, flip: false };
             pose[i] = Pose { x: mid.x - (c[0] + c[2]) / 2.0, y: mid.y - (c[1] + c[3]) / 2.0, ..mid };
         }
     }
-    let mut s = State::new(b, pose);
+    let mut s = State::new(b, pose, tune);
     let price = |f: f64| 4.0 * 20f64.powf(f); // of a rule violation, over the run
     let last = price(1.0);
     let rounds = 200;
@@ -819,8 +966,10 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
     let mut cut = false;
     // the input itself is the result to beat
     let mut best = (f64::MAX, s.pose.clone());
-    if start == 0 {
-        best.0 = s.full().total(last);
+    let mut run = s.full(); // the price as the single steps add it up, against the price from scratch: `drift`
+    let mut drift = 0f64;
+    if kind == 0 {
+        best.0 = run.total(last);
     }
     for round in 0..rounds {
         let f = round as f64 / (rounds - 1) as f64;
@@ -833,12 +982,18 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
             }
             back.clear();
             back.extend(plan.iter().map(|m| (m.0, s.pose[m.0])));
-            let d = s.step(&plan).total(now);
+            let c = s.step(&plan);
+            let d = c.total(now);
+            run = Cost { hard: run.hard + c.hard, soft: run.soft + c.soft };
             if d > 0.0 && rng.unit() >= (-d / heat).exp() {
-                s.step(&back);
+                let c = s.step(&back);
+                run = Cost { hard: run.hard + c.hard, soft: run.soft + c.soft };
             }
         }
-        let cost = s.full().total(last); // from scratch: no rounding error builds up
+        let whole = s.full(); // from scratch: no rounding error builds up
+        drift = drift.max((whole.hard - run.hard).abs()).max((whole.soft - run.soft).abs());
+        run = Cost { hard: whole.hard, soft: whole.soft };
+        let cost = whole.total(last);
         if f > 0.6 && cost < best.0 {
             best = (cost, s.pose.clone());
         }
@@ -847,12 +1002,14 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
             break;
         }
     }
-    let mut s = State::new(b, best.1);
+    let mut s = State::new(b, best.1, tune);
     s.settle(last);
-    Result { start, cost: s.full(), pose: s.pose.clone(), cut }
+    let cost = s.full();
+    let wire = (0..b.nets.len()).filter(|&k| b.nets[k].weight > 0.0).map(|k| s.length(k)).sum();
+    Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift }
 }
 
-/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE.
+/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, START.
 fn read(path: &str) -> Board {
     let text = std::fs::read_to_string(path).expect("input file");
     let mut b = Board { plain: true, ..Board::default() };
@@ -884,7 +1041,9 @@ fn read(path: &str) -> Board {
                 nets: vec![],
                 links: vec![],
                 aways: vec![],
+                edges: vec![],
             }),
+            "START" => b.starts.push((v[0] as u8, Tune { crowd: v[1], cross: v[2], allow: v[3] })),
             "PAD" | "HOLE" => {
                 let p = Pad { part: n(0), x: v[1], y: v[2], ex: v[3], ey: v[4], layers: v[5] as u8, net: v[6] as i64 };
                 if tag == "HOLE" {
@@ -955,6 +1114,22 @@ fn index(b: &mut Board) {
     }
     b.movable = (0..b.parts.len()).filter(|&i| !b.parts[i].fixed).collect();
     let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
+    for (k, n) in b.nets.iter().enumerate() {
+        // the straight connections of a small signal net: from the pad of its largest part to every other pad
+        if n.weight <= 0.0 || n.pads.len() > 6 {
+            continue;
+        }
+        let hub = *n.pads.iter().max_by_key(|&&p| (b.parts[b.pads[p].part].pads.len(), std::cmp::Reverse(p))).unwrap();
+        for &p in n.pads.iter().filter(|&&p| b.pads[p].part != b.pads[hub].part) {
+            for i in [b.pads[hub].part, b.pads[p].part] {
+                b.parts[i].edges.push(b.edges.len());
+            }
+            b.edges.push((hub, p, k));
+        }
+    }
+    b.bin = (w.max(h) / 32.0).max(1.0);
+    b.bx = (w / b.bin).ceil().max(1.0) as usize;
+    b.by = (h / b.bin).ceil().max(1.0) as usize;
     b.cell = b.cell.max(w.max(h) / 48.0);
     b.nx = (w / b.cell).ceil().max(1.0) as usize;
     b.ny = (h / b.cell).ceil().max(1.0) as usize;
@@ -973,7 +1148,8 @@ fn main() {
         std::fs::write(&args[2], "").expect("output file");
         return;
     }
-    let (starts, moves, seed) = (opt("starts", 8.0) as usize, opt("moves", 4e6) as usize, opt("seed", 1.0) as u64);
+    let (moves, seed) = (opt("moves", 4e6) as usize, opt("seed", 1.0) as u64);
+    let starts = if b.starts.is_empty() { opt("starts", 8.0) as usize } else { b.starts.len() };
     let end = begin + Duration::from_secs_f64(opt("cap", 120.0));
     let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<Result>::new()));
     std::thread::scope(|scope| {
@@ -993,7 +1169,7 @@ fn main() {
     all.sort_by(|p, q| (p.cost.hard > 1e-6).cmp(&(q.cost.hard > 1e-6)).then(p.cost.total(80.0).total_cmp(&q.cost.total(80.0))).then(p.start.cmp(&q.start)));
     let mut out = String::new();
     for r in &all {
-        out += &format!("SOL {} {:.4} {:.4}\n", r.start, r.cost.hard, r.cost.soft);
+        out += &format!("SOL {} {:.4} {:.4} {} {:.2}\n", r.start, r.cost.hard, r.cost.soft, r.crossings, r.wire);
         for &i in &b.movable {
             let p = &r.pose[i];
             out += &format!("AT {i} {:.4} {:.4} {} {}\n", p.x, p.y, p.turn, p.flip as u8);
@@ -1001,5 +1177,6 @@ fn main() {
     }
     std::fs::write(&args[2], out).expect("output file");
     let cut = all.iter().filter(|r| r.cut).count();
-    println!("result movable {} starts {} cut {cut} hard {:.4} cost {:.2}", b.movable.len(), all.len(), all[0].cost.hard, all[0].cost.soft);
+    let drift = all.iter().fold(0f64, |m, r| m.max(r.drift));
+    println!("result movable {} starts {} cut {cut} hard {:.4} cost {:.2} drift {drift:.6}", b.movable.len(), all.len(), all[0].cost.hard, all[0].cost.soft);
 }
