@@ -464,6 +464,8 @@ def cmd_place(a):
         if not getattr(a, "_plan_stats", None) and not getattr(a, "refine", False):     # --- wire length (wlrefine.py)
             from fluxplace import wlrefine as WL
             WL.stage_step(out, getattr(a, "_intent_cons", None) or _text_ctx(a)[0], _text_ctx(a)[1])
+        from fluxplace import fastplace as FP                   # opt-in [flow.fastplace]: the whole placement annealed, kept only when better
+        FP.stage_step(out, getattr(a, "_intent_cons", None) or _text_ctx(a)[0], _text_ctx(a)[1], project=os.path.splitext(a.board)[0] + ".kicad_pro")
         if getattr(a, "_intent_cons", None):        # --- INTENT gate: unmet hard intent fails the placement
             from fluxplace import intent as IT
             if IT.gate(out, a._intent_cons, _text_ctx(a)[1]):
@@ -698,8 +700,10 @@ def cmd_comprehend(a):
 
 
 def cmd_route(a):
-    from fluxplace import route as R
+    from fluxplace import autoroute as AR, route as R
     _route_gate(a, a.board, "route")
+    if a.out and not a.guides and AR.config(_text_ctx(a)[0]).get("enable"):      # opt-in: the whole board laid, not only judged
+        raise SystemExit(AR.command(a.board, a.out, _text_ctx(a)[0]))
     board, parts, nets, IO = _load(a.board)
     cg = G.build(parts, nets, a.big_fanout)
     pos = {r: (parts[r]["x"], parts[r]["y"]) for r in parts}

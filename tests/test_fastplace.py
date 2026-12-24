@@ -1,0 +1,320 @@
+"""The native annealing placer (fastplace.py, native/fastplace.rs) on synthetic boards: what may not move does not move, no rule is
+broken, intent and decoupling are honoured, and the old placement stays unless the flow's own score and rules prefer the new one."""
+import json
+import math
+import os
+import random
+import shutil
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import cli
+import pcbgen as g
+from fluxplace import fastplace as F, geom as GM, intent as IT, legality as LGL, routediag as RD
+
+needs_rust = pytest.mark.skipif(not (shutil.which("rustc") or os.path.exists(os.path.expanduser("~/.cargo/bin/rustc"))), reason="no Rust compiler")
+needs_pcbnew = pytest.mark.skipif(not os.path.exists("/usr/bin/python3") or os.system("/usr/bin/python3 -c 'import pcbnew' 2>/dev/null") != 0, reason="no pcbnew")
+FAST = {"enable": True, "seconds": 2, "starts": 4, "threads": 4, "seed": 5}
+
+
+def chip(ref, x, y, n1, n2, **kw):
+    return g.fp(ref, x, y, [g.pad("1", -0.5, 0, n1, 0.5, 0.5), g.pad("2", 0.5, 0, n2, 0.5, 0.5)], name="R_0402", court=(-0.95, -0.5, 0.95, 0.5), **kw)
+
+
+def quad(ref, x, y, nets, **kw):
+    n = (len(nets) + 1) // 2
+    return g.ic(ref, x, y, nets, pitch=0.8, court=(-2.7, -0.4 * n - 0.3, 2.7, 0.4 * n + 0.3), **kw)
+
+
+def circuit(chips=36, size=(50, 40), seed=1, locked=True):
+    """Four 12-pin parts on a ring of signals, a series resistor in every signal, a capacitor per part, all thrown on a grid in random order."""
+    rng = random.Random(seed)
+    w, h = size
+    pins = {u: ["VDD", "GND"] + [None] * 10 for u in range(4)}
+    nets = []
+    for k in range(chips - 4):
+        a, b = k % 4, (k + 1) % 4
+        if None not in pins[a] or None not in pins[b]:
+            a, b = (k + 2) % 4, (k + 3) % 4
+        if None not in pins[a] or None not in pins[b]:
+            break
+        pins[a][pins[a].index(None)], pins[b][pins[b].index(None)] = f"A{k}", f"B{k}"
+        nets.append(k)
+    spots = [(x, y) for y in range(3, h - 2, 4) for x in range(3, w - 2, 5)]
+    rng.shuffle(spots)
+    at = [(w * 0.25, h * 0.25), (w * 0.75, h * 0.75), (w * 0.75, h * 0.25), (w * 0.25, h * 0.75)]
+    body = "".join(quad(f"U{u + 1}", *at[u], [n or "" for n in pins[u]], locked=locked and u == 0) for u in range(4))
+    spots = [s for s in spots if all(abs(s[0] - x) > 4 or abs(s[1] - y) > 4 for x, y in at)]
+    refs = [(f"C{u + 1}", "VDD", "GND") for u in range(4)] + [(f"R{k + 1}", f"A{k}", f"B{k}") for k in nets]
+    extra = chips - len(refs)
+    refs += [(f"R{100 + k}", f"A{k % len(nets)}", "GND") for k in range(extra)]
+    return body + "".join(chip(r, *spots.pop(), a, b) for r, a, b in refs)
+
+
+def cons_of(**kw):
+    return dict({"flow": {"fastplace": dict(FAST, **kw.pop("fast", {}))}}, **kw)
+
+
+def solved(B, cons, tmp_path, k=0):
+    """The board model after the engine's result number `k` (the engine alone, no judge)."""
+    text, refs = F.export(B, cons)
+    sols, res = F.solve(text, refs, F.config(cons), str(tmp_path))
+    return F.moved_board(B, F.poses(B, sols[k]["at"])), sols, res
+
+
+def broken(B, cons):
+    return {k: v for k, v in LGL.Legal(B, cons, ()).issues().items() if v}
+
+
+def dist(B, a, b):
+    return IT.link(B, a, b)[0]
+
+
+@needs_rust
+def test_off_without_the_constraint(tmp_path):
+    p = g.board(tmp_path, circuit(12), outline=(0, 0, 50, 40))
+    before = open(p).read()
+    assert F.stage_step(p, {}) is None and F.stage_step(p, {"flow": {"fastplace": {"seconds": 1}}}) is None
+    assert open(p).read() == before and os.listdir(tmp_path) and not list(tmp_path.glob("*.fastplace.json"))
+
+
+@needs_rust
+def test_forty_parts_beat_the_grid_and_keep_every_rule(tmp_path):
+    p = g.board(tmp_path, circuit(), outline=(0, 0, 50, 40))
+    B0, cons = RD.load(p), cons_of()
+    assert len(B0["parts"]) == 40 and not broken(B0, cons)
+    rec = F.stage_step(p, cons)
+    B = RD.load(p)
+    assert rec["status"] == "placed", rec["line"]
+    assert rec["after"]["score"] < 0.8 * rec["before"]["score"] and rec["after"]["hpwl_mm"] < 0.7 * rec["before"]["hpwl_mm"]
+    assert not broken(B, cons) and not [x for x in LGL.collisions(B, cons) if x["level"] == "FAIL"]
+    assert F.worse(rec["after"], rec["before"]) == []
+    u, v = B0["parts"]["U1"], B["parts"]["U1"]                              # locked: neither moved nor turned
+    assert v["pos"] == u["pos"] and v["angle"] == u["angle"] and v["side"] == u["side"]
+    assert json.load(open(p[:-len(".kicad_pcb")] + ".fastplace.json"))["status"] == "placed"
+
+
+@needs_rust
+def test_locks_from_the_constraints_hold_with_their_angle(tmp_path):
+    B = RD.load(g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40)))
+    p = B["parts"]["U2"]
+    cons = cons_of(lock={"at": {"U2": [*p["pos"], p["angle"]]}}, placement={"fixed": ["C1"]})
+    N, _s, _r = solved(B, cons, tmp_path)
+    for r in ("U2", "C1"):
+        assert N["parts"][r]["pos"] == B["parts"][r]["pos"] and N["parts"][r]["angle"] == B["parts"][r]["angle"]
+    assert N["parts"]["U3"]["pos"] != B["parts"]["U3"]["pos"]
+
+
+@needs_rust
+def test_nothing_in_a_keepout_or_a_cut_out(tmp_path):
+    edge = "".join(f'(gr_rect (start {a} {b}) (end {c} {d}) (layer "Edge.Cuts"))\n' for a, b, c, d in ((0, 0, 50, 40), (20, 15, 30, 25)))
+    body = circuit(24, locked=False)
+    p = g.board(tmp_path, body, outline=(0, 0, 50, 40), edge=edge)
+    B, cons = RD.load(p), cons_of(keepout=[{"rect": [0, 0, 12, 40], "side": "both", "name": "strip"}])
+    for k in range(FAST["starts"]):
+        N, sols, _r = solved(B, cons, tmp_path, k)
+        assert sols[k]["hard"] == 0 and not broken(N, cons)
+        for r, q in N["parts"].items():
+            assert q["court"][0] >= 12 - 1e-3, r
+            assert not GM.overlap(q["court"], (20, 15, 30, 25), -0.001), r
+
+
+@needs_rust
+def test_near_away_and_region_are_honoured(tmp_path):
+    B = RD.load(g.board(tmp_path, circuit(24), outline=(0, 0, 50, 40)))
+    cons = cons_of(intent={"near": [{"name": "n", "refs": ["R1"], "to": "U1", "max_mm": 4.0, "hard": True}],
+                           "away": [{"name": "a", "a": ["U2"], "b": ["U3"], "min_mm": 15.0}],
+                           "region": [{"name": "r", "rect": [0, 20, 20, 40], "keep": "in", "refs": ["U4"]},
+                                      {"name": "free", "rect": [30, 0, 50, 12], "side": "F"}]})
+    N, _s, _r = solved(B, cons, tmp_path)
+    rows = [r for r in IT.check(N, cons, None) if r["kind"] in ("near", "away", "region")]
+    assert len(rows) >= 4 and all(r["met"] for r in rows), [r for r in rows if not r["met"]]
+    assert dist(N, "R1", "U1") <= 4.0 and not broken(N, cons)
+
+
+@needs_rust
+def test_height_limits_a_region(tmp_path):
+    B = RD.load(g.board(tmp_path, circuit(16, size=(30, 24), locked=False), outline=(0, 0, 30, 24)))
+    cons = cons_of(placement={"heights": {"U*": 3.0, "R*": 0.5, "C*": 0.5}, "height_region": [{"rect": [0, 0, 15, 24], "side": "F", "max_height_mm": 1.0}]})
+    N, _s, _r = solved(B, cons, tmp_path)
+    assert all(N["parts"][f"U{k}"]["court"][0] >= 15 - 1e-3 for k in (1, 2, 3, 4))
+    F_, _s, _r = solved(B, cons_of(), tmp_path)
+    assert any(F_["parts"][f"U{k}"]["court"][0] < 15 for k in (1, 2, 3, 4))              # without the limit they use that half
+
+
+@needs_rust
+def test_a_capacitor_ends_beside_its_pin(tmp_path):
+    B = RD.load(g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40)))
+    N, _s, _r = solved(B, cons_of(), tmp_path)
+    for k in range(1, 5):
+        cap = N["parts"][f"C{k}"]["pads"][0]
+        best = min(math.hypot(cap["x"] - q["x"], cap["y"] - q["y"]) for u in range(1, 5) for q in N["parts"][f"U{u}"]["pads"] if q["net"] == "VDD")
+        assert best < 3.0, (k, best)
+
+
+def crowded():
+    """Parts whose courtyards need 89 % of one face of a 14 x 9 mm board."""
+    return "".join(quad(f"U{k + 1}", 60 + 8 * k, 6, [f"N{k}_{j}" for j in range(8)]) for k in range(4)) + "".join(
+        chip(f"R{k + 1}", 60 + 3 * k, 20, f"N{k % 4}_{k // 4}", f"N{(k + 1) % 4}_{4 + k // 4}") for k in range(16))
+
+
+@needs_rust
+def test_two_faces_only_where_the_constraints_allow_it(tmp_path):
+    B = RD.load(g.board(tmp_path, crowded(), outline=(0, 0, 14, 9)))
+    one = cons_of()
+    N, sols, _r = solved(B, one, tmp_path)
+    assert sols[0]["hard"] > 0 and {p["side"] for p in N["parts"].values()} == {"F.Cu"}           # one face is too small
+    two = cons_of(placement={"side": {"flip_cost": 0.0, "override": {"U1": "F"}}})
+    N, sols, _r = solved(B, two, tmp_path)
+    assert sols[0]["hard"] == 0 and not broken(N, two), broken(N, two)
+    assert {p["side"] for p in N["parts"].values()} == {"F.Cu", "B.Cu"} and N["parts"]["U1"]["side"] == "F.Cu"
+    parts = list(N["parts"].values())
+    assert any(GM.overlap(a["court"], b["court"], -0.1) for a in parts for b in parts if a["side"] < b["side"])     # nested on the two faces
+
+
+@needs_rust
+def test_a_through_hole_part_keeps_both_faces_free(tmp_path):
+    post = g.fp("J1", 15, 12, [g.pad(str(k), 2.54 * k - 3.81, 0, f"N{k}_0", 1.7, 1.7, typ="thru_hole").replace('(layers "F.Cu")', '(drill 1.0) (layers "*.Cu")')
+                               for k in range(4)], name="Header", locked=True, court=(-5.5, -1.5, 5.5, 1.5))
+    B = RD.load(g.board(tmp_path, crowded() + post, outline=(0, 0, 30, 24)))
+    cons = cons_of(placement={"side": {"flip_cost": 0.0}})
+    N, sols, _r = solved(B, cons, tmp_path)
+    assert B["parts"]["J1"]["tht"] and sols[0]["hard"] == 0 and not broken(N, cons)
+    assert not [r for r, p in N["parts"].items() if r != "J1" and GM.overlap(p["court"], N["parts"]["J1"]["court"], -0.001)]
+
+
+@needs_rust
+def test_no_room_is_reported_and_not_written(tmp_path, capsys):
+    body = "".join(quad(f"U{k + 1}", 4, 3 + 9 * k, [f"N{j}" for j in range(8)]) for k in range(2))
+    p = g.board(tmp_path, body, outline=(0, 0, 8, 20))
+    cons = cons_of(keepout=[{"rect": [0, 4.5, 8, 20], "side": "both", "name": "taken"}])
+    txt = open(p).read()
+    rec = F.stage_step(p, cons)
+    assert rec["status"] == "no room" and rec["moved"] == 0 and open(p).read() == txt
+    assert "no room" in capsys.readouterr().out
+
+
+@needs_rust
+def test_a_limit_nobody_can_meet_is_not_a_lack_of_room(tmp_path):
+    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
+    rec = F.stage_step(p, cons_of(intent={"away": [{"name": "a", "a": ["U2"], "b": ["U3"], "min_mm": 200.0, "hard": True}]}))
+    assert rec["status"] == "placed", rec["line"]
+
+
+@needs_rust
+def test_the_old_placement_stays_when_the_score_is_no_better(tmp_path, monkeypatch):
+    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
+    txt = open(p).read()
+    real = F.grade
+    monkeypatch.setattr(F, "grade", lambda B, c, s=None: dict(real(B, c, s), score=7.0))
+    rec = F.stage_step(p, cons_of())
+    assert rec["status"] == "kept the old placement" and "PLAN_SCORE" in rec["why"] and open(p).read() == txt
+    monkeypatch.setattr(F, "grade", real)
+    rec = F.stage_step(p, cons_of(), check=lambda path: 0 if path == p else 2)          # the stage's own fan-out test has the last word
+    assert "fan-out blocks 2" in rec["why"] and open(p).read() == txt
+
+
+@needs_rust
+def test_same_seed_same_result_with_any_number_of_threads(tmp_path):
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    a = solved(B, cons_of(fast={"threads": 1, "seconds": 0.5}), tmp_path)[1]
+    b = solved(B, cons_of(fast={"threads": 4, "seconds": 0.5}), tmp_path)[1]
+    c = solved(B, cons_of(fast={"threads": 4, "seconds": 0.5, "seed": 6}), tmp_path)[1]
+    assert a == b and a != c
+
+
+@needs_rust
+def test_the_smallest_outline_is_reported_and_the_outline_stays(tmp_path):
+    p = g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40))
+    rec = F.stage_step(p, cons_of(fast={"smallest": True, "seconds": 1}))
+    w, h = rec["smallest_mm"]
+    assert 0 < w * h < 0.5 * 50 * 40 and "outline not changed" in rec["line"]
+    assert RD.load(p)["bbox"] == (0, 0, 50, 40)
+
+
+@needs_rust
+def test_a_routed_board_is_left_alone(tmp_path):
+    seg = '(segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net "A0"))\n'
+    p = g.board(tmp_path, circuit(12) + seg, outline=(0, 0, 50, 40))
+    assert F.stage_step(p, cons_of())["status"] == "not applicable"
+
+
+@needs_rust
+def test_place_runs_it_after_the_old_placer(tmp_path, capsys):
+    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
+    c = tmp_path / "c.toml"
+    c.write_text("[flow.fastplace]\nenable = true\nseconds = 1\nstarts = 4\nthreads = 4\n")
+    out = str(tmp_path / "out.kicad_pcb")
+    cli.main(["place", "--board", p, "--strategy", "routable", "--constraints", str(c), "--out", out])
+    assert "fastplace: " in capsys.readouterr().out and os.path.exists(str(tmp_path / "out.fastplace.json"))
+    assert not broken(RD.load(out), {})
+
+
+@needs_rust
+@needs_pcbnew
+def test_flipped_parts_are_written_as_the_model_has_them(tmp_path):
+    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
+    src = str(tmp_path / "even.kicad_pcb")
+    shutil.copyfile(g.four_layers(p), src)
+    B = RD.load(src)
+    cons = cons_of(placement={"side": {"flip_cost": 0.0}})
+    N, sols, _r = solved(B, cons, tmp_path, 1)
+    mv = F.poses(B, sols[1]["at"])
+    assert any(m[3] for m in mv.values())
+    F.write(src, str(tmp_path / "out.kicad_pcb"), mv)
+    W = RD.load(str(tmp_path / "out.kicad_pcb"))
+    for r, q in N["parts"].items():
+        w = W["parts"][r]
+        assert w["side"] == q["side"], r
+        assert all(abs(x["x"] - y["x"]) < 2e-3 and abs(x["y"] - y["y"]) < 2e-3 for x, y in zip(w["pads"], q["pads"])), r
+
+
+@needs_rust
+def test_the_result_does_not_crowd_the_cells_of_the_congestion_check(tmp_path):
+    """The engine prices channels as the check counts them; with area smeared over the net boxes it packed tighter than the check allows."""
+    from fluxplace import preroute as PR
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    N, _s, _r = solved(B, cons_of(), tmp_path)
+    assert not [x for x in PR.run(N, cons_of(), None)[0] if x["code"] == "CONGESTION"]
+
+
+@needs_rust
+@needs_pcbnew
+def test_both_placements_are_judged_by_the_rules_of_the_source_project(tmp_path, monkeypatch):
+    """`place --out` runs before the project file lies beside the output, and pcbnew saves a default one with a flipped part."""
+    src = g.four_layers(g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40)))
+    pro = str(tmp_path / "rules.kicad_pro")
+    with open(pro, "w") as f:
+        json.dump({"net_settings": {"classes": [{"name": "Default", "track_width": 0.21, "clearance": 0.17}]}}, f)
+    out = str(tmp_path / "elsewhere.kicad_pcb")
+    shutil.copyfile(src, out)
+    seen, real = [], F.grade
+    monkeypatch.setattr(F, "grade", lambda B, c, s=None: seen.append((B["track"], B["clearance"])) or real(B, c, s))
+    rec = F.stage_step(out, cons_of(placement={"side": {"flip_cost": 0.0}}), project=pro)
+    assert rec["status"] == "placed" and rec["flipped"] and set(seen) == {(0.21, 0.17)}
+
+
+@needs_rust
+def test_floorplan_runs_it_with_its_own_checks(tmp_path, monkeypatch, capsys):
+    from test_floorplan import _fake_stage
+    board, c, out = _fake_stage(monkeypatch, tmp_path, extra="[flow.fastplace]\nenable = true\nseconds = 1\nstarts = 2\nthreads = 2\n")
+    given, real = {}, F.stage_step
+    monkeypatch.setattr(F, "stage_step", lambda *a, **k: given.update(k) or real(*a, **k))
+    cli.main(["floorplan", board, "--out", out, "--constraints", c, "--assume-defaults"])
+    assert callable(given["check"]) and callable(given["refuse"]) and callable(given["fixed"])
+    rec = json.load(open(out[:-len(".kicad_pcb")] + ".fastplace.json"))
+    assert "fastplace: " in capsys.readouterr().out and rec["status"] in ("placed", "kept the old placement"), rec
+    assert not F.worse(rec["after"], rec["before"])
+
+
+@needs_rust
+def test_a_separation_from_a_named_keepout_is_kept(tmp_path):
+    from fluxplace import budget as BG
+    B = RD.load(g.board(tmp_path, circuit(16, size=(40, 30), locked=False), outline=(0, 0, 40, 30)))
+    cons = cons_of(separation=[{"name": "ant", "a": ["keepout:ant"], "b": ["U*"], "min_mm": 12.0, "hard": True}],
+                   placement={"keepout": {"ant": {"rect": [0, 0, 6, 30], "layers": "all", "source": "test"}}})
+    N, _s, _r = solved(B, cons, tmp_path)
+    assert [r["verdict"] for r in BG.separation_rows(N, cons)] == ["ok"], BG.separation_rows(N, cons)
+    assert "separation" in F.grade(B, cons)["rules"] and "separation" not in F.grade(N, cons)["rules"]

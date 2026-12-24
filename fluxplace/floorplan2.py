@@ -2298,7 +2298,9 @@ def cmd_floorplan(a):
     S.mark(out)
     from . import wlrefine as WL                    # --- wire length: shorter where the fan-out, the plan and the intent allow it
     wl = WL.stage_step(out, cons, spec, check=lambda p: fanout_blocked(p, cons, spec), refuse=lambda b0, b1: undone(b0, b1, cons, spec))
-    if wl and wl["moved"]:
+    from . import fastplace as FAST, modules as MOD    # opt-in [flow.fastplace]: the whole placement annealed, kept only when no rule or cost is worse
+    fast = FAST.stage_step(out, cons, spec, fixed=MOD.fixed_set, check=lambda p: fanout_blocked(p, cons, spec), refuse=lambda b0, b1: undone(b0, b1, cons, spec))
+    if (wl and wl["moved"]) or (fast and fast["moved"]):
         Bn = RD.load(out)
     rp = os.path.splitext(out)[0] + ".floorplan.json"
     json.dump({"history": [{k: v for k, v in h.items() if k != "blocked"} for h in history], "final": best["tag"], "placed_first": main_parts, "partial": AN.partial(cons)}, open(rp, "w"), indent=1, default=str)

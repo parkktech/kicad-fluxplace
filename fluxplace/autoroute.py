@@ -27,6 +27,40 @@ def is_ground(net):
     return bool(GROUND.match(net.rsplit("/", 1)[-1]))
 
 
+def nets_plus(count, *out):
+    """Nets X+ whose partner X- is there too, both with a connection to make; not supplies, laid nets or declared single nets."""
+    ok = lambda n: count.get(n, 0) > 1 and not is_ground(n) and not any(n in o for o in out)       # noqa: E731
+    return sorted(n for n in count if n.endswith("+") and ok(n) and ok(n[:-1] + "-"))
+
+
+def _tie_parts(f, ps, k, ring):
+    """[(net, points)] of a net-tie bar: the half beside the pads of each of its two nets belongs to that net, as KiCad's check sees it.
+    Anything else that is drawn in copper has no net."""
+    import pcbnew
+    whole, mm = [("", ring(ps.Outline(k)))], pcbnew.ToMM
+    at = {}
+    for p in f.Pads() if f is not None and f.IsNetTie() else []:
+        at.setdefault(p.GetNetname(), []).append((p.GetPosition().x, p.GetPosition().y))
+    if len(at) != 2 or not all(any(ps.Collide(pcbnew.VECTOR2I(*xy)) for xy in v) for v in at.values()):
+        return whole
+    (na, a), (nc, c) = ((n, tuple(sum(q[i] for q in v) / len(v) for i in (0, 1))) for n, v in at.items())
+    m, far = ((a[0] + c[0]) / 2, (a[1] + c[1]) / 2), pcbnew.FromMM(100)
+    ln = math.hypot(a[0] - c[0], a[1] - c[1])
+    if mm(int(ln)) < 0.2:
+        return whole
+    out = []
+    for net, p, q in ((na, a, c), (nc, c, a)):
+        u = ((p[0] - q[0]) / ln, (p[1] - q[1]) / ln)
+        s = (m[0] + u[0] * pcbnew.FromMM(0.1), m[1] + u[1] * pcbnew.FromMM(0.1))
+        half = pcbnew.SHAPE_POLY_SET()
+        half.NewOutline()
+        for i, j in ((0, -1), (1, -1), (1, 1), (0, 1)):
+            half.Append(int(s[0] + far * (i * u[0] - j * u[1])), int(s[1] + far * (i * u[1] + j * u[0])))
+        half.BooleanIntersection(ps)
+        out += [(net, ring(half.Outline(i))) for i in range(half.OutlineCount())]
+    return out
+
+
 def config(cons):
     return ((cons or {}).get("flow") or {}).get("autoroute") or {}
 
@@ -102,6 +136,8 @@ def export(board, txt, cons):
     pairs = {}
     for a, c in G.diff_pairs(sorted(n for n in count if n and size(n) > 1 and n not in fixed), exclude=C.not_pairs(cons)).items():
         pairs[a], pairs[c] = c, a
+    for a in nets_plus(count, fixed, rails, C.not_pairs(cons)):       # X+ / X- as KiCad pairs them
+        pairs[a], pairs[a[:-1] + "-"] = a[:-1] + "-", a
     nets = sorted(n for n in count if n and n not in fixed)
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
@@ -146,9 +182,9 @@ def export(board, txt, cons):
             m = (1 << len(ids)) - 1 if via else 1 << ids.index(t.GetLayer())
             c = t.GetPosition() if via else t.GetCenter()
             lines.append(f"PAD @lock _ {name(t.GetNetname())} {m} {mm(t.GetDrillValue()) if via else 0:.3f} 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(ring(ps.Outline(0))))
-    drawn = [(d, "") for d in b.GetDrawings()] + [(d, "") for f in b.GetFootprints() for d in f.GraphicalItems()]
-    drawn += [(z, z.GetNetname()) for f in b.GetFootprints() for z in f.Zones() if not z.GetIsRuleArea()]
-    for d, net in drawn:                                             # copper that is no pad: antennas, net-tie shapes, logos, text
+    drawn = [(d, None, "") for d in b.GetDrawings()] + [(d, f, "") for f in b.GetFootprints() for d in f.GraphicalItems()]
+    drawn += [(z, None, z.GetNetname()) for f in b.GetFootprints() for z in f.Zones() if not z.GetIsRuleArea()]
+    for d, f, net in drawn:                                             # copper that is no pad: antennas, net-tie shapes, logos, text
         for i, l in enumerate(ids):
             if not d.IsOnLayer(l):
                 continue
@@ -159,7 +195,8 @@ def export(board, txt, cons):
                 d.TransformShapeToPolygon(ps, l, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
             for k in range(ps.OutlineCount()):
                 c = d.GetPosition()
-                lines.append(f"PAD @copper _ {name(net)} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(ring(ps.Outline(k))))
+                for n, o in _tie_parts(f, ps, k, ring):
+                    lines.append(f"PAD @copper _ {name(n or net)} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(o))
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
@@ -280,3 +317,35 @@ def repair(base, out, cons, work, budget_s=None, log=None):
         return dict(s, status="not clean")
     GP._sidecars(base, out)
     return dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+
+
+def command(board, out, cons):
+    """`route --board B --out O` with the engine switched on: lays the board, then KiCad's own check judges the file written.
+    -> exit code: 0 = every connection made and no error, 1 = anything else.  The record goes to <out>.route.json."""
+    import collections
+    import json
+    import tempfile
+    from . import critique as CQ, drcguard as DG
+    stem = os.path.splitext(out)[0]
+    if os.path.abspath(out) == os.path.abspath(board):
+        print("route: --out must be another file than --board")
+        return 1
+    if os.path.exists(out):                                            # an older result must not pass for this one
+        os.remove(out)
+    with tempfile.TemporaryDirectory(prefix="autoroute-") as wd:
+        r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+    rec = {"engine": r, "kicad": None}
+    if os.path.exists(out):
+        d = DG.drc_json(out)
+        kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
+        rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),
+                        **{sev: {t: n for (s, t), n in sorted(kinds.items()) if s == sev} for sev in ("error", "warning")}}
+    ok = bool(rec["kicad"]) and r["status"] == "ran" and not rec["kicad"]["unconnected"] and not rec["kicad"]["error"]
+    with open(stem + ".route.json", "w") as f:
+        json.dump(rec, f, indent=1, default=str)
+    if ok:
+        CQ.request(out, stem + ".review-request.md", beside=board)
+    print(f"route: engine {json.dumps(r, default=str)}")
+    print(f"route: KiCad {json.dumps(rec['kicad'])}")
+    print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
+    return 0 if ok else 1

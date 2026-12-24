@@ -1,0 +1,444 @@
+"""fastplace: the whole placement annealed in memory (native/fastplace.rs), as a last step of `place --strategy routable` and `floorplan`.
+
+Why: the Python placers try hundreds of moves a second and mostly keep blocks where they first landed.  The engine tries about a million,
+prices overlaps while the search is warm (parts can pass each other), and uses both faces where the constraints allow it.
+
+It never decides alone.  The engine works with a simple price; the judges are the ones the flow already has: legality, the collision gate,
+the preroute findings, [[intent.*]], support distances, the fan-out of the stage, and PLAN_SCORE.  A result replaces the placement on the
+board only when PLAN_SCORE is lower and no rule is worse; otherwise the board stays and the log says why.
+
+  [flow.fastplace]
+  enable = true
+  seconds = 20      # search effort per start.  It sets a number of moves, not a clock, so a result can be repeated
+  threads = 4       # how many starts run at once (at most 8, default a quarter of the cores); never changes the result
+  starts = 8        # start 0 improves the placement on the board, the others begin warm or scattered
+  seed = 1
+  smallest = true   # also report the smallest outline the parts fit in (the board outline is never changed)
+
+Everything else is read from the board and the constraints: [placement] / [lock.at] / [[keepout]] / [[intent.*]] / [power] / [stackup].
+Parts change side only with `[placement.side] flip_cost` (the switch of the other placers) and never against `[placement.side] override`.
+Held where they stand: fixed and locked parts, edge connectors, rigid groups, and parts that carry a rule area.
+"""
+import copy
+import fnmatch
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "fastplace.rs")
+MOVES_PER_S = 400_000           # nominal engine speed: turns `seconds` into a number of moves
+GRID = 0.05
+JUDGED = 8                      # how many of the starts are measured with the flow's own score
+UNLIMITED = -1
+
+
+def config(cons):
+    return ((cons or {}).get("flow") or {}).get("fastplace") or {}
+
+
+def binary(cache=None):
+    """Path of the compiled engine, built when the source changed; None without a Rust compiler."""
+    rc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
+    if not rc:
+        return None
+    with open(SRC, "rb") as f:
+        key = hashlib.sha1(f.read()).hexdigest()[:12]
+    d = cache or os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
+    exe = os.path.join(d, "fastplace-" + key)
+    if not os.path.exists(exe):
+        os.makedirs(d, exist_ok=True)
+        tmp = f"{exe}.{os.getpid()}"
+        r = subprocess.run([rc, "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "panic=abort", "-o", tmp, SRC], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError("fastplace.rs does not compile: " + r.stderr[-2000:])
+        os.replace(tmp, exe)
+    return exe
+
+
+# ---------------------------------------------------------------- export
+def held_parts(B, cons, fixed=None):
+    """refs the engine may not move.  `fixed` = the calling stage's own list (default: the routable placer's)."""
+    from . import escapeplan as EP, intent as IT, legality as LGL, preroute as PR
+    P, it = B["parts"], IT.items(B, cons)
+    held = set(PR.fixed_parts(B, cons) if fixed is None else fixed) | set(((cons or {}).get("lock") or {}).get("at", {}))
+    held |= {r for r, p in P.items() if p.get("locked") or EP.is_mech(r) or not p["pads"]}
+    held |= {r for e in it["edge"] for r in e["refs"]} | set(LGL.edge_mounted(B, cons))
+    held |= {r for g in it["group"] for r in g["refs"]} | {r["under"] for r in it["region"] if r["under"]}
+    held |= {r for g in ((cons.get("placement") or {}).get("group") or {}).values() if isinstance(g, dict) for r in g.get("refs") or []}
+    held |= {z.get("owner") for z in B["zones"]}                       # its rule area moves with it: every other part's limits would change
+    return {r for r in held if r in P}
+
+
+def _forbidden(B, cons, L, ref):
+    """rectangles `ref` must stay out of on the side it is on now."""
+    from . import budget as BG, intent as IT
+    L.M.intent._for.pop(ref, None)
+    part = B["parts"][ref]
+    any_ = lambda globs: any(fnmatch.fnmatch(ref, g) for g in globs)                              # noqa: E731
+    out = [r for name, r in L.M.forbidden_named(ref) if not (name.startswith("hardware:") and any_(L.hw_allow))]
+    if part["tht"]:
+        out += [r for _name, r, allow in L.tht_regions if not any_(allow)]
+    for k in (cons.get("placement") or {}).get("height_region") or []:
+        h = IT.height(B, cons, ref)
+        if part["side"][0] == str(k.get("side", "B")).upper()[0] and h is not None and h > float(k["max_height_mm"]):
+            out.append(tuple(float(v) for v in k["rect"]))
+    ko = {BG.KO + k["name"]: k for k in BG.keepouts(B, cons)}
+    as_list = lambda v: [v] if isinstance(v, str) else list(v or [])                              # noqa: E731
+    for e in cons.get("separation") or []:                             # a distance to a named keep-out (between parts: IT.items has it)
+        if e.get("enabled", True) is False or e.get("min_mm") is None:
+            continue
+        for mine, other in ((as_list(e.get("a")), as_list(e.get("b"))), (as_list(e.get("b")), as_list(e.get("a")))):
+            if ref in IT.match(B["parts"], [x for x in mine if not str(x).startswith(BG.KO)]):
+                out += [tuple(v + d * float(e["min_mm"]) for v, d in zip(ko[x]["rect"], (-1, -1, 1, 1))) for x in other if x in ko and ko[x]["owner"] != ref]
+    return out
+
+
+def export(B, cons, spec=None, fixed=None, box=None):
+    """The engine's input for the board model `B`. -> (text, [ref of part 0, 1, ...]).  `box` = a smaller outline to try."""
+    from . import clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, netclass as NC, power as PW, preroute as PR
+    cons, P = cons or {}, B["parts"]
+    refs = sorted(P)
+    idx = {r: i for i, r in enumerate(refs)}
+    held = held_parts(B, cons, fixed)
+    L = LGL.Legal(B, cons, held)
+    cls = NC.classify(B, cons, spec)
+    planes = set(EP.plane_nets(B, cons, cls, EP.plan_params(cons)))
+    track, clr = float(B.get("track") or 0.15), float(B.get("clearance") or 0.15)
+    wide = PW.route_widths(cons, layers=len(B["copper"]), track_mm=track)
+    pc = cons.get("preroute") or {}                                  # the congestion check's own grid and capacity
+    f = lambda *v: " ".join(f"{x:.4f}" for x in v)                                                # noqa: E731
+    x0, y0, x1, y1 = box or B["bbox"]
+    edge = B.get("edge") or []
+    corners = {(round(p[0], 3), round(p[1], 3)) for s in edge for p in s}
+    plain = bool(box) or not edge or (len(edge) == 4 and corners == {(round(a, 3), round(b, 3)) for a in (x0, x1) for b in (y0, y1)})
+    out = [f"RULE {f(L.pclr, L.hclr if L.hole_sev['hole_clearance'] != 'ignore' else 0.0, L.M.em + 1e-4, PR.signal_layer_count(B, cons), GRID, float(pc.get('cell_mm', 2.0)), float(pc.get('utilisation', 0.7)) / 2)}",
+           f"OUTLINE {f(x0, y0, x1, y1)} {int(plain)}"]
+    # (+1e-4 on the edge margin: a part exactly on it is outside by a rounding error for the legality check)
+    out += [] if plain else [f"SEG {f(*a, *b)}" for a, b in edge]
+    nets = sorted({q["net"] for p in P.values() for q in p["pads"] if q["net"]})
+    nid = {n: i for i, n in enumerate(nets)}
+    for n in nets:
+        c = cls.get(n) or {}
+        w = 0.0 if n in planes or NC.is_ground(n) else c.get("weight", 0.0)
+        if n not in planes and c.get("class") == "rail" and not NC.is_ground(n):
+            w = max(w, 0.3)                                            # a rail without a plane is laid as tracks: it counts
+        lim = NC.effective_budget(c) if c and w > 0 else None
+        out.append(f"NET {f(w, wide.get(n, track) + clr, UNLIMITED if lim is None else lim, PR.W_HARD if c.get('class') in PR.HARD else PR.W_SOFT)}")
+    side = (cons.get("placement") or {}).get("side") or {}
+    pinned = list(side.get("override") or {})
+    may_flip = side.get("flip_cost") is not None
+    pad_no, forbid, pads = {}, [], []
+    for r in refs:
+        p, (px, py) = P[r], P[r]["pos"]
+        i, free = idx[r], r not in held
+        rel = lambda c: (c[0] - px, c[1] - py, c[2] - px, c[3] - py)                              # noqa: E731,B023
+        court = rel(p["court"])
+        room = (min(court[0], q[0]), min(court[1], q[1]), max(court[2], q[2]), max(court[3], q[3])) if (q := L.M.rel(r, p["angle"])[0]) else court
+        g = max(0.0, L.cem - L.M.em)                                   # copper may have to stay farther from the edge than courtyards
+        cu = [(q["x"] - q["ex"] - g, q["y"] - q["ey"] - g, q["x"] + q["ex"] + g, q["y"] + q["ey"] + g) for q in p["pads"]]
+        edge_ = rel(tuple(fn(c[k] for c in cu + [p["court"]]) for k, fn in enumerate((min, min, max, max))))
+        sides = sum({"F": 1, "B": 2}[s] for s in L.M.sides(r))
+        flips = free and may_flip and not p["tht"] and not any(fnmatch.fnmatch(r, x) for x in pinned)
+        out.append(f"PART {int(not free)} {int(flips)} {f(px, py, *court, *room, *edge_)} {1 if p['side'] == 'F.Cu' else 2} {sides}")
+        for k, q in enumerate(p["pads"]):
+            layers = 3 if q["tht"] else ("F.Cu" in q["layers"]) + 2 * ("B.Cu" in q["layers"])
+            if not q.get("np") and layers:
+                pad_no[r, k] = len(pad_no)
+                pads.append(f"PAD {i} {f(q['x'] - px, q['y'] - py, q['ex'], q['ey'])} {layers} {nid.get(q['net'], -1)}")
+        for h in GM.holes_of(p):
+            pads.append(f"HOLE {i} {f(h['x'] - px, h['y'] - py, h['drill'] / 2, h['drill'] / 2)} 3 {nid.get(h.get('net'), -1)}")
+        if free:
+            forbid += [f"FORBID {i} 0 {f(*z)}" for z in _forbidden(B, cons, L, r)]
+            if flips:
+                GM.flip(p)
+                forbid += [f"FORBID {i} 1 {f(*z)}" for z in _forbidden(B, cons, L, r)]
+                GM.flip(p)
+                L.M.intent._for.pop(r, None)
+    out += pads + forbid
+    num = lambda r, q: next((pad_no[r, k] for k, x in enumerate(P[r]["pads"]) if x is q and (r, k) in pad_no), None)       # noqa: E731
+    out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
+    for a in IT.items(B, cons)["away"]:
+        if a["a"] and a["b"]:
+            out.append(f"AWAY {f(a['min'])} {int(a['hard'])} " + " ".join(f"{len(v)} " + " ".join(str(idx[r]) for r in v) for v in (a["a"], a["b"])))
+    for c in CL.build(B, cons, spec)[0]:
+        own = sorted({s["ref"] for s in c["supports"]} - held - {c["ic"]})
+        if own and c["ic"] not in held:
+            out.append(f"CLUSTER {len(own) + 1} {idx[c['ic']]} " + " ".join(str(idx[r]) for r in own))
+    return "\n".join(out) + "\n", refs
+
+
+def _links(B, cons, spec, num, f):
+    """LINK records: every support at the pin it serves (and a capacitor's other end at the ground pin beside it), and [[intent.near]]."""
+    from . import clusters as CL, intent as IT, netclass as NC
+    P, out = B["parts"], []
+
+    def link(limit, weight, hard, same, steps):
+        steps = [[(num(a, p), num(b, q)) for (a, p), (b, q) in s] for s in steps]
+        steps = [[x for x in s if None not in x] for s in steps]
+        if steps and all(steps):
+            out.append(f"LINK {f(limit, weight)} {int(hard)} {int(same)} {len(steps)} "
+                       + " ".join(f"{2 * len(s)} " + " ".join(f"{a} {b}" for a, b in s) for s in steps))
+
+    for c in CL.build(B, cons, spec)[0]:
+        ic = P[c["ic"]]
+        halo = CL.HALO_MM if CL._pitch(ic) <= 0.5 else 0.0
+        for s in c["supports"]:
+            part = P[s["ref"]]
+            sp = next(q for q in part["pads"] if q["num"] == s["via"])
+            pin = next(q for q in ic["pads"] if q["num"] == s["pad"])
+            more = min(sp["ex"], sp["ey"]) + min(pin["ex"], pin["ey"]) if s["edge"] else halo      # the engine measures centre to centre
+            link(s["limit"] + more, 2.0 if s["sure"] else 1.0, s["sure"], True, [[((s["ref"], sp), (c["ic"], pin))]])
+            back = [q for q in part["pads"] if q is not sp and NC.is_ground(q["net"] or "")]
+            ground = [q for q in ic["pads"] if back and q["net"] == back[0]["net"]]
+            if len(part["pads"]) == 2 and ground:                      # the loop: supply pin, capacitor, ground pin
+                link(1e6, 0.5, False, False, [[((s["ref"], back[0]), (c["ic"], q)) for q in ground]])
+    nets = IT._signal_nets(B)
+    for n in IT.items(B, cons)["near"]:
+        for pairs in ([list(zip(n["chain"], n["chain"][1:]))] if n.get("chain") else [[(r, n["to"])] for r in n["refs"]]):
+            steps = []
+            for a, b in pairs:
+                pa, pb = P[a]["pads"], P[b]["pads"]
+                both = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+                steps.append([((a, p), (b, q)) for p in pa for q in pb if not both or (p["net"] == q["net"] and p["net"] in both)])
+            if pairs and all(a != b for a, b in pairs):
+                link(n["max"], min(4.0, n["weight"] / 5), n["hard"], False, steps)
+    return out
+
+
+# ---------------------------------------------------------------- solve
+def threads(cfg):
+    return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
+
+
+def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
+    """Runs the engine. -> ([{start, hard, cost, at: {ref: (x, y, quarter turns, flipped)}}] cheapest first, {the engine's totals})."""
+    exe = binary()
+    if exe is None:
+        raise RuntimeError("no Rust compiler")
+    txt, sol = os.path.join(workdir, tag + ".txt"), os.path.join(workdir, tag + ".sol")
+    with open(txt, "w") as fh:
+        fh.write(text)
+    starts, n = max(1, int(cfg.get("starts", 8))), threads(cfg)
+    secs = float(cfg.get("seconds", 20))
+    cap = 60 + 6 * secs * -(-starts // n)                              # only for a machine that is badly overloaded
+    p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=lambda: os.nice(19))
+    stop = threading.Timer(cap + 60, p.kill)
+    stop.start()
+    res, last = {}, ""
+    try:
+        for line in p.stdout:
+            last = line.strip() or last
+            if line.startswith("result "):
+                w = line.split()[1:]
+                res = {k: float(v) for k, v in zip(w[::2], w[1::2])}
+            elif log:
+                log("fastplace: " + line.rstrip())
+        code = p.wait()
+    finally:
+        stop.cancel()
+    if code or not res:
+        raise RuntimeError(f"the engine stopped (exit {code}): {last[:200]}")
+    sols = []
+    with open(sol) as fh:
+        for line in fh:
+            w = line.split()
+            if w[0] == "SOL":
+                sols.append({"start": int(w[1]), "hard": float(w[2]), "cost": float(w[3]), "at": {}})
+            else:
+                sols[-1]["at"][refs[int(w[1])]] = (float(w[2]), float(w[3]), int(w[4]), w[5] == "1")
+    return sols, res
+
+
+def smallest(B, cons, spec, fixed, cfg, workdir):
+    """The smallest rectangle around the held parts in which the engine still seats every part without breaking a rule. -> (w, h) mm.
+    A report for the owner of the outline: nothing is written.  Short searches, so a longer one may do better."""
+    P, held = B["parts"], held_parts(B, cons, fixed)
+    em = float((cons.get("placement") or {}).get("edge_clearance_mm", 0.3))
+    x0, y0, x1, y1 = B["bbox"]
+    keep = [P[r]["court"] for r in held] or [((x0 + x1) / 2, (y0 + y1) / 2) * 2]
+    core = (max(x0, min(c[0] for c in keep) - em), max(y0, min(c[1] for c in keep) - em),
+            min(x1, max(c[2] for c in keep) + em), min(y1, max(c[3] for c in keep) + em))
+    lo, hi = 0.0, 1.0                                                  # 0 = the held parts alone, 1 = the board as it is
+    quick = dict(cfg, seconds=min(3.0, float(cfg.get("seconds", 20))), starts=min(4, int(cfg.get("starts", 8))))
+    box = lambda t: tuple(a + (b - a) * t for a, b in zip(core, (x0, y0, x1, y1)))                # noqa: E731
+    for _ in range(5):
+        mid = (lo + hi) / 2
+        b = box(mid)
+        ok = False
+        if b[2] - b[0] > 1.0 and b[3] - b[1] > 1.0:
+            text, refs = export(B, cons, spec, fixed, box=b)
+            ok = solve(text, refs, quick, workdir, tag="smallest")[0][0]["hard"] < 1e-6
+        lo, hi = (lo, mid) if ok else (mid, hi)
+    b = box(hi)
+    return round(b[2] - b[0], 1), round(b[3] - b[1], 1)
+
+
+# ---------------------------------------------------------------- judge and apply
+def grade(B, cons, spec=None):
+    """What the flow's own checks say about a placement: {"rules": {name: count, 0 = fine}, "score": PLAN_SCORE}."""
+    from . import budget as BG, intent as IT, legality as LGL, planplace as PP, preroute as PR, wlrefine as WL
+    rules = {}
+
+    def add(name, n=1):
+        rules[name] = rules.get(name, 0) + n
+
+    for x in PR.run(B, cons, spec)[0]:
+        if x["level"] == "FAIL" or x["code"] in ("SIDE_POLICY", "HEIGHT_REGION", "PLACE_ESCAPE_UNRESERVED"):
+            add(x["code"], math.ceil(x.get("value") or 1) if x["code"] in ("SIDE_POLICY", "PLACEMENT_ILLEGAL", "PIN_ESCAPE_BLOCKED", "CONGESTION") else 1)
+    for kind, v in LGL.Legal(B, cons, ()).issues().items():
+        if v:
+            add("legality " + kind, len(v))
+    for x in LGL.collisions(B, cons):
+        if x["level"] == "FAIL":
+            add("collision gate")
+    for r in IT.check(B, cons, spec):
+        if r["met"] is not True:
+            add(f"intent {'hard' if r['hard'] else 'soft'} ({r['kind']})" if r["met"] is False else "intent not judged")
+    for r in BG.separation_rows(B, cons):
+        if r["verdict"] == "fail":
+            add("separation")
+    ps = PP.PlanState(B, cons, spec)
+    for k in ("sealed", "oversub", "no_via_site", "unreached"):
+        add("plan " + k, ps.comp[k])
+    m = WL.measure(B, cons, spec)
+    add("decoupling beyond its limit", m["decap_over"])
+    add("support beyond its limit", m["support_over"])
+    return {"rules": rules, "score": round(ps.score, 2), "hpwl_mm": m["hpwl_all_mm"], "decap_mean_mm": m["decap_mean_mm"]}
+
+
+def worse(new, old):
+    """[reasons] why `new` breaks more rules than `old`."""
+    return [f"{k} {old['rules'].get(k, 0)} -> {v}" for k, v in sorted(new["rules"].items()) if v > old["rules"].get(k, 0)]
+
+
+def poses(B, at):
+    """{ref: (x, y, angle, flipped)} of the parts a solution moves (angles as KiCad has them after the flip)."""
+    out = {}
+    for r, (x, y, turn, flip) in at.items():
+        p = B["parts"][r]
+        if flip or turn or abs(x - p["pos"][0]) > 1e-4 or abs(y - p["pos"][1]) > 1e-4:
+            out[r] = (x, y, ((180.0 - p["angle"] if flip else p["angle"]) + 90.0 * turn) % 360.0, flip)
+    return out
+
+
+def moved_board(B, mv):
+    """A copy of the model with the moves made."""
+    from . import geom as GM
+    C = copy.deepcopy(B)
+    for r, (x, y, ang, flip) in mv.items():
+        if flip:
+            GM.flip(C["parts"][r])
+        GM.place(C["parts"][r], x, y, ang)
+    return C
+
+
+def write(src, dst, mv):
+    """`src` with the moves made, as a new file; pcbnew does the flips and must agree with the model."""
+    from . import boardwrite as BW, flip as FL, routediag as RD
+    flips = sorted(r for r, m in mv.items() if m[3])
+    BW.move_file(src, dst, {r: (x, y, (180.0 - ang) % 360.0 if flip else ang) for r, (x, y, ang, flip) in mv.items()}, post=not flips)
+    if flips:
+        pre = RD.load(dst)
+        bad = FL.verify(pre, dst, flips, FL.flip_file(dst, dst, flips))
+        if bad:
+            raise RuntimeError(f"model and pcbnew disagree about a flip: {bad[0]}")
+
+
+def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, project=None):
+    """Anneal `board` and put the result in its place when the flow's checks prefer it. -> the record (`status`, `why`, `line`, ...).
+    `check(path)` -> blocked pins and `refuse(before, after)` -> a reason: the calling stage's own tests, as for the wire-length step.
+    `project` = the .kicad_pro with the board's rules when it does not lie beside `board` yet: both placements are judged by the same rules."""
+    from . import routediag as RD
+    cfg, cons, t0 = config(cons), cons or {}, time.time()
+    log = log or (lambda m: None)
+    pro = project or os.path.splitext(board)[0] + ".kicad_pro"
+    B = RD.load(board, project=pro)
+    rec = {"status": "kept the old placement", "why": "", "moved": 0}
+    if B["segs"] or B["vias"]:
+        return dict(rec, status="not applicable", why="the board already carries tracks")
+    if binary() is None:
+        return dict(rec, status="not applicable", why="no Rust compiler (rustc)")
+    if fixed is not None and callable(fixed):
+        fixed = fixed(B, cons)
+    old = grade(B, cons, spec)
+    rec.update(before=old, after=old)
+    with tempfile.TemporaryDirectory(prefix="fastplace-") as wd:
+        text, refs = export(B, cons, spec, fixed)
+        sols, res = solve(text, refs, cfg, wd, log)
+        rec.update(movable=int(res["movable"]), search_s=round(time.time() - t0, 1), repeatable=not res.get("cut"))
+        if not sols:
+            return dict(rec, status="not applicable", why="no part may move")
+        if cfg.get("smallest"):
+            rec["smallest_mm"] = smallest(B, cons, spec, fixed, cfg, wd)
+        legal = [s for s in sols if s["hard"] < 1e-6]
+        tried = []
+        for s in (legal or sols)[:JUDGED]:
+            mv = poses(B, s["at"])
+            if not mv:
+                continue
+            new = grade(moved_board(B, mv), cons, spec)
+            crowd = [k for k in new["rules"] if k.startswith("legality")]
+            why = [f"still {k[9:]}: {new['rules'][k]}" for k in crowd] or worse(new, old) or ([] if new["score"] < old["score"] - 0.005 else [f"PLAN_SCORE {old['score']:.1f} -> {new['score']:.1f}"])
+            tried.append((bool(why), new["score"], s["start"], mv, bool(crowd), why))
+        tried.sort(key=lambda t: t[:3])
+        rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5]} for t in tried]
+        if not legal and tried and all(t[4] for t in tried):           # (a hard limit nobody can meet is not a lack of room: legality decides)
+            return dict(rec, status="no room", why=f"none of {len(sols)} starts seats all {rec['movable']} movable parts legally; best start: {', '.join(tried[0][5])}")
+        for bad, _score, start, mv, _crowd, why in tried:
+            if bad:
+                break
+            cand = os.path.join(wd, "cand.kicad_pcb")
+            write(board, cand, mv)
+            for ext in (".kicad_pro", ".kicad_dru"):
+                rules, own = os.path.splitext(pro)[0] + ext, os.path.splitext(cand)[0] + ext
+                if os.path.exists(rules):
+                    shutil.copy(rules, own)
+                elif os.path.exists(own):                              # pcbnew saves a default project with a flipped part: not this board's rules
+                    os.remove(own)
+            as_written = grade(RD.load(cand, project=pro), cons, spec)  # the file, not the model, is what the flow goes on with
+            why = worse(as_written, old) or ([] if as_written["score"] < old["score"] else ["the written board scores no better"])
+            if not why and check:
+                b0, b1 = check(board), check(cand)
+                why = [f"the fan-out blocks {b1} pin(s), {b0} before"] if b1 > b0 else []
+            if not why and refuse:
+                why = [w for w in [refuse(board, cand)] if w]
+            if not why:
+                shutil.copyfile(cand, board)
+                return dict(rec, status="placed", after=as_written, start=start, moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]))
+            rec["judged"][[j["start"] for j in rec["judged"]].index(start)]["refused"] = why
+        first = rec["judged"][0] if tried else {"refused": ["no part moved"]}
+        return dict(rec, why="; ".join(first["refused"][:4]))
+
+
+def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, project=None):
+    """The hook of the placement stages: nothing without `[flow.fastplace] enable`.  Never fails the stage: on an error the board stays as it
+    was.  -> the record (also written to <board>.fastplace.json) or None."""
+    if not config(cons).get("enable"):
+        return None
+    t0 = time.time()
+    try:
+        rec = place(board, cons, spec, fixed, check, refuse, log=lambda m: print("  " + m, flush=True), project=project)
+    except Exception as e:                                             # noqa: BLE001 - an optional step never loses a placement
+        rec = {"status": "failed", "why": f"{type(e).__name__}: {str(e)[:200]}", "moved": 0}
+    rec["total_s"] = round(time.time() - t0, 1)
+    a, b = rec.get("before"), rec.get("after")
+    if rec["status"] == "placed":
+        rec["line"] = (f"fastplace: PLAN_SCORE {a['score']:.1f} -> {b['score']:.1f}, wire {a['hpwl_mm']:g} -> {b['hpwl_mm']:g} mm, {rec['moved']} part(s) moved, "
+                       f"{len(rec['flipped'])} to the other side, start {rec['start']}, {rec['total_s']:g} s")
+    else:
+        rec["line"] = f"fastplace: {rec['status']} ({rec['why']}); the placement is unchanged, {rec['total_s']:g} s"
+    if rec.get("smallest_mm"):
+        rec["line"] += "; the parts also fit in {:g} x {:g} mm (outline not changed)".format(*rec["smallest_mm"])
+    if rec.get("repeatable") is False:
+        rec["line"] += "; the time cap cut the search short: this result cannot be repeated"
+    with open(os.path.splitext(board)[0] + ".fastplace.json", "w") as fh:
+        json.dump(rec, fh, indent=1, default=str)
+    print(rec["line"], flush=True)
+    return rec

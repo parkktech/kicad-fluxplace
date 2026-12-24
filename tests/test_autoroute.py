@@ -231,6 +231,42 @@ def test_current_pour_pairs_and_grounds_are_read_as_elsewhere(tmp_path):
     assert d["USB_DP"][6] == "USB_DM" and d["USB_DM"][6] == "USB_DP" and d["SEL_P"][6] == "-"
 
 
+def test_plus_and_minus_names_are_pairs(tmp_path):
+    nets = ["LAN_TX+", "LAN_TX-", "ONE+", "PWR+", "PWR-"]
+    c = cons()
+    c["not_pairs"] = ["PWR+", "PWR-"]
+    _, rows = lines(make(tmp_path, "".join(PG.ic(f"U{i}", 4 + 8 * i, 5, nets) for i in range(2)), (18, 10), layers=2), tmp_path, c, "NET")
+    d = {w[1]: w[6] for w in rows}
+    assert d["LAN_TX+"] == "LAN_TX-" and d["LAN_TX-"] == "LAN_TX+" and {d["ONE+"], d["PWR+"], d["PWR-"]} == {"-"}
+
+
+def tie(tmp_path):
+    """Two grounds joined by a copper bar across a net tie; each side has a part to reach."""
+    bar = '(fp_rect (start -3 -0.5) (end 3 0.5) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))'
+    pads = [PG.pad("1", -2.5, 0, "GA", 1, 1), PG.pad("2", 2.5, 0, "GB", 1, 1)]
+    nt = PG.fp("NT1", 10, 5, ['(net_tie_pad_groups "1,2")', bar] + pads)
+    return make(tmp_path, nt + PG.two("R1", 4, 2, "GA", "S") + PG.two("R2", 16, 8, "S", "GB"), (20, 10), layers=2)
+
+
+def test_the_bar_of_a_net_tie_belongs_to_its_two_nets(tmp_path):
+    b = tie(tmp_path)
+    _, rows = lines(b, tmp_path, cons(), "PAD")
+    assert sorted(w[3] for w in rows if w[1] == "@copper") == ["GA", "GB"]
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and violations(out) == ({}, 0)
+
+
+@needs_rust
+@needs_cli
+def test_the_route_command_lays_the_board_and_lets_kicad_judge(tmp_path):
+    b, out = crossing(tmp_path), str(tmp_path / "laid.kicad_pcb")
+    assert AR.command(b, out, cons()) == 0
+    rec = json.load(open(tmp_path / "laid.route.json"))
+    assert rec["engine"]["status"] == "ran" and rec["kicad"]["unconnected"] == 0 and not rec["kicad"]["error"]
+    assert (tmp_path / "laid.review-request.md").exists() and violations(out) == ({}, 0)
+    assert AR.command(b, b, cons()) == 1 and os.path.exists(b)
+
+
 def test_the_count_form_of_signal_layers(tmp_path):
     c = cons()
     c["preroute"] = {"signal_layers": 2}

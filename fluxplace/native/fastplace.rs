@@ -1,0 +1,1005 @@
+// fastplace: simulated annealing of a whole placement (position, 90 degree turns, side) on both faces of a board.
+//
+// usage: fastplace IN OUT starts=8 threads=4 moves=4000000 seed=1 cap=120
+// IN is a text file written by fluxplace/fastplace.py (one record per line, see `read`); OUT lists every start, cheapest first.
+//
+// Overlaps are priced, not forbidden, while the search is warm: on a full board two parts can only trade places through each other.
+// The price rises as the search cools, and `settle` seats what still collides.  A start is bound by its number of moves, never by the
+// clock, and has its own random stream: the same input and seed give the same result with any number of threads.
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+type Rect = [f64; 4];
+
+const FRONT: u8 = 1;
+const BACK: u8 = 2;
+const ALLOWANCE: f64 = 1.0; // price of 1 mm2 of another part in the escape room of a pin row
+const FAR: f64 = 40.0; // price per mm beyond a hard limit
+const LATE: f64 = 4.0; // the same for a soft limit
+const CROWD: f64 = 10.0; // price per mm of track pitch above what a cell can carry in one direction
+
+/// A pad (or a drilled hole, with `ex` = radius) relative to the origin of its part, as the part stands on the input board.
+#[derive(Clone, Copy)]
+struct Pad {
+    part: usize,
+    x: f64,
+    y: f64,
+    ex: f64,
+    ey: f64,
+    layers: u8,
+    net: i64,
+}
+
+struct Part {
+    fixed: bool,
+    can_flip: bool,
+    x: f64,
+    y: f64,
+    court: Rect,
+    room: Rect,
+    edge: Rect,
+    body: u8,
+    sides: u8,
+    pads: Vec<usize>,
+    holes: Vec<Pad>,
+    forbid: [Vec<Rect>; 2],
+    nets: Vec<usize>,
+    links: Vec<usize>,
+    aways: Vec<usize>,
+}
+
+struct Net {
+    weight: f64,
+    width: f64,
+    limit: f64,
+    late: f64,
+    pads: Vec<usize>,
+}
+
+/// Parts that belong near each other: the length is the sum over the steps of the closest pad pair of each step.
+struct Link {
+    limit: f64,
+    weight: f64,
+    hard: bool,
+    same_side: bool,
+    steps: Vec<Vec<(usize, usize)>>,
+}
+
+struct Away {
+    min: f64,
+    hard: bool,
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Board {
+    pad_gap: f64,
+    hole_gap: f64,
+    margin: f64,
+    layers: f64,
+    grid: f64,
+    bbox: Rect,
+    plain: bool,
+    segs: Vec<Rect>,
+    parts: Vec<Part>,
+    pads: Vec<Pad>,
+    nets: Vec<Net>,
+    links: Vec<Link>,
+    aways: Vec<Away>,
+    clusters: Vec<Vec<usize>>,
+    free: HashSet<(usize, usize)>,
+    movable: Vec<usize>,
+    cell: f64,
+    share: f64, // part of a cell's width that tracks in one direction can use on one layer
+    nx: usize,
+    ny: usize,
+}
+
+/// Where a part stands: origin, quarter turns after the optional flip, and whether it changed side.
+#[derive(Clone, Copy, PartialEq)]
+struct Pose {
+    x: f64,
+    y: f64,
+    turn: u8,
+    flip: bool,
+}
+
+/// Rule violations (mm or mm2, 0 = legal) and everything else (weighted mm).
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    hard: f64,
+    soft: f64,
+}
+
+impl Cost {
+    fn add(&mut self, o: Cost) {
+        self.hard += o.hard;
+        self.soft += o.soft;
+    }
+    fn total(&self, price: f64) -> f64 {
+        self.hard * price + self.soft
+    }
+}
+
+/// xorshift64* random numbers.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Rng((z ^ (z >> 31)) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() >> 32) as usize) % n.max(1)
+    }
+    fn spread(&mut self, r: f64) -> f64 {
+        (self.unit() * 2.0 - 1.0) * r
+    }
+}
+
+/// A point of a part after its flip (left / right) and its quarter turns.
+fn turned(x: f64, y: f64, p: Pose) -> (f64, f64) {
+    let x = if p.flip { -x } else { x };
+    match p.turn & 3 {
+        0 => (x, y),
+        1 => (y, -x),
+        2 => (-x, -y),
+        _ => (-y, x),
+    }
+}
+
+/// A rectangle of a part at a pose, in board coordinates.
+fn placed(r: &Rect, p: Pose) -> Rect {
+    let (ax, ay) = turned(r[0], r[1], p);
+    let (bx, by) = turned(r[2], r[3], p);
+    [p.x + ax.min(bx), p.y + ay.min(by), p.x + ax.max(bx), p.y + ay.max(by)]
+}
+
+/// Copper or body sides after a flip.
+fn swapped(m: u8, flip: bool) -> u8 {
+    if flip {
+        ((m & FRONT) << 1) | ((m & BACK) >> 1)
+    } else {
+        m
+    }
+}
+
+/// How far two rectangles reach into each other in x and y (negative = the gap).
+fn reach(a: &Rect, b: &Rect) -> (f64, f64) {
+    (a[2].min(b[2]) - a[0].max(b[0]), a[3].min(b[3]) - a[1].max(b[1]))
+}
+
+/// Price of a forbidden overlap: a step, the way out, and the area.
+fn clash(a: &Rect, b: &Rect) -> f64 {
+    let (x, y) = reach(a, b);
+    if x > 0.001 && y > 0.001 {
+        0.5 + x.min(y) + 0.3 * x * y
+    } else {
+        0.0
+    }
+}
+
+/// Distance between two rectangles, 0 when they touch.
+fn gap(a: &Rect, b: &Rect) -> f64 {
+    let (x, y) = reach(a, b);
+    let (x, y) = ((-x).max(0.0), (-y).max(0.0));
+    (x * x + y * y).sqrt()
+}
+
+/// True when a segment passes through a rectangle.
+fn crosses(s: &Rect, r: &Rect) -> bool {
+    let (dx, dy) = (s[2] - s[0], s[3] - s[1]);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, s[0] - r[0]), (dx, r[2] - s[0]), (-dy, s[1] - r[1]), (dy, r[3] - s[1])] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            lo = lo.max(q / p);
+        } else {
+            hi = hi.min(q / p);
+        }
+    }
+    lo < hi
+}
+
+impl Board {
+    /// Price of a rectangle that must lie inside the outline, `margin` away from it.
+    fn outside(&self, r: &Rect) -> f64 {
+        let (m, b) = (self.margin - 1e-6, &self.bbox);
+        let over = (b[0] + m - r[0]).max(0.0) + (b[1] + m - r[1]).max(0.0) + (r[2] - b[2] + m).max(0.0) + (r[3] - b[3] + m).max(0.0);
+        if over > 0.0 {
+            return 1.0 + over * 2.0;
+        }
+        if self.plain {
+            return 0.0;
+        }
+        let wide = [r[0] - m, r[1] - m, r[2] + m, r[3] + m];
+        let hits = self.segs.iter().filter(|s| crosses(s, &wide)).count();
+        if hits > 0 {
+            return 2.0 + (hits as f64).min(8.0) * 0.25 + 0.1 * (r[2] - r[0]).min(r[3] - r[1]);
+        }
+        let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+        let mut inside = false;
+        for s in &self.segs {
+            if (s[1] > cy) != (s[3] > cy) && cx < s[0] + (cy - s[1]) * (s[2] - s[0]) / (s[3] - s[1]) {
+                inside = !inside;
+            }
+        }
+        if inside {
+            0.0
+        } else {
+            6.0 + 0.3 * (r[2] - r[0]) * (r[3] - r[1])
+        }
+    }
+}
+
+struct State<'a> {
+    b: &'a Board,
+    pose: Vec<Pose>,
+    court: Vec<Rect>,
+    room: Vec<Rect>,
+    all: Vec<Rect>,
+    sides: Vec<u8>,
+    pad: Vec<(f64, f64)>,
+    boxes: Vec<Rect>,
+    demand: Vec<[f64; 2]>, // per cell: mm of track pitch wanted along x and along y
+    seen_net: Vec<u32>,
+    seen_link: Vec<u32>,
+    seen_away: Vec<u32>,
+    stamp: u32,
+    nets: Vec<usize>,
+    links: Vec<usize>,
+    aways: Vec<usize>,
+}
+
+impl<'a> State<'a> {
+    fn new(b: &'a Board, pose: Vec<Pose>) -> State<'a> {
+        let n = b.parts.len();
+        let mut s = State {
+            b,
+            pose: pose.clone(),
+            court: vec![[0.0; 4]; n],
+            room: vec![[0.0; 4]; n],
+            all: vec![[0.0; 4]; n],
+            sides: vec![0; n],
+            pad: vec![(0.0, 0.0); b.pads.len()],
+            boxes: vec![[0.0; 4]; b.nets.len()],
+            demand: vec![[0.0; 2]; b.nx * b.ny],
+            seen_net: vec![0; b.nets.len()],
+            seen_link: vec![0; b.links.len()],
+            seen_away: vec![0; b.aways.len()],
+            stamp: 0,
+            nets: vec![],
+            links: vec![],
+            aways: vec![],
+        };
+        for i in 0..n {
+            s.put(i, pose[i]);
+            s.cover(i, 1.0);
+        }
+        for k in 0..b.nets.len() {
+            s.boxes[k] = s.net_box(k);
+            s.smear(k, 1.0);
+        }
+        s
+    }
+
+    /// Moves the shapes of one part.
+    fn put(&mut self, i: usize, p: Pose) {
+        let q = &self.b.parts[i];
+        self.pose[i] = p;
+        self.court[i] = placed(&q.court, p);
+        self.room[i] = placed(&q.room, p);
+        self.sides[i] = swapped(q.sides, p.flip);
+        let e = placed(&q.edge, p);
+        let (r, g) = (self.room[i], self.b.hole_gap.max(self.b.pad_gap));
+        self.all[i] = [r[0].min(e[0] - g), r[1].min(e[1] - g), r[2].max(e[2] + g), r[3].max(e[3] + g)];
+        for &k in &q.pads {
+            let (x, y) = turned(self.b.pads[k].x, self.b.pads[k].y, p);
+            self.pad[k] = (p.x + x, p.y + y);
+        }
+    }
+
+    /// Copper of a pad on the board.
+    fn copper(&self, k: usize) -> Rect {
+        let (q, (x, y)) = (&self.b.pads[k], self.pad[k]);
+        let (ex, ey) = if self.pose[q.part].turn & 1 == 1 { (q.ey, q.ex) } else { (q.ex, q.ey) };
+        [x - ex, y - ey, x + ex, y + ey]
+    }
+
+    /// Price of the holes of `i` in the courtyard, the copper and the holes of `j`.
+    fn holes(&self, i: usize, j: usize) -> f64 {
+        let (a, b) = (&self.b.parts[i], &self.b.parts[j]);
+        let mut c = 0.0;
+        for h in &a.holes {
+            let (x, y) = turned(h.x, h.y, self.pose[i]);
+            let (x, y, r) = (self.pose[i].x + x, self.pose[i].y + y, h.ex);
+            let o = [x - r, y - r, x + r, y + r];
+            c += clash(&o, &self.court[j]);
+            let at = [x, y, x, y];
+            for &k in &b.pads {
+                let q = &self.b.pads[k];
+                if q.net < 0 || q.net != h.net {
+                    let d = self.b.hole_gap + r - gap(&at, &self.copper(k));
+                    if d > 1e-6 {
+                        c += 0.5 + d;
+                    }
+                }
+            }
+            for t in &b.holes {
+                let (tx, ty) = turned(t.x, t.y, self.pose[j]);
+                let d = self.b.hole_gap + r + t.ex - (self.pose[j].x + tx - x).hypot(self.pose[j].y + ty - y);
+                if d > 1e-6 {
+                    c += 0.5 + d;
+                }
+            }
+        }
+        c
+    }
+
+    /// Price of two parts near each other: courtyards, copper, holes, and the escape room of their pins.
+    fn pair(&self, i: usize, j: usize) -> Cost {
+        let mut c = Cost::default();
+        if !self.b.free.is_empty() && self.b.free.contains(&(i.min(j), i.max(j))) {
+            return c;
+        }
+        let shared = self.sides[i] & self.sides[j] != 0;
+        let (a, b) = (&self.b.parts[i], &self.b.parts[j]);
+        if shared {
+            c.hard += clash(&self.court[i], &self.court[j]);
+            let (x, y) = reach(&self.room[i], &self.room[j]);
+            if x > 0.0 && y > 0.0 {
+                c.soft += ALLOWANCE * x * y;
+            }
+            let near = self.b.pad_gap;
+            for &p in &a.pads {
+                let r = self.copper(p);
+                let w = [r[0] - near, r[1] - near, r[2] + near, r[3] + near];
+                let (x, y) = reach(&w, &self.all[j]);
+                if x <= 0.0 || y <= 0.0 {
+                    continue;
+                }
+                let la = swapped(self.b.pads[p].layers, self.pose[i].flip);
+                for &q in &b.pads {
+                    let (x, y) = reach(&w, &self.copper(q));
+                    if x <= 0.0 || y <= 0.0 || la & swapped(self.b.pads[q].layers, self.pose[j].flip) == 0 {
+                        continue;
+                    }
+                    if self.b.pads[p].net < 0 || self.b.pads[p].net != self.b.pads[q].net {
+                        let d = near - gap(&r, &self.copper(q));
+                        if d > 1e-9 {
+                            c.hard += 0.5 + d;
+                        }
+                    }
+                }
+            }
+        }
+        if !a.holes.is_empty() {
+            c.hard += self.holes(i, j);
+        }
+        if !b.holes.is_empty() {
+            c.hard += self.holes(j, i);
+        }
+        c
+    }
+
+    /// Price of one part against the outline, its forbidden areas and every other part not in `done`.
+    fn alone(&self, i: usize, done: &[(usize, Pose)]) -> Cost {
+        let q = &self.b.parts[i];
+        let mut c = Cost::default();
+        if !q.fixed {
+            c.hard += self.b.outside(&placed(&q.edge, self.pose[i]));
+            for r in &q.forbid[self.pose[i].flip as usize] {
+                c.hard += clash(&self.court[i], r);
+            }
+        }
+        let me = self.all[i];
+        for (j, o) in self.all.iter().enumerate() {
+            let apart = (me[0] >= o[2]) | (me[2] <= o[0]) | (me[1] >= o[3]) | (me[3] <= o[1]);
+            if apart || j == i || (q.fixed && self.b.parts[j].fixed) || done.iter().any(|d| d.0 == j) {
+                continue;
+            }
+            c.add(self.pair(i, j));
+        }
+        c
+    }
+
+    fn net_box(&self, k: usize) -> Rect {
+        let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for &p in &self.b.nets[k].pads {
+            let (x, y) = self.pad[p];
+            r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+        }
+        r
+    }
+
+    /// Expected wire length of a net: half the box, more for many pins.
+    fn length(&self, k: usize) -> f64 {
+        let r = &self.boxes[k];
+        let n = self.b.nets[k].pads.len() as f64;
+        (r[2] - r[0] + r[3] - r[1]) * (1.0 + 0.06 * (n - 3.0).max(0.0)).min(2.0)
+    }
+
+    fn net_cost(&self, k: usize) -> Cost {
+        let (n, l) = (&self.b.nets[k], self.length(k));
+        Cost { hard: 0.0, soft: n.weight * l + n.late * (l - n.limit).max(0.0) }
+    }
+
+    /// Cell of a point (clamped to the board).
+    fn cell_at(&self, x: f64, y: f64) -> (usize, usize) {
+        let b = self.b;
+        let at = |v: f64, lo: f64, n: usize| (((v - lo) / b.cell).max(0.0) as usize).min(n - 1);
+        (at(x, b.bbox[0], b.nx), at(y, b.bbox[1], b.ny))
+    }
+
+    /// Changes the demand of the cells x0..=x1 of row y. -> change of the crowding price
+    fn load(&mut self, y: usize, x0: usize, x1: usize, add: [f64; 2]) -> f64 {
+        let room = self.b.share * self.b.cell * self.b.layers;
+        let free = 0.9 * room;
+        let price = |d: f64| if d > free { CROWD * (d - free) * (1.0 + (d - free) / room) } else { 0.0 };
+        let mut change = 0.0;
+        for d in &mut self.demand[y * self.b.nx + x0..=y * self.b.nx + x1] {
+            let new = [d[0] + add[0], d[1] + add[1]];
+            if d[0].max(d[1]).max(new[0]).max(new[1]) > free {
+                change += price(new[0]) + price(new[1]) - price(d[0]) - price(d[1]);
+            }
+            *d = new;
+        }
+        change
+    }
+
+    /// Adds (sign 1) or removes (sign -1) the tracks a net needs, at their true width, spread over the cells of its box.  Counted as the
+    /// congestion check of the flow counts them: an edge fills every cell of its run along x and of its run along y, and one that stays in
+    /// a row fills that cell twice. -> change of the crowding price
+    fn smear(&mut self, k: usize, sign: f64) -> f64 {
+        let (r, n) = (self.boxes[k], &self.b.nets[k]);
+        if n.weight <= 0.0 {
+            return 0.0;
+        }
+        let ((x0, y0), (x1, y1)) = (self.cell_at(r[0], r[1]), self.cell_at(r[2], r[3]));
+        let (nx, ny, pins) = ((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64, n.pads.len() as f64);
+        let longer = 1.0 + 0.06 * (pins - 3.0).max(0.0); // a tree over many pins is longer than half its box
+        let short = 0.5 * (pins - 2.0).max(0.0); // and its edges inside one cell count too
+        let (h, v) = if y0 == y1 { (nx * longer + 1.0 + 2.0 * short, 0.0) } else { (nx * longer + short, ny * longer + short) };
+        let one = sign * n.width / (nx * ny);
+        let mut change = 0.0;
+        for y in y0..=y1 {
+            change += self.load(y, x0, x1, [one * h, one * v]);
+        }
+        change
+    }
+
+    /// The same for the room that the pads of a part take from the tracks.
+    fn cover(&mut self, part: usize, sign: f64) -> f64 {
+        let b = self.b;
+        let mut change = 0.0;
+        for &p in &b.parts[part].pads {
+            let q = &b.pads[p];
+            let layers = if q.layers == FRONT | BACK { b.layers } else { 1.0 };
+            let take = sign * 4.0 * q.ex * q.ey * layers * b.share / b.cell;
+            let (x, y) = self.cell_at(self.pad[p].0, self.pad[p].1);
+            change += self.load(y, x, x, [take, take]);
+        }
+        change
+    }
+
+    fn link_cost(&self, k: usize) -> Cost {
+        let l = &self.b.links[k];
+        let (mut d, mut limit) = (0.0, l.limit);
+        for s in &l.steps {
+            let mut best = f64::MAX;
+            for &(p, q) in s {
+                let (a, b) = (self.pad[p], self.pad[q]);
+                best = best.min((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1));
+            }
+            d += best.sqrt();
+        }
+        if l.same_side {
+            let (p, q) = l.steps[0][0];
+            let side = |k: usize| {
+                let i = self.b.pads[k].part;
+                swapped(self.b.parts[i].body, self.pose[i].flip)
+            };
+            if side(p) != side(q) {
+                limit = limit.min(0.9); // under the pin or not at all
+            }
+        }
+        let over = (d - limit).max(0.0);
+        let step = if over > 1e-6 { 1.0 } else { 0.0 };
+        Cost { hard: 0.0, soft: l.weight * d + if l.hard { FAR * (step + over) } else { LATE * (step + over) } }
+    }
+
+    fn away_cost(&self, k: usize) -> Cost {
+        let w = &self.b.aways[k];
+        let mut c = 0.0;
+        for &i in &w.a {
+            for &j in &w.b {
+                if i != j && !(self.b.parts[i].fixed && self.b.parts[j].fixed) {
+                    let d = w.min - gap(&self.court[i], &self.court[j]);
+                    if d > 1e-6 {
+                        c += 0.5 + d;
+                    }
+                }
+            }
+        }
+        if w.hard {
+            Cost { hard: c, soft: 0.0 }
+        } else {
+            Cost { hard: 0.0, soft: LATE * c }
+        }
+    }
+
+    /// Price of everything the parts of a move touch, congestion left out.
+    fn local(&self, moves: &[(usize, Pose)]) -> Cost {
+        let mut c = Cost::default();
+        for (n, m) in moves.iter().enumerate() {
+            c.add(self.alone(m.0, &moves[..n]));
+        }
+        for &k in &self.nets {
+            c.add(self.net_cost(k));
+        }
+        for &k in &self.links {
+            c.add(self.link_cost(k));
+        }
+        for &k in &self.aways {
+            c.add(self.away_cost(k));
+        }
+        c
+    }
+
+    /// Moves the parts and returns the change of the price; the same call with the old poses takes it back.
+    fn step(&mut self, moves: &[(usize, Pose)]) -> Cost {
+        self.stamp += 1;
+        self.nets.clear();
+        self.links.clear();
+        self.aways.clear();
+        for m in moves {
+            let q = &self.b.parts[m.0];
+            for (list, seen, out) in [
+                (&q.nets, &mut self.seen_net, &mut self.nets),
+                (&q.links, &mut self.seen_link, &mut self.links),
+                (&q.aways, &mut self.seen_away, &mut self.aways),
+            ] {
+                for &k in list {
+                    if seen[k] != self.stamp {
+                        seen[k] = self.stamp;
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        let old = self.local(moves);
+        let mut crowd = 0.0;
+        for n in 0..self.nets.len() {
+            crowd += self.smear(self.nets[n], -1.0);
+        }
+        for m in moves {
+            crowd += self.cover(m.0, -1.0);
+            self.put(m.0, m.1);
+            crowd += self.cover(m.0, 1.0);
+        }
+        for n in 0..self.nets.len() {
+            let k = self.nets[n];
+            self.boxes[k] = self.net_box(k);
+            crowd += self.smear(k, 1.0);
+        }
+        let new = self.local(moves);
+        Cost { hard: new.hard - old.hard, soft: new.soft - old.soft + crowd }
+    }
+
+    /// Price of the whole board from scratch.
+    fn full(&mut self) -> Cost {
+        self.demand.iter_mut().for_each(|d| *d = [0.0; 2]);
+        let mut c = Cost::default();
+        for i in 0..self.b.parts.len() {
+            c.soft += self.cover(i, 1.0);
+        }
+        for k in 0..self.b.nets.len() {
+            self.boxes[k] = self.net_box(k);
+            c.soft += self.smear(k, 1.0);
+            c.add(self.net_cost(k));
+        }
+        for k in 0..self.b.links.len() {
+            c.add(self.link_cost(k));
+        }
+        for k in 0..self.b.aways.len() {
+            c.add(self.away_cost(k));
+        }
+        let mut done: Vec<(usize, Pose)> = vec![];
+        for &i in &self.b.movable {
+            c.add(self.alone(i, &done));
+            done.push((i, self.pose[i]));
+        }
+        c
+    }
+
+    /// Proposes a move: the parts it touches with their new poses.
+    fn propose(&self, rng: &mut Rng, span: f64, moves: &mut Vec<(usize, Pose)>) {
+        let b = self.b;
+        moves.clear();
+        let i = b.movable[rng.below(b.movable.len())];
+        let (p, kind) = (self.pose[i], rng.below(100));
+        if kind < 10 {
+            // two parts trade places
+            let j = b.movable[rng.below(b.movable.len())];
+            if i != j {
+                let mid = |k: usize| ((self.court[k][0] + self.court[k][2]) / 2.0, (self.court[k][1] + self.court[k][3]) / 2.0);
+                let ((ax, ay), (bx, by), q) = (mid(i), mid(j), self.pose[j]);
+                moves.push((i, self.snap(Pose { x: p.x + bx - ax, y: p.y + by - ay, ..p })));
+                moves.push((j, self.snap(Pose { x: q.x + ax - bx, y: q.y + ay - by, ..q })));
+            }
+        } else if kind < 25 {
+            // a turn about the middle of the courtyard
+            let q = Pose { turn: (p.turn + 1 + rng.below(3) as u8) & 3, ..p };
+            moves.push((i, self.snap(self.centred(i, q))));
+        } else if kind < 31 {
+            // the other side
+            if b.parts[i].can_flip {
+                let q = Pose { turn: rng.below(4) as u8, flip: !p.flip, ..p };
+                moves.push((i, self.snap(self.centred(i, q))));
+            }
+        } else if kind < 46 {
+            // next to something it is connected to
+            if let Some((mine, other)) = self.partner(i, rng) {
+                let mut q = Pose { turn: rng.below(4) as u8, ..p };
+                if b.parts[i].can_flip && rng.below(4) == 0 {
+                    q.flip = !q.flip;
+                }
+                let (x, y) = turned(b.pads[mine].x, b.pads[mine].y, q);
+                let (tx, ty) = self.pad[other];
+                q.x = tx - x + rng.spread(4.0);
+                q.y = ty - y + rng.spread(4.0);
+                moves.push((i, self.snap(q)));
+            }
+        } else if kind < 60 && !b.clusters.is_empty() {
+            // a part with everything that serves it
+            let c = &b.clusters[rng.below(b.clusters.len())];
+            let (h, turn) = (self.pose[c[0]], rng.below(3));
+            let (dx, dy) = (rng.spread(span), rng.spread(span));
+            for &k in c {
+                let q = self.pose[k];
+                let (x, y, t) = match turn {
+                    0 => (q.y - h.y, h.x - q.x, 1),
+                    1 => (h.y - q.y, q.x - h.x, 3),
+                    _ => (q.x - h.x, q.y - h.y, 0),
+                };
+                moves.push((k, self.snap(Pose { x: h.x + x + dx, y: h.y + y + dy, turn: (q.turn + t) & 3, flip: q.flip })));
+            }
+        } else {
+            let q = Pose { x: p.x + rng.spread(span), y: p.y + rng.spread(span), ..p };
+            moves.push((i, self.snap(q)));
+        }
+    }
+
+    /// The pose moved so that the courtyard keeps its middle.
+    fn centred(&self, i: usize, q: Pose) -> Pose {
+        let (now, new) = (&self.court[i], placed(&self.b.parts[i].court, q));
+        Pose { x: q.x + (now[0] + now[2] - new[0] - new[2]) / 2.0, y: q.y + (now[1] + now[3] - new[1] - new[3]) / 2.0, ..q }
+    }
+
+    fn snap(&self, p: Pose) -> Pose {
+        let g = self.b.grid;
+        Pose { x: (p.x / g).round() * g, y: (p.y / g).round() * g, ..p }
+    }
+
+    /// A pad of part `i` and the pad of another part it should be close to.
+    fn partner(&self, i: usize, rng: &mut Rng) -> Option<(usize, usize)> {
+        let q = &self.b.parts[i];
+        let n = rng.below(q.links.len() * 2 + q.nets.len()); // a link counts double
+        if n < q.links.len() * 2 {
+            let s = &self.b.links[q.links[n / 2]].steps;
+            for step in s.iter().cycle().skip(rng.below(s.len())).take(s.len()) {
+                let (p, o) = step[rng.below(step.len())];
+                if self.b.pads[p].part == i {
+                    return Some((p, o));
+                }
+                if self.b.pads[o].part == i {
+                    return Some((o, p));
+                }
+            }
+            return None;
+        }
+        let pads = &self.b.nets[*q.nets.get(n - q.links.len() * 2)?].pads;
+        let mine = *pads.iter().find(|&&p| self.b.pads[p].part == i)?;
+        let other = pads[rng.below(pads.len())];
+        (self.b.pads[other].part != i).then_some((mine, other))
+    }
+
+    /// Seats every part that still breaks a rule at the cheapest legal place around it.
+    fn settle(&mut self, price: f64) {
+        for _ in 0..6 {
+            let mut bad: Vec<usize> = self.b.movable.iter().copied().filter(|&i| self.breaks(i)).collect();
+            if bad.is_empty() {
+                return;
+            }
+            bad.sort_by(|&i, &j| area(&self.court[i]).total_cmp(&area(&self.court[j])));
+            for i in bad {
+                if !self.breaks(i) {
+                    continue;
+                }
+                let (home, mut best, mut found) = (self.pose[i], 0.0, None);
+                for ring in 0..60i32 {
+                    for (u, v) in around(ring) {
+                        for turn in 0..4u8 {
+                            let r = ring as f64 * 0.4;
+                            let q = self.centred(i, Pose { turn, ..home });
+                            let q = self.snap(Pose { x: q.x + u * r, y: q.y + v * r, ..q });
+                            let d = self.step(&[(i, q)]).total(price);
+                            self.step(&[(i, home)]);
+                            if d < best - 1e-9 {
+                                (best, found) = (d, Some(q));
+                            }
+                        }
+                    }
+                    if ring > 4 && found.is_some_and(|q| self.fits(i, home, q)) {
+                        break;
+                    }
+                }
+                if let Some(q) = found {
+                    self.step(&[(i, q)]);
+                }
+            }
+        }
+    }
+
+    /// True when a part breaks a rule where it stands.
+    fn breaks(&self, i: usize) -> bool {
+        self.alone(i, &[]).hard + self.b.parts[i].aways.iter().map(|&k| self.away_cost(k).hard).sum::<f64>() > 0.0
+    }
+
+    /// True when a part would break no rule at `q`; it stays at `home`.
+    fn fits(&mut self, i: usize, home: Pose, q: Pose) -> bool {
+        self.step(&[(i, q)]);
+        let ok = !self.breaks(i);
+        self.step(&[(i, home)]);
+        ok
+    }
+}
+
+fn area(r: &Rect) -> f64 {
+    (r[2] - r[0]) * (r[3] - r[1])
+}
+
+/// Directions to try on a ring: the square ring of radius `n`, in steps that keep about 0.4 mm between the points.
+fn around(n: i32) -> Vec<(f64, f64)> {
+    if n == 0 {
+        return vec![(0.0, 0.0)];
+    }
+    let (r, by) = (n as f64, (n / 6).max(1) as usize);
+    let mut out = vec![];
+    for k in (-n..n).step_by(by) {
+        let t = k as f64 / r;
+        out.extend([(t, -1.0), (1.0, t), (-t, 1.0), (-1.0, -t)]);
+    }
+    out
+}
+
+struct Result {
+    start: usize,
+    cost: Cost,
+    pose: Vec<Pose>,
+    cut: bool,
+}
+
+/// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even).
+fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Result {
+    let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
+    let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
+    let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
+    let warm = [2.0, 12.0, 40.0][if start == 0 { 0 } else { 2 - start % 2 }];
+    if start > 0 && start % 2 == 0 {
+        for &i in &b.movable {
+            let (c, turn) = (&b.parts[i].court, rng.below(4) as u8);
+            let mid = Pose { x: b.bbox[0] + rng.unit() * w, y: b.bbox[1] + rng.unit() * h, turn, flip: false };
+            pose[i] = Pose { x: mid.x - (c[0] + c[2]) / 2.0, y: mid.y - (c[1] + c[3]) / 2.0, ..mid };
+        }
+    }
+    let mut s = State::new(b, pose);
+    let price = |f: f64| 4.0 * 20f64.powf(f); // of a rule violation, over the run
+    let last = price(1.0);
+    let rounds = 200;
+    let mut plan: Vec<(usize, Pose)> = vec![];
+    let mut back: Vec<(usize, Pose)> = vec![];
+    let mut cut = false;
+    // the input itself is the result to beat
+    let mut best = (f64::MAX, s.pose.clone());
+    if start == 0 {
+        best.0 = s.full().total(last);
+    }
+    for round in 0..rounds {
+        let f = round as f64 / (rounds - 1) as f64;
+        let (heat, now) = (warm * (0.05f64 / warm).powf(f), price(f));
+        let span = (w.max(h) * 0.5 * (1.0 - f).powi(2)).max(0.4);
+        for _ in 0..moves / rounds {
+            s.propose(&mut rng, span, &mut plan);
+            if plan.is_empty() {
+                continue;
+            }
+            back.clear();
+            back.extend(plan.iter().map(|m| (m.0, s.pose[m.0])));
+            let d = s.step(&plan).total(now);
+            if d > 0.0 && rng.unit() >= (-d / heat).exp() {
+                s.step(&back);
+            }
+        }
+        let cost = s.full().total(last); // from scratch: no rounding error builds up
+        if f > 0.6 && cost < best.0 {
+            best = (cost, s.pose.clone());
+        }
+        if Instant::now() > end {
+            cut = true;
+            break;
+        }
+    }
+    let mut s = State::new(b, best.1);
+    s.settle(last);
+    Result { start, cost: s.full(), pose: s.pose.clone(), cut }
+}
+
+/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE.
+fn read(path: &str) -> Board {
+    let text = std::fs::read_to_string(path).expect("input file");
+    let mut b = Board { plain: true, ..Board::default() };
+    for line in text.lines() {
+        let mut t = line.split_whitespace();
+        let Some(tag) = t.next() else { continue };
+        let v: Vec<f64> = t.map(|x| x.parse().unwrap_or_else(|_| panic!("number expected: {line}"))).collect();
+        let n = |k: usize| v[k] as usize;
+        let rect = |k: usize| -> Rect { [v[k], v[k + 1], v[k + 2], v[k + 3]] };
+        let list = |k: usize| -> Vec<usize> { v[k + 1..k + 1 + v[k] as usize].iter().map(|&x| x as usize).collect() };
+        match tag {
+            "RULE" => (b.pad_gap, b.hole_gap, b.margin, b.layers, b.grid, b.cell, b.share) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6]),
+            "OUTLINE" => (b.bbox, b.plain) = (rect(0), v[4] > 0.0),
+            "SEG" => b.segs.push(rect(0)),
+            "NET" => b.nets.push(Net { weight: v[0], width: v[1], limit: if v[2] < 0.0 { 1e9 } else { v[2] }, late: v[3], pads: vec![] }),
+            "PART" => b.parts.push(Part {
+                fixed: v[0] > 0.0,
+                can_flip: v[1] > 0.0,
+                x: v[2],
+                y: v[3],
+                court: rect(4),
+                room: rect(8),
+                edge: rect(12),
+                body: v[16] as u8,
+                sides: v[17] as u8,
+                pads: vec![],
+                holes: vec![],
+                forbid: [vec![], vec![]],
+                nets: vec![],
+                links: vec![],
+                aways: vec![],
+            }),
+            "PAD" | "HOLE" => {
+                let p = Pad { part: n(0), x: v[1], y: v[2], ex: v[3], ey: v[4], layers: v[5] as u8, net: v[6] as i64 };
+                if tag == "HOLE" {
+                    b.parts[p.part].holes.push(p);
+                } else {
+                    b.parts[p.part].pads.push(b.pads.len());
+                    if p.net >= 0 {
+                        b.nets[p.net as usize].pads.push(b.pads.len());
+                    }
+                    b.pads.push(p);
+                }
+            }
+            "FORBID" => b.parts[n(0)].forbid[n(1)].push(rect(2)),
+            "LINK" => {
+                let (mut k, mut steps) = (5, vec![]);
+                for _ in 0..n(4) {
+                    let pads = list(k);
+                    k += pads.len() + 1;
+                    steps.push(pads.chunks(2).map(|c| (c[0], c[1])).collect());
+                }
+                b.links.push(Link { limit: v[0], weight: v[1], hard: v[2] > 0.0, same_side: v[3] > 0.0, steps });
+            }
+            "AWAY" => {
+                let a = list(2);
+                b.aways.push(Away { min: v[0], hard: v[1] > 0.0, b: list(3 + a.len()), a });
+            }
+            "CLUSTER" => b.clusters.push(list(0)),
+            "FREE" => {
+                b.free.insert((n(0).min(n(1)), n(0).max(n(1))));
+            }
+            _ => panic!("unknown record {tag}"),
+        }
+    }
+    index(&mut b);
+    b
+}
+
+/// Fills in what follows from the records: which nets, links and distances each part has, and the crowding cells.
+fn index(b: &mut Board) {
+    for (k, n) in b.nets.iter_mut().enumerate() {
+        if n.pads.len() < 2 || n.weight <= 0.0 {
+            n.weight = 0.0;
+            n.late = 0.0;
+            continue;
+        }
+        for &p in &n.pads {
+            let list = &mut b.parts[b.pads[p].part].nets;
+            if list.last() != Some(&k) {
+                list.push(k);
+            }
+        }
+    }
+    for (k, l) in b.links.iter().enumerate() {
+        for &(p, q) in l.steps.iter().flatten() {
+            for i in [b.pads[p].part, b.pads[q].part] {
+                if !b.parts[i].links.contains(&k) {
+                    b.parts[i].links.push(k);
+                }
+            }
+        }
+    }
+    for (k, w) in b.aways.iter().enumerate() {
+        for &i in w.a.iter().chain(&w.b) {
+            if !b.parts[i].aways.contains(&k) {
+                b.parts[i].aways.push(k);
+            }
+        }
+    }
+    b.movable = (0..b.parts.len()).filter(|&i| !b.parts[i].fixed).collect();
+    let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
+    b.cell = b.cell.max(w.max(h) / 48.0);
+    b.nx = (w / b.cell).ceil().max(1.0) as usize;
+    b.ny = (h / b.cell).ceil().max(1.0) as usize;
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |name: &str, or: f64| -> f64 {
+        let hit = args.iter().skip(3).find_map(|a| a.strip_prefix(name)?.strip_prefix('='));
+        hit.map_or(or, |v| v.parse().expect("number"))
+    };
+    let begin = Instant::now();
+    let b = read(&args[1]);
+    if b.movable.is_empty() {
+        println!("result movable 0");
+        std::fs::write(&args[2], "").expect("output file");
+        return;
+    }
+    let (starts, moves, seed) = (opt("starts", 8.0) as usize, opt("moves", 4e6) as usize, opt("seed", 1.0) as u64);
+    let end = begin + Duration::from_secs_f64(opt("cap", 120.0));
+    let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<Result>::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..(opt("threads", 1.0) as usize).clamp(1, starts) {
+            scope.spawn(|| loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= starts {
+                    break;
+                }
+                let r = anneal(&b, k, moves, seed, end);
+                println!("start {k}: cost {:.1}, rule violations {:.3}, {:.1} s", r.cost.soft, r.cost.hard, begin.elapsed().as_secs_f64());
+                done.lock().unwrap().push(r);
+            });
+        }
+    });
+    let mut all = done.into_inner().unwrap();
+    all.sort_by(|p, q| (p.cost.hard > 1e-6).cmp(&(q.cost.hard > 1e-6)).then(p.cost.total(80.0).total_cmp(&q.cost.total(80.0))).then(p.start.cmp(&q.start)));
+    let mut out = String::new();
+    for r in &all {
+        out += &format!("SOL {} {:.4} {:.4}\n", r.start, r.cost.hard, r.cost.soft);
+        for &i in &b.movable {
+            let p = &r.pose[i];
+            out += &format!("AT {i} {:.4} {:.4} {} {}\n", p.x, p.y, p.turn, p.flip as u8);
+        }
+    }
+    std::fs::write(&args[2], out).expect("output file");
+    let cut = all.iter().filter(|r| r.cut).count();
+    println!("result movable {} starts {} cut {cut} hard {:.4} cost {:.2}", b.movable.len(), all.len(), all[0].cost.hard, all[0].cost.soft);
+}

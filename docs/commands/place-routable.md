@@ -19,6 +19,16 @@ after. Result is deterministic. `auto --pre-place routable` and
 
 See also [templates.md](templates.md) (`[placement.template.*]`, chain detection) and [floorplan-check.md](floorplan-check.md).
 
+### The whole placement at once: `[flow.fastplace]`
+
+`[flow.fastplace] enable = true` adds a last step to `place --strategy routable` and `floorplan`: a native engine (`native/fastplace.rs`, compiled with
+`rustc` on first use) anneals every free part together: position, quarter turns and, with `[placement.side] flip_cost`, the side. Its price is wire length
+at the net weights, channel demand at the true track widths, support and loop distances, and near / away / region intent. Its result replaces the placement
+only when PLAN_SCORE is lower and no rule (legality, collision gate, preroute findings, intent, support limits, fan-out) is worse; otherwise the board stays
+and the line `fastplace: ...` says why. Optional: `seconds` (20, search effort per start, turned into a number of moves so a result repeats), `threads`
+(at most 8, a quarter of the cores), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
+Held in place: fixed and locked parts, edge connectors, rigid groups, parts that carry a rule area. Record: `<board>.fastplace.json`.
+
 ### 4d. Local refinement - `place --strategy routable --refine [--seed N] [--time-limit S]`
 
 For an already good, dense placement the global rounds of `routable` can score worse than the input and

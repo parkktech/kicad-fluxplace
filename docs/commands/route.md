@@ -1,6 +1,6 @@
 # Routing: batch routing with checkpoints (`pipeline` route stage, `auto`, `compact`)
 
-Scoped routing (named nets, parts, an area, protected copper): `finish.md`. `route` itself is unchanged.
+Scoped routing (named nets, parts, an area, protected copper): `finish.md`. `route` itself is an estimate unless `[flow.autoroute]` is on (below).
 
 **Never time-box a whole-board router call; use batch routing.** The external router (KiCadRoutingTools
 `py_router`) writes its output only when a whole pass, including its end-of-pass retry / rip-up phase, has
@@ -223,6 +223,10 @@ fewer opens and no more violations; what is left goes to the usual rounds. `"sta
 `fluxplace/autoroute.py`. Unlocked tracks and areas are replaced. Locked tracks and nets of the hard lock level (RF, gated pairs, controlled)
 keep their copper. Supplies get areas on boards with more than two plane layers. Heavy supplies: compare the reported narrowest widths with the
 needed ones, the engine reports what does not fit.
+
+`fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
+written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
+and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
 
 ## Dense 2-layer boards that stay open: `[flow.negotiate]`
 
