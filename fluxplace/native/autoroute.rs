@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::
 use std::{collections::{BinaryHeap, HashMap}, env, fmt::Write as _, fs, time::Instant};
 type P2 = [f32; 2];
 const STEPS: [f32; 13] = [0.15, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]; // track widths, mm
+const SPOKE: f32 = 0.3;     // mm, width of one spoke of a thermal relief (autoroute.py writes the same)
 const FREE: u16 = 0; const WALL: u16 = u16::MAX; const EPS: f32 = 0.0005;
 struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4] }
 struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, pads: Vec<usize> }
@@ -368,7 +369,9 @@ fn main() {
     }
     let (errs, open) = check(&q, &segs, &vias, &e, &role, &pcs, npc, &pnet);
     let mut o = String::new(); for s in &segs { let _ = writeln!(o, "SEG {} {} {:.4} {:.4} {:.4} {:.4} {:.4}", q.nets[s.0].name, q.layers[s.1].name, s.2[0], s.2[1], s.3[0], s.3[1], s.4); } for v in &vias { let _ = writeln!(o, "VIA {} {:.4} {:.4} {:.4} {:.4}", q.nets[v.0].name, v.1[0], v.1[1], q.vd, q.vh); }
-    zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, if inner(z.0) { q.gap } else { base.1 }, (role[z.1] != b'0') as u8, z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
+    // how pads join an area: 0 spokes (main ground), 1 solid, 2 spokes at drilled pads only, where four of them carry the net's current
+    let joint = |i: usize| -> u8 { if role[i] == b'0' { 0 } else if pl.iter().all(|&l| 4. * SPOKE >= width(q.nets[i].amps, q.layers[l].oz, inner(l), q.rise)) { 2 } else { 1 } };
+    zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, if inner(z.0) { q.gap } else { base.1 }, joint(z.1), z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
     fs::write(&av[2], o).unwrap(); let len: f32 = segs.iter().map(|s| ((s.2[0] - s.3[0]).powi(2) + (s.2[1] - s.3[1]).powi(2)).sqrt()).sum(); let sealed = us.iter().filter(|u| u.sealed > 0).count();
     println!("result conflicts {left} sealed {sealed} blind {blind} rule_errors {errs} open {open} width_short {short} tracks {} vias {} length {:.0} mm areas {} time {:.1} s", segs.len(), vias.len(), len, zones.len(), t0.elapsed().as_secs_f32());
 }

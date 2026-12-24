@@ -65,7 +65,7 @@ def crossing(tmp_path):
     return make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + PG.two("R3", 10, 5, "A", "B"), (14, 10), layers=2)
 
 
-def supplies(tmp_path, seed=1, nx=5, ny=4):
+def supplies(tmp_path, seed=1, nx=5, ny=4, more=""):
     """Parts in a grid, every one on ground and one or two of three supplies that are mixed over the whole board, with signals to the
     neighbours: the supplies have to pass each other on two inner planes while the signal vias cut holes into them."""
     rnd = random.Random(seed)
@@ -81,7 +81,7 @@ def supplies(tmp_path, seed=1, nx=5, ny=4):
     for i, v in enumerate(nets):
         rnd.shuffle(v)
         body += PG.ic(f"U{i}", 5 + 8 * (i % nx), 5 + 8 * (i // nx), v, pitch=0.5)
-    return rules(make(tmp_path, body, (8 * nx + 2, 8 * ny + 2)))
+    return rules(make(tmp_path, body + more, (8 * nx + 2, 8 * ny + 2)))
 
 
 def run(board, tmp_path, c):
@@ -458,3 +458,22 @@ def test_a_layer_change_without_room_for_its_vias_is_counted_as_short(tmp_path):
     r, _, vias = engine(tmp_path, two((40, 20), WIDE, [("J1", "W", 20, 10, 0.6, 0.6), ("J2", "W", 20, 11.2, 0.6, 0.6, "B")] + ring))
     said = [ln for ln in r["notes"] if ln.startswith("width W ")]
     assert clean(r) and r["width_short"] == 1 and f"{vias['W']} of 5 vias at a layer change" in said[0]
+
+
+@needs_rust
+def test_a_heavy_supply_joins_its_pads_solid_and_a_light_one_with_spokes_at_drilled_pads(tmp_path):
+    parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field()
+    engine(tmp_path, heavy((64, 33), dict(LIGHT, VP=9), parts))
+    how = {ln.split()[1]: ln.split()[5] for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ")}
+    assert how["GND"] == "0" and how["VP"] == "1" and how["VA"] == "2"
+
+
+@needs_rust
+@needs_cli
+def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path):
+    pin = '(pad "{}" thru_hole circle (at {} 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
+    more = PG.fp("J1", 9, 9, [pin.format(1, -1.27, "VA"), pin.format(2, 1.27, "GND")])
+    r, out, _ = run(supplies(tmp_path, more=more), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    how = {z.GetNetname(): z.GetPadConnection() for z in pcbnew.LoadBoard(out).Zones()}
+    assert how["VA"] == pcbnew.ZONE_CONNECTION_THT_THERMAL and how["GND"] == pcbnew.ZONE_CONNECTION_THERMAL

@@ -290,7 +290,7 @@ def apply(board, sol, out, keep=()):
             z = pcbnew.ZONE(b)
             z.SetLayer(layer[w[2]]); z.SetNet(nets[w[1]]); z.SetAssignedPriority(int(w[3]))                  # noqa: E702
             z.SetLocalClearance(pcbnew.FromMM(float(w[4]))); z.SetMinThickness(pcbnew.FromMM(0.2))           # noqa: E702
-            z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL if w[5] == "1" else pcbnew.ZONE_CONNECTION_THERMAL)
+            z.SetPadConnection({"1": pcbnew.ZONE_CONNECTION_FULL, "2": pcbnew.ZONE_CONNECTION_THT_THERMAL}.get(w[5], pcbnew.ZONE_CONNECTION_THERMAL))
             z.SetThermalReliefGap(pcbnew.FromMM(0.2)); z.SetThermalReliefSpokeWidth(pcbnew.FromMM(0.3))      # noqa: E702
             z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
             z.Outline().NewOutline()
