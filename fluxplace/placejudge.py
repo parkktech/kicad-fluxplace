@@ -25,10 +25,16 @@ in it passed every rule AND was routed with zero hard faults; a size that was no
   variants = ["plain", "uncrossed", "open", "tight"]
   seeds = 1                  # per variant and beginning
   finalists = 3              # how many placements per outline are routed
+  seconds = 8                # the engine's search per outline (default: 0.08 s per movable part, 1 s at least, `seconds` above at most)
   route_seconds = 20         # the router's budget for one of them
   sizes = 5                  # how many smaller outlines are tried
+  kicad = true               # the winner is routed in full and KiCad's own check reads the result (default); false = the router's word
+  check_seconds = 60         # the router's budget for that
 
-The record names the winner with its measured numbers and every loser with the reason.
+The winner is checked as written: the gate on the file, the router's input of the file against the one that was judged, and (unless
+`kicad = false`) a full route of the file with KiCad's design rule check on it.  A smaller outline with an error there is not taken; in
+the outline as it is, the best placement KiCad passes wins, and when it passes none the best by the router's numbers stays with KiCad's
+findings in the record.  The record names the winner with its measured numbers and every loser with the reason.
 """
 import concurrent.futures as CF
 import os
@@ -118,13 +124,16 @@ def write_outline(path, box):
 class Judge:
     """The router's input of the board, written once; a candidate is that text with the pads of the moved parts moved (no board file)."""
 
-    def __init__(self, board, cons, B, held, workdir):
+    def __init__(self, board, cons, B, held, workdir, project=None):
         from . import autoroute as AR
         self.B, self.cons, self.wd, self.board = B, cons, workdir, board
+        self.rules = project or board                                  # the project whose rules count (it may lie elsewhere)
         self.cfg = dict(AR.config(cons))
         self.why = None if AR.binary() else "no Rust compiler"
-        txt = os.path.join(workdir, "judge-base.txt")
-        r = {} if self.why else AR.export(board, txt, cons)
+        txt, base = os.path.join(workdir, "judge-base.txt"), os.path.join(workdir, "judge-base.kicad_pcb")
+        if not self.why:
+            written(board, base, {}, None, self.rules)                 # read with the rules of its project beside it
+        r = {} if self.why else AR.export(base, txt, cons)
         self.why = self.why or r.get("refuse")
         if self.why:
             return
@@ -184,7 +193,7 @@ class Judge:
         with tempfile.TemporaryDirectory(prefix="judge-", dir=self.wd) as d:
             cand = keep or os.path.join(d, "cand.kicad_pcb")
             if not keep:
-                written(self.board, cand, mv, box if box and tuple(box) != tuple(self.B["bbox"]) else None, self.board)
+                written(self.board, cand, mv, box if box and tuple(box) != tuple(self.B["bbox"]) else None, self.rules)
             txt = os.path.join(d, "x.txt")
             r = AR.export(cand, txt, self.cons)
             if r.get("refuse"):
@@ -205,6 +214,30 @@ class Judge:
         shutil.rmtree(d, ignore_errors=True)
         return dict({k: int(r.get(k, 0)) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length", 0.0), seconds=r.get("time", 0.0),
                     faults=int(sum(r.get(k, 0) for k in FAULTS)), widths=sum(1 for n in notes if n.startswith("width ")))
+
+
+def kicad_check(judge, cand, seconds, threads):
+    """Route the written candidate `cand` in full and let KiCad's design rule check read it.
+    -> {"faults": the router's, "unconnected": n, "errors": {kind: n}, "bad": their sum} (a board the router cannot lay clean has no file)."""
+    import collections
+    from . import autoroute as AR, drcguard as DG
+    out = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
+    if os.path.exists(out):
+        os.remove(out)
+    cons = dict(judge.cons, flow=dict(judge.cons.get("flow") or {}, autoroute=dict(judge.cfg, seconds=seconds, threads=threads)))
+    r = AR.repair(cand, out, cons, os.path.dirname(cand), budget_s=seconds)
+    faults = int(sum(r.get(k) or 0 for k in FAULTS))
+    if not os.path.exists(out):
+        return {"faults": faults, "unconnected": None, "errors": {}, "bad": max(1, faults), "why": f"the router lays no clean board ({r.get('status')}, {faults} fault(s))"}
+    for ext in (".kicad_pro", ".kicad_dru"):                           # the rules of the candidate, not what pcbnew saved
+        if os.path.exists(os.path.splitext(cand)[0] + ext):
+            shutil.copy(os.path.splitext(cand)[0] + ext, os.path.splitext(out)[0] + ext)
+    d = DG.drc_json(out)
+    errors = dict(collections.Counter(v.get("type") for v in d.get("violations") or [] if v.get("severity") == "error"))
+    loose = len(d.get("unconnected_items") or [])
+    bad = faults + loose + sum(errors.values())
+    return {"faults": faults, "unconnected": loose, "errors": errors, "bad": bad, "vias": int(r.get("vias") or 0), "length_mm": r.get("length"),
+            "why": f"KiCad's check of the routed board: {loose} unconnected, " + (", ".join(f"{n} {k}" for k, n in sorted(errors.items())) or "no error")}
 
 
 def same_text(a, b, tol=2e-3):
@@ -280,6 +313,8 @@ def numbers(c):
         out.update(rule_misses=misses(c["grade"]), score=c["grade"]["score"])
     if c.get("routed"):
         out["routed"] = c["routed"]
+    if c.get("kicad"):
+        out["kicad"] = c["kicad"]
     return out
 
 
@@ -319,7 +354,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         return dict(rec, status="not applicable", why="no part may move")
     n = F.threads(cfg)
     with tempfile.TemporaryDirectory(prefix="tournament-") as wd:
-        judge = Judge(board, cons, B, held, wd)
+        judge = Judge(board, cons, B, held, wd, pro)
         if judge.why:                                                  # no judge, no tournament: the plain step with its own gate
             rec = F.place(board, cons, spec, fixed, check, refuse, log, project)
             rec["why"] = (rec.get("why") + "; " if rec.get("why") else "") + f"no tournament: the router cannot judge this board ({judge.why})"
@@ -328,6 +363,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         rec.update(before=old, after=old, movable=len(B["parts"]) - len(held))
         full = tuple(B["bbox"])
         finalists, secs = max(1, int(tc.get("finalists", 3))), float(tc.get("route_seconds", 20))
+        search = float(tc.get("seconds") or min(float(cfg.get("seconds", 20)), max(1.0, 0.08 * rec["movable"])))
         losers, judged, sizes = [], [], []
         lost = lambda c, why: losers.append(dict(numbers(c), reason=why))                         # noqa: E731
 
@@ -344,7 +380,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             shape = (lambda M: with_outline(M, box)) if box != full else None
             entries = starts_of(tc, small)
             text, refs = F.export(B, cons, spec, fixed, box=None if box == full else box, starts=[e[1:] for e in entries])
-            fast = dict(cfg, seconds=max(0.2, float(cfg.get("seconds", 20)) / 2)) if small else cfg
+            fast = dict(cfg, seconds=max(0.2, search / 2 if small else search))
             if small and sum((p["court"][2] - p["court"][0]) * (p["court"][3] - p["court"][1]) for p in B["parts"].values() if not p["tht"]) > 2 * area(box):
                 return []                                              # more courtyard than both sides of the box hold: no search
             sols, _res = F.solve(text, refs, fast, wd, tag=f"t{len(sizes)}")
@@ -426,12 +462,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         # --- the winner: best by what was measured, written, and checked as written
         judged.sort(key=lambda c: (key(c), c["name"]))
         rec["search_s"] = round(time.time() - t0, 1)
-        winner = None
+        cand, spare = os.path.join(wd, "cand.kicad_pcb"), os.path.join(wd, "spare.kicad_pcb")
+        winner, second, tries = None, None, 0
         for c in judged:
             if c is here:
                 winner = c
                 break
-            cand = os.path.join(wd, "cand.kicad_pcb")
             box = None if c["box"] == full else c["box"]
             written(board, cand, c["mv"], box, pro)
             W = RD.load(cand, project=pro)
@@ -453,6 +489,17 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 why = [f"the fan-out blocks {b1} pin(s), {b0} before"] if b1 > b0 else []
             if not why and refuse:
                 why = [w for w in [refuse(board, cand)] if w]
+            if not why and tc.get("kicad", True) and (box or (c["routed"]["faults"] == 0 and tries < 3)):
+                tries += 1
+                c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), n)
+                log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
+                if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
+                    why = [c["kicad"]["why"]]
+                elif c["kicad"]["bad"]:                                # the outline as it is: kept in reserve for when KiCad passes none
+                    if second is None:
+                        second = (c, as_written)
+                        shutil.copyfile(cand, spare)
+                    continue
             if why:
                 lost(c, "refused as written: " + "; ".join(why[:3]))
                 continue
@@ -460,17 +507,25 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             c["grade"] = as_written
             winner = c
             break
+        if second and (winner is None or winner is here):              # KiCad passed none: the best by the router's numbers, findings on record
+            winner, as_written = second
+            shutil.copyfile(spare, board)
+            winner["grade"] = as_written
         for c in judged:
             if c is not winner and not any(x["name"] == c["name"] and x["area_mm2"] == area(c["box"]) for x in losers):
                 more = [f"{a} {u} > {v}" for a, u, v in zip(("hard faults (router and placement rules)", "supply widths missed", "area", "vias", "length"), key(c), key(winner)) if u != v][:1]
-                lost(c, "routed, ranked behind the winner: " + (more[0] if more else "equal numbers, later name"))
+                if c.get("kicad", {}).get("bad"):
+                    lost(c, c["kicad"]["why"])
+                else:
+                    lost(c, "routed, ranked behind the winner: " + (more[0] if more and key(c) > key(winner) else "equal numbers, later name" if not more else "not tried as written"))
         w = numbers(winner)
         r = winner["routed"]
         smaller = winner["box"] != full
         rec["tournament"] = {"winner": w, "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": len(judged),
-                             "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean")),
+                             "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean and passed as written")),
                              "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
-                                      + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else ""))}
+                                      + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")
+                                      + ("; " + winner["kicad"]["why"] if winner.get("kicad") else ""))}
         if winner is here:
             return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "area", "vias", "length"), key(here))))
         mv = winner["mv"]

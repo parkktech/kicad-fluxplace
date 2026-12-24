@@ -9,7 +9,7 @@ from fluxplace import autoroute as AR, fastplace as F, routediag as RD, placejud
 
 pytestmark = pytest.mark.skipif(F.binary() is None or AR.binary() is None, reason="no Rust compiler (rustc)")
 
-FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 3}}
+FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 2}}
 
 
 @pytest.fixture(scope="module")
@@ -83,6 +83,7 @@ def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
     tn = rec["tournament"]
     assert rec["status"] == "placed" and tn["shrink"] == "not asked"
     assert tn["winner"]["routed"]["faults"] == 0 and tn["winner"]["rule_misses"] == 0
+    assert tn["winner"]["kicad"]["bad"] == 0 and tn["winner"]["kicad"]["unconnected"] == 0 and "KiCad's check" in rec["line"]
     assert tn["losers"] and all(x["reason"] for x in tn["losers"])
     assert any(x["name"] == "the board as it is" and x.get("routed") for x in tn["losers"])
     assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 3   # only the finalists reach the router
@@ -104,7 +105,7 @@ def test_outline_shrinks_only_to_a_routed_size(small, tmp_path):
     w, h = after["bbox"][2] - after["bbox"][0], after["bbox"][3] - after["bbox"][1]
     assert tn["shrink"] == "outline made smaller" and w * h < 0.8 * before["diag"] ** 2 / 2
     assert [round(w, 2), round(h, 2)] == tn["winner"]["outline_mm"]
-    assert {"outline_mm": tn["winner"]["outline_mm"], "routed_clean": True} in tn["sizes"]
+    assert {"outline_mm": tn["winner"]["outline_mm"], "routed_clean": True} in tn["sizes"] and tn["winner"]["kicad"]["bad"] == 0
     assert all(not s["routed_clean"] for s in tn["sizes"] if s["outline_mm"][0] * s["outline_mm"][1] < w * h)
     assert after["parts"]["J1"]["pos"] == before["parts"]["J1"]["pos"] and T.plain_outline(after)
     r = routed(board, cons, tmp_path)
@@ -131,9 +132,28 @@ def test_no_smaller_outline_without_a_clean_route(small, tmp_path, monkeypatch):
     rec = F.stage_step(board, cons)
     tn = rec["tournament"]
     assert RD.load(board)["bbox"] == before["bbox"]
-    assert tn["shrink"] == "no smaller outline was routed clean" and tn["winner"]["outline_mm"] == tn["sizes"][0]["outline_mm"]
+    assert tn["shrink"] == "no smaller outline was routed clean and passed as written" and tn["winner"]["outline_mm"] == tn["sizes"][0]["outline_mm"]
     assert len(tn["sizes"]) > 1 and not any(s["routed_clean"] for s in tn["sizes"][1:])
     assert any("not routed clean in" in x["reason"] for x in tn["losers"])
+
+
+def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatch):
+    """The router lays the smaller board, KiCad's check finds an error in it: that size is not taken."""
+    board, cons = fresh(small, tmp_path)
+    before = RD.load(board)
+    real = T.kicad_check
+
+    def check(judge, cand, *a):
+        r = real(judge, cand, *a)
+        if RD.load(cand)["bbox"] != before["bbox"]:
+            r.update(bad=1, errors={"starved_thermal": 1}, why="KiCad's check of the routed board: 0 unconnected, 1 starved_thermal")
+        return r
+    monkeypatch.setattr(T, "kicad_check", check)
+    rec = F.stage_step(board, G.cons(fast=dict(FAST, smallest=True)))
+    tn = rec["tournament"]
+    assert RD.load(board)["bbox"] == before["bbox"] and tn["winner"]["kicad"]["bad"] == 0
+    assert any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"] == "no smaller outline was routed clean and passed as written"
+    assert any("1 starved_thermal" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
 
 
 def test_core_box_keeps_what_may_not_move(small):
@@ -159,6 +179,25 @@ def test_no_shrink_of_an_outline_that_is_no_rectangle(small, tmp_path, monkeypat
     rec = F.stage_step(board, G.cons(fast=dict(FAST, smallest=True)))
     assert rec["tournament"]["shrink"] == "the outline is not a plain rectangle" and RD.load(board)["bbox"] == before
     assert len(rec["tournament"]["sizes"]) == 1
+
+
+def test_judged_by_the_rules_of_the_source_project(small, tmp_path):
+    """The board lies where its project file does not (`place --out`): the router's input is made with the project's rules all the same."""
+    board, cons = small
+    out = str(tmp_path / "elsewhere.kicad_pcb")
+    shutil.copyfile(board, out)
+    B = RD.load(out, project=board[:-3] + "pro")
+    held = F.held_parts(B, cons, None)
+    work = [str(tmp_path / k) for k in "abc"]                          # pcbnew remembers a project by its path: one folder each
+    for d in work:
+        os.mkdir(d)
+    there = T.Judge(out, cons, B, held, work[0], board[:-3] + "pro")
+    here = T.Judge(board, cons, RD.load(board), held, work[1])
+    alone = T.Judge(out, cons, B, held, work[2])
+    width = lambda J: {ln.split()[3] for ln in J.lines if ln.startswith("NET ")}                   # noqa: E731
+    assert there.lines == here.lines and width(there) == {"0.1300"} and width(alone) != {"0.1300"}
+    assert T.same_text(there.exported({}), "\n".join(here.lines) + "\n")
+    assert not os.path.exists(out[:-3] + "pro")
 
 
 def test_no_router_no_tournament(small, tmp_path, monkeypatch):

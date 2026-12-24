@@ -87,7 +87,9 @@ def toml(c, path):
 def board(tmp_path, ics=4, seed=1, room=4.0, name="b.kicad_pcb"):
     """-> path of a board with its project file (fine rules) beside it."""
     body, size = design(ics, seed, room)
-    p = g.board(tmp_path, body, name=name, outline=(0, 0, *size))
+    pts = [(0, 0), (size[0], 0), size, (0, size[1])]                  # drawn as lines: KiCad reads a bare rectangle as a filled one
+    edge = "".join(f'(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n' for a, b in zip(pts, pts[1:] + pts[:1]))
+    p = g.board(tmp_path, body, name=name, outline=(0, 0, *size), edge=edge)
     t = open(p).read()
     old = t[t.index("(layers (0"):t.index("\n", t.index("(layers (0"))]
     with open(p, "w") as f:
