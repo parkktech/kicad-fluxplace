@@ -533,6 +533,78 @@ def test_an_area_across_a_ground_plane_is_a_fail_of_the_plan(tmp_path):
         assert any(r.startswith("FAIL ground cut: ground on " + layer + " is in 2 pieces") for r in SP.report(cut))
 
 
+def kicad_pieces(board, layer, net="GND"):
+    """Counted here and not by the code under test: the pieces of the ground areas of the file as KiCad fills them, none dropped."""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    zones = [z for z in b.Zones() if z.GetNetname() == net and z.IsOnLayer(b.GetLayerID(layer))]
+    for z in zones:
+        z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    return sum(z.GetFilledPolysList(b.GetLayerID(layer)).OutlineCount() for z in zones)
+
+
+def frame_on(p, layer, at, hole, via=False, net="VP"):
+    """The plan with four more strips of the supply that close a square of ground of side `hole` in; `via`: a ground via in it."""
+    (x, y), h, w = at, hole / 2, hole / 2 + 1.5
+    strips = [(x - w, y - w, x + w, y - h), (x - w, y + h, x + w, y + w), (x - w, y - w, x - h, y + w), (x + h, y - w, x + w, y + w)]
+    areas = [(net, layer, [(a, b), (c, b), (c, d), (a, d)]) for a, b, c, d in strips]
+    return dict(p, areas=p["areas"] + areas, vias=p["vias"] + ([("GND", x, y)] if via else []))
+
+
+def test_ground_between_the_vias_of_a_field_is_not_left_hanging(tmp_path):
+    """Four vias round a free place of the via grid leave a spot of ground of 0.16 mm2 that KiCad fills and nothing holds."""
+    made = SB.neck(tmp_path, ground=("In1.Cu", "In6.Cu"))
+    p, _, _ = laid(tmp_path, made)
+    out = str(tmp_path / "laid.kicad_pcb")
+    assert len(p["vias"]) > 100 and [kicad_pieces(made[0], n) for n in ("In1.Cu", "In6.Cu")] == [1, 1]
+    assert [kicad_pieces(out, n) for n in ("In1.Cu", "In6.Cu")] == [1, 1]
+    assert [(g["pieces_after"], g["loose_after"]) for g in p["ground_measured"]] == [(1, 0), (1, 0)] and p["fail"] == []
+
+
+@pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 1.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
+                                                             ("In1.Cu", 2.0, True, ["ground_cut", "ground_taken"], (2, 0))])
+def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):
+    board, c = SB.across_pins(tmp_path)
+    p, _, _ = solve(tmp_path, (board, c))
+    cut = frame_on(p, layer, (42.0, 6.0), hole, via)
+    SP.lay(board, cut, str(tmp_path / "cut.kicad_pcb"), cons=c)
+    assert kicad_pieces(str(tmp_path / "cut.kicad_pcb"), layer) == 2
+    row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
+    assert [f["kind"] for f in cut["fail"] if f["layer"] == layer] == kinds and (row["pieces_after"], row["loose_after"]) == after
+    if not via:
+        assert row["parts_after"][1] < 0.5 and "is in 2 pieces (1645, 0.34 mm2), 1 before; 1 hang on no via (0.34 mm2 at 42.0, 6.0), 0 before" in cut["fail"][0]["text"]
+    said = [r for r in SP.report(cut) if r.startswith("ground " + layer)][0]
+    assert ("1 cut off and held by a via or a pad, 0 hanging on nothing" if via else "0 cut off and held by a via or a pad, 1 hanging on nothing") in said
+
+
+def test_a_branch_the_plane_cannot_give_to_reaches_what_the_other_layers_carry(tmp_path):
+    """Across the column of pins the supply would cut the plane that gives in two: the branch is planned as if that plane
+    were not named, and the width it is said to reach is the width of that plan."""
+    board, c = SB.across_pins(tmp_path)
+    p, _, _ = solve(tmp_path, (board, c))
+    plain = json.loads(json.dumps(c))
+    plain["flow"]["autoroute"]["ground_gives"] = []
+    (tmp_path / "plain").mkdir()
+    q, _, _ = solve(tmp_path / "plain", (board, plain))
+    e, f = branches(p)[0], branches(q)[0]
+    assert p["roles"]["In6.Cu"] == "R" and q["roles"]["In6.Cu"] == "G" and "In6.Cu" not in e["layers"]
+    assert (e["got"], e["vias"], e["short"]) == (f["got"], f["vias"], f["short"])
+
+
+def test_ground_the_supply_closes_off_beside_the_edge_is_joined_by_a_via(tmp_path):
+    """The supply may not take ground within the edge strip: what its area closes off there stays ground and gets a via."""
+    made = SB.edge_pocket(tmp_path)
+    p, _, _ = laid(tmp_path, made)
+    out = str(tmp_path / "laid.kicad_pcb")
+    held = [v for v in p["vias"] if v[0] == "GND"]
+    assert len(held) == 1 and 24.5 < held[0][1] < 35.5 and held[0][2] < 5.0
+    assert (kicad_pieces(made[0], "In6.Cu"), kicad_pieces(out, "In6.Cu")) == (1, 2)
+    row = next(g for g in p["ground_measured"] if g["layer"] == "In6.Cu")
+    assert (row["pieces_after"], row["loose_after"]) == (2, 0) and p["fail"] == []
+    assert next(g for g in p["ground"] if g["layer"] == "In6.Cu")["loose"] == 0
+
+
 @pytest.mark.parametrize("gives, walled, takes", [((), True, False), (("In4.Cu",), True, True), (("In4.Cu",), False, False)])
 def test_a_ground_plane_of_the_board_file_gives_area_only_when_it_is_named(tmp_path, gives, walled, takes):
     """Ground on In3 and In4, the supply's own plane on In1.  Behind a wall that only the ground planes pass, the supply gets

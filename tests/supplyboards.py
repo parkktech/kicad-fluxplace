@@ -39,9 +39,9 @@ def edge(pts):
                    for a, b in zip(pts, pts[1:] + pts[:1]))
 
 
-def keepout(x0, y0, x1, y1, layers="*.Cu"):
+def keepout(x0, y0, x1, y1, layers="*.Cu", vias="not_allowed"):
     return (f'(zone (net 0) (net_name "") (layers "{layers}") (name "wall") (hatch edge 0.5) '
-            f'(keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) '
+            f'(keepout (tracks not_allowed) (vias {vias}) (pads allowed) (copperpour not_allowed) (footprints allowed)) '
             f'(polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n')
 
 
@@ -176,12 +176,14 @@ def tree(tmp_path, loads=(6.0, 3.0, 1.5), unknown=False):
     return make(tmp_path, body, (40 + 20 * len(loads), 40 if unknown else 24)), c
 
 
-def neck(tmp_path, amps=40.0, waist=6.0):
-    """The outline itself narrows between source and load: no placement and no layer gives the width."""
+def neck(tmp_path, amps=40.0, waist=6.0, ground=()):
+    """The outline itself narrows between source and load: no placement and no layer gives the width.
+    `ground`: planes with a ground area in the file; all but the first give area."""
     a, b = 20 - waist / 2, 20 + waist / 2
     pts = [(0, 0), (30, 0), (30, a), (40, a), (40, 0), (70, 0), (70, 40), (40, 40), (40, b), (30, b), (30, 40), (0, 40)]
     body = power("U1", 14, 20, "VP", w=8.0, h=9.0) + power("U2", 56, 20, "VP", w=8.0, h=9.0)
-    return make(tmp_path, body, pts), cons({"VP": ("U1", {"U2": amps})})
+    body += "".join(ground_area(n, size=(70, 40)) for n in ground)
+    return make(tmp_path, body, pts), cons({"VP": ("U1", {"U2": amps})}, ground_gives=list(ground[1:]))
 
 
 def crowd(tmp_path, amps=20.0, moved=None):
@@ -283,6 +285,17 @@ def ground_in_file(tmp_path, gives=(), walled=False):
     wall = keepout(29, 0.2, 31, 29.8, '" "'.join(n for n in EIGHT if n not in ("In3.Cu", "In4.Cu"))) if walled else ""
     body = power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + ground_area("In3.Cu") + ground_area("In4.Cu") + ground_area("In1.Cu", net="VP") + wall
     return make(tmp_path, body, (60, 30)), cons({"VP": ("U1", {"U2": 14.0})}, **({"ground_gives": list(gives)} if gives else {}))
+
+
+def edge_pocket(tmp_path, amps=6.0):
+    """A wide wall that the supply crosses only on the ground plane that gives, in a window beside the board edge; two short
+    walls on that plane reach from the edge inward.  The supply's area closes the ground between them off: too near the edge
+    for the supply to take, so it is ground that needs a via."""
+    others = '" "'.join(n for n in EIGHT if n not in ("In1.Cu", "In6.Cu"))
+    wall = keepout(22, 0.2, 38, 29.8, others, vias="allowed") + keepout(22, 8, 38, 25, "In6.Cu")
+    notch = keepout(24, 0.2, 24.5, 5, "In6.Cu") + keepout(35.5, 0.2, 36, 5, "In6.Cu")
+    body = power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + ground_area("In1.Cu") + ground_area("In6.Cu") + wall + notch
+    return make(tmp_path, body, (60, 30)), cons({"VP": ("U1", {"U2": amps})}, ground_gives=["In6.Cu"])
 
 
 def pair_over(tmp_path, is_laid=True):

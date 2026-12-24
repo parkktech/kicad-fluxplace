@@ -206,8 +206,9 @@ def _ways(b, nets):
 
 def ground_rows(board, cons):
     """What the planner is told about the ground: PLANE rows (the planes on which the board file has an area, G with ground on
-    it, P without), GIVES rows (ground planes the constraints name in `[flow.autoroute] ground_gives`: only these give area to a
-    supply) and KEPT rows (the tracks of pairs that are laid: the ground under them stays)."""
+    it and the name of that ground, P without), a GNET row (the ground a plane without an area gets), GIVES rows (ground planes
+    the constraints name in `[flow.autoroute] ground_gives`: only these give area to a supply) and KEPT rows (the tracks of
+    pairs that are laid: the ground under them stays)."""
     import pcbnew
     from .autoroute import is_ground
     b = pcbnew.LoadBoard(board)
@@ -217,7 +218,10 @@ def ground_rows(board, cons):
     for i in ids:
         on = [z for z in zones if z.IsOnLayer(i)]
         if on:
-            rows.append(f"PLANE {b.GetLayerName(i)} {'G' if any(is_ground(z.GetNetname()) for z in on) else 'P'}")
+            ground = sorted(z.GetNetname().replace(" ", "_") for z in on if is_ground(z.GetNetname()))
+            rows.append(f"PLANE {b.GetLayerName(i)} {'G ' + ground[0] if ground else 'P'}")
+    main = _main_ground(b)
+    rows += [f"GNET {main.replace(' ', '_')}"] if main else []
     rows += [f"GIVES {n}" for n in ((cons.get("flow") or {}).get("autoroute") or {}).get("ground_gives") or []]
     return rows + [f"KEPT {a[0]:.4f} {a[1]:.4f} {c[0]:.4f} {c[1]:.4f} {w:.4f}" for _, _, a, c, w in _ways(b, set(_pairs(b, cons))) if w > 0]
 
@@ -266,7 +270,7 @@ def read(path):
                 p["roles"][d["layer"]] = d["role"]
             elif w[0] == "GROUND":
                 d = _fields(w[1:])
-                p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"])})
+                p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"]), "loose": int(d.get("loose", 0))})
             elif w[0] == "TIME":
                 p["secs"] = float(_fields(w[1:])["secs"])
     p["short"] = sorted(n for n, d in p["nets"].items() if d["short"])
@@ -472,30 +476,62 @@ def _measured(path):
     return out
 
 
-PIECE_MM2 = 1.0                                           # a scrap of ground under this is not counted as a piece of the plane
-
-
-def ground(board, layers):
-    """The ground on `layers` as KiCad fills it: {layer: {"pieces": n, "mm2": all of it, "parts": [mm2 of each piece]}}.  A
-    layer without a ground area in the file gets one over the whole board, below every other area: what the router lays there
-    after the supplies.  Nothing is written."""
-    import pcbnew
+def _main_ground(b):
+    """The ground net with the most pads (the first by name of several): what a plane without an area of its own is filled with."""
     from .autoroute import is_ground
-    b = pcbnew.LoadBoard(board)
-    ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
-    zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
     count = {}
     for f in b.GetFootprints():
         for pad in f.Pads():
             if is_ground(pad.GetNetname()):
                 count[pad.GetNetname()] = count.get(pad.GetNetname(), 0) + 1
-    main = max(sorted(count), key=count.get, default=None)
+    return max(sorted(count), key=count.get, default=None)
+
+
+def _barrels(b, net, layer):
+    """(x, y, radius) in nm of what joins the copper of `net` on `layer` to the other layers: its vias and its pads with a hole."""
+    import pcbnew
+    items = [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T]
+    items += [p for f in b.GetFootprints() for p in f.Pads() if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH]
+    out = []
+    for it in (it for it in items if it.GetNetname() == net and it.IsOnLayer(layer)):
+        box = it.GetBoundingBox()
+        out.append((it.GetPosition().x, it.GetPosition().y, min(box.GetWidth(), box.GetHeight()) // 2))
+    return out
+
+
+def _pieces(fill, barrels):
+    """Every piece of a fill: {"mm2", "at" (the middle of its box), "box", "joined": a barrel touches it}."""
+    import pcbnew
+    out = []
+    for i in range(fill.OutlineCount()):
+        ring = fill.Outline(i)
+        box = ring.BBox()
+        x0, y0, x1, y1 = box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom()
+        near = [(x, y, r) for x, y, r in barrels if x0 - r <= x <= x1 + r and y0 - r <= y <= y1 + r]
+        out.append({"mm2": round((ring.Area() - sum(fill.Hole(i, j).Area() for j in range(fill.HoleCount(i)))) / 1e12, 3),
+                    "at": (round((x0 + x1) / 2e6, 2), round((y0 + y1) / 2e6, 2)), "box": [round(v / 1e6, 2) for v in (x0, y0, x1, y1)],
+                    "joined": any(fill.Contains(pcbnew.VECTOR2I(x, y), i, r) for x, y, r in near)})
+    return out
+
+
+def ground(board, layers, clearance=0.2):
+    """The ground on `layers` as KiCad fills it: {layer: {"pieces": every piece, however small, "mm2": all of it, "parts": [mm2
+    of each piece, largest first], "loose": [the pieces that hang on nothing: not the largest, and no ground via or pad with
+    a hole touches them]}}.  A layer without a ground area in the file gets one over the whole board, below every other
+    area: what the router lays there after the supplies.  Nothing is written."""
+    import pcbnew
+    from .autoroute import is_ground
+    b = pcbnew.LoadBoard(board)
+    ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
+    zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
+    main = _main_ground(b)
     box = b.GetBoardEdgesBoundingBox()
     for name in layers:
         if main and not any(z.IsOnLayer(ids[name]) for z in zones):
             z = pcbnew.ZONE(b)
             z.SetLayer(ids[name])
             z.SetNet(b.FindNet(main))
+            z.SetLocalClearance(pcbnew.FromMM(clearance))
             z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
             z.SetMinThickness(pcbnew.FromMM(0.2))
             o = z.Outline()
@@ -511,26 +547,32 @@ def ground(board, layers):
     for name in layers:
         parts = []
         for z in (z for z in zones if z.IsOnLayer(ids[name])):
-            fill = z.GetFilledPolysList(ids[name])
-            for i in range(fill.OutlineCount()):
-                parts.append((fill.Outline(i).Area() - sum(fill.Hole(i, j).Area() for j in range(fill.HoleCount(i)))) / 1e12)
-        parts = sorted((round(a, 1) for a in parts if a >= PIECE_MM2), reverse=True)
-        out[name] = {"pieces": len(parts), "mm2": round(sum(parts), 1), "parts": parts}
+            parts += _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name]))
+        parts.sort(key=lambda d: (-d["mm2"], d["at"]))
+        out[name] = {"pieces": len(parts), "mm2": round(sum(d["mm2"] for d in parts), 1), "parts": [d["mm2"] for d in parts],
+                     "loose": [d for d in parts[1:] if not d["joined"]]}
     return out
 
 
 def _ground_verdict(p, before, after):
     """Ground counted by KiCad before and after the plan -> (one row per ground plane, the FAIL findings).  More pieces than
-    before is a FAIL on every ground plane; area of a supply on a ground plane that does not give is a FAIL."""
+    before is a FAIL on a ground plane that gives nothing; on one that gives area a piece may be cut off where a via or a pad
+    with a hole joins it to the ground, and every further piece that hangs on nothing is a FAIL.  Area of a supply on a
+    ground plane that does not give is a FAIL."""
     rows, fail = [], []
     for layer in sorted(before):
         was, now, role = before[layer], after[layer], p["roles"].get(layer, "G")
         took = sorted({net for net, on, _ in p["areas"] if on == layer})
         rows.append({"layer": layer, "gives": role == "R", "pieces_before": was["pieces"], "pieces_after": now["pieces"],
-                     "mm2_before": was["mm2"], "mm2_after": now["mm2"], "parts_after": now["parts"]})
-        if now["pieces"] > was["pieces"]:
+                     "mm2_before": was["mm2"], "mm2_after": now["mm2"], "parts_after": now["parts"],
+                     "loose_before": len(was["loose"]), "loose_after": len(now["loose"]), "loose": now["loose"]})
+        if len(now["loose"]) > len(was["loose"]) if role == "R" else now["pieces"] > was["pieces"]:
+            hang = "; ".join(f"{d['mm2']:.2f} mm2 at {d['at'][0]:.1f}, {d['at'][1]:.1f}" for d in now["loose"][:4])
+            first = now["loose"][0] if now["loose"] else {}
             fail.append({"kind": "ground_cut", "layer": layer, "nets": took, "limit": was["pieces"], "value": now["pieces"],
-                         "text": f"ground on {layer} is in {now['pieces']} pieces ({', '.join(f'{a:.0f}' for a in now['parts'][:4])} mm2), {was['pieces']} before"})
+                         "at": first.get("at"), "box": first.get("box"),
+                         "text": f"ground on {layer} is in {now['pieces']} pieces ({', '.join(f'{a:.0f}' if a >= 10 else f'{a:.2f}' for a in now['parts'][:4])} mm2), {was['pieces']} before"
+                                 + (f"; {len(now['loose'])} hang on no via ({hang}), {len(was['loose'])} before" if now["loose"] else "")})
         if took and role != "R" and now["mm2"] < was["mm2"]:
             fail.append({"kind": "ground_taken", "layer": layer, "nets": took, "limit": was["mm2"], "value": now["mm2"],
                          "text": f"{', '.join(took)} took {was['mm2'] - now['mm2']:.0f} of {was['mm2']:.0f} mm2 of the ground on {layer}, "
@@ -610,7 +652,9 @@ def report(p):
                          + (f" of the {e['asked']:.1f} mm the measurement asks" if e.get("asked", 0) > e["need"] + 0.01 else "") + (" SHORT" if e["short"] else ""))
     for g in p.get("ground_measured") or []:
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
-                     f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after, as KiCad fills it")
+                     f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after"
+                     + (f" ({g['pieces_after'] - 1 - g['loose_after']} cut off and held by a via or a pad, {g['loose_after']} hanging on nothing)"
+                        if g["pieces_after"] > 1 else "") + ", as KiCad fills it")
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
     for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
         lines += [f"supply {net}: nothing planned", f"  measured on the copper: {_verdict(p['measured'][net])}"]
@@ -625,11 +669,11 @@ def lay(board, p, out, clearance=0.2, cons=None):
     constraints, the copper KiCad filled is measured afterwards (judge): only that says which supplies are met; and the ground
     of every ground plane is counted before and after, and every pair looked under: p["ground_measured"], p["fail"]."""
     judged = sorted(n for n, r in p.get("roles", {}).items() if r in ("G", "R"))
-    before = ground(board, judged) if cons is not None else None
+    before = ground(board, judged, clearance) if cons is not None else None
     done = _put(board, p, out, clearance)
     if cons is not None:
         judge(out, cons, os.path.dirname(os.path.abspath(out)), p)
-        p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
+        p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged, clearance))
         p["fail"] += under_pairs(out, cons, p["roles"])
     return done
 
@@ -779,7 +823,7 @@ def fit(txt, board, cons, work, out, log=None, clearance=0.2, **opts):
     if p is None:
         return None
     judged = sorted(n for n, r in p["roles"].items() if r in ("G", "R"))
-    before = ground(board, judged)
+    before = ground(board, judged, clearance)
     _put(board, p, out, clearance)
     judge(out, cons, work, p)
     whole, plans = True, 1                                # whole: every supply was measured on the copper as it is on `out`
@@ -795,6 +839,6 @@ def fit(txt, board, cons, work, out, log=None, clearance=0.2, **opts):
     if not whole:
         judge(out, cons, work, p)
     p["plans"] = plans
-    p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
+    p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged, clearance))
     p["fail"] += under_pairs(out, cons, p["roles"])
     return p
