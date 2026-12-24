@@ -7,6 +7,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fluxplace import graph as G, topology as T, placement as P
 
 
+def _pcbnew():
+    """The real pcbnew, or an empty stand-in where KiCad is not installed. A stand-in set while the real one is there would stay in
+    sys.modules and break every later test file of the same process that opens a board."""
+    try:
+        import pcbnew                                          # noqa: F401
+    except ImportError:
+        import types
+        sys.modules["pcbnew"] = types.SimpleNamespace()
+
+
 def _synthetic():
     """A tiny hub board: U1 hub, two ICs each behind a connector, decaps on power only."""
     parts = {
@@ -546,8 +556,8 @@ def test_return_via_findings():
 
 def test_netlist_pin_nets():
     """replace-footprint's net truth: (ref,pin)->net from a kicadxml netlist."""
-    import types, tempfile
-    sys.modules.setdefault("pcbnew", types.SimpleNamespace())  # kicad_io layering
+    import tempfile
+    _pcbnew()  # kicad_io layering
     from fluxplace import kicad_io as IO
     xml = """<?xml version="1.0"?><export><nets>
       <net code="1" name="+3V3"><node ref="J1" pin="2"/><node ref="J1" pin="4"/>
@@ -601,8 +611,7 @@ def test_upload_package_excludes_prl():
 def test_model_registration_solver():
     """verify-models: the solver lands a synthetic connector's pin shafts on
     the footprint holes (rotation + translation + z-lift recovered)."""
-    import types
-    sys.modules.setdefault("pcbnew", types.SimpleNamespace())
+    _pcbnew()
     from fluxplace.model_verify import solve_transform, _model_to_fp, _clusters, _fit
     # synthetic model: 2x03 pin field at 3mm pitch, drawn displaced (+5,+2)
     # and needing a 2mm z-lift; 20 points per pin shaft below board
@@ -627,8 +636,7 @@ def test_model_registration_solver():
 def test_lastmile_dijkstra():
     """patch: multi-source Dijkstra crosses a wall through the gap and via
     moves respect the all-layer + via_blocked contract."""
-    import types
-    sys.modules.setdefault("pcbnew", types.SimpleNamespace())
+    _pcbnew()
     from fluxplace.patch import dijkstra, _simplify
 
     class G:                                     # 2-layer 20x20 toy grid
@@ -663,8 +671,7 @@ def test_rip_corridor():
     """rip-up: the corridor is the straight lane between the NEAREST
     (src, tgt) sample pair, sampled densely enough that a rip_r halo test
     never gaps."""
-    import types
-    sys.modules.setdefault("pcbnew", types.SimpleNamespace())
+    _pcbnew()
     from fluxplace.patch import corridor_anchors
 
     src = [(0.0, 0.0), (1.0, 0.0)]
@@ -683,8 +690,7 @@ def test_rip_corridor():
 def test_rip_soft_path():
     """rip-up v2: soft-penalty dijkstra crosses rippable copper and NAMES
     the exact items in the way; a cheap detour beats a rip."""
-    import types
-    sys.modules.setdefault("pcbnew", types.SimpleNamespace())
+    _pcbnew()
     from fluxplace.patch import dijkstra, _path_rip_ids
 
     class G:

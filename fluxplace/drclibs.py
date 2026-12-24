@@ -25,7 +25,8 @@ def env(base=None):
 
 def skipped(e):
     """whether a child environment skips the global libraries: the DRC cache keeps the two kinds of report apart"""
-    return bool(e) and any(e.get(f"KICAD{v}_FOOTPRINT_DIR") == nowhere() for v in MAJORS)
+    e = os.environ if e is None else e
+    return any(e.get(f"KICAD{v}_FOOTPRINT_DIR") == nowhere() for v in MAJORS)
 
 
 def without_checks(report):

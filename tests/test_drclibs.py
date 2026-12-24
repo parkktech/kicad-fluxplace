@@ -101,10 +101,12 @@ def test_cache_keeps_the_two_kinds_of_report_apart(case, monkeypatch):
     assert DC.question(cmd, None, {"PATH": os.environ["PATH"]})[0] == plain[0]
 
 
-def test_env_changes_only_the_library_variables():
+def test_env_changes_only_the_library_variables(monkeypatch):
     e = drclibs.env({"A": "1", "KICAD10_FOOTPRINT_DIR": "/somewhere"})
     assert e["A"] == "1" and e["KICAD10_FOOTPRINT_DIR"] == drclibs.nowhere() and not os.path.exists(drclibs.nowhere())
     assert drclibs.skipped(e) and not drclibs.skipped(None) and not drclibs.skipped({"KICAD10_FOOTPRINT_DIR": "/somewhere"})
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", drclibs.nowhere())          # no environment given = the child inherits this one
+    assert drclibs.skipped(None)
 
 
 def test_without_checks_drops_only_the_library_checks():
