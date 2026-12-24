@@ -92,7 +92,7 @@ impl Eng {
     fn put(m: &mut u16, id: u16) { if *m == FREE { *m = id } else if *m != id { *m = WALL } }
     fn route(&self, t: &mut Thr, u: &Unit) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {      // connects all terminals of the unit; None = no way at all
         let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let hs = if near2 { 0.4f32 } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let n = self.n; let nl = self.nl; let total = nl * n;
-        let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
+        let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
         let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
         let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
         let mut near: Vec<i32> = tb.iter().map(|b| gap(tb[0], *b)).collect(); let hh = self.dvh.len();
@@ -128,9 +128,11 @@ impl Eng {
                 if p >= 8 { vias.push(k as u32); q = (p as usize - 8) * n + k } else { q = (q as i64 - (DY[p as usize] as i64 * self.nx as i64 + DX[p as usize] as i64)) as usize } }
             path.reverse(); if u.plane { paths.push(path); break }
             for &q in &path { let k = q as usize % n; let r = [(k % self.nx) as i32, (k / self.nx) as i32, (k % self.nx) as i32, (k / self.nx) as i32]; for &j in &left { near[j] = near[j].min(gap(r, tb[j])) } }
-            tree.extend(&path); tree.extend(&u.terms[goal]); if path.len() > 1 { paths.push(path) } else if u.terms.len() == 2 { paths.push(path) }
+            tree.extend(&path); tree.extend(&u.terms[goal]); if path.len() > 1 || u.terms.len() == 2 { paths.push(path) } else if spot.is_empty() { spot = path }
             for &j in &left { near[j] = near[j].min(gap(tb[goal], tb[j])) }
         }
+        // points of an area that all touch are one spot: it still stands for the copper around it
+        if area && paths.is_empty() && !spot.is_empty() { paths.push(spot) }
         vias.sort(); vias.dedup(); Some((paths, vias, len))
     }
     fn stamp(&self, t: &mut Thr, u: &mut Unit) {      // which nodes this unit's copper blocks, per class; then count it in
@@ -508,11 +510,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, laid: Opt
         us.retain(|u| !u.paths.is_empty() || !u.fixed && !before);
         heavy.push(us.iter().filter(|u| u.fixed).cloned().collect());
         // narrow corridors: all at once, narrower where they cross
-        for u in us.iter_mut().filter(|u| !u.fixed) {
-            u.cls = 1;
-            t.lax = true; t.missed = 0; c.route(&mut t, u); t.lax = false;
-            if t.missed > 0 { println!("corridor {}: {} of {} points walled in", q.nets[u.net].name, t.missed, u.terms.len()) }
-        }
+        for u in us.iter_mut().filter(|u| !u.fixed) { u.cls = 1 }
         let mut left = 0;
         if !before {
             let nt = threads.min(us.len());
