@@ -19,7 +19,9 @@ Two cases per supply.  `current_a` of `[power.NET]` is the current that lasts.  
 after that many seconds: a trip limit, a start-up or a cranking peak.  The peak comes on copper that is already as warm as the
 lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
 leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
-without a time is sized as a current that lasts, and said so.
+without a time is sized as a current that lasts, and said so.  The whole peak is counted on the way to every load, since a fault
+can sit at one load; only a load whose single-load `[[dcdrop]]` row declares its own `peak_a` is measured with that one (the plan
+still gives it the copper of the whole peak).
 
 Sized by the measurement.  A plan is a proposal: fit() lays it, lets KiCad fill it and measures every supply (judge).  A set of
 loads that measures narrower than it needs is planned again for the width the fill lost (`WIDER` row), a supply whose vias
@@ -141,12 +143,23 @@ def _terminals(board, cons, layers=None):
             draws[p[0]] = None if a is None or draws.get(p[0], 0) is None else draws.get(p[0], 0) + a
         for ref, a in sorted(draws.items()):
             if a is None or a > 0:
-                rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}")
+                own = _load_peak(drows, ref)
+                rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}" + (f" {own:.4f}" if own else ""))
+                if own and peak(cons, net)[1] <= 0:
+                    notes.append((name, f"peak_a of {own:g} A at load {ref} without a peak_s of the supply: sized as a current that lasts", None))
         given, total = sum(a for a in draws.values() if a), r["current_a"] or 0.0
         if draws and None not in draws.values() and given < total * 0.99 - 0.05:
             notes.append((name, f"{total - given:.2f} A of the {total:.2f} A of the supply go to no declared load: only {given:.2f} A are planned",
                           "current_unassigned"))
     return rows, notes
+
+
+def _load_peak(drows, ref):
+    """The peak one load declares for itself: `peak_a` of its single-load [[dcdrop]] rows, summed; None unless every such row
+    of the part carries one.  Without it the load is sized for the whole peak of its supply: a fault can sit at one load."""
+    one = [d for d in drows if [str(t).split(".")[0] for t in (d["to"] if isinstance(d.get("to"), list) else [d.get("to")])] == [ref]]
+    own = [_number(d.get("peak_a")) for d in one if d.get("current_a")]
+    return sum(own) if own and all(a and a > 0 for a in own) else None
 
 
 def weights(cons, names):

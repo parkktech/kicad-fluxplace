@@ -349,10 +349,10 @@ def box(x0, y0, x1, y1, turn=0.0, about=(30.0, 30.0)):
     return "4 " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
 
-def measure(tmp_path, engine, body, amps, rule="RULE 10 0.02 1.6"):
+def measure(tmp_path, engine, body, amps, rule="RULE 10 0.02 1.6", loads=None):
     """The measurement of copper written by hand: one supply V from part A to part B.  -> (its row, its tightest set)."""
     src, dst = tmp_path / "m.in", tmp_path / "m.out"
-    src.write_text(f"{rule}\n{LAYERS}NET V {amps}\nSRC V A\nLOAD V B {amps}\n{body}")
+    src.write_text(f"{rule}\n{LAYERS}NET V {amps}\nSRC V A\n{loads or f'LOAD V B {amps}'}\n{body}")
     subprocess.run([engine[SP.JUDGE], str(src), str(dst)], check=True)
     m = SP._measured(str(dst))["V"]
     return m, SP.tightest(m)
@@ -385,6 +385,42 @@ def test_a_supply_too_large_for_cells_that_see_its_gaps_gets_no_verdict(tmp_path
     body = f"POLY V In1.Cu {box(0, 0, 400, 400)}\nPAD V A 1 In1.Cu 0 0 0 {box(0, 0, 2, 400)}\nPAD V B 1 In1.Cu 0 0 0 {box(398, 0, 400, 400)}\n"
     m, _ = measure(tmp_path, engine, body, 12.0)
     assert not m["met"] and m["why"] == "too_large_to_measure"
+
+
+def fork(branch):
+    """A source, a trunk of 20 mm and two loads behind it on 2 oz inside: B behind a branch `branch` mm wide, C behind one of 9 mm."""
+    copper = [box(10, 20, 30, 40), box(29, 20, 50, 20 + branch), box(29, 31, 50, 40)]
+    pads = [("A", box(10, 20, 12, 40)), ("B", box(48, 20, 50, 20 + branch)), ("C", box(48, 31, 50, 40))]
+    return "".join(f"POLY V In1.Cu {r}\n" for r in copper) + "".join(f"PAD V {p} 1 In1.Cu 0 0 0 {r}\n" for p, r in pads)
+
+
+def test_the_whole_peak_is_counted_on_the_way_to_one_load_unless_it_declares_its_own(tmp_path, engine):
+    """12 A that last, 6 A to each of two loads, and 30 A for 0.1 s: the fault that draws the peak can sit at one load.  The peak
+    was shared out by the lasting currents (15 A to each), and a branch of 5.5 mm passed that the whole peak heats beyond the rise.
+    The need is reckoned here from the two laws alone, as in the test of the peak."""
+    rise, oz, secs = 10.0, 2.0, 0.1
+    warm = lambda amps, mm2: (amps / (0.024 * (mm2 / 0.0254 ** 2) ** 0.725)) ** (1 / 0.44)                       # noqa: E731
+    both = lambda top, mm: warm(6.0, mm * oz * 0.035) + 1.41 * 1.72e-5 * (top ** 2 - 36.0) * secs / (3.45e-3 * (mm * oz * 0.035) ** 2)   # noqa: E731
+    alone = lambda m: next(d for d in m["sets"] if d["loads"] == ["B"])                                          # noqa: E731
+    ask = lambda loads: measure(tmp_path, engine, "PEAK V 30 0.1\n" + fork(5.5), 12.0, loads=loads)[0]             # noqa: E731
+    m = ask("LOAD V B 6\nLOAD V C 6")
+    b = alone(m)
+    assert rise - 0.2 < both(30.0, b["need_mm"]) <= rise + 0.02 and both(30.0, 5.5) > rise + 1.0 > both(15.0, 5.5) + 1.0
+    assert b["reached_mm"] <= 5.5 < b["need_mm"] and not b["met"] and (m["met"], m["why"]) == (False, "width")
+    assert b["amps"] == 6.0 and next(d for d in m["sets"] if d["loads"] == ["C"])["met"]          # 9 mm carry the whole peak
+    own = ask("LOAD V B 6 15\nLOAD V C 6")
+    assert rise - 0.2 < both(15.0, alone(own)["need_mm"]) <= rise + 0.02 and alone(own)["met"] and own["met"]
+    assert next(d for d in own["sets"] if sorted(d["loads"]) == ["B", "C"])["need_mm"] == next(d for d in m["sets"] if sorted(d["loads"]) == ["B", "C"])["need_mm"]
+
+
+def test_a_load_names_its_own_peak_in_its_row_of_the_constraints(tmp_path):
+    board, c = SB.tree(tmp_path)
+    c["power"]["VP"].update(peak_a=25, peak_s=0.1)
+    first = c["dcdrop"][0]
+    assert not [r for r in SP.terminals(board, c) if r.startswith("LOAD") and len(r.split()) > 4]
+    first["peak_a"] = 9.0
+    rows = [r.split() for r in SP.terminals(board, c) if r.startswith("LOAD")]
+    assert [r[4:] for r in rows if r[2] == first["to"]] == [["9.0000"]] and all(len(r) == 4 for r in rows if r[2] != first["to"])
 
 
 def plates(amps):

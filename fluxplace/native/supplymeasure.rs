@@ -21,7 +21,7 @@
 //! way through: a pad passes current only to the copper that touches it, the pads of a load are where its current ends.
 //!
 //! Rows in:  RULE rise plating thickness [smallest gap] | LAYER name oz inner | NET name amps | PEAK net amps secs | SRC net part |
-//!           LOAD net part amps|? | SET net part,part | POLY net layer rings (n x y ..).. | SEG net layer x0 y0 x1 y1 width |
+//!           LOAD net part amps|? [its own peak] | SET net part,part | POLY net layer rings (n x y ..).. | SEG net layer x0 y0 x1 y1 width |
 //!           VIA net x y diameter drill top bottom | PAD net part key layer drill x y rings (n x y ..)..
 //! Rows out: MSET (one per set), MNET (one per supply), TIME (per supply and in all; the only rows that differ between runs).
 use std::{collections::HashMap, env, fmt::Write as _, fs, time::Instant};
@@ -56,7 +56,7 @@ struct Pad { part: String, key: String, layer: usize, drill: f64, at: P, rings: 
 struct Via { at: P, dia: f64, drill: f64, top: usize, bot: usize }
 #[derive(Default)]
 struct Net { name: String, amps: f64, peak: (f64, f64), copper: Vec<(usize, Shape)>, pads: Vec<Pad>, vias: Vec<Via>, src: Vec<String>,
-             loads: Vec<(String, Option<f64>)>, sets: Vec<Vec<String>> }
+             loads: Vec<(String, Option<f64>, Option<f64>)>, sets: Vec<Vec<String>> }
 struct Input { rise: f64, plate: f64, thick: f64, gap: f64, layers: Vec<Layer>, nets: Vec<Net> }
 
 fn rings(w: &[&str]) -> Vec<Vec<P>> {
@@ -91,7 +91,7 @@ fn parse(text: &str) -> Input {
         match w[0] {
             "PEAK" => n.peak = (num(w[2]), num(w[3])),
             "SRC" => n.src.push(w[2].into()),
-            "LOAD" => n.loads.push((w[2].into(), w[3].parse().ok())),
+            "LOAD" => n.loads.push((w[2].into(), w[3].parse().ok(), w.get(4).and_then(|p| p.parse().ok()))),
             "SET" => n.sets.push(w[2].split(',').map(String::from).collect()),
             "POLY" => if let Some(l) = layer(w[2]) { n.copper.push((l, Shape::Poly(rings(&w[3..])))) },
             "SEG" => if let Some(l) = layer(w[2]) { n.copper.push((l, Shape::Seg([num(w[3]), num(w[4])], [num(w[5]), num(w[6])], num(w[7])))) },
@@ -483,12 +483,16 @@ fn flow(g: &mut Graph, s: usize, t: usize) -> (f64, Vec<u32>) {
 struct Found { loads: Vec<usize>, amps: f64, need: f64, reached: f64, carried: f64, more: bool, at: P, layer: String, vias: usize }
 
 fn case_of(n: &Net, set: &[usize]) -> Case {
-    let all: f64 = n.loads.iter().filter_map(|l| l.1).sum();
     let sum: f64 = set.iter().map(|&k| n.loads[k].1.unwrap_or(0.)).sum();
     let a = if n.amps > 0. { sum.min(n.amps) } else { sum };
-    let share = if n.amps > 0. { a / n.amps } else if all > 0. { sum / all } else { 1. };
-    let p = n.peak.0 * share;
+    let p = peak_of(n, set);
     Case { a, p, s: n.peak.1, unit: if a > 0. { a } else { p } }
+}
+/// The peak a set of loads can draw: the whole peak of the supply, since a fault can sit at one load.  Less only where every
+/// load of the set declares its own.
+fn peak_of(n: &Net, set: &[usize]) -> f64 {
+    let own: Option<f64> = set.iter().map(|&k| n.loads[k].2).sum();
+    match own { Some(p) if n.peak.0 > 0. => p.min(n.peak.0), Some(p) => p, None => n.peak.0 }
 }
 /// The amperes a millimetre of each layer lets through in this case.
 fn per_mm(q: &Input, c: &Case) -> Vec<f64> {
