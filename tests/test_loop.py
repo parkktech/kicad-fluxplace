@@ -284,6 +284,19 @@ def test_findings_of_other_rules_that_ask_for_the_same_cure_go_to_a_group_repair
     assert all("courtyards_overlap" not in s or s == ["courtyards_overlap"] for s in seen)
 
 
+def test_a_group_repair_is_also_asked_for_what_is_only_soft_once_the_board_passes():
+    seen = []
+
+    def group(b, f, v, room):
+        seen.append([f["rule"]] + [g["rule"] for g in f["like"]])
+        return None
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", "group", group, "group")] + list(p.repairs))
+    soft = [T.fault("drc", "silk", "silk_overlap", "none", n, refs=[n], at=(x, 1), hard=False, says="net") for n, x in (("R1", 1), ("R2", 5))]
+    rec, _ = run(T.board(soft), p)
+    assert rec["state"] == L.PASSED and sorted(seen[0]) == ["silk_overlap", "silk_overlap"]
+
+
 def test_a_repair_for_a_whole_group_or_board_is_tried_once_on_a_board_not_once_per_finding():
     calls, seen = [], []
 

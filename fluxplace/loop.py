@@ -296,7 +296,7 @@ class Loop:
     def _like(self, f):
         """`f` with the other open findings that ask for the same cure, the nearest first."""
         far = lambda g: (math.dist(f["at"], g["at"]) if f["at"] and g["at"] else math.inf, _ident(g))      # noqa: E731
-        same = [g for g in self._targets() if g is not f and _family(g) == _family(f)]
+        same = [g for g in self._targets() if g is not None and g is not f and _family(g) == _family(f)]
         return dict(f, like=sorted(same, key=far))
 
     def _steps(self, f):
