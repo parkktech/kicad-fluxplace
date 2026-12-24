@@ -76,7 +76,7 @@ class Files:
 
     def __init__(self, work):
         self.work, self.n, self._sha, self.reports, self._pours = work, 0, {}, {}, {}
-        self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place
+        self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place; stored with the loop's state
         os.makedirs(work, exist_ok=True)
 
     def new(self):
@@ -895,7 +895,7 @@ def command(board, out, cons, pieces=today, log=None):
         return 1
     files, budget = Files(stem + ".loop"), Budget(cfg.get("seconds", 600))
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
-                store=L.FileStore(os.path.join(files.work, "state.json")), log=log)
+                store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)
     rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons))
     files.save(rec["board"], out)
     for name in ("learned", "escapes"):

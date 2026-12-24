@@ -212,6 +212,27 @@ def test_a_stopped_run_continues_to_the_same_result(tmp_path):
     assert strip(parts[-1]) == strip(whole) and parts[-1]["board"] == whole["board"]
 
 
+def test_what_the_pieces_note_beside_the_state_is_there_again_in_a_continued_run(tmp_path):
+    store, clock, asked = L.FileStore(str(tmp_path / "state.json")), T.Clock(), []
+
+    def go(seed=1):
+        notes = {}
+
+        def say(board, f, v, room):                                                  # notes once, in the first run, and offers nothing
+            if not asked:
+                notes[L.key(f)] = ["C1"]
+            asked.append(v)
+        p = T.pieces()
+        lp = L.Loop(p._replace(repairs=[L.Repair(r, "say", say) for r in L.LOCAL] + list(p.repairs)), seconds=2, seed=seed, store=store,
+                    clock=clock, notes=notes)
+        tick = lp._round
+        lp._round = lambda: (tick(), setattr(clock, "now", clock.now + 1))[0]
+        return lp.run(T.board(T.planted())), notes
+    (first, a), (second, b) = go(), go()
+    assert first["state"] == L.BUDGET and list(a.values()) == [["C1"]] and b == a and b is not a
+    assert second["rounds"] > first["rounds"] and go(seed=2)[1] == {}                # another run starts without them
+
+
 def test_same_input_same_sequence():
     a, _ = run(T.board(T.planted()), placements=2, steps=1, clock=T.Clock())
     b, _ = run(T.board(T.planted()), placements=2, steps=1, clock=T.Clock())

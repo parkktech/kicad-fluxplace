@@ -201,7 +201,9 @@ class FileStore:
 
 
 class Loop:
-    def __init__(self, pieces, seconds=600.0, seed=1, store=None, log=None, clock=time.monotonic):
+    def __init__(self, pieces, seconds=600.0, seed=1, store=None, log=None, clock=time.monotonic, notes=None):
+        """`notes`: a dict the pieces write into (JSON values); it is stored with the state and filled again in a continued run."""
+        self.notes = {} if notes is None else notes
         self.boards, self.checks = pieces.boards, list(pieces.checks)
         self.repairs = {r: [p for p in pieces.repairs if p.rung == r] for r in RUNGS + (OPTIMIZE,)}
         self.seconds, self.seed, self.store, self.clock = float(seconds), seed, store, clock
@@ -229,6 +231,9 @@ class Loop:
             t = self.clock()
             self.s = self._fresh(board() if callable(board) else board, ident)
             self.s["times"]["start"] = self.clock() - t
+            self.notes.clear()
+        self.notes.update(self.s.get("notes") or {})
+        self.s["notes"] = self.notes
         self.tried, self.fails = set(self.s["tried"]), self.s["failed"]
 
     def _there(self, old):
