@@ -161,9 +161,9 @@ def export(board, txt, cons):
     if unread is None or unread:
         dru = os.path.basename(os.path.splitext(board)[0] + ".kicad_dru")
         return {"refuse": f"{dru} cannot be read" if unread is None else f"rules in {dru} the engine does not keep: " + ", ".join(unread)[:120]}
-    if any(z.IsLocked() and not z.GetIsRuleArea() for z in b.Zones()):
+    if any(z.IsLocked() and not z.GetIsRuleArea() and not z.IsTeardropArea() for z in b.Zones()):
         return {"refuse": "locked copper areas: the engine lays all areas itself"}
-    held = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname()}
+    held = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and not z.IsTeardropArea() and z.GetNetname()}
     rails = {n: PW.rail(cons, n, layers=len(names)) or {} for n in cons.get("power") or {}}
     lost = sorted(n for n in held if not planes or not (is_ground(n) or (rails.get(n) or {}).get("pour")))
     if lost:
@@ -234,6 +234,13 @@ def export(board, txt, cons):
             m = (1 << len(ids)) - 1 if via else 1 << ids.index(t.GetLayer())
             c = t.GetPosition() if via else t.GetCenter()
             lines.append(f"PAD @lock _ {name(t.GetNetname())} {m} {mm(t.GetDrillValue()) if via else 0:.3f} 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(ring(ps.Outline(0))))
+    for z in b.Zones():                                    # a teardrop is copper of the track it widens, no area to lay again
+        if z.IsTeardropArea() and _stays(b, z, fixed):
+            c = z.GetBoundingBox().GetCenter()
+            for i in [i for i, l in enumerate(ids) if z.IsOnLayer(l)]:
+                for k in range(z.Outline().OutlineCount()):
+                    o = _poly(ring(z.Outline().Outline(k)))
+                    lines.append(f"PAD @lock _ {name(z.GetNetname())} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + o)
     drawn = [(d, None, "") for d in b.GetDrawings()] + [(d, f, "") for f in b.GetFootprints() for d in f.GraphicalItems()]
     drawn += [(z, None, z.GetNetname()) for f in b.GetFootprints() for z in f.Zones() if not z.GetIsRuleArea()]
     for d, f, net in drawn:                                             # copper that is no pad: antennas, net-tie shapes, logos, text
@@ -256,6 +263,31 @@ def export(board, txt, cons):
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
             "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1)}
+
+
+def _stays(b, z, kept):
+    """A teardrop stays where the track it widens stays: on a kept net, and where a locked track or via of its net lies in it or
+    crosses its outline. Else it goes with its track, as every area goes."""
+    import pcbnew
+    if z.GetNetname() in kept:
+        return True
+    o = z.Outline()
+    rims = [[(c.CPoint(i).x, c.CPoint(i).y) for i in range(c.PointCount())] for c in (o.Outline(k) for k in range(o.OutlineCount()))]
+    side = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])           # noqa: E731
+
+    def meets(p, q):
+        for rim in rims:
+            for c, d in zip(rim, rim[1:] + rim[:1]):
+                s = side(p, q, c), side(p, q, d), side(c, d, p), side(c, d, q)
+                if any(s) and s[0] * s[1] <= 0 and s[2] * s[3] <= 0:
+                    return True
+        return False
+    for t in b.GetTracks():
+        if t.IsLocked() and t.GetNetCode() == z.GetNetCode() and (t.Type() == pcbnew.PCB_VIA_T or z.IsOnLayer(t.GetLayer())):
+            p, q = t.GetStart(), t.GetEnd()
+            if o.Contains(p) or o.Contains(q) or meets((p.x, p.y), (q.x, q.y)):
+                return True
+    return False
 
 
 def words(names):
@@ -351,7 +383,8 @@ def apply(board, sol, out, keep=()):
     for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
         b.Delete(t)
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
-        b.Delete(z)
+        if not (z.IsTeardropArea() and _stays(b, z, keep)):
+            b.Delete(z)
     n = {"tracks": 0, "vias": 0, "areas": 0}
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]

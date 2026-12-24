@@ -215,6 +215,29 @@ def test_two_nets_whose_names_differ_by_a_blank_only_stay_two_nets(tmp_path):
     assert laid == {"A B", "A_B"}
 
 
+TEAR = ('(zone (net "A") (layer "F.Cu") (name "$teardrop_padvia$") (hatch full 0.1) (priority 30000) (attr (teardrop (type padvia)))'
+        ' (connect_pads yes (clearance 0)) (min_thickness 0.0254) (filled_areas_thickness no) (fill yes (thermal_gap 0.5)'
+        ' (thermal_bridge_width 0.5) (island_removal_mode 1) (island_area_min 10))'
+        ' (polygon (pts (xy 2.25 3.1) (xy 2.75 3.1) (xy 2.6 3.8) (xy 2.4 3.8))))\n')
+
+
+@needs_rust
+@needs_cli
+def test_a_teardrop_is_copper_of_its_locked_track_and_no_area_to_lay_again(tmp_path):
+    """It was counted as a copper area: a board with one was refused (no plane layer) or lost it. It stays with its track, the
+    others keep their clearance to it, and a teardrop whose track is laid again goes with that track."""
+    seg = '(segment (start 2.5 3) (end 2.5 6) (width 0.2) (locked yes) (layer "F.Cu") (net "A"))\n'
+    gone = re.sub(r"xy 2\.", "xy 3.", TEAR.replace('"A"', '"B"'))                # the same one mm to the right, at the pad of B
+    parts = PG.two("R1", 3, 3, "A", "B") + PG.two("R2", 10, 3, "B", "A") + PG.two("R3", 3, 6, "A", "B")
+    b = make(tmp_path, parts + seg + TEAR + gone, (14, 10), layers=2)
+    assert sum(z.IsTeardropArea() for z in pcbnew.LoadBoard(b).Zones()) == 2
+    _, rows = lines(b, tmp_path, cons(), "PAD")
+    assert sum(w[1] == "@lock" and w[3] == "A" for w in rows) == 2 and not any(w[1] == "@lock" and w[3] == "B" for w in rows)
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    assert [z.GetNetname() for z in pcbnew.LoadBoard(out).Zones() if z.IsTeardropArea()] == ["A"]
+
+
 def test_areas_that_would_be_lost_are_refused(tmp_path):
     """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
