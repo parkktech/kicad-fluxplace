@@ -94,6 +94,7 @@ def _to_fab(item):
 
 def _text(t, kind, owner, side):
     ang = t.GetTextAngleDegrees()
+    drawn = t.GetDrawRotation().AsDegrees()                     # an upright footprint text is turned by 180 when it is drawn
     t.SetTextAngleDegrees(0)
     box = _ink(t)
     model = None
@@ -112,9 +113,9 @@ def _text(t, kind, owner, side):
     pos = t.GetPosition()
     corners = []
     for (cx, cy) in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])):
-        rx, ry = _rot(cx, cy, ang)
+        rx, ry = _rot(cx, cy, drawn)
         corners.append([round(mm(pos.x) + rx, 4), round(mm(pos.y) + ry, 4)])
-    return {"kind": kind, "owner": owner, "side": side, "text": t.GetText(), "angle": round(ang, 4),
+    return {"kind": kind, "owner": owner, "side": side, "text": t.GetText(), "angle": round(ang, 4), "upright": bool(t.GetParentFootprint() and t.IsKeepUpright()),
             "h": round(mm(t.GetTextHeight()), 4), "w": round(mm(t.GetTextWidth()), 4),
             "t": round(mm(t.GetTextThickness()), 4), "mirror": bool(t.IsMirrored()),
             "pos": _p(pos), "quad": corners, "model": model}

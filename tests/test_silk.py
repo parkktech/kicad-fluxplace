@@ -527,3 +527,32 @@ def test_the_fit_moves_a_reference_off_its_own_outline(tmp_path):
     q = str(tmp_path / "o.kicad_pcb")
     SK.fix_board(p, q)
     assert _kicad(q) == 0
+
+
+@pytest.mark.parametrize("fp_rot", [0, 90, 180])
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_an_upright_text_is_measured_where_kicad_draws_it(tmp_path, fp_rot, angle):
+    s = part("R8021", 20, 15, ref_at=(5, 0)).replace("(at 5 0 0)", f"(at 5 0 {angle})").replace("(at 20 15)", f"(at 20 15 {fp_rot})")
+    p = brd(tmp_path, s)
+    t = [t for t in SK.load_scene(p)["texts"] if t["kind"] == "ref"][0]
+    code = ("import sys, pcbnew\nt = pcbnew.LoadBoard(sys.argv[1]).FindFootprintByReference('R8021').Reference()\ns = pcbnew.SHAPE_POLY_SET()\n"
+            "t.TransformTextToPolySet(s, 0, 2000, pcbnew.ERROR_OUTSIDE)\nb = s.BBox()\nprint('BOX', b.GetLeft(), b.GetTop(), b.GetRight(), b.GetBottom())")
+    out = subprocess.run([sys.executable, "-c", code, p], capture_output=True, text=True).stdout
+    real = [int(v) / 1e6 for v in out.split("BOX")[1].split()]
+    xs, ys = [q[0] for q in t["quad"]], [q[1] for q in t["quad"]]
+    assert [min(xs), min(ys), max(xs), max(ys)] == pytest.approx(real, abs=0.002)
+
+
+def test_a_moved_text_lands_where_the_fit_put_it_on_both_sides(tmp_path):
+    rows = "".join(part(f"R80{21 + i}", 10 + 3 * i, 15, ref_at=(0, 0), extra=_line(-1, -1.2, 1, -1.2)) for i in range(5))
+    p, q = brd(tmp_path, rows), str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
+
+
+def test_the_fit_goes_further_out_before_it_uses_the_own_outline(tmp_path):
+    box = "".join(_line(-5, y, 5, y) for y in (-1.5, 1.5)) + "".join(_line(x, -1.5, x, 1.5) for x in (-2.2, 2.2))
+    p = brd(tmp_path, part("R1", 20, 15, ref_at=(0, -1.5), extra=box))
+    q = str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
