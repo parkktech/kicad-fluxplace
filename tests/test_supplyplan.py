@@ -476,6 +476,23 @@ def test_the_plan_sizes_a_branch_for_the_peak_its_own_loads_declare(tmp_path):
     assert needs("above", (20, 9, 2)) == pytest.approx([width(10.5, 25), width(4.5, 11), width(1.5, 2)], abs=0.03)   # never above the supply's
 
 
+@pytest.mark.skipif(not hasattr(AR, "words"), reason="a router without a table of net words")
+def test_a_supply_with_a_blank_in_its_name_is_planned_as_itself_beside_a_net_with_the_line(tmp_path):
+    """"V P" carries 12 A; "V_P" is a small net of two resistors.  The router reads the first as `V_P~`, since `V_P` is taken.
+    The plan spelt every blank as a line, so its rows named the small net: the 12 A were planned on the copper of the wrong one."""
+    import pcbnew
+    import pcbgen as PG
+    body = SB.power("U1", 10, 15, "V P") + SB.power("U2", 50, 15, "V P") + PG.two("R1", 30, 4, "V_P", "GND") + PG.two("R2", 34, 4, "V_P", "GND")
+    board, c = SB.make(tmp_path, body, (60, 30)), SB.cons({"V P": ("U1", {"U2": 12.0})})
+    assert SP.net_words(["V P", "V_P", "GND"]) == AR.words(["V P", "V_P", "GND"]) == {"V P": "V_P~", "V_P": "V_P", "GND": "GND"}
+    assert [r.split()[:3] for r in SP.terminals(board, c)] == [["SRC", "V_P~", "U1"], ["LOAD", "V_P~", "U2"]]
+    p, _, _ = solve(tmp_path, (board, c))
+    SP.lay(board, p, str(tmp_path / "laid.kicad_pcb"), cons=c)
+    assert list(p["nets"]) == ["V_P~"] and {net for net, _, _ in p["areas"]} == {"V_P~"} and p["measured"]["V_P~"]["met"]
+    zones = {z.GetNetname() for z in pcbnew.LoadBoard(str(tmp_path / "laid.kicad_pcb")).Zones() if not z.GetIsRuleArea()}
+    assert "V P" in zones and "V_P" not in zones
+
+
 def plates(amps):
     """A pad on the front and one on the back, joined by four barrels: each lies between the same two potentials."""
     vias = "".join(f"VIA V {x} {y} 0.6 0.3 F.Cu B.Cu\n" for x in (12, 18) for y in (12, 18))

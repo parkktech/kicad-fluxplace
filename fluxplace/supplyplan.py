@@ -93,6 +93,31 @@ def binary(cache=None, src=SRC):
     return exe
 
 
+def net_words(names):
+    """{net name: the one word the engines read it by}.  The router's own table where it has one (a blank becomes `_`; a name that
+    would then read like another net is told apart), from the same names it takes: every net of the board.  The plan's rows are
+    added to the router's input and have to name the net that input names."""
+    from . import autoroute as AR
+    names = sorted({str(n) for n in names if str(n)})
+    table = getattr(AR, "words", None)
+    return table(names) if table else {n: n.replace(" ", "_") for n in names}
+
+
+_WORDS = {}
+
+
+def board_words(board, also=()):
+    """net_words of a board file, read once for each state of the file; of the names `also` where there is no file."""
+    import pcbnew
+    if not (isinstance(board, str) and os.path.exists(board)):
+        return net_words(also)
+    key = (board, os.stat(board).st_mtime_ns)
+    if key not in _WORDS:
+        _WORDS.clear()
+        _WORDS[key] = net_words(pcbnew.LoadBoard(board).GetNetsByName().keys())
+    return _WORDS[key]
+
+
 def heavy(cons, layers=None):
     """{net: rail} of the pour supplies of `[power]` the engine plans."""
     from . import power as PW
@@ -146,9 +171,10 @@ def _terminals(board, cons, layers=None):
     rails = heavy(cons, layers)
     ctx = PW._board_ctx(board, set(rails)) if rails else None
     rows, notes, named, doubts, drawn, feeds = [], [], [], [], {}, {}
+    word = board_words(board, rails) if rails else {}
     for net, r in sorted(rails.items()):
         pads = (ctx or {}).get("pads", {}).get(net) or []
-        name = net.replace(" ", "_")
+        name = word.get(net, net)
         sources, main, drows = PW._rail_sources(cons, net, r["current_a"])
         pins = {}
         for p in pads:
@@ -183,7 +209,7 @@ def _terminals(board, cons, layers=None):
         if total and given > total * 1.01 + 0.05:
             doubts.append((name, f"the declared loads take {given:.2f} A together, above the {total:.2f} A of the supply: one of the figures is wrong"))
         drawn[net] = draws
-    return rows, notes, {"currents": named, "doubts": doubts + _overfed(cons, rails, feeds, drawn)}
+    return rows, notes, {"currents": named, "doubts": doubts + _overfed(cons, rails, feeds, drawn, word)}
 
 
 def _stated(cons, net, r):
@@ -198,13 +224,13 @@ def _stated(cons, net, r):
             + (f", peak {a:g} A" + (f" for {s:g} s" if s else "") + " from peak_a" + (", peak_s" if s else "") if a else ""))
 
 
-def _overfed(cons, rails, feeds, drawn):
+def _overfed(cons, rails, feeds, drawn, word):
     """[(net, text)] for a supply that is declared to give more than reaches it: more than its fuse or breaker lets through for good
     (`fuse_a` of `[power.NET]`), or more than its source parts take from the supplies that feed them (in watts where both
     voltages are declared, since a converter trades voltage for current; in amperes otherwise)."""
     out = []
     for net, r in sorted(rails.items()):
-        name, amps = net.replace(" ", "_"), r["current_a"] or 0.0
+        name, amps = word.get(net, net), r["current_a"] or 0.0
         fuse = _number((((cons or {}).get("power") or {}).get(net) or {}).get("fuse_a"))
         if fuse and amps > fuse * 1.001:
             out.append((name, f"{amps:g} A that last are above the {fuse:g} A its fuse lets through (fuse_a): one of the two figures is wrong"))
@@ -298,14 +324,14 @@ def ground_rows(board, cons):
     b = pcbnew.LoadBoard(board)
     ids = list(b.GetEnabledLayers().CuStack())
     zones = [z for z in b.Zones() if not z.GetIsRuleArea()]
-    rows = []
+    rows, word = [], net_words(b.GetNetsByName().keys())
     for i in ids:
         on = [z for z in zones if z.IsOnLayer(i)]
         if on:
-            ground = sorted(z.GetNetname().replace(" ", "_") for z in on if is_ground(z.GetNetname()))
+            ground = sorted(word[z.GetNetname()] for z in on if is_ground(z.GetNetname()))
             rows.append(f"PLANE {b.GetLayerName(i)} {'G ' + ground[0] if ground else 'P'}")
     main = _main_ground(b)
-    rows += [f"GNET {main.replace(' ', '_')}"] if main else []
+    rows += [f"GNET {word[main]}"] if main else []
     rows += [f"GIVES {n}" for n in ((cons.get("flow") or {}).get("autoroute") or {}).get("ground_gives") or []]
     return rows + [f"KEPT {a[0]:.4f} {a[1]:.4f} {c[0]:.4f} {c[1]:.4f} {w:.4f}" for _, _, a, c, w in _ways(b, set(_pairs(b, cons))) if w > 0]
 
@@ -371,12 +397,13 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     if not exe or not heavy(cons):
         return None
     rows, notes, told = _terminals(board, cons)
+    word = board_words(board)
     with open(txt) as f:
         oz, thin = weights(cons, [line.split()[1] for line in f if line.startswith("LAYER ")])
     rows += [f"OZ {n} {v}" for n, v in oz.items()] + ground_rows(board, cons)
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
     with open(txt) as f, open(inp, "w") as g:
-        g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {n.replace(' ', '_')} {x:.3f} {y:.3f}" for n, x, y in hints] + _ask_rows(asks)) + "\n")
+        g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {word.get(n, n)} {x:.3f} {y:.3f}" for n, x, y in hints] + _ask_rows(asks)) + "\n")
     r = subprocess.run(["nice", exe, inp, out] + [f"{k}={v}" for k, v in sorted(opts.items())], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         if log:
@@ -387,7 +414,7 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     p["asks"] = asks or {"wider": {}, "tight": {}}
     p.update(told)
     said = set(p["missing"])
-    p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(n.replace(" ", "_"), text) for n in sorted(heavy(cons)) for text in thin]
+    p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(word.get(n, n), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
     p["moves"], p["held"] = free_moves(p["moves"], held_parts(board, cons) if p["moves"] else ())
     write_moves(p, os.path.join(work, "supplymoves.txt"))
@@ -506,13 +533,14 @@ def _flat(rings):
 
 def copper(board, nets):
     """The copper of `nets` as it is on the board file, fills as KiCad filled them: POLY / SEG / VIA / PAD rows, the copper
-    layer names in stack order, and "thickness smallest-gap" of the board.  Net and part names carry `_` for a blank."""
+    layer names in stack order, and "thickness smallest-gap" of the board.  Nets by their word (net_words), part names with `_` for a blank."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
     mm, ids = pcbnew.ToMM, list(b.GetEnabledLayers().CuStack())
     name = {i: b.GetLayerName(i) for i in ids}
     safe = lambda t: str(t).replace(" ", "_")             # noqa: E731
-    want = {b.FindNet(n).GetNetCode(): safe(n) for n in nets if b.FindNet(n)}
+    word = net_words(b.GetNetsByName().keys())
+    want = {b.FindNet(n).GetNetCode(): word[n] for n in nets if b.FindNet(n)}
     rows = []
     for z in b.Zones():
         if z.GetNetCode() in want and not z.GetIsRuleArea():
@@ -548,24 +576,24 @@ def copper(board, nets):
 
 
 def judge_rows(board, cons, plan=None, nets=None):
-    """The measurement's input for `board`: the rule, the layers, the heavy supplies (only `nets` when given, names with `_`
-    for a blank) with their ends, and their copper.
+    """The measurement's input for `board`: the rule, the layers, the heavy supplies (only `nets` when given, by their word: net_words) with their ends, and their copper.
     -> (rows, {net: reason} of supplies that cannot be measured, {net: reason} of supplies that are not met whatever their
     copper measures: a fact of the constraints is missing or wrong)."""
     from . import power as PW
-    rails = {n: r for n, r in heavy(cons).items() if nets is None or n.replace(" ", "_") in nets}
+    word = board_words(board)
+    rails = {n: r for n, r in heavy(cons).items() if nets is None or word.get(n, n) in nets}
     shapes, names, board_rule = copper(board, rails)
     oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
     if blank:
-        return [], {n.replace(" ", "_"): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}
+        return [], {word.get(n, n): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}
     flow = ((cons.get("flow") or {}).get("autoroute") or {}).get("rise_c", PW.DEFAULT_RISE_C)
     rise = min([float(flow)] + [r["rise_c"] for r in rails.values()])              # one rise for the run: the strictest declared
     rows = [f"RULE {rise} {PW._plating_um() / 1000.0} {board_rule}"]
     rows += [f"LAYER {n} {oz[n]} {int(n not in ('F.Cu', 'B.Cu'))}" for n in names]
-    rows += [f"NET {n.replace(' ', '_')} {r['current_a'] or 0:.4f}" for n, r in sorted(rails.items())]
+    rows += [f"NET {word.get(n, n)} {r['current_a'] or 0:.4f}" for n, r in sorted(rails.items())]
     ends, notes, _ = _terminals(board, cons)
-    mine = {n.replace(" ", "_") for n in rails}
+    mine = {word.get(n, n) for n in rails}
     ends = [r for r in ends + (_sets(plan) if plan else []) if r.split()[1] in mine]
     return rows + ends + shapes, {}, {n: why for n, _, why in reversed(notes) if why and n in mine}
 
@@ -654,7 +682,8 @@ def _lift(b, p):
     import pcbnew
     nets = {net for net, _, _ in p["areas"]}
     at = {(net, round(x, 3), round(y, 3)) for net, x, y in p["vias"]}
-    word = lambda item: item.GetNetname().replace(" ", "_")                                       # noqa: E731
+    words = net_words(b.GetNetsByName().keys())
+    word = lambda item: words.get(item.GetNetname())                                              # noqa: E731
     gone = [z for z in b.Zones() if not z.GetIsRuleArea() and word(z) in nets]
     gone += [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and
              (word(t), round(pcbnew.ToMM(t.GetPosition().x), 3), round(pcbnew.ToMM(t.GetPosition().y), 3)) in at]
@@ -878,7 +907,7 @@ def _put(board, p, out, clearance=0.2):
     """`board` with the areas and vias of the plan, filled by KiCad, written to `out`."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
-    names = {n.replace(" ", "_"): n for n in (str(k) for k in b.GetNetsByName().keys())}
+    names = {w: n for n, w in net_words(b.GetNetsByName().keys()).items()}
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
