@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np  # noqa: E402
-from fluxplace import boardfile as BF, corridor as CO, geom as GM, globalroute as GR, nativeplan as NP, pocket as PK, ratsnest as RN  # noqa: E402
+from fluxplace import boardfile as BF, corridor as CO, geom as GM, globalroute as GR, handroute as HR, hrgeom as HG, nativeplan as NP, pocket as PK, ratsnest as RN  # noqa: E402
 
 COPPER = ["F.Cu", "In1.Cu", "B.Cu"]
 NETS = ["", "A", "B", "C", "D"]
@@ -226,3 +226,36 @@ def test_a_hash_lists_the_overlaps_in_a_fixed_order():
         for k in rng.sample(sorted(now), len(now)):
             fresh.add(k, *now[k])
         assert got == list(fresh.hits(q, "F", gap, ignore=skip))
+
+
+def test_suggest_searches_alike(both):
+    """handroute._search: the path, the states expanded and the order the states were reached in (the seal report samples it)."""
+    found = 0
+    for seed in range(300):
+        rng = np.random.default_rng(seed)
+        nl, ny, nx = rng.integers(1, 4), rng.integers(2, 30), rng.integers(2, 30)
+        cells = lambda p: rng.random((nl, ny, nx)) < p
+        free = cells(rng.choice([0.6, 0.8, 1.0]))
+        start, goal = cells(0.02) & free, cells(0.01)
+        goal[rng.integers(nl), rng.integers(ny), rng.integers(nx)] = True
+        xs, ys, pit = 3.7 + np.arange(nx) * 0.05, 9.1 + np.arange(ny) * 0.05, float(rng.choice([0.05, 0.0625]))
+        soft = (cells(0.2) & free, rng.random((ny, nx)) < 0.3, 1.5) if rng.random() < 0.4 else (None, None, 0.0)
+        via, most = rng.random((ny, nx)) < 0.3, int(rng.choice([30, 10 ** 6]))
+        n, p = both(lambda: HR._search(xs, ys, pit, free, start, goal, via, 2.0, most, *soft))
+        assert n[:2] == p[:2] and n[2].tolist() == p[2].tolist(), seed
+        found += len(n[1]) > 3
+    assert found > 50
+
+
+def test_distances_to_an_obstacle_are_identical(both):
+    class Item:
+        pass
+    rng = random.Random(8)
+    for _ in range(300):
+        X, Y = np.meshgrid(np.arange(-3, 3, rng.choice([.1, .37])), np.arange(-2, 2, .13))
+        at, o = lambda: (rng.choice([rng.uniform(-4, 4), rng.randint(-3, 3)]), rng.choice([rng.uniform(-3, 3), rng.randint(-2, 2)])), Item()
+        a = at()
+        o.g = ("seg", a, rng.choice([a, at()]), rng.uniform(0, 1)) if rng.random() < .5 else ("poly", [at() for _ in range(rng.randint(3, 9))])
+        j, i = rng.randint(0, 9), rng.randint(0, 9)
+        n, p = both(lambda: HG.ob_dist_np(X[j:j + 15, i:i + 6], Y[j:j + 15, i:i + 6], o))
+        assert n.shape == p.shape and n.tobytes() == p.tobytes()

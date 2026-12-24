@@ -4,6 +4,8 @@ mod cells;
 mod corridor;
 mod field;
 mod flood;
+mod gap;
+mod path;
 mod rats;
 mod sexpr;
 
@@ -21,6 +23,13 @@ unsafe fn view<'a, T>(p: *const T, n: usize) -> &'a [T] {
 
 unsafe fn view_mut<'a, T>(p: *mut T, n: usize) -> &'a mut [T] {
     if n == 0 { &mut [] } else { from_raw_parts_mut(p, n) }
+}
+
+/// Bytes for the caller, who frees them with `plan_free`; their number.
+unsafe fn give(bytes: Vec<u8>, out: *mut *mut u8) -> i64 {
+    let n = bytes.len();
+    *out = Box::into_raw(bytes.into_boxed_slice()) as *mut u8;
+    n as i64
 }
 
 /// # Safety
@@ -68,11 +77,7 @@ pub unsafe extern "C" fn plan_block(win: *const field::Window, item: *const f64,
 #[no_mangle]
 pub unsafe extern "C" fn plan_sexpr(text: *const u8, n: usize, out: *mut *mut u8) -> i64 {
     guard(|| match sexpr::to_json(view(text, n)) {
-        Some(json) => {
-            let len = json.len();
-            *out = Box::into_raw(json.into_boxed_slice()) as *mut u8;
-            len as i64
-        }
+        Some(json) => give(json.into(), out),
         None => 0,
     })
 }
@@ -231,5 +236,58 @@ pub unsafe extern "C" fn plan_net_pads(win: *const field::Window, items: *const 
         let win = &*win;
         field::net_pads(win, &(*items).items(), net, grow, view_mut(out, win.ny * win.nx));
         0
+    })
+}
+
+/// Distances of a grid of points (rows of `x` and `y` are `stride` numbers apart) to a line with radius `r` (`corners` 2) or, with
+/// `closed`, to an outline.
+/// # Safety
+/// `x` and `y` hold (ny - 1) * stride + nx numbers, `corners` 2 * count, `out` ny * nx.
+#[no_mangle]
+pub unsafe extern "C" fn plan_gap(ny: usize, nx: usize, stride: usize, x: *const f64, y: *const f64, corners: *const [f64; 2], count: usize, closed: i64, r: f64, out: *mut f64) -> i64 {
+    guard(|| {
+        if ny == 0 || nx == 0 {
+            return 0;
+        }
+        let n = (ny - 1) * stride + nx;
+        let (x, y, corners) = (view(x, n), view(y, n), view(corners, count));
+        for (j, row) in view_mut(out, ny * nx).chunks_exact_mut(nx).enumerate() {
+            let at = j * stride..j * stride + nx;
+            let points = x[at.clone()].iter().copied().zip(y[at].iter().copied());
+            if closed != 0 {
+                gap::outline(points, corners, row);
+            } else {
+                gap::track(points, (corners[0][0], corners[0][1]), (corners[1][0], corners[1][1]), r, row);
+            }
+        }
+        0
+    })
+}
+
+/// The search of handroute.suggest.  `*out` receives [pops, states on the path, the path, every state reached] as u32; the result is
+/// its length in bytes.  Free it with `plan_free`.
+/// # Safety
+/// `maps`: free, from, to (layers * ny * nx cells), via (ny * nx), soft and via_soft (the same sizes, or null); `ahead` ny * nx numbers.
+#[no_mangle]
+pub unsafe extern "C" fn plan_path(costs: *const path::Costs, maps: *const [*const u8; 6], ahead: *const f64, out: *mut *mut u8) -> i64 {
+    guard(|| {
+        let (c, m) = (&*costs, &*maps);
+        let cells = c.ny * c.nx;
+        let some = |p: *const u8, n| if p.is_null() { &[][..] } else { view(p, n) };
+        let all = cells * c.layers;
+        let s = path::Search {
+            c,
+            free: view(m[0], all),
+            from: view(m[1], all),
+            to: view(m[2], all),
+            via: view(m[3], cells),
+            soft: some(m[4], all),
+            via_soft: some(m[5], cells),
+            ahead: view(ahead, cells),
+        };
+        let r = s.run();
+        let words = [r.pops as u32, r.path.len() as u32];
+        let bytes: Vec<u8> = words.iter().chain(&r.path).chain(&r.reached).flat_map(|w| w.to_ne_bytes()).collect();
+        give(bytes, out)
     })
 }

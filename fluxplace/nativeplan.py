@@ -40,6 +40,10 @@ class Corridor(C.Structure):
     _fields_ = [(n, C.c_size_t) for n in ("nx", "ny", "edges", "lanes", "blocks", "bodies")] + [(n, C.c_double) for n in ("x0", "y0", "cell", "full", "layers")]
 
 
+class Costs(C.Structure):
+    _fields_ = [(n, C.c_size_t) for n in ("layers", "ny", "nx", "most")] + [(n, C.c_double) for n in ("pitch", "via", "shove", "shove_via")]
+
+
 def _build():
     rustc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
     h = hashlib.sha1()
@@ -63,7 +67,8 @@ def _build():
     for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p]),
                        ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n]), ("plan_cells", [p] * 8),
                        ("plan_rats_span", [p, p, n, p, n]), ("plan_rats_count", [p, p, n]),
-                       ("plan_corridor", [p, n, p, C.c_int64, p])):
+                       ("plan_corridor", [p, n, p, C.c_int64, p]),
+                       ("plan_gap", [n, n, n, p, p, p, n, C.c_int64, x, p]), ("plan_path", [p] * 4)):
         f = getattr(L, name)
         f.argtypes, f.restype = args, C.c_int64
     return L
@@ -263,3 +268,25 @@ def corridor(L, c):
     out = C.c_double()
     _done(L.plan_corridor(C.byref(shape), len(N.net), (C.c_void_p * len(at))(*at), fresh, C.byref(out)))
     return out.value
+
+
+def gap(L, X, Y, corners, r=None):
+    """hrgeom.ob_dist_np: distances of the points (X, Y) to the line between two `corners` less `r`, or without `r` to the outline;
+    None when the arrays are not two grids of one layout."""
+    import numpy as np
+    if X.ndim != 2 or any(a.dtype != np.float64 or a.strides[1] != 8 or a.strides[0] % 8 or a.strides[0] < 8 * a.shape[1] or a.shape != X.shape or a.strides != X.strides for a in (X, Y)):
+        return None
+    at = np.array(corners, float).reshape(-1, 2)
+    out = np.empty(X.shape)
+    _done(L.plan_gap(*X.shape, X.strides[0] // 8, _ptr(X), _ptr(Y), _ptr(at), len(at), r is None, 0.0 if r is None else float(r), _ptr(out)))
+    return out
+
+
+def path(L, costs, free, start, goal, via, soft, via_soft, ahead):
+    """handroute._search on cells: (states expanded, the path as states, every state reached in order)."""
+    import numpy as np
+    maps = [None if m is None else np.ascontiguousarray(m, np.uint8) for m in (free, start, goal, via, soft, via_soft)]
+    p = C.c_void_p()
+    n = _done(L.plan_path(C.byref(Costs(*free.shape, *costs)), (C.c_void_p * 6)(*[None if m is None else _ptr(m) for m in maps]), _ptr(ahead), C.byref(p)))
+    got = np.frombuffer(_taken(L, p, n), np.uint32)
+    return int(got[0]), got[2:2 + got[1]], got[2 + got[1]:]

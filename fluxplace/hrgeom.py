@@ -10,6 +10,8 @@ import re
 
 import numpy as np
 
+from . import nativeplan as NP
+
 EPS = 3e-4          # mm: slack below which a gap counts as a violation (DRC compares exact nm; we stay one tick safe)
 
 
@@ -139,6 +141,10 @@ def _pt_seg_np(X, Y, a, b):
 def ob_dist_np(X, Y, ob):
     """Signed distance from every grid point to the obstacle edge (negative inside)."""
     g = ob.g
+    L = NP.lib()
+    d = L and (NP.gap(L, X, Y, g[1:3], g[3]) if g[0] == "seg" else NP.gap(L, X, Y, g[1]) if g[1] else None)
+    if d is not None:
+        return d
     if g[0] == "seg":
         return _pt_seg_np(X, Y, g[1], g[2]) - g[3]
     pts = g[1]
