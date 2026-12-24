@@ -113,6 +113,25 @@ def violations(path):
     return n, len(d["unconnected_items"])
 
 
+def test_a_first_build_works_in_a_folder_of_its_own(tmp_path, monkeypatch):
+    """The compiler wrote to NAME.PROCESS beside the cached binary, and it names its object files after its output: two first builds
+    at once with one process number (two containers, one cache) wrote into each other's files. A compiler that only notes where it
+    is told to write shows the folder; the name also carries the processor the binary is made for."""
+    tools, cache = tmp_path / "tools", tmp_path / "cache"
+    tools.mkdir()
+    fake = tools / "rustc"
+    fake.write_text('#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done\nd=$(dirname "$2")\necho "$d" >> "%s"\nls "$d" >> "%s"\necho built > "$2"\n'
+                    % (tmp_path / "where", tmp_path / "where"))
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    exe = AR.binary(str(cache))
+    where = (tmp_path / "where").read_text().split("\n")
+    assert os.path.dirname(where[0]) == str(cache) and where[1:] == [""], where                 # a new, empty folder inside the cache
+    assert os.listdir(cache) == [os.path.basename(exe)] and open(exe).read() == "built\n"       # and nothing of it is left
+    assert re.fullmatch(r"autoroute-[0-9a-f]{12}-" + AR._cpu(), os.path.basename(exe))
+    assert AR.binary(str(cache)) == exe and (tmp_path / "where").read_text().split("\n") == where  # found again, not built again
+
+
 def test_off_without_the_constraint(tmp_path):
     r, out, _ = run(crossing(tmp_path), tmp_path, {})
     assert r == {"status": "off"} and not os.path.exists(out)

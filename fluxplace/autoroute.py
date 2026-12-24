@@ -20,12 +20,14 @@ result counts the supplies that stay below their need; "not possible at these pa
 import hashlib
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 
-SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "autoroute.rs")
+SRC =os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "autoroute.rs")
 GROUND = re.compile(r"^((GND|AGND|PGND|DGND|VSS|EARTH)\w*|0V(_\w*)?)$", re.I)         # leaf name; 0V9 is a supply
 
 
@@ -71,6 +73,17 @@ def config(cons):
     return ((cons or {}).get("flow") or {}).get("autoroute") or {}
 
 
+def _cpu():
+    """A short word for the processor the engine is compiled for (target-cpu=native): a cache folder shared by two machines must
+    not hand one the binary of the other."""
+    try:
+        with open("/proc/cpuinfo") as f:
+            what = next((ln.split(":", 1)[1] for ln in f if ln.split(":")[0].strip() in ("flags", "Features")), "")
+    except OSError:
+        what = ""
+    return hashlib.sha1((what or platform.machine() + platform.processor()).encode()).hexdigest()[:6]
+
+
 def binary(cache=None):
     """Path of the compiled engine, built when the source changed; None without a Rust compiler."""
     rc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
@@ -79,14 +92,17 @@ def binary(cache=None):
     with open(SRC, "rb") as f:
         key = hashlib.sha1(f.read()).hexdigest()[:12]
     d = cache or os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
-    exe = os.path.join(d, "autoroute-" + key)
+    exe = os.path.join(d, f"autoroute-{key}-{_cpu()}")
     if not os.path.exists(exe):
         os.makedirs(d, exist_ok=True)
-        tmp = f"{exe}.{os.getpid()}"
-        r = subprocess.run([rc, "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "panic=abort", "-o", tmp, SRC], capture_output=True, text=True)
-        if r.returncode:
-            raise RuntimeError("autoroute.rs does not compile: " + r.stderr[-2000:])
-        os.replace(tmp, exe)
+        # a folder of its own: rustc names its object files after the output, and two first builds at once (same process number in
+        # two containers on one cache) wrote into each other's files
+        with tempfile.TemporaryDirectory(dir=d) as own:
+            tmp = os.path.join(own, "autoroute")
+            r = subprocess.run([rc, "--edition", "2021", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "panic=abort", "-o", tmp, SRC], capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError("autoroute.rs does not compile: " + r.stderr[-2000:])
+            os.replace(tmp, exe)
     return exe
 
 
