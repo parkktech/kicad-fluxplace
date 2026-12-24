@@ -267,6 +267,23 @@ def test_a_fault_two_checks_both_report_counts_once_and_stays_hard():
     assert [(x["hard"], x["at"]) for x in L.findings(view)] == [(True, [3.4, 2.2]), (True, [30, 2]), (False, [3, 2])]
 
 
+def test_findings_of_other_rules_that_ask_for_the_same_cure_go_to_a_group_repair_together():
+    seen = []
+
+    def group(b, f, v, room):
+        seen.append([f["rule"]] + [g["rule"] for g in f["like"]])
+        return None
+    p = T.pieces()
+    p = p._replace(repairs=[L.Repair("net", "group", group, "group")] + list(p.repairs))
+    faults = [T.fault("drc", "drc", "shorting_items", "net", "s", nets=["A", "B"], at=(1, 1), says="net"),
+              T.fault("drc", "drc", "tracks_crossing", "net", "x", nets=["A", "B"], at=(2, 1), says="net"),
+              T.fault("drc", "open", "unconnected_items", "net", "o", nets=["C"], at=(9, 1), says="net"),
+              T.fault("drc", "drc", "courtyards_overlap", "parts", "p", refs=["R1", "R2"], at=(3, 1), says="parts")]
+    rec, _ = run(T.board(faults), p)
+    assert rec["state"] == L.PASSED and sorted(seen[0][1:]) == sorted({"shorting_items", "tracks_crossing", "unconnected_items"} - {seen[0][0]})
+    assert all("courtyards_overlap" not in s or s == ["courtyards_overlap"] for s in seen)
+
+
 def test_a_repair_for_a_whole_group_or_board_is_tried_once_on_a_board_not_once_per_finding():
     calls, seen = [], []
 

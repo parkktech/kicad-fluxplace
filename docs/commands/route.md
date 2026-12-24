@@ -234,8 +234,9 @@ and a clean board gets its review request beside it. Without `--out`, or without
 `route --board B --constraints C --out O`: the board is laid once, every check reports findings (rule, place, items, missing amount,
 suggested repair), and each round the worst finding gets the cheapest repair that can cure it. A step stays only when no hard fault is new,
 no check lost an input and the total is better; otherwise the board is exactly the one before. A repair that fails goes one rung up and is
-never tried twice on the same board: lay the nets again, lay the area again, lay the whole board with another seed, push the parts apart,
-another placement. When all checks pass KiCad's own check judges; what it alone finds goes back in as a finding and into
+never tried twice on the same board: fit the texts, lay the nets again (a group of nearby findings of one rule in one go, then one), lay
+the area again, lay the whole board with another seed, push the parts apart, another placement. When the first lay ends with rule errors of
+its own the loop starts from it all the same if it leaves less to repair than the bare board. When all checks pass KiCad's own check judges; what it alone finds goes back in as a finding and into
 `O.loop/escapes.json`. After a pass the rest of the time lays the board again with other seeds and keeps a result only when it is shorter
 with fewer vias and still passes.
 

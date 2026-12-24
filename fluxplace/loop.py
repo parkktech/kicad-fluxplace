@@ -41,6 +41,7 @@ RUNGS = ("adjust", "net", "area", "supplies", "parts", "region", "placement", "b
 LOCAL, STARTS, OPTIMIZE = RUNGS[:6], RUNGS[6:], "optimize"
 KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
 PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
+STATE = 2                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
@@ -78,6 +79,11 @@ def key(f):
 
 def _ident(f):
     return "-" if f is None else f"{key(f)}@{_cell(f)}"
+
+
+def _family(f):
+    """Findings one repair can take together: those with the same suggested cure, else those of one rule."""
+    return f["action"] or f"{f['kind']}|{f['rule']}"
 
 
 def _apart(a, b):
@@ -179,17 +185,19 @@ class Loop:
         return {"ident": ident, "round": 0, "spent": 0.0, "phase": "repair", "board": board, "digest": d, "view": view,
                 "best": {"board": board, "digest": d, "rank": list(rank(view))}, "final_ok": None,
                 "variation": 0, "stalls": 0, "dry": 0, "offers": 0, "starts": {}, "seen": [d], "grown": 0, "tried": [],
-                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "history": [], "end": None, "times": {"repair": 0.0, "judge": 0.0}}
+                "mem": {}, "heat": {}, "escapes": [], "cannot": {}, "history": [], "end": None, "times": {"start": 0.0, "repair": 0.0, "judge": 0.0}}
 
     def _open(self, board, input):
         names = [c.name for c in self.checks] + [f"{p.rung}:{p.name}" for r in self.repairs.values() for p in r]
-        ident = {"input": input or self.boards.digest(board), "seed": self.seed, "pieces": names}
+        ident = {"input": input or self.boards.digest(board), "seed": self.seed, "pieces": names, "state": STATE}
         old = self.store.load() if self.store else None
         if old and old.get("ident") == ident and old.get("end") != PASSED and self._there(old):
             self.s = dict(old, end=None)
             self.log(f"loop: continuing at round {old['round']} ({old['spent']:.0f} s spent so far)")
         else:
+            t = self.clock()
             self.s = self._fresh(board() if callable(board) else board, ident)
+            self.s["times"]["start"] = self.clock() - t
         self.tried = set(self.s["tried"])
 
     def _there(self, old):
@@ -283,12 +291,12 @@ class Loop:
         """What one try covers: tried once on a board, whichever finding leads to it."""
         if f is None or r.scope == "board":
             return f"{r.name}|{v}"
-        return f"{f['kind']}|{f['rule']}|{r.name}|{v}" if r.scope == "group" else f"{_ident(f)}|{r.name}|{v}"
+        return f"{_family(f)}|{r.name}|{v}" if r.scope == "group" else f"{_ident(f)}|{r.name}|{v}"
 
     def _like(self, f):
-        """`f` with the other open findings of its rule, the nearest first."""
+        """`f` with the other open findings that ask for the same cure, the nearest first."""
         far = lambda g: (math.dist(f["at"], g["at"]) if f["at"] and g["at"] else math.inf, _ident(g))      # noqa: E731
-        same = [g for g in self._targets() if g is not f and (g["kind"], g["rule"]) == (f["kind"], f["rule"])]
+        same = [g for g in self._targets() if g is not f and _family(g) == _family(f)]
         return dict(f, like=sorted(same, key=far))
 
     def _steps(self, f):

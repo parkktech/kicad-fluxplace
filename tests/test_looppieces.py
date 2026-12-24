@@ -23,12 +23,17 @@ def cons(seconds=150, **kw):
     return c
 
 
-def without_signoff(c, files, origin, budget):
-    """The pieces of this tree but the electrical checks: what is left can pass or fail on a board without supplies.  One other seed
-    is tried to make a passed board better, so that a test ends when the work is done and not when the time is over."""
+def without_signoff(c, files, origin, budget, drop=("signoff", "look", "silk")):
+    """The pieces of this tree but the electrical checks and the texts: what is left can pass or fail on a board without supplies
+    whose generator puts every reference on its pads.  One other seed is tried to make a passed board better, so that a test ends
+    when the work is done and not when the time is over."""
     p = LP.today(c, files, origin, budget)
     seed = [LP.lay_all(files, c, 1, budget, L.OPTIMIZE, top=1)]
-    return p._replace(checks=[k for k in p.checks if k.name != "signoff"], repairs=[r for r in p.repairs if r.rung != L.OPTIMIZE] + seed)
+    return p._replace(checks=[k for k in p.checks if k.name not in drop], repairs=[r for r in p.repairs if r.rung != L.OPTIMIZE] + seed)
+
+
+def with_silk(c, files, origin, budget):
+    return without_signoff(c, files, origin, budget, drop=("signoff", "look"))
 
 
 def laid(tmp_path, board, c):
@@ -100,7 +105,8 @@ def test_without_the_electrical_checks_the_end_is_not_checked_and_says_what_is_m
         want = "[flow.signoff] enable"
     except ImportError:
         want = "fluxplace/signoff.py is not in this tree"
-    assert code == 1 and rec["state"] == L.NOT_CHECKED and rec["not_checked"] == [{"check": "signoff", "missing_input": want}]
+    assert code == 1 and rec["state"] == L.NOT_CHECKED and {"check": "signoff", "missing_input": want} in rec["not_checked"]
+    assert {u["check"] for u in rec["not_checked"]} <= {"signoff", "look"}           # each only while its module is not in the tree
     assert faults(out) == [] and "not checked: signoff: needs " + want in capsys.readouterr().out
 
 
@@ -207,6 +213,51 @@ def test_what_only_kicad_finds_goes_back_in_and_is_written_down_as_an_escape(tmp
     assert rec["state"] == L.PASSED and faults(rec["board"]) == []
 
 
+def test_without_a_clean_first_lay_the_start_is_the_rough_lay_only_when_it_is_nearer_to_the_end(tmp_path, monkeypatch):
+    c, log = cons(), []
+    bare = TA.crossing(tmp_path)
+    rough = laid(tmp_path, bare, c)
+    edit(rough, lambda bd: [track(bd, "A", (3.5, 8.0), (3.5, 8.45)), track(bd, "A", (3.5, 8.45), (2.0, 8.45))])
+    files = LP.Files(str(tmp_path / "w"))
+    open(os.path.join(files.work, "autoroute.sol"), "w").close()
+    monkeypatch.setattr(LP, "_whole", lambda *a: (None, {"status": "not clean"}))
+    monkeypatch.setattr(AR, "apply", lambda board, sol, out, keep=(): shutil.copyfile(rough, out))
+    start = LP._first(files, c, bare, LP.Budget(100), log.append)()
+    assert start != bare and faults(start) == ["clearance"] and "starting from the last one" in log[-1]     # one fault against four open
+    worse = str(tmp_path / "worse.kicad_pcb")
+    shutil.copyfile(bare, worse)
+    edit(worse, lambda bd: track(bd, "A", (3.5, 8.45), (2.0, 8.45)))
+    monkeypatch.setattr(AR, "apply", lambda board, sol, out, keep=(): shutil.copyfile(worse, out))
+    assert LP._first(files, c, bare, LP.Budget(100), log.append)() == bare                   # five faults against four: the input stays
+    assert [n for n in os.listdir(files.work) if n.endswith(".kicad_pcb")] == [os.path.basename(start)]
+
+
+def test_a_poor_number_of_the_look_is_a_soft_finding_at_its_worst_place():
+    m = {"numbers": {"short_segments": {"value": 0.25, "of": 90, "worst": [{"at": [12.0, 3.5], "what": "A 0.1 mm"}]}, "detour": {"value": 1.2, "of": 40}}}
+    got = LP.look_findings(m, {"short_segments": 0.18, "detour": 1.0})
+    assert [(f["kind"], f["rule"], f["hard"], f["at"], f["items"], round(f["missing"], 2)) for f in got] == [
+        ("look", "short_segments", False, [12.0, 3.5], ["A 0.1 mm"], 0.82)]
+
+
+def silk_fails(board):
+    from fluxplace import silk as SK
+    return sorted(f["code"] for f in SK.run_check(board, cons())[2] if f["level"] == "FAIL")
+
+
+def test_a_text_on_a_pad_is_moved_and_neither_parts_nor_copper_change(tmp_path):
+    c = cons()
+    b = laid(tmp_path, TA.crossing(tmp_path), c)
+    assert "SILK_OVER_PAD" in silk_fails(b)                                          # the generator puts every reference on its pads
+    code, rec, out, _ = loop(tmp_path, b, c, pieces=with_silk)
+    kept = [h for h in rec["history"] if h["kept"] and h["target"] != "-"]
+    assert rec["state"] == L.PASSED and code == 0 and kept[0]["step"] == "adjust:silk-fit#0" and kept[0]["target"].startswith("silk|SILK_OVER_PAD")
+    assert silk_fails(out) == [] and faults(out) == []
+    places = lambda p: sorted((f.GetReference(), f.GetPosition().x, f.GetPosition().y) for f in pcbnew.LoadBoard(p).GetFootprints())   # noqa: E731
+    alone = LP.fit_silk(LP.Files(str(tmp_path / "s")), c).run(b, {"kind": "silk"}, 0, None)["board"]
+    assert silk_fails(alone) == [] and LP.copper_cost(alone) == LP.copper_cost(b) and places(alone) == places(b)
+    assert rec["learned"]["cured"]["silk|SILK_OVER_PAD"]["adjust"] == [1, 1]
+
+
 TOML = """[flow.autoroute]
 enable = true
 threads = 4
@@ -229,5 +280,6 @@ def test_the_route_command_runs_the_loop_only_when_the_constraints_switch_it_on(
     assert code == 0 and "loop" not in rec and "loop:" not in text                  # off: the command is what it was
     code, rec, text = route(tmp_path, capsys, TOML + "\n[flow.loop]\nenable = true\nseconds = 150\n")
     assert rec["loop"]["state"] == L.NOT_CHECKED and code == 1                       # honest until the electrical checks are switched on
-    assert "route: not checked: signoff: needs " in text and "route: loop NOT_CHECKED after 0 round(s)" in text
+    assert "route: not checked: signoff: needs " in text and "route: loop NOT_CHECKED after " in text
     assert faults(str(tmp_path / "o.kicad_pcb")) == [] and os.path.exists(str(tmp_path / "o.loop" / "learned.json"))
+    assert not silk_fails(str(tmp_path / "o.kicad_pcb"))                             # the texts were on the pads: fitted on the way

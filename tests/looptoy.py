@@ -35,7 +35,7 @@ def board(faults=(), cost=10.0, **kw):
 
 def as_finding(x):
     return L.finding(x["kind"], x["rule"], hard=x["hard"], at=x["at"], nets=x["nets"], refs=x["refs"], missing=x["missing"],
-                     proof=x.get("proof"))
+                     proof=x.get("proof"), action=x.get("says"))
 
 
 class Boards:

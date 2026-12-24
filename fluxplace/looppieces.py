@@ -8,18 +8,20 @@
 
 A board is a file in <out>.loop/ (a candidate is a new file, undo is removing it).  Each rung names the piece that does it today:
 
-  net        scoperoute: the nets of a finding and of its nearest fellows of the same rule taken out and laid again in one go,
-             then those of the one finding
+  adjust     silk: reference texts put where they are legal (only for findings on texts; copper has no piece on this rung yet)
+  net        scoperoute: the nets of a finding and of the nearest findings that ask for the same cure taken out and laid again
+             in one go, then those of the one finding
   area       scoperoute: everything inside the box of the finding laid again, the box growing with the variation
   supplies   autoroute: the whole board laid again with another seed (stand-in until the supplies can be planned alone)
   parts      the parts of the finding pushed apart, their nets laid again (stand-in for the placer's move, turn, flip)
   placement  fastplace with another seed where `[flow.fastplace]` is on, then the whole board laid again (stand-in for the tournament)
   optimize   the whole board laid again with another seed; kept only when shorter with fewer holes and every check still passes
-  adjust, region, board: no piece yet.  The loop passes over them and names them in its record (`cannot`).
+  region, board: no piece yet.  The loop passes over them and names them in its record (`cannot`).
 
 Checks: KiCad's own check is the final judge and, until the native check is in the tree, also the check inside the loop (one run
-per board, the second is answered from memory).  Electrical checks (signoff.py) and the look (quality.py) are taken when they can
-be imported and are switched on; a check that is missing says so as "not checked", which is never a pass.
+per board, the second is answered from memory).  The texts are checked by silk.py.  Electrical checks (signoff.py, switched on by
+`[flow.signoff]`) and the look (quality.py, never hard) are taken when they can be imported; a check that is missing says so as
+"not checked", which is never a pass.
 """
 import copy
 import hashlib
@@ -33,10 +35,11 @@ import time
 from . import loop as L
 
 VARIATIONS = 3              # alternatives a local rung offers for one finding on one board
-GROUP_NETS = 32             # findings of one rule whose nets are laid again in one go
+GROUP_NETS = 32             # findings asking for the same cure whose nets are laid again in one go
 AREA_MM = 2.0               # the box of a finding grows by this much per variation
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
-FIRST_SHARE = 0.5           # the first whole-board lay takes at most this part of the time that is left
+FIRST_SHARE = 0.4           # the first whole-board lay may take this part of the loop's time, when that is more than its own
+LOOK_POOR = 0.5             # a number of the look nearer to a poor board than to a good one is a finding
 VIA_MM = 2.0                # one hole counts like this much track when two passing boards are compared
 
 _NET = re.compile(r"\[([^\]]+)\]")
@@ -58,7 +61,7 @@ class Files:
     """Boards as files of one folder."""
 
     def __init__(self, work):
-        self.work, self.n, self._sha = work, 0, {}
+        self.work, self.n, self._sha, self.reports = work, 0, {}, {}
         os.makedirs(work, exist_ok=True)
 
     def new(self):
@@ -123,12 +126,13 @@ def report_findings(d):
 def kicad_reports(files):
     """KiCad's check of a board, once per content."""
     from . import drcguard as DG
-    seen = {}
+    seen = files.reports
 
     def report(board):
         k = files.digest(board)
         if k not in seen:
-            seen.clear()                                               # the loop asks about one candidate at a time
+            for old in list(seen)[:-1]:                                # the loop asks about one candidate and the board it has
+                del seen[old]
             seen[k] = DG.drc_json(board)
         return seen[k]
     return report
@@ -179,6 +183,53 @@ def signoff_check(cons, work):
         return {"findings": [_signoff_finding(f, True) for f in r.get("hard") or []] + [_signoff_finding(f, False) for f in r.get("soft") or []],
                 "scope": None, "not_checked": nc}
     return L.Check("signoff", run)
+
+
+def _silk_finding(f):
+    at = (f["x"], f["y"]) if f.get("x") is not None else None
+    return L.finding("silk", f["code"], hard=f["level"] == "FAIL", at=at, items=[f["msg"]], refs=f.get("refs") or (), action="adjust")
+
+
+def silk_check(cons):
+    """The texts on the board: over a pad, a hole or the edge is hard, the rest is look."""
+    from . import silk as SK
+    if not SK.settings(cons)["enabled"]:
+        return _missing("silk", "[silk] enabled")
+
+    def run(board, scope):
+        try:
+            found = SK.run_check(board, cons)[2]
+        except RuntimeError as e:
+            return {"findings": [], "scope": None, "not_checked": [{"check": "silk", "missing_input": f"pcbnew for the text helper ({e})"}]}
+        return {"findings": [_silk_finding(f) for f in found], "scope": None, "not_checked": []}
+    return L.Check("silk", run)
+
+
+def look_findings(m, marks):
+    """The numbers of quality.py that are poor (`marks`: 0 = poor .. 1 = good), each at its worst offender."""
+    out = []
+    for name, mark in sorted(marks.items()):
+        worst = (m["numbers"][name].get("worst") or [{}])[0]
+        if mark < LOOK_POOR:
+            out.append(L.finding("look", name, hard=False, at=worst.get("at"), items=[worst["what"]] if worst.get("what") else (), missing=1.0 - mark))
+    return out
+
+
+def look_check(files):
+    """The look of the copper in numbers; never hard, it ranks boards that pass."""
+    try:
+        from . import quality as QL
+    except ImportError:
+        return _missing("look", "fluxplace/quality.py is not in this tree")
+
+    def run(board, scope):
+        txt = os.path.join(files.work, "look.txt")
+        QL.dump(board, txt)
+        m = QL.measure(txt)
+        if m is None:
+            return {"findings": [], "scope": None, "not_checked": [{"check": "look", "missing_input": "a Rust compiler (rustc)"}]}
+        return {"findings": look_findings(m, QL.score(m, placement=False)[1]), "scope": None, "not_checked": []}
+    return L.Check("look", run)
 
 
 def copper_cost(board):
@@ -234,8 +285,8 @@ def lay_nets(files, cons, seed, budget):
 
 
 def lay_group(files, cons, seed, budget):
-    """The nets of a finding and of the nearest findings of its rule laid again in one go: up to GROUP_NETS findings, half as many
-    while the lay does not come out clean.  The variation is another seed."""
+    """The nets of a finding and of the nearest findings that ask for the same cure laid again in one go: up to GROUP_NETS findings,
+    half as many while the lay does not come out clean.  The variation is another seed."""
     def run(board, f, v, room):
         group = ([f] + f["like"])[:GROUP_NETS]
         if len(group) < 2 or v >= VARIATIONS:
@@ -280,6 +331,22 @@ def lay_all(files, cons, seed, budget, rung, top=VARIATIONS):
         out, r = _whole(files, cons, seed + 1 + v, budget, board)
         return {"board": out, "changed": None, "note": f"seed {seed + 1 + v}, {r['status']}"} if out else None
     return L.Repair(rung, "autoroute-seed", run, "board")
+
+
+def fit_silk(files, cons):
+    """The reference texts put where they are legal; parts and copper stay as they are."""
+    def run(board, f, v, room):
+        from . import silk as SK, gaps as GP
+        if v or f is None or f["kind"] != "silk":
+            return None
+        out = files.new()
+        GP._sidecars(board, out)
+        try:
+            res = SK.fix_board(board, out, cons, log=lambda m: None)[2]
+        except RuntimeError:
+            return None
+        return {"board": out, "changed": {"refs": res["moved"]}, "note": f"{len(res['moved'])} text(s) moved, {len(res['hidden'])} hidden"}
+    return L.Repair("adjust", "silk-fit", run, "board")
 
 
 def _bare(board, out):
@@ -383,8 +450,8 @@ def today(cons, files, origin, budget):
     seed = int(L.config(cons).get("seed", 1))
     report = kicad_reports(files)
     own = native_check(cons) or kicad_check(report, "drc", final=False)
-    checks = [own, signoff_check(cons, files.work), cost_check(), kicad_check(report)]
-    repairs = [lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
+    checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), kicad_check(report)]
+    repairs = [fit_silk(files, cons), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
                push_parts(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
     return L.Pieces(files, checks, repairs)
@@ -415,21 +482,38 @@ def _input(board, cons):
         return hashlib.sha1(f.read() + json.dumps(c, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _rough(files, board, r):
+    """The engine's last lay with its rule errors still in it, when that leaves less to repair than the bare board: the errors are
+    findings like any other."""
+    from . import autoroute as AR, gaps as GP
+    sol = os.path.join(files.work, "autoroute.sol")
+    if r.get("status") != "not clean" or not os.path.exists(sol):
+        return None
+    out, report = files.new(), kicad_reports(files)
+    GP._sidecars(board, out)
+    AR.apply(board, sol, out, r.get("kept", ()))
+    hard = lambda b: sum(f["hard"] for f in report_findings(report(b)))                         # noqa: E731
+    if hard(out) < hard(board):
+        return out
+    files.discard(out)
+    return None
+
+
 def _first(files, cons, board, budget, log):
-    """The start of the loop: the board laid once by the whole-board engine; the input itself when that writes nothing."""
+    """The start of the loop: the board laid once by the whole-board engine; without a clean lay its last one when that is nearer
+    to the end than the input, else the input."""
     from . import autoroute as AR
 
     def make():
-        c, out = copy.deepcopy(cons), None
-        secs = float(AR.config(cons).get("seconds", 120))
-        while not out:
-            c["flow"]["autoroute"]["seconds"] = secs
-            out, r = _whole(files, c, int(L.config(cons).get("seed", 1)), budget, board)
-            log(f"loop: first lay, {secs:.0f} s allowed: {json.dumps({k: v for k, v in r.items() if k != 'notes'}, default=str)}")
-            secs *= 2
-            if r["status"] != "not clean" or secs > budget.left() * FIRST_SHARE:
-                break                                                   # only a lay that ran out of its time is worth more of it
-        return out or board
+        c = copy.deepcopy(cons)
+        secs = max(float(AR.config(cons).get("seconds", 120)), budget.left() * FIRST_SHARE)     # a lay that is clean earlier ends earlier
+        c["flow"]["autoroute"]["seconds"] = secs
+        out, r = _whole(files, c, int(L.config(cons).get("seed", 1)), budget, board)
+        log(f"loop: first lay, {secs:.0f} s allowed: {json.dumps({k: v for k, v in r.items() if k != 'notes'}, default=str)}")
+        rough = None if out else _rough(files, board, r)
+        if rough:
+            log("loop: no clean first lay; starting from the last one, its rule errors are findings")
+        return out or rough or board
     return make
 
 
