@@ -240,12 +240,32 @@ def test_plus_and_minus_names_are_pairs(tmp_path):
     assert d["LAN_TX+"] == "LAN_TX-" and d["LAN_TX-"] == "LAN_TX+" and {d["ONE+"], d["PWR+"], d["PWR-"]} == {"-"}
 
 
-def tie(tmp_path):
-    """Two grounds joined by a copper bar across a net tie; each side has a part to reach."""
-    bar = '(fp_rect (start -3 -0.5) (end 3 0.5) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))'
+def tie(tmp_path, under=False, half=0.5):
+    """Two grounds joined by a copper bar across a net tie; each side has a part to reach. under: the parts sit on the back below the
+    bar, so each side changes layer right beside it. half: half the height of the bar (its pads are 1 mm high)."""
+    bar = f'(fp_rect (start -3 -{half}) (end 3 {half}) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))'
     pads = [PG.pad("1", -2.5, 0, "GA", 1, 1), PG.pad("2", 2.5, 0, "GB", 1, 1)]
     nt = PG.fp("NT1", 10, 5, ['(net_tie_pad_groups "1,2")', bar] + pads)
-    return make(tmp_path, nt + PG.two("R1", 4, 2, "GA", "S") + PG.two("R2", 16, 8, "S", "GB"), (20, 10), layers=2)
+    parts = PG.two("R1", 8.6, 5, "GA", "S", side="B") + PG.two("R2", 11.6, 5, "S", "GB", side="B") if under else \
+        PG.two("R1", 4, 2, "GA", "S") + PG.two("R2", 16, 8, "S", "GB")
+    return make(tmp_path, nt + parts, (20, 10), layers=2)
+
+
+@needs_rust
+@needs_cli
+def test_a_via_keeps_the_hole_clearance_to_the_bar_of_its_own_net_tie(tmp_path):
+    """For holes KiCad sees the bar as copper without a net: a via of a tied net stood 0.23 mm beside it, hole_clearance.
+    Small vias, and the bar is higher than its pads and ends between two grid points: the via that clears the pads stands 0.24 mm beside it."""
+    b = rules(tie(tmp_path, under=True, half=0.66))
+    _, rows = lines(b, tmp_path, cons(), "NOHOLE")
+    assert len(rows) == 1
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["vias"] >= 2 and violations(out) == ({}, 0)
+    bar = [float(v) for v in rows[0][2:]]
+    (x0, x1), (y0, y1) = [(min(v), max(v)) for v in (bar[0::2], bar[1::2])]
+    holes = [[float(v) for v in ln.split()[2:]] for ln in open(tmp_path / "autoroute.sol") if ln.startswith("VIA ")]
+    gap = [math.hypot(max(x0 - x, 0, x - x1), max(y0 - y, 0, y - y1)) - drill / 2 for x, y, _, drill in holes]
+    assert gap and min(gap) >= 0.25 - 1e-4, gap
 
 
 def test_the_bar_of_a_net_tie_belongs_to_its_two_nets(tmp_path):

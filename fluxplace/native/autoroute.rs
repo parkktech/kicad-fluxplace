@@ -9,7 +9,7 @@ struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole:
 struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
-struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area> }
+struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, bars: Vec<([f32; 4], Vec<P2>)> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
 fn seg_pt(a: P2, b: P2, p: P2) -> f32 { let (dx, dy) = (b[0] - a[0], b[1] - a[1]); let l = dx * dx + dy * dy; let t = if l > 0. { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0., 1.) } else { 0. }; ((a[0] + t * dx - p[0]).powi(2) + (a[1] + t * dy - p[1]).powi(2)).sqrt() }
@@ -22,7 +22,7 @@ fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(pol
 
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).expect("input"); let f = |s: &str| s.parse::<f32>().unwrap();
-    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![] };
+    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], bars: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
     for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); match w[0] {
@@ -32,6 +32,8 @@ fn load(path: &str) -> Input {
         "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), pads: vec![] }) }
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
             q.pads.push(Pad { grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: w[4].parse().unwrap(), hole: f(w[5]), big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), poly: p }) }
+        // copper that has no net for KiCad's hole check (the bar of a net tie): no drill of any net nearer than the hole clearance
+        "NOHOLE" => { let p = poly(&w[1..]); q.bars.push((bbox(&p), p)) }
         "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
         _ => {} } }
     for (i, m) in mates.iter().enumerate() { if let Some(&k) = id.get(m) { q.nets[i].mate = k } }
@@ -218,7 +220,8 @@ fn main() {
             for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + clv; let own = rv + 0.1; each(d.bb, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p| { let dd = dist(&d.poly, p);
                 if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
                 if dd < own && !d.big && d.hole == 0. { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
-            for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } } }); });
+            for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } }
+            for b in &qr.bars { each(b.0, rh + qr.hc, &mut |k, p| if dist(&b.1, p) < rh + qr.hc - EPS { sv[k] = WALL }) } }); });
       let mut neck = vec![vec![]; st.len()]; for c in 0..st.len() { if cls[c].0 <= cls[thin].0 + 1e-4 { continue } let (a, b) = if c > thin { let (x, y) = st.split_at_mut(c); (&x[thin], &mut y[0]) } else { let (x, y) = st.split_at_mut(thin); (&y[0], &mut x[c]) }; let mut m = vec![0u8; sl.len() * n];
           for d in &q.pads { if d.net == usize::MAX || (role[d.net] == b'S' || role[d.net] == b'O') && ncls[d.net] != c { continue } let id = (d.net + 1) as u16; each(d.bb, 1.2, &mut |k, p| if dist(&d.poly, p) < 1.2 { for l in 0..slr.len() { if d.mask >> slr[l] & 1 == 0 && d.hole == 0. { continue } let i = l * n + k; if b[i] != FREE && b[i] != id && (a[i] == FREE || a[i] == id) { b[i] = id; m[i] = 1 } } }) } neck[c] = m }
       e.st = st; e.sv = sv; e.neck = neck; }
@@ -774,7 +777,10 @@ fn check(q: &Input, segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], 
         for y in y0..=y1 { for x in x0..=x1 { let c = grid.entry((x, y)).or_default(); for &j in c.iter() { let j = j as usize; if seen[j] == i as u32 { continue } seen[j] = i as u32; if i >= ns + nv && j >= ns + nv { continue } let same = net(i) == net(j) && net(i) != usize::MAX;
                 if mask(i) & mask(j) != 0 { let g = gap(i, j); if same { if g < 0. { let (a, b) = (find(&mut up, i), find(&mut up, j)); up[a] = b } } else { let cl = [i, j].iter().map(|&k| if net(k) == usize::MAX { 0. } else { q.nets[net(k)].cl }).fold(0., f32::max); if g < cl - 0.0011 { errs += 1; say("clearance", i, j, g) } } }
                 if let (Some(a), Some(b)) = (hole(i), hole(j)) { let d = ((a.0[0] - b.0[0]).powi(2) + (a.0[1] - b.0[1]).powi(2)).sqrt() - a.1 - b.1; if d < q.hh - 0.0011 { errs += 1; say("hole-hole", i, j, d) } }
-                for (a, b) in [(i, j), (j, i)] { if let Some(h) = hole(a) { if !same && b < ns { let d = seg_pt(segs[b].2, segs[b].3, h.0) - segs[b].4 / 2. - h.1; if d < q.hc - 0.0011 { errs += 1; say("hole-copper", b, a, d) } } } } } c.push(i as u32) } } }
+                for (a, b) in [(i, j), (j, i)] { if let Some(h) = hole(a) { if !same && b < ns { let d = seg_pt(segs[b].2, segs[b].3, h.0) - segs[b].4 / 2. - h.1; if d < q.hc - 0.0011 { errs += 1; say("hole-copper", b, a, d) } }
+                    if !same && a < ns + nv && b >= ns + nv && q.pads[b - ns - nv].mask != 0 { let d = dist(&q.pads[b - ns - nv].poly, h.0) - h.1; if d < q.hc - 0.0011 { errs += 1; say("hole-pad", b, a, d) } } } } } c.push(i as u32) } } }
+    // a drill beside copper without a net for holes: the own net is no excuse
+    for i in ns..ns + nv { for b in &q.bars { let d = dist(&b.1, vias[i - ns].1) - q.vh / 2.; if d < q.hc - 0.0011 { errs += 1; say("hole-bar", i, i, d) } } }
     for i in 0..ns + nv { for l in &q.loops { for k in 0..l.len() { let (a, b) = (l[k], l[(k + 1) % l.len()]); let g = if i < ns { seg_seg(segs[i].2, segs[i].3, a, b) - segs[i].4 / 2. } else { seg_pt(a, b, vias[i - ns].1) - q.vd / 2. }; if g < q.edge - 0.0011 { errs += 1; say("edge", i, i, g) } } } }
     let at = |p: P2| (((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1) * e.nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(e.nx - 1);
     for i in ns..tot { let m = net(i); if m == usize::MAX { continue } if let Some(h) = hole(i) { if matches!(role[m], b'0' | b'G' | b'P') { for l in 0..pcs.len() { let z = pcs[l][at(h.0)]; if z > 0 && pnet[z as usize] == (m + 1) as u16 { let (a, b) = (find(&mut up, i), find(&mut up, tot + z as usize)); up[a] = b } } } } }
