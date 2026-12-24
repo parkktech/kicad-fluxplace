@@ -167,6 +167,10 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
     for nd in needs(B, cons, spec, planes):                             # room for spokes and vias: counted as a rule, like a collision
         (px, py), net = P[nd["ref"]]["pos"], nid.get(nd["net"], -1)
         out.append(f"NEED {idx[nd['ref']]} {net} {nd['need']} {nd['layers']} {len(nd['rects'])} " + " ".join(f(r[0] - px, r[1] - py, r[2] - px, r[3] - py) for r in nd["rects"]))
+    for w in ways(B, cons):                                             # the width of a heavy supply: a rule as well
+        (ax, ay), (bx, by) = P[w["a"]]["pos"], P[w["b"]]["pos"]
+        out.append(f"WAY {idx[w['a']]} {f(w['pa'][0] - ax, w['pa'][1] - ay)} {w['la']} {idx[w['b']]} {f(w['pb'][0] - bx, w['pb'][1] - by)} {w['lb']} "
+                   f"{nid.get(w['net'], -1)} {f(w['width'])} 1")
     num = lambda r, q: next((pad_no[r, k] for k, x in enumerate(P[r]["pads"]) if x is q and (r, k) in pad_no), None)       # noqa: E731
     out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
     for a in IT.items(B, cons)["away"]:
@@ -384,6 +388,91 @@ def lacking(B, cons, recs):
     return out
 
 
+# ---------------------------------------------------------------- the width a heavy supply finds between its source and its loads
+WAY = "supply: parts stand in the way of its width"
+
+
+def _terminals(B, cons):
+    """[(net, source part, load part, amps)] of the supplies that are laid as areas: what is declared, nothing guessed.  The supply
+    planner's own list when that module is there, else the `[[dcdrop]]` rows with a current, each from its own `from` part (the `source`
+    of `[power.NET]` when the row names none) to each part it feeds."""
+    from . import power as PW
+    rails = {n: r for n in (cons or {}).get("power") or {} if (r := PW.rail(cons, n, layers=len(B["copper"]))) and r["pour"] and r.get("current_a")}
+    out = []
+    try:
+        from . import supplyplan as SP
+    except ImportError:
+        SP = None
+    if SP is not None:
+        name = {n.replace(" ", "_"): n for n in rails}
+        rows = [r.split() for r in SP.terminals(B["file"], cons, len(B["copper"]))]
+        src = {}
+        for r in rows:
+            if r[0] == "SRC" and r[1] in name:
+                src.setdefault(name[r[1]], r[2])
+        return [(name[r[1]], src[name[r[1]]], r[2], float(r[3])) for r in rows if r[0] == "LOAD" and name.get(r[1]) in src and r[3] != "?" and float(r[3]) > 0]
+    for net, r in sorted(rails.items()):
+        sources, main, rows = PW._rail_sources(cons, net, r["current_a"])
+        for d in rows:
+            src = str(d.get("from") or main or "").split(".")[0]
+            for to in d["to"] if isinstance(d.get("to"), list) else [d.get("to")]:
+                ref = str(to or "").split(".")[0]
+                if src and ref and ref != src and d.get("current_a") and (net, src, ref) not in {x[:3] for x in out}:
+                    out.append((net, src, ref, float(d["current_a"])))
+    return out
+
+
+def ways(B, cons):
+    """[{net, a, b, pa, pb, la, lb, amps, width}]: from the source part `a` of a heavy supply to each load `b` with a declared current, the
+    middle of the pads each has on the net, their layers (1 front, 2 back), and the width that current needs by the supply's own figures."""
+    from . import power as PW
+    outer, out = (B["copper"][0], B["copper"][-1]), []
+    for net, a, b, amps in _terminals(B, cons):
+        r, ends = PW.rail(cons, net, layers=len(B["copper"])), []
+        for ref in (a, b):
+            pads = [q for q in (B["parts"].get(ref) or {"pads": []})["pads"] if q["net"] == net and not q.get("np")]
+            mask = 0
+            for q in pads:
+                mask |= _mask(q, outer)
+            ends.append(((sum(q["x"] for q in pads) / len(pads), sum(q["y"] for q in pads) / len(pads)), mask) if pads else None)
+        if None in ends or a == b:
+            continue
+        own = ((cons or {}).get("power") or {}).get(net) or {}
+        width = float(own["width_mm"]) if "width_mm" in own else PW._ceil05(PW.ipc2221_width_mm(amps, r["rise_c"], r["oz_outer"], False))
+        out.append({"net": net, "a": a, "b": b, "pa": ends[0][0], "pb": ends[1][0], "la": ends[0][1], "lb": ends[1][1], "amps": amps, "width": round(width, 3)})
+    return out
+
+
+def narrowed(B, cons, rows=None):
+    """[(way, free mm)] of the ways that find less than their width: counted as the engine counts it, in straight lanes from the source to
+    the load, up to the width to either side, which no copper of another net and no hole of another part stands in."""
+    from . import geom as GM
+    clr, hclr, outer, out = float(B.get("clearance") or 0.0), float(B.get("hole_clearance") or 0.0), (B["copper"][0], B["copper"][-1]), []
+    for w in ways(B, cons) if rows is None else rows:
+        (ax, ay), (cx, cy), layers, W = w["pa"], w["pb"], w["la"] & w["lb"], w["width"]
+        ln = math.hypot(cx - ax, cy - ay)
+        if not layers or ln < 1e-6:
+            continue
+        dx, dy, shade = (cx - ax) / ln, (cy - ay) / ln, []
+        for ref, part in B["parts"].items():
+            if ref in (w["a"], w["b"]):
+                continue
+            items = [(_box(q), clr) for q in part["pads"] if not q.get("np") and q["net"] != w["net"] and layers & _mask(q, outer)]
+            items += [((h["x"] - h["drill"] / 2, h["y"] - h["drill"] / 2, h["x"] + h["drill"] / 2, h["y"] + h["drill"] / 2), hclr) for h in GM.holes_of(part) if h.get("net") != w["net"]]
+            for r, g in items:
+                pts = [((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy) for x in (r[0], r[2]) for y in (r[1], r[3])]
+                u, v = (min(p[0] for p in pts), max(p[0] for p in pts)), (min(p[1] for p in pts), max(p[1] for p in pts))
+                if u[1] + g > 0 and u[0] - g < ln and v[1] + g > -W and v[0] - g < W:
+                    shade.append((max(v[0] - g, -W), min(v[1] + g, W)))
+        free, at = 0.0, -W
+        for lo, hi in sorted(shade):
+            free, at = free + max(0.0, lo - at), max(at, hi)
+        free += max(0.0, W - at)
+        if free < W - 1e-6:
+            out.append((w, round(free, 3)))
+    return out
+
+
 # ---------------------------------------------------------------- solve
 def threads(cfg):
     return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
@@ -481,6 +570,8 @@ def grade(B, cons, spec=None, quick=False):
             add("separation")
     for name, n in lacking(B, cons, needs(B, cons, spec)).items():
         add(name, n)
+    if n := len(narrowed(B, cons)):
+        add(WAY, n)
     if quick:
         return {"rules": rules, "score": None}
     ps = PP.PlanState(B, cons, spec)

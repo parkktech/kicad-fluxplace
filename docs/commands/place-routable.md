@@ -64,6 +64,16 @@ What the part's own copper takes away and what parts that cannot move take from 
 counts it, and a placement is refused only when a count rises. Not checked: places for vias of different pads against each other, keep-out
 areas for vias, spokes of drilled pads on inner layers. A board with such records costs the search about 1.7 times the time per move.
 
+The width of a heavy supply (`fastplace.ways`, the engine's `WAY` records): for every supply that is laid as an area, from its source part
+to each load with a declared current (the supply planner's list of ends when that module is there, else the `[[dcdrop]]` rows, each from
+its own `from` part, or `source` of `[power.NET]` when the row names none; a load without a current is left out), the copper needs
+the width that current asks for by the supply's own figures. It is counted in straight lanes from the middle of the source's pads to the middle of the
+load's, up to that width to either side, which no
+copper of another net on the layer both ends share and no hole of another part stands in. What is missing is a rule for the search (the
+missing share of the width), and one count per supply for the judge (`supply: parts stand in the way of its width`). Not judged: ends that
+share no outer layer, and lanes that bend; what parts that cannot move take from a way between two parts that cannot move is not held
+against the search.
+
 ### 4d. Local refinement - `place --strategy routable --refine [--seed N] [--time-limit S]`
 
 For an already good, dense placement the global rounds of `routable` can score worse than the input and

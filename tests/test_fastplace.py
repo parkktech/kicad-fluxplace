@@ -405,3 +405,58 @@ def test_a_net_tie_keeps_room_for_a_via_of_each_of_its_nets(tmp_path):
     assert sols[0]["hard"] == 0 and F.lacking(N, ROOM, F.needs(N, ROOM)) == {} and not broken(N, ROOM)
     W = without_needs(B, ROOM, tmp_path)
     assert F.lacking(W, ROOM, F.needs(W, ROOM)) == {name: 2}
+
+
+# ---------------------------------------------------------------- the width of a heavy supply between its source and its load
+def big(ref, x, y, net):
+    return g.fp(ref, x, y, [g.pad("1", 0, 0, net, 2, 2), g.pad("2", 0, 3, "GND", 2, 2)], locked=True, court=(-1.3, -1.3, 1.3, 4.3))
+
+
+def corridor(locked=False):
+    """A supply from J1 to U2 straight across the board, and seven small parts that stand in a column across its way: each joins a pin
+    of U3 above to a pin of U4 below, so the wiring alone has no reason to move them."""
+    body = big("J1", 5, 15, "VBUS") + big("U2", 35, 15, "VBUS")
+    body += quad("U3", 20, 4, [f"A{k}" for k in range(7)] + [""], locked=True) + quad("U4", 20, 26, [f"B{k}" for k in range(7)] + [""], locked=True)
+    return body + "".join(chip(f"R{k}", 20, 12 + k, f"A{k}", f"B{k}", locked=locked) for k in range(7))
+
+
+SUPPLY = dict(ROOM, power={"VBUS": {"current_a": 6, "source": "J1", "pour": True}}, dcdrop=[{"net": "VBUS", "from": "J1", "to": "U2", "current_a": 6}])
+
+
+@needs_rust
+def test_parts_leave_the_way_of_a_heavy_supply(tmp_path):
+    """The copper of a supply needs its width from the source to the load.  Parts that stand in it are moved out; the wiring cost alone
+    leaves them there.  The width comes from the supply's declared current."""
+    from fluxplace import power as PW
+    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
+    (w,) = F.ways(B, SUPPLY)
+    r = PW.rail(SUPPLY, "VBUS", layers=2)
+    assert (w["a"], w["b"], w["pa"], w["pb"], w["la"] & w["lb"]) == ("J1", "U2", (5.0, 15.0), (35.0, 15.0), 1)
+    assert w["width"] == pytest.approx(PW._ceil05(PW.ipc2221_width_mm(6, r["rise_c"], r["oz_outer"], False))) and w["width"] > 2
+    ((_w, free),) = F.narrowed(B, SUPPLY)
+    assert free < w["width"] and F.grade(B, SUPPLY, quick=True)["rules"][F.WAY] == 1
+    for seed in range(1, 6):
+        cons = dict(SUPPLY, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
+        N, sols, res = solved(B, cons, tmp_path)
+        assert sols[0]["hard"] == 0 and res["drift"] < 1e-6, seed
+        assert F.narrowed(N, cons) == [] and F.WAY not in F.grade(N, cons, quick=True)["rules"] and not broken(N, cons), seed
+    text, refs = F.export(B, SUPPLY)
+    sols, _res = F.solve("".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("WAY")), refs, F.config(SUPPLY), str(tmp_path))
+    assert F.narrowed(F.moved_board(B, F.poses(B, sols[0]["at"])), SUPPLY)                 # without the rule they stay in the way
+    assert F.worse(F.grade(B, SUPPLY, quick=True), F.grade(N, SUPPLY, quick=True))         # and a placement that narrows a supply is refused
+    # parts that cannot move: counted by the judge, not held against the search
+    L = RD.load(g.board(tmp_path, corridor(locked=True) + chip("R9", 30, 5, "X1", "X2"), name="locked.kicad_pcb", outline=(0, 0, 40, 30)))
+    M, sols, _res = solved(L, SUPPLY, tmp_path)
+    assert sols[0]["hard"] == 0 and len(F.narrowed(M, SUPPLY)) == 1
+    assert not F.worse(F.grade(M, SUPPLY, quick=True), F.grade(L, SUPPLY, quick=True))
+
+
+def test_the_ends_of_a_supply_come_from_what_is_declared(tmp_path, monkeypatch):
+    """No current, no way: a load without a declared current is left out, not guessed.  The supply planner's list is used when it is there."""
+    import types
+    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
+    assert F.ways(B, dict(SUPPLY, dcdrop=[])) == [] and F.ways(B, dict(SUPPLY, power={"VBUS": {"source": "J1", "pour": True}})) == []
+    seen = []
+    stub = types.SimpleNamespace(terminals=lambda board, cons, layers=None: seen.append(board) or ["SRC VBUS J1", "LOAD VBUS U2 6.0000", "LOAD VBUS R0 ?"])
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
+    assert [(w["a"], w["b"], w["amps"]) for w in F.ways(B, dict(SUPPLY, dcdrop=[]))] == [("J1", "U2", 6.0)] and seen == [B["file"]]

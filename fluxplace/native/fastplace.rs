@@ -79,6 +79,15 @@ struct Need {
     at: usize,   // of the counter of its first rectangle
 }
 
+/// A heavy supply from its source to one load.  The copper between the two needs `width`; what other parts put in its way takes from
+/// it.  Counted in straight lanes from end to end, up to `width` to either side of the line between the two.
+struct Way {
+    ends: [(usize, f64, f64, u8); 2], // part, the middle of its pads of the net (relative to the part), their layers
+    net: i64,
+    width: f64,
+    weight: f64,
+}
+
 struct Net {
     weight: f64,
     width: f64,
@@ -121,6 +130,7 @@ struct Board {
     clusters: Vec<Vec<usize>>,
     needs: Vec<Need>,
     needy: Vec<usize>, // the parts that have needs
+    ways: Vec<Way>,
     slots: usize,
     free: HashSet<(usize, usize)>,
     movable: Vec<usize>,
@@ -327,6 +337,12 @@ struct State<'a> {
     span: Vec<Rect>,
     watch: Vec<Rect>,
     spot: Vec<Rect>,   // per rectangle of a need: where it lies on the board
+    way: Vec<f64>,     // per way: the share of its width it lacks now
+    floor: Vec<f64>,   // per way: the share that parts which cannot move take from it, when its ends cannot move either
+    wbox: Vec<Rect>,   // per way: around all it may use
+    seen_way: Vec<u32>,
+    ways: Vec<usize>,
+    shade: Vec<(f64, f64)>,
     blocked: Vec<i32>, // per rectangle of a need: how many parts (and the outline) stand in it
     want: Vec<usize>,  // per need: how many free rectangles it asks for here
 }
@@ -361,6 +377,12 @@ impl<'a> State<'a> {
             span: vec![[0.0; 4]; n],
             watch: vec![[0.0; 4]; n],
             spot: vec![[0.0; 4]; b.slots],
+            way: vec![0.0; b.ways.len()],
+            floor: vec![0.0; b.ways.len()],
+            wbox: vec![[0.0; 4]; b.ways.len()],
+            seen_way: vec![0; b.ways.len()],
+            ways: vec![],
+            shade: vec![],
             blocked: vec![0; b.slots],
             want: b.needs.iter().map(|q| q.need).collect(),
         };
@@ -376,6 +398,12 @@ impl<'a> State<'a> {
             }
         }
         s.recount(false);
+        for w in 0..b.ways.len() {
+            if b.ways[w].ends.iter().all(|e| b.parts[e.0].fixed) {
+                s.floor[w] = s.narrow(w, true);
+            }
+            s.way[w] = (s.narrow(w, false) - s.floor[w]).max(0.0);
+        }
         for e in 0..b.edges.len() {
             s.lay(e);
         }
@@ -514,6 +542,93 @@ impl<'a> State<'a> {
             }
         }
         c
+    }
+
+    /// Where a way runs now: its two ends and the layers both of them are on.
+    fn run(&self, w: usize) -> ((f64, f64), (f64, f64), u8) {
+        let e = &self.b.ways[w].ends;
+        let at = |k: usize| {
+            let (p, (x, y)) = (self.pose[e[k].0], turned(e[k].1, e[k].2, self.pose[e[k].0]));
+            ((p.x + x, p.y + y), swapped(e[k].3, p.flip))
+        };
+        let ((a, la), (c, lc)) = (at(0), at(1));
+        (a, c, la & lc)
+    }
+
+    /// The share of its width a way lacks (0 = all of it is there).  `fixed`: only the parts that cannot move are counted.
+    fn narrow(&mut self, w: usize, fixed: bool) -> f64 {
+        let b = self.b;
+        let q = &b.ways[w];
+        let ((ax, ay), (cx, cy), layers) = self.run(w);
+        let (len, far) = ((cx - ax).hypot(cy - ay), q.width + b.pad_gap.max(b.hole_gap));
+        let wb = [ax.min(cx) - far, ay.min(cy) - far, ax.max(cx) + far, ay.max(cy) + far];
+        self.wbox[w] = wb;
+        if layers == 0 || len < 1e-6 {
+            return 0.0; // the two are not on one layer, or on each other: nothing a lane could say
+        }
+        let (dx, dy) = ((cx - ax) / len, (cy - ay) / len);
+        let mut shade = std::mem::take(&mut self.shade);
+        shade.clear();
+        let mut cast = |r: &Rect, g: f64| {
+            let (mut u, mut v) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+            for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+                let (pu, pv) = ((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy);
+                (u, v) = ((u.0.min(pu), u.1.max(pu)), (v.0.min(pv), v.1.max(pv)));
+            }
+            if u.1 + g > 0.0 && u.0 - g < len && v.1 + g > -q.width && v.0 - g < q.width {
+                shade.push(((v.0 - g).max(-q.width), (v.1 + g).min(q.width)));
+            }
+        };
+        for j in 0..b.parts.len() {
+            if j == q.ends[0].0 || j == q.ends[1].0 || (fixed && !b.parts[j].fixed) || !meet(&self.span[j], &wb) {
+                continue;
+            }
+            for &p in &b.parts[j].pads {
+                let c = &b.pads[p];
+                if layers & swapped(c.layers, self.pose[j].flip) != 0 && (c.net < 0 || c.net != q.net) {
+                    cast(&self.copper(p), b.pad_gap);
+                }
+            }
+            for h in &b.parts[j].holes {
+                if h.net < 0 || h.net != q.net {
+                    let (x, y) = turned(h.x, h.y, self.pose[j]);
+                    let (x, y) = (self.pose[j].x + x, self.pose[j].y + y);
+                    cast(&[x - h.ex, y - h.ex, x + h.ex, y + h.ex], b.hole_gap);
+                }
+            }
+        }
+        shade.sort_by(|a, c| a.0.total_cmp(&c.0));
+        let (mut free, mut at) = (0.0, -q.width);
+        for &(lo, hi) in &shade {
+            free += (lo - at).max(0.0);
+            at = at.max(hi);
+        }
+        free += (q.width - at).max(0.0);
+        self.shade = shade;
+        ((q.width - free) / q.width).max(0.0)
+    }
+
+    /// Notes in `self.ways` the ways the parts of a move end, or stand in where they are now.
+    fn near(&mut self, moves: &[(usize, Pose)]) {
+        for w in 0..self.b.ways.len() {
+            let e = &self.b.ways[w].ends;
+            if self.seen_way[w] != self.stamp && moves.iter().any(|m| m.0 == e[0].0 || m.0 == e[1].0 || meet(&self.span[m.0], &self.wbox[w])) {
+                self.seen_way[w] = self.stamp;
+                self.ways.push(w);
+            }
+        }
+    }
+
+    /// The ways noted by `near`, measured again: the change of their price.
+    fn widths(&mut self) -> f64 {
+        let mut d = 0.0;
+        for n in 0..self.ways.len() {
+            let w = self.ways[n];
+            let now = (self.narrow(w, false) - self.floor[w]).max(0.0);
+            d += self.b.ways[w].weight * (now - self.way[w]);
+            self.way[w] = now;
+        }
+        d
     }
 
     /// Free rectangles of a need.
@@ -901,6 +1016,8 @@ impl<'a> State<'a> {
             crowd += self.smear(self.nets[n], -1.0);
         }
         let mut room = if self.b.needs.is_empty() { 0.0 } else { self.needs(moves, -1) };
+        self.ways.clear();
+        self.near(moves);
         for m in moves {
             crowd += self.cover(m.0, -1.0);
             self.put(m.0, m.1);
@@ -909,6 +1026,8 @@ impl<'a> State<'a> {
         if !self.b.needs.is_empty() {
             room += self.needs(moves, 1);
         }
+        self.near(moves);
+        room += self.widths();
         if priced {
             for k in 0..self.edges.len() {
                 self.lay(self.edges[k]);
@@ -946,6 +1065,10 @@ impl<'a> State<'a> {
             c.add(self.away_cost(k));
         }
         c.hard += self.recount(false);
+        for w in 0..self.b.ways.len() {
+            self.way[w] = (self.narrow(w, false) - self.floor[w]).max(0.0);
+            c.hard += self.b.ways[w].weight * self.way[w];
+        }
         let mut done: Vec<(usize, Pose)> = vec![];
         for &i in &self.b.movable {
             c.add(self.alone(i, &done));
@@ -1195,7 +1318,7 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant) -> Res
     Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift }
 }
 
-/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, NEED, START.
+/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, NEED, WAY, START.
 fn read(path: &str) -> Board {
     let text = std::fs::read_to_string(path).expect("input file");
     let mut b = Board { plain: true, ..Board::default() };
@@ -1232,6 +1355,7 @@ fn read(path: &str) -> Board {
                 watch: [0.0; 4],
                 span: [0.0; 4],
             }),
+            "WAY" => b.ways.push(Way { ends: [(n(0), v[1], v[2], v[3] as u8), (n(4), v[5], v[6], v[7] as u8)], net: v[8] as i64, width: v[9], weight: v[10] }),
             "NEED" => {
                 let (i, at) = (n(0), b.slots);
                 let rects: Vec<Rect> = (0..n(4)).map(|k| rect(5 + 4 * k)).collect();
