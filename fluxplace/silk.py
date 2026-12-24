@@ -317,7 +317,7 @@ class Layout:
         k = 0
         for g in sc["gfx"]:
             for poly in g["polys"]:
-                self.gfx[g["side"]].add(k, _aabb(poly), (g["owner"], poly))
+                self.gfx[g["side"]].add(k, _aabb(poly), (g["owner"], poly, g.get("inner") or ()))
                 k += 1
 
     def add_text(self, t, quad=None):
@@ -376,7 +376,9 @@ class Layout:
         for key, (t, tq) in self.texts[side].query(gb):
             if key != self_id and _quads_overlap(g, tq):
                 res.setdefault("SILK_OVERLAP", []).append(("text", t["id"]))
-        for _, (go, poly) in self.gfx[side].query(gb):
+        for _, (go, poly, inner) in self.gfx[side].query(gb):
+            if any(all(_inside_poly(c, h) for c in g) for h in inner):
+                continue                                  # wholly inside an unfilled outline: no ink touches
             if owner and go == owner:
                 if _quad_poly(g, poly, gb):
                     soft["own_gfx"] += 1
@@ -632,6 +634,10 @@ def check(sc, cfg, side="both"):
             elif code == "SILK_UNDER_PART":
                 out.append(_fnd(code, f"{lab} {where} {soft['under'] * 100:.0f}% inside the courtyard of {who[0]}",
                                 [own, who[0]], t["id"], x, y))
+        if soft["own_gfx"] and t["kind"] == "ref":
+            f = _fnd("SILK_OVERLAP", f"{lab} {where} runs over the silk outline of its own part", [own], t["id"], x, y)
+            f["level"] = WARN
+            out.append(f)
         if t["h"] < cfg["min_height_mm"] - 1e-6 or t["t"] < cfg["min_stroke_mm"] - 1e-6:
             out.append(_fnd("SILK_TOO_SMALL", f"{lab} {where} height {t['h']:.2f} mm / stroke {t['t']:.2f} mm "
                             f"(min {cfg['min_height_mm']:g} / {cfg['min_stroke_mm']:g})", [own], t["id"], x, y))
@@ -943,6 +949,14 @@ def _stored_angle(va, side):
     return float(va) if side == "F" else float((360 - va) % 360)
 
 
+def _drawn_angle(angle, upright):
+    """The angle KiCad draws a text at: one of a footprint that is kept upright never stands on its head."""
+    a = (angle + 180.0) % 360.0 - 180.0
+    if upright:
+        a = a - 180.0 if a > 90.0 else a + 180.0 if a <= -90.0 else a
+    return a
+
+
 def _sizes(h0, cfg):
     mn, st = cfg["min_height_mm"], cfg["size_step_mm"]
     top = max(h0, mn)
@@ -1128,7 +1142,7 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
         spec = _Spec(t)
         part = sc["parts"][t["owner"]]
         pv = pref_va(t)
-        for stage in ("near", "ring"):
+        for stage, own in (("near", False), ("ring", False), ("near", True), ("ring", True)):      # over its own outline only when nothing else is free
             for s in _sizes(t["h"], cfg):
                 tk = _thick(t["t"], t["h"], s, cfg)
                 best = None
@@ -1143,7 +1157,7 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
                     hw, hh = (wl / 2, hl / 2) if va == 0 else (hl / 2, wl / 2)
                     q = rect(cx, cy, hw, hh, 0.0)
                     res, soft = lay.probe(q, t["side"], t["owner"], "ref", margin=FIT_MARGIN)
-                    if res:
+                    if res or soft["own_gfx"] and not own:
                         continue
                     total = cost + 3.0 * soft["under"] + 2.0 * soft["own_gfx"]
                     if best is None or total < best[0]:
@@ -1155,7 +1169,7 @@ def fit(sc, cfg, findings=None, only=None, side="both", log=lambda m: None, titl
     def commit(t, best, key=None):
         _, cx, cy, va, q, s, tk, spec = best
         ang = _stored_angle(va, t["side"])
-        px, py = spec.pos_for((cx, cy), s, ang)
+        px, py = spec.pos_for((cx, cy), s, _drawn_angle(ang, t.get("upright")))
         k = s / t["h"]
         plan[key or t["owner"]] = {"x": round(px, 4), "y": round(py, 4), "angle": ang, "h": round(s, 4),
                                    "w": round(t["w"] * k, 4), "t": tk}

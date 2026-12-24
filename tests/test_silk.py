@@ -483,3 +483,76 @@ def test_both_strokes_of_a_plus_are_nudged_together(tmp_path):
     it = res["plan"]["@gfxmove:U9"]["items"]
     assert len(it) == 2 and len({tuple(d) for d in it.values()}) == 1, it
     assert not [x for x in a if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]
+
+
+# ------------------------------------------------------------------ the same answer as KiCad's own check
+def _line(x0, y0, x1, y1, w=0.12):
+    return (f'(fp_line (start {x0} {y0}) (end {x1} {y1}) (stroke (width {w}) (type solid)) (layer "F.SilkS"))')
+
+
+def _circle(r, w=0.12):
+    return f'(fp_circle (center 0 0) (end {r} 0) (stroke (width {w}) (type solid)) (fill none) (layer "F.SilkS"))'
+
+
+def _kicad(p):
+    out = p + ".json"
+    r = subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "--severity-all", "--output", out, p], capture_output=True)
+    if not os.path.exists(out):
+        pytest.skip("kicad-cli gave no report: " + r.stderr.decode()[-200:])
+    return sum(v["type"] == "silk_overlap" for v in json.load(open(out))["violations"])
+
+
+@pytest.mark.parametrize("gap", [1.06, 1.08, 1.10, 1.12])
+def test_texts_kicad_calls_overlapping_are_never_missed(tmp_path, gap):
+    p = brd(tmp_path, part("R8021", 10, 10, ref_at=(8, 0)) + part("R8027", 10, 16, ref_at=(8, -6 + gap)))
+    if _kicad(p):
+        assert codes(p)[3]["SILK_OVERLAP"] >= 1
+
+
+def test_a_reference_over_its_own_outline_is_reported(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, -2), extra=_line(-2, -2, 2, -2)))
+    assert _kicad(p) >= 1
+    f = [x for x in codes(p)[2] if x["code"] == "SILK_OVERLAP"]
+    assert f and all(x["level"] == SK.WARN for x in f)
+
+
+def test_a_reference_inside_its_own_open_circle_is_clear(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, 0), ref_h=0.8, pads=False, extra=_circle(2.5)))
+    assert _kicad(p) == 0
+    assert codes(p)[3]["SILK_OVERLAP"] == 0
+
+
+def test_the_fit_moves_a_reference_off_its_own_outline(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, -2), extra=_line(-2, -2, 2, -2)))
+    q = str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
+
+
+@pytest.mark.parametrize("fp_rot", [0, 90, 180])
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_an_upright_text_is_measured_where_kicad_draws_it(tmp_path, fp_rot, angle):
+    s = part("R8021", 20, 15, ref_at=(5, 0)).replace("(at 5 0 0)", f"(at 5 0 {angle})").replace("(at 20 15)", f"(at 20 15 {fp_rot})")
+    p = brd(tmp_path, s)
+    t = [t for t in SK.load_scene(p)["texts"] if t["kind"] == "ref"][0]
+    code = ("import sys, pcbnew\nt = pcbnew.LoadBoard(sys.argv[1]).FindFootprintByReference('R8021').Reference()\ns = pcbnew.SHAPE_POLY_SET()\n"
+            "t.TransformTextToPolySet(s, 0, 2000, pcbnew.ERROR_OUTSIDE)\nb = s.BBox()\nprint('BOX', b.GetLeft(), b.GetTop(), b.GetRight(), b.GetBottom())")
+    out = subprocess.run([sys.executable, "-c", code, p], capture_output=True, text=True).stdout
+    real = [int(v) / 1e6 for v in out.split("BOX")[1].split()]
+    xs, ys = [q[0] for q in t["quad"]], [q[1] for q in t["quad"]]
+    assert [min(xs), min(ys), max(xs), max(ys)] == pytest.approx(real, abs=0.002)
+
+
+def test_a_moved_text_lands_where_the_fit_put_it_on_both_sides(tmp_path):
+    rows = "".join(part(f"R80{21 + i}", 10 + 3 * i, 15, ref_at=(0, 0), extra=_line(-1, -1.2, 1, -1.2)) for i in range(5))
+    p, q = brd(tmp_path, rows), str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
+
+
+def test_the_fit_goes_further_out_before_it_uses_the_own_outline(tmp_path):
+    box = "".join(_line(-5, y, 5, y) for y in (-1.5, 1.5)) + "".join(_line(x, -1.5, x, 1.5) for x in (-2.2, 2.2))
+    p = brd(tmp_path, part("R1", 20, 15, ref_at=(0, -1.5), extra=box))
+    q = str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
