@@ -6,7 +6,8 @@ For each MPN (or every spec part without a datasheet on disk) the chain runs unt
 recorded with its source, URL and outcome, so a failure names what was tried. A source is asked only when the ones before it did not serve
 the part: `--json` and `--verbose` list the sources that were reached, not all of them.
 
-Several parts are looked up at once, but a host gets one request at a time, at most 2 a second (DigiKey 4 a second, Mouser one per 2.1 s).
+Several parts are looked up at once, but a host gets one request at a time, at most 2 a second (element14 and jlcsearch 1,
+DigiKey 4, Mouser one per 2.1 s).
 
 | # | source | notes |
 |---|---|---|

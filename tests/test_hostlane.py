@@ -13,9 +13,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import dossier as DS, dsfetch as DF, hostlane as HL, partdocs as PD, sourcing as S  # noqa: E402
 from fluxplace.redact import HostSkipped  # noqa: E402
 
+GAPS = dict(HL.HOST_GAPS)
+
+
 @pytest.fixture(autouse=True)
 def _short_gap(monkeypatch):
     monkeypatch.setattr(HL, "HOST_GAP", 0.01)
+    monkeypatch.setattr(HL, "HOST_GAPS", {})
     monkeypatch.setattr(HL, "_last", {})
 
 
@@ -100,6 +104,27 @@ def test_every_host_gets_a_gap_between_the_starts_of_two_requests(monkeypatch):
     HL.each(range(10), fetch, key=lambda i: i)
     for times in at.values():
         assert len(times) == 5 and all(b - a >= 0.045 for a, b in zip(times, times[1:]))
+
+
+def test_a_host_with_its_own_gap_keeps_it(monkeypatch):
+    monkeypatch.setattr(HL, "HOST_GAPS", {"slow.example": 0.05})
+    at = collections.defaultdict(list)
+
+    def fetch(i, log):
+        host = ("slow", "other")[i % 2]
+        with HL.lane(f"https://{host}.example/{i}"):
+            at[host].append(time.time())
+
+    HL.each(range(8), fetch, key=lambda i: i)
+    assert all(b - a >= 0.045 for a, b in zip(at["slow"], at["slow"][1:]))
+    assert at["other"][-1] - at["other"][0] < at["slow"][-1] - at["slow"][0]
+
+
+def test_element14_and_jlcsearch_are_asked_once_a_second_at_most():
+    """The hosts dsfetch really asks, so a changed address does not lose its gap."""
+    import re
+    asked = set(re.findall(r"https://([\w.-]+)", open(DF.__file__).read()))
+    assert {h for h in asked if "element14" in h and h.startswith("api") or "jlcsearch" in h} == {h for h, gap in GAPS.items() if gap >= 1.0}
 
 
 def test_no_host_is_asked_faster_than_twice_a_second_unless_it_has_its_own_gap():

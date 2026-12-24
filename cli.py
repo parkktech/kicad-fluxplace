@@ -4802,13 +4802,16 @@ def _own_defaults(a):
             setattr(a, k, copy.copy(v))
 
 
-NO_BOARD_CMDS = {"help-brief", "doctor", "versions", "mcp", "calls", "progress", "route-status", "route-wait"}      # answer without numpy
+# These answer without numpy and never load it. Everything else is a board command, one added tomorrow too (tests/test_startup_cache.py).
+NO_BOARD_CMDS = {"help-brief", "doctor", "mcp", "calls", "route-status", "versions start-context", "progress block", "progress show",
+                 "progress brief"}
 
 
-def _need_numpy(cmd):
+def _need_numpy(a):
     """Modules load numpy at first use, often inside code that takes a failure for a check that found nothing. A broken numpy stops
     the command here instead, before it judges or writes anything."""
-    if cmd in NO_BOARD_CMDS:
+    cmd = a.cmd
+    if cmd in NO_BOARD_CMDS or f"{cmd} {getattr(a, 'vcmd', None) or getattr(a, 'action', None)}" in NO_BOARD_CMDS:
         return
     try:
         import numpy  # noqa: F401
@@ -4820,7 +4823,7 @@ def _main(argv=None, parser=None):
     ap = parser or build_parser()
     a = ap.parse_args(argv)
     _own_defaults(a)
-    _need_numpy(a.cmd)
+    _need_numpy(a)
     if a.cmd == "help-brief":
         a.parser = ap
     from fluxplace import constraints as _CP, outputs as OUT

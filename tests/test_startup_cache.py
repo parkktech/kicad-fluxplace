@@ -1,4 +1,5 @@
 """What every command and every MCP call pays before its own work starts."""
+import argparse
 import json
 import os
 import subprocess
@@ -161,6 +162,73 @@ def test_a_broken_numpy_stops_a_command_before_it_judges_a_board(broken_numpy, t
     r = subprocess.run([sys.executable, os.path.join(ROOT, "cli.py"), command, str(b)], capture_output=True, text=True, cwd=tmp_path,
                        env={**os.environ, **broken_numpy})
     assert r.returncode == 1 and "numpy does not load" in r.stderr and not r.stdout.strip()
+
+
+
+def _commands(parser, name=()):
+    """Every command of the live parser with the fewest arguments it accepts, nested ones too: [(name, argv, parser)]."""
+    nested = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if nested:
+        return [c for n, p in nested[0].choices.items() for c in _commands(p, (*name, n))]
+    one_of = [a for g in parser._mutually_exclusive_groups if g.required for a in g._group_actions[:1]]
+    argv = []
+    for a in parser._actions:
+        if a.required or a in one_of:
+            n = a.nargs if isinstance(a.nargs, int) else 0 if isinstance(a, (argparse._StoreConstAction, argparse._CountAction)) or a.nargs == 0 else 1
+            argv += a.option_strings[:1] + [str(next(iter(a.choices))) if a.choices else "1"] * n
+    actions = [a for a in parser._actions if a.dest == "action" and a.choices and not a.option_strings]
+    if actions:                                                  # `progress ACTION`: each choice is a command of its own
+        i = argv.index(str(next(iter(actions[0].choices))))
+        return [((*name, c), [*name, *argv[:i], c, *argv[i + 1:]], parser) for c in actions[0].choices]
+    return [(name, [*name, *argv], parser)]
+
+
+def test_no_command_starts_with_a_numpy_that_does_not_load(monkeypatch):
+    """All commands of the parser, so one added later is covered without a new test."""
+    ap = cli.build_parser()
+    commands = _commands(ap)
+    started, wrong = [], []
+    for name, _argv, p in commands:
+        ap._subparsers._group_actions[0].choices[name[0]].set_defaults(fn=lambda a: started.append(a.cmd))
+        p.set_defaults(fn=lambda a: started.append(a.cmd))
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    for name, argv, _p in commands:
+        if name[0] in cli.NO_BOARD_CMDS or " ".join(name) in cli.NO_BOARD_CMDS:
+            continue
+        with pytest.raises(SystemExit) as stop:
+            cli._main(argv, ap)
+        if "numpy does not load" not in str(stop.value.code):       # a text: exit 1
+            wrong.append((" ".join(argv), stop.value.code))
+    assert not wrong and not started
+    assert len(commands) > 100
+
+
+# What each command excused from numpy does, for real. A new name in cli.NO_BOARD_CMDS needs its line here.
+EXCUSED = {"help-brief": ["help-brief", "route"], "doctor": ["doctor"], "mcp": ["mcp"], "calls": ["calls"],
+           "route-status": ["route-status", "b.kicad_pcb"], "versions start-context": ["versions", "start-context"],
+           "progress block": ["progress", "block", "U1", "--reason", "no room"], "progress show": ["progress", "show"],
+           "progress brief": ["progress", "brief"]}
+
+
+def test_the_list_of_excused_commands_is_covered():
+    assert set(EXCUSED) == cli.NO_BOARD_CMDS
+
+
+@pytest.mark.parametrize("command", sorted(EXCUSED))
+def test_an_excused_command_never_asks_for_numpy(tmp_path, command):
+    """Otherwise its failure could end in an `except` and the command in exit 0. Only doctor loads it, to report it."""
+    from pcbgen import board, two
+    board(tmp_path, two("R1", 40, 30, "A", "VCC"))
+    (tmp_path / "broken" / "numpy").mkdir(parents=True)
+    (tmp_path / "broken" / "numpy" / "__init__.py").write_text(f"open({str(tmp_path / 'asked')!r}, 'w').close()\n" + BROKEN)
+    call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "cli.py"), *EXCUSED[command]], input=call, capture_output=True, text=True,
+                       cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path / "broken")}, timeout=120)
+    assert "Traceback" not in r.stderr
+    if command == "doctor":
+        assert r.returncode == 1 and "installed but does not load" in r.stdout
+    else:
+        assert not (tmp_path / "asked").exists()
 
 
 @pytest.fixture

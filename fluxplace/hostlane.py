@@ -2,7 +2,7 @@
 
 Fetching documents is waiting for many different manufacturer hosts, so `each` works on several parts at once. A host sees no
 more than before: inside a run `lane` lets one request at a time through per host and keeps a gap between the starts of two
-requests, HOST_GAP or the distributor's own. Outside a run `lane` does not wait."""
+requests: the distributor's own, the host's in HOST_GAPS, or HOST_GAP. Outside a run `lane` does not wait."""
 import collections
 import contextlib
 import threading
@@ -12,6 +12,7 @@ from concurrent.futures import Future
 
 WORKERS = 6
 HOST_GAP = 0.5                                  # s; no host gets more than 2 requests a second, however many parts run side by side
+HOST_GAPS = {"api.element14.com": 1.0, "jlcsearch.tscircuit.com": 1.0}      # s; about as slow as one part after the other
 PASSING = (401, 403, 408, 425, 429)             # refusals that say nothing about the part: blocked, throttled or not logged in
 _last = {}                                      # {host: [epoch of the previous request]}
 _locks = collections.defaultdict(threading.RLock)
@@ -38,7 +39,7 @@ def watch():
 def lane(url, gap=None, last=None):
     """One request to the host of `url`. last: [epoch of the previous request], kept `gap` seconds apart from this one."""
     try:
-        with _turn(url, HOST_GAP if gap is None else gap, last):
+        with _turn(url, gap, last):
             yield
     except ImportError:                         # a client that is not installed: no request was made
         raise
@@ -55,6 +56,7 @@ def _turn(url, gap, last):
         return
     _next_may_start()
     host = urllib.parse.urlsplit(url).hostname or url
+    gap = HOST_GAPS.get(host, HOST_GAP) if gap is None else gap
     with _locks_guard:
         lock = _locks[host]
         last = _last.setdefault(host, [0.0]) if last is None else last
