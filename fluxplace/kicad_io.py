@@ -3,7 +3,8 @@ positions back. Works both in the KiCad GUI (pass the live board) and headless
 (load a .kicad_pcb path)."""
 import os
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 
 
 try:

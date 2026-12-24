@@ -8,7 +8,8 @@ import math
 import os
 import re
 
-import numpy as np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 EPS = 3e-4          # mm: slack below which a gap counts as a violation (DRC compares exact nm; we stay one tick safe)
 
