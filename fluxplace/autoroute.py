@@ -219,9 +219,9 @@ def export(board, txt, cons):
             pts = ring(ps.Outline(0))
         big = not max(hole) and f.GetPadCount() >= 5 and min(p.GetSize(ids[0] if mask & 1 else ids[-1])) >= big_min
         lines.append(f"PAD {f.GetReference().replace(' ', '_') or '?'} {(p.GetNumber() or '_').replace(' ', '_')} {name(p.GetNetname())} {mask} "
-                     f"{max(hole):.3f} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts))
+                     f"{max(hole):.3f} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts) + _spoke(pcbnew, f, p, npth))
     for z in list(b.Zones()) + [z for f in b.GetFootprints() for z in f.Zones()]:
-        if z.GetIsRuleArea():
+        if z.GetIsRuleArea() and z.GetZoneName() != NOFILL:
             m = sum(1 << i for i, l in enumerate(ids) if z.IsOnLayer(l))
             for k in range(z.Outline().OutlineCount()):
                 lines.append(f"AREA {int(z.GetDoNotAllowVias())} {int(z.GetDoNotAllowTracks())} {m} " + _poly(ring(z.Outline().Outline(k))))
@@ -307,6 +307,24 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     return dict(res, notes=notes)
 
 
+NOFILL = "fluxplace-no-area"      # the rule areas apply() draws round pads that would get too few spokes; each apply() makes them anew
+
+
+def _spoke(pcbnew, f, p, npth):
+    """The last word of a PAD row: the angle of the pad's first spoke on the board (0 to 90 degrees, y down), -1 for a pad that areas
+    join solid whatever the area says, -2 for one they do not join.  Nothing for a hole without copper."""
+    if npth:
+        return ""
+    how = p.GetLocalZoneConnection()
+    if how == pcbnew.ZONE_CONNECTION_INHERITED:
+        how = f.GetLocalZoneConnection()
+    if how == pcbnew.ZONE_CONNECTION_NONE:
+        return " -2"
+    if how == pcbnew.ZONE_CONNECTION_FULL or (how == pcbnew.ZONE_CONNECTION_THT_THERMAL and not p.HasHole()):
+        return " -1"
+    return f" {-(p.GetOrientation().AsDegrees() + p.GetThermalSpokeAngleDegrees()) % 90:.2f}"
+
+
 def apply(board, sol, out, keep=()):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas."""
@@ -317,7 +335,7 @@ def apply(board, sol, out, keep=()):
     layer = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
     for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
         b.Delete(t)
-    for z in [z for z in b.Zones() if not z.GetIsRuleArea()]:
+    for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
         b.Delete(z)
     n = {"tracks": 0, "vias": 0, "areas": 0}
     with open(sol) as f:
@@ -347,6 +365,17 @@ def apply(board, sol, out, keep=()):
                 z.Outline().Append(V(x, y))
             b.Add(z)
             n["areas"] += 1
+        elif w[0] == "NOFILL":
+            # a pad that would get fewer spokes than KiCad asks for is left out of the area on that layer
+            z = pcbnew.ZONE(b)
+            z.SetLayer(layer[w[1]]); z.SetIsRuleArea(True); z.SetZoneName(NOFILL)                            # noqa: E702
+            z.SetDoNotAllowZoneFills(True)
+            for allow in (z.SetDoNotAllowTracks, z.SetDoNotAllowVias, z.SetDoNotAllowPads, z.SetDoNotAllowFootprints):
+                allow(False)
+            z.Outline().NewOutline()
+            for x, y in zip(w[3::2], w[4::2]):
+                z.Outline().Append(V(x, y))
+            b.Add(z)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.Save(out)
     return n

@@ -545,6 +545,76 @@ def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path):
     assert how["VA"] == pcbnew.ZONE_CONNECTION_THT_THERMAL and how["GND"] == pcbnew.ZONE_CONNECTION_THERMAL
 
 
+PIN = '(pad "{}" thru_hole circle (at {} {}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
+
+
+def shut_pin(tmp_path):
+    """A drilled ground pin whose spokes on the front are shut but one: a pad of another net sits in three of the four ways, on the
+    front only.  Three more ground pins stand free, and two nets have to be laid."""
+    near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))'
+            for i, (x, y) in enumerate([(1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15)])]
+    body = PG.fp("J1", 8, 8, [PIN.format(1, 0, 0, "GND")] + near) + PG.fp("J2", 14, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(3)])
+    return rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
+
+
+@needs_rust
+@needs_cli
+def test_a_pad_with_room_for_one_spoke_only_is_left_out_of_the_area_there(tmp_path):
+    r, out, log = run(shut_pin(tmp_path), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    assert any("spokes: 1 pads kept out" in ln for ln in log)
+    b = pcbnew.LoadBoard(out)
+    ring = [z for z in b.Zones() if z.GetIsRuleArea()]
+    assert len(ring) == 1 and ring[0].GetZoneName() == AR.NOFILL and ring[0].GetLayerName() == "F.Cu" and ring[0].GetDoNotAllowZoneFills()
+    assert not ring[0].GetDoNotAllowTracks() and not ring[0].GetDoNotAllowVias()
+    # the pin keeps its spokes on the planes, the free pins on the front too, and a second writing does not add a second ring
+    front = next(z for z in b.Zones() if not z.GetIsRuleArea() and z.GetLayerName() == "F.Cu")
+    assert front.GetPadConnection() == pcbnew.ZONE_CONNECTION_THERMAL and front.GetFilledPolysList(pcbnew.F_Cu).OutlineCount() > 0
+    AR.apply(out, str(tmp_path / "autoroute.sol"), str(tmp_path / "again.kicad_pcb"))
+    assert sum(z.GetIsRuleArea() for z in pcbnew.LoadBoard(str(tmp_path / "again.kicad_pcb")).Zones()) == 1
+    assert violations(str(tmp_path / "again.kicad_pcb")) == ({}, 0)
+
+
+def test_the_way_a_pad_joins_areas_goes_to_the_engine(tmp_path):
+    pads = ['(pad "1" smd rect (at 0 0 30) (size 1 0.6) (layers "F.Cu") (net "GND"))',
+            '(pad "2" smd rect (at 2 0) (size 1 0.6) (layers "F.Cu") (net "GND") (zone_connect 2))',
+            '(pad "3" smd rect (at 4 0) (size 1 0.6) (layers "F.Cu") (net "GND") (zone_connect 0))',
+            '(pad "4" smd circle (at 6 0 30) (size 1 1) (layers "F.Cu") (net "GND"))',
+            '(pad "5" smd circle (at 8 0) (size 1 1) (layers "F.Cu") (net "A") (zone_connect 3))']
+    board = rules(make(tmp_path, PG.fp("U1", 3, 5, pads) + PG.two("R1", 5, 9, "A", "GND"), (16, 12)))
+    AR.export(board, str(tmp_path / "a.txt"), cons())
+    last = {ln.split()[2]: ln.split()[-1] for ln in open(tmp_path / "a.txt") if ln.startswith("PAD U1 ")}
+    # along the sides of a turned pad, 45 degrees to them for a round one; solid (also spokes for drilled pads only, on a pad without
+    # a hole) and not joined say so
+    assert last == {"1": "60.00", "2": "-1", "3": "-2", "4": "15.00", "5": "-1"}
+
+
+def lanes_text(pocket):
+    """A drilled ground pin with two of its four spokes shut by bare holes, and a net that needs one via.  Vias fit in two places
+    only: `pocket`, beside the pin in the way of one of its last two spokes, and one farther away."""
+    turn = [(math.cos(a * math.pi / 8), math.sin(a * math.pi / 8)) for a in range(16)]
+    circle = lambda x, y, r: "16 " + " ".join(f"{x + r * c:.4f} {y + r * s:.4f}" for c, s in turn)        # noqa: E731
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK]
+    t += [f"LOOP {rect(10, 10, 20, 20)}", "NET GND G 0.2 0.2 0 - 0", "NET S S 0.2 0.2 0 - 0"]
+    t += [f"PAD J{i} 1 GND 255 0.9 0 {x} {x} {circle(x, x, 0.8)} 45" for i, x in ((1, 10), (2, 4))]
+    t += [f"PAD H{i} 1 - 0 0.6 0 {x} {y} {circle(x, y, 0.3)}" for i, (x, y) in enumerate([(8.85, 8.85), (8.85, 11.15)])]
+    t += [f"PAD R1 1 S 1 0 0 12.4 11 {rect(12.4, 11, 0.6, 0.6)}", f"PAD R2 1 S 128 0 0 12.4 11 {rect(12.4, 11, 0.6, 0.6)}"]
+    (x0, x1), (u0, u1), (y0, y1) = pocket, (14.675, 15.325), (10.675, 11.325)
+    bars = [(0, 0, 20, y0), (0, y1, 20, 20), (0, y0, x0, y1), (x1, y0, u0, y1), (u1, y0, 20, y1)]
+    t += [f"AREA 1 0 255 {rect((a + c) / 2, (b + d) / 2, c - a, d - b)}" for a, b, c, d in bars]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_two_spokes_of_a_drilled_pin_stay_free_of_the_vias_of_other_nets(tmp_path):
+    log = []
+    r, _, vias = engine(tmp_path, lanes_text((10.675, 11.325)), log=log.append)
+    assert clean(r) and vias["S"] == 1 and not any("spokes:" in ln for ln in log)
+    x, y = next([float(v) for v in ln.split()[2:4]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA S "))
+    # the far end of the spoke towards the near place: a via closer than its own radius, the gap and half the narrowest copper shuts it
+    assert math.hypot(x - 10.781, y - 10.781) >= 0.225 + 0.2 + 0.1 and x > 14
+
+
 def fenced(cl, own=0.2):
     """A 30 A supply from left to right through a row of drilled pins of another net with clearance `cl`; its own is `own`."""
     t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} {2 if k == 'P' else 1}" for n, k in STACK]
