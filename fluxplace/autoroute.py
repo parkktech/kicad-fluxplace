@@ -296,7 +296,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return"):
+        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped"):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -367,6 +367,8 @@ def repair(base, out, cons, work, budget_s=None, log=None):
     if s is None:
         return {"status": "no Rust compiler"}
     s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
+    if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
+        s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
     if s["conflicts"] or s["rule_errors"]:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
@@ -404,6 +406,8 @@ def command(board, out, cons):
         for ln in r.get("notes") or []:
             if ln.startswith("width ") and "SHORT" in ln:
                 print("  " + ln)
+    if r.get("stopped"):
+        print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")

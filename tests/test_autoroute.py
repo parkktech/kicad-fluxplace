@@ -463,6 +463,15 @@ def test_a_wide_track_that_stays_in_conflict_gets_narrower_and_is_counted_short(
 
 
 @needs_rust
+def test_a_result_cut_by_the_time_limit_says_so(tmp_path):
+    r, _, _ = engine(tmp_path, gate(2.2), seconds=0)
+    said = [ln for ln in r["notes"] if ln.startswith("stopped ")]
+    assert r["stopped"] == 1 and r["conflicts"] > 0 and len(said) == 1 and "time limit of 0 s" in said[0], r
+    r, _, _ = engine(tmp_path, gate(2.2))
+    assert r["stopped"] == 0 and clean(r) and not any(ln.startswith("stopped") for ln in r["notes"]), r
+
+
+@needs_rust
 def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short(tmp_path):
     fence = [(f"F{i}_{x}", "AB"[i % 2], x, 1.0 + 1.8 * i, 0.8, 0.8, 0.4) for i in range(11) for x in (20, 24)]
     r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + fence))
