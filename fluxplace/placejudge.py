@@ -39,6 +39,9 @@ the outline as it is, the best placement KiCad passes wins, and when it passes n
 findings in the record.  The record names the winner with its measured numbers and every loser with the reason.
 """
 import concurrent.futures as CF
+import glob
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -218,6 +221,86 @@ class Judge:
         shutil.rmtree(d, ignore_errors=True)
         return dict({k: int(r.get(k, 0)) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length", 0.0), seconds=r.get("time", 0.0),
                     faults=int(sum(r.get(k, 0) for k in FAULTS)), widths=sum(1 for n in notes if n.startswith("width ")))
+
+
+SAME_ROUTE = ("enable", "seconds", "threads", "seed")     # router keys that change how long it works, not what it may lay
+PARTS = {"board": "the board file", "rules": "the rules of its project", "constraints": "the constraints", "router": "the router", "kicad": "KiCad"}
+
+
+def inputs(board, cons, project=None):
+    """What a routed board that KiCad judged depends on, one hash each: the board file, the rules (design and net settings of the
+    project, its custom rules), the constraints (without the placer's keys and the router's budget), the router's source, KiCad."""
+    from . import autoroute as AR
+
+    def sha(*data):
+        h = hashlib.sha256()
+        for d in data:
+            h.update(d if isinstance(d, bytes) else json.dumps(d, sort_keys=True, default=str).encode())
+        return h.hexdigest()
+
+    def read(path):
+        if not os.path.exists(path):
+            return b""
+        with open(path, "rb") as f:
+            return f.read()
+    pro = project or os.path.splitext(board)[0] + ".kicad_pro"
+    try:
+        j = json.loads(read(pro) or b"{}")
+        rules = {"design": (j.get("board") or {}).get("design_settings"), "nets": j.get("net_settings")}
+    except ValueError:
+        rules = read(pro)
+    flow = dict((cons or {}).get("flow") or {})
+    flow.pop("fastplace", None)
+    flow["autoroute"] = {k: v for k, v in (flow.get("autoroute") or {}).items() if k not in SAME_ROUTE}
+    try:
+        import pcbnew
+        kicad = pcbnew.GetBuildVersion()
+    except Exception:                                                  # noqa: BLE001 - no KiCad: nothing was judged by it either
+        kicad = ""
+    return {"board": sha(read(board)), "rules": sha(rules, read(os.path.splitext(pro)[0] + ".kicad_dru")), "constraints": sha(dict(cons or {}, flow=flow)),
+            "router": sha(read(AR.SRC), read(AR.__file__)), "kicad": sha(kicad)}
+
+
+def judged(board, cons, near=()):
+    """The routed board of a tournament that KiCad passed for exactly this board, these rules and constraints and this router.
+    -> (path, None), (None, why it is not taken) or (None, None) when no tournament left one beside the board or under `near`."""
+    stem = os.path.splitext(os.path.abspath(board))[0]
+    found = [stem + ".tournament.json"] + sorted(p for d in near for pat in ("*.tournament.json", os.path.join("*", "*.tournament.json")) for p in glob.glob(os.path.join(d, pat)))
+    now, why = inputs(board, cons), None
+    for p in dict.fromkeys(found):
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+            routed = os.path.join(os.path.dirname(p), rec["routed_board"])
+            differ = [PARTS[k] for k in PARTS if rec["inputs"].get(k) != now[k]]
+            with open(routed, "rb") as f:
+                touched = hashlib.sha256(f.read()).hexdigest() != rec["sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not differ and not touched:
+            return routed, None
+        why = why or ("the routed board of the tournament is not taken: " + ("it was changed after KiCad read it" if not differ else
+                                                                              "changed since KiCad judged it: " + ", ".join(differ)))
+    return None, why
+
+
+def route_stage(engine, base, out, cons, work, budget_s=None, log=None, near=()):
+    """The route stage's call of the whole-board router.  What KiCad passed is what is delivered: the tournament's routed board is
+    written to `out` when it was judged from exactly this input; otherwise the board is routed again and the reason is said."""
+    path, why = judged(base, cons, near)
+    if path is None:
+        if why and log:
+            log(why + "; routed again")
+        return engine.repair(base, out, cons, work, budget_s=budget_s, log=log)
+    shutil.copyfile(path, out)
+    for ext in (".kicad_pro", ".kicad_dru"):
+        if os.path.exists(os.path.splitext(base)[0] + ext) and not os.path.exists(os.path.splitext(out)[0] + ext):
+            shutil.copyfile(os.path.splitext(base)[0] + ext, os.path.splitext(out)[0] + ext)
+    with open(os.path.splitext(path)[0] + ".json") as f:
+        rec = json.load(f)
+    if log:
+        log(f"the routed board of the tournament is taken as KiCad passed it ({rec.get('winner')}): board, rules, constraints and router are the same")
+    return dict({k: 0 for k in FAULTS}, status="ran", taken=path, **{k: rec["kicad"].get(k) for k in ("vias", "length_mm") if k in rec.get("kicad", {})})
 
 
 def kicad_check(judge, cand, seconds, threads, again=0):
@@ -597,13 +680,17 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                                       + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")
                                       + ("; " + winner["kicad"]["why"] if winner.get("kicad") else ""))}
         beside = os.path.splitext(board)[0] + ".tournament.kicad_pcb"    # the routed board KiCad passed: what was judged can be what is delivered
-        for ext in (".kicad_pcb", ".kicad_pro"):
+        for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru", ".json"):
             if os.path.exists(os.path.splitext(beside)[0] + ext):
                 os.remove(os.path.splitext(beside)[0] + ext)
             if kept and os.path.exists(os.path.splitext(kept)[0] + ext):
                 shutil.copyfile(os.path.splitext(kept)[0] + ext, os.path.splitext(beside)[0] + ext)
-        if kept:
+        if kept:                                                       # with what it was judged from: the route stage takes it only for the same input
             rec["tournament"]["routed_board"] = beside
+            with open(beside, "rb") as f:
+                mark = hashlib.sha256(f.read()).hexdigest()
+            with open(os.path.splitext(beside)[0] + ".json", "w") as f:
+                json.dump({"inputs": inputs(board, cons, pro), "routed_board": os.path.basename(beside), "sha256": mark, "winner": w["name"], "kicad": winner["kicad"]}, f, indent=1, default=str)
         if winner is here:
             return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "area", "vias", "length"), key(here))))
         mv = winner["mv"]

@@ -261,6 +261,52 @@ def test_the_plain_step_and_the_board_are_finalists_and_the_winner_is_no_worse(s
     assert rank(rows[T.PLAIN]) < rank(rows["the board as it is"]) and rec["status"] == "placed" and rec["start"] == T.PLAIN
 
 
+def test_the_route_stage_delivers_the_board_kicad_passed(small, tmp_path):
+    """What KiCad passed in the tournament is what the route stage hands on, for the same board, rules, constraints and router only."""
+    board, cons = fresh(small, tmp_path)
+    judged = F.stage_step(board, cons)["tournament"]["routed_board"]
+    calls, said = [], []
+
+    class Router:
+        @staticmethod
+        def repair(base, out, cons, work, budget_s=None, log=None):
+            calls.append(base)
+            return {"status": "routed again"}
+
+    def stage(base, c, near=()):
+        out = str(tmp_path / f"out{len(said)}.kicad_pcb")
+        said.append("")
+        return T.route_stage(Router, base, out, c, str(tmp_path), log=lambda m: said.__setitem__(-1, m), near=near), out
+
+    def same(a, b):
+        return open(a, "rb").read() == open(b, "rb").read()
+    r, out = stage(board, cons)
+    assert r["status"] == "ran" and r["taken"] == judged and not calls and same(out, judged) and os.path.exists(out[:-len("kicad_pcb")] + "kicad_pro")
+    assert sum(r[k] for k in T.FAULTS) == 0 and RD.load(out)["segs"] and "taken as KiCad passed it" in said[-1]
+    os.makedirs(tmp_path / "next")                                     # a later stage works on a copy in its own folder
+    for ext in ("kicad_pcb", "kicad_pro"):
+        shutil.copy(board[:-len("kicad_pcb")] + ext, tmp_path / "next" / ("board." + ext))
+    later = str(tmp_path / "next" / "board.kicad_pcb")
+    assert stage(later, cons)[0] == {"status": "routed again"} and said[-1] == "" and len(calls) == 1      # nothing known there: routed as before
+    r, out = stage(later, cons, near=[str(tmp_path)])
+    assert r["status"] == "ran" and same(out, judged) and len(calls) == 1
+    longer = dict(cons, flow=dict(cons["flow"], autoroute=dict(cons["flow"]["autoroute"], seconds=99, seed=7)))
+    assert stage(board, longer)[0]["status"] == "ran"                  # the router's budget is no other input
+    other = dict(cons, flow=dict(cons["flow"], autoroute=dict(cons["flow"]["autoroute"], something_else=1)))
+    assert stage(board, other)[0] == {"status": "routed again"} and "the constraints" in said[-1] and "routed again" in said[-1]
+    with open(later, "a") as f:                                        # the board is no longer the file that was judged
+        f.write("\n")
+    assert stage(later, cons, near=[str(tmp_path)])[0] == {"status": "routed again"} and "the board file" in said[-1]
+    with open(board[:-len("kicad_pcb")] + "kicad_dru", "w") as f:      # a rule KiCad did not judge by
+        f.write("(version 1)\n")
+    assert stage(board, cons)[0] == {"status": "routed again"} and "the rules of its project" in said[-1]
+    os.remove(board[:-len("kicad_pcb")] + "kicad_dru")
+    assert stage(board, cons)[0]["status"] == "ran"
+    with open(judged, "a") as f:                                       # the routed copy itself was touched after KiCad read it
+        f.write("\n")
+    assert stage(board, cons)[0] == {"status": "routed again"} and "changed after KiCad read it" in said[-1] and len(calls) == 5
+
+
 def test_the_whole_gate_judges_what_was_routed_clean_and_has_the_last_word(small, tmp_path, monkeypatch):
     """The slow checks run for the candidates the router laid without a fault, not for every finalist; what they refuse does not win,
     and a further round with other seeds is tried before the board is kept as it is."""

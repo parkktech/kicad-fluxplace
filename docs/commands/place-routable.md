@@ -47,6 +47,12 @@ fault is read by KiCad in its turn until one passes: none wins unread. An error 
 KiCad passes none, the one with the fewest findings wins (the first by the router's numbers among equals), its findings on record. The routed copy KiCad passed is kept beside the board as
 `NAME.tournament.kicad_pcb` with its project (`routed_board` of the record; removed when a later run has none). PLAN_SCORE is reported but does not decide.
 
+What KiCad passed is what is delivered. Beside the routed copy lies `NAME.tournament.json` with one hash each of what it was judged from: the
+board file, the rules (design and net settings of the project, its custom rules), the constraints (without `[flow.fastplace]` and the
+router's `enable`, `seconds`, `threads`, `seed`), the router's source and KiCad's version. The route stage of `auto` asks for it before the
+whole-board router runs (`placejudge.route_stage`): when all five are the same for its board, the routed copy is taken as it is and the
+line says so; when one differs, or the copy was changed after KiCad read it, the board is routed again and the line names what changed.
+
 With `smallest = true` the outline is made smaller, only when it is one rectangle along the axes: sizes between the outline as it is and the smallest
 box that still holds everything that may not move (held parts with their copper and the edge clearances, keep-outs, regions, height regions, rule
 areas) are tried by halving. A size counts only when a placement in it passes every rule, is routed with zero hard faults and passes KiCad's check as

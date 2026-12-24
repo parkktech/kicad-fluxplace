@@ -735,7 +735,11 @@ def _st_route(c, n, board):
         if os.path.exists(cand):                         # of an earlier run in this folder
             os.remove(cand)
         try:
-            r_ng = engine.repair(best, cand, c.cons, d, budget_s=0.7 * budget, log=print)
+            if name == "autoroute":                    # the board KiCad passed in the placement tournament, when this is the board it judged
+                from . import placejudge as PJ
+                r_ng = PJ.route_stage(engine, best, cand, c.cons, d, budget_s=0.7 * budget, log=print, near=[os.path.dirname(os.path.abspath(d))])
+            else:
+                r_ng = engine.repair(best, cand, c.cons, d, budget_s=0.7 * budget, log=print)
         except Exception as e:                           # noqa: BLE001 - the rounds route the board as before
             r_ng = {"status": f"error {type(e).__name__}: {e}"}
         k_was, k_ng = state["best"], keep(cand, squeeze=False)
