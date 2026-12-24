@@ -668,3 +668,69 @@ def test_a_fact_that_is_missing_or_wrong_is_said_and_never_met(tmp_path, case):
         assert need == pytest.approx(PW.ipc2221_width_mm(20.0, 10, 2.0, True), rel=0.02)       # as a current that lasts
     if case == "no plane":
         assert p["nets"] == {} and "supply VP: nothing planned" in SP.report(p)
+
+
+def loose(p, txt):
+    """Pieces of planned copper that hold neither a via nor a pad of their supply: [(net, layer, cells)]."""
+    g, layers, pads = p["grid"], [], []
+    for w in (ln.split() for ln in open(txt)):
+        if w[0] == "LAYER":
+            layers.append(w[1])
+        elif w[0] == "PAD":
+            v = [float(x) for x in w[10:10 + 2 * int(w[9])]]
+            pads.append((w[3], int(w[4]), min(v[0::2]), min(v[1::2]), max(v[0::2]), max(v[1::2])))
+    h, cells = g["cell"], {}
+    for net, layer, y, x0, x1 in p["rows"]:
+        cells.setdefault((net, layer), set()).update((x, y) for x in range(x0, x1 + 1))
+    out = []
+    for (net, layer), left in sorted(cells.items()):
+        at = lambda c: (g["x0"] + c[0] * h, g["y0"] + c[1] * h)                               # noqa: E731
+        vias = [(x, y) for n, x, y in p["vias"] if n == net]
+        mine = [d[2:] for d in pads if d[0] == net and d[1] >> layers.index(layer) & 1]
+        while left:
+            piece, todo = set(), [left.pop()]
+            while todo:
+                c = todo.pop()
+                piece.add(c)
+                for n in ((c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1)):
+                    if n in left:
+                        left.remove(n)
+                        todo.append(n)
+            held = any(math.dist(at(c), v) < 1.5 * h for c in piece for v in vias) or any(
+                x0 - h <= at(c)[0] <= x1 + h and y0 - h <= at(c)[1] <= y1 + h for c in piece for x0, y0, x1, y1 in mine)
+            if not held:
+                out.append((net, layer, len(piece)))
+    return out
+
+
+def test_no_planned_copper_without_a_pad_or_via_of_its_supply(tmp_path):
+    """A single cell of a supply left between the via places of small parts is a loose piece of the net: the router has to reach
+    it, and nothing can.  Such copper goes back to the board, however small."""
+    said = []
+    p, _, _ = solve(tmp_path, SB.mid(tmp_path), log=said.append)
+    assert len(p["rows"]) > 1000 and loose(p, str(tmp_path / "in.txt")) == []
+    assert any("without a pad or via of their supply given back" in ln for ln in said), "this board no longer makes such a piece"
+
+
+def test_the_verdict_comes_from_the_copper_of_the_board_it_is_given(tmp_path):
+    """`final` judges the board as it is: the plan on its copper is met, the same plan on a board without that copper is not."""
+    board, c = SB.two_supplies(tmp_path)
+    p, _ = fitted(tmp_path, (board, c))
+    SP.final(str(tmp_path / "fit.kicad_pcb"), c, str(tmp_path), p)
+    assert p["met"] == sorted(p["nets"]) and not p["fail"] and all(v.startswith("met: ") for v in SP.verdicts(p).values())
+    SP.final(board, c, str(tmp_path), p)
+    assert p["met"] == [] and all(v.startswith("NOT MET") for v in SP.verdicts(p).values())
+
+
+@needs_cli
+@pytest.mark.skipif(not hasattr(AR, "_supplies"), reason="a router that does not take the plan")
+def test_a_board_of_129_parts_is_routed_to_the_end_round_the_planned_supplies(tmp_path):
+    """22 A, 9 A and a feed of 13 A with 30 A for 0.1 s: planned, laid, then every signal routed round them; KiCad finds nothing
+    and every supply measures met on the finished board."""
+    board, c, parts = SB.mid(tmp_path)
+    c["flow"]["autoroute"].update(supplies=True, seconds=600)
+    out = str(tmp_path / "out.kicad_pcb")
+    r = AR.repair(board, out, c, str(tmp_path))
+    assert parts == 129 and r["status"] == "ran" and r["open"] == 0 and r["supply_fail"] == [], r
+    assert sorted(r["supplies"]) == ["VA", "VBAT", "VSW"] and all(v.startswith("met: ") for v in r["supplies"].values()), r["supplies"]
+    assert kicad(out) == ({}, [])

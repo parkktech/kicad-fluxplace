@@ -514,14 +514,30 @@ def _pieces(fill, barrels):
     return out
 
 
-def ground(board, layers, clearance=0.2):
+def _lift(b, p):
+    """Take the areas and vias of the plan `p` off the loaded board `b`."""
+    import pcbnew
+    nets = {net for net, _, _ in p["areas"]}
+    at = {(net, round(x, 3), round(y, 3)) for net, x, y in p["vias"]}
+    word = lambda item: item.GetNetname().replace(" ", "_")                                       # noqa: E731
+    gone = [z for z in b.Zones() if not z.GetIsRuleArea() and word(z) in nets]
+    gone += [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and
+             (word(t), round(pcbnew.ToMM(t.GetPosition().x), 3), round(pcbnew.ToMM(t.GetPosition().y), 3)) in at]
+    for item in gone:
+        b.Delete(item)
+
+
+def ground(board, layers, clearance=0.2, without=None):
     """The ground on `layers` as KiCad fills it: {layer: {"pieces": every piece, however small, "mm2": all of it, "parts": [mm2
     of each piece, largest first], "loose": [the pieces that hang on nothing: not the largest, and no ground via or pad with
     a hole touches them]}}.  A layer without a ground area in the file gets one over the whole board, below every other
-    area: what the router lays there after the supplies.  Nothing is written."""
+    area: what the router lays there after the supplies.  `without`: a plan whose areas and vias are taken off first, so the
+    same board says what the ground was without them.  Nothing is written."""
     import pcbnew
     from .autoroute import is_ground
     b = pcbnew.LoadBoard(board)
+    if without:
+        _lift(b, without)
     ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
     zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
     main = _main_ground(b)
@@ -637,6 +653,11 @@ def _verdict(m):
     return ("met" if m["met"] else f"NOT MET ({why})") + cut + vias
 
 
+def verdicts(p):
+    """{supply: what its copper measured, in words with the numbers}; "met" only where the measurement says so."""
+    return {net: _verdict(m) for net, m in sorted((p.get("measured") or {}).items())}
+
+
 def report(p):
     """One line per supply and per branch, for a log.  "met" comes from the measurement of the laid copper (judge), never from
     the plan's own figures."""
@@ -701,6 +722,17 @@ def ranks(areas):
         return sum(_within(areas[k][2], x, y) for k in around)
     order = sorted(range(len(areas)), key=lambda i: (depth(i), i))
     return {i: n for n, i in enumerate(order)}
+
+
+def final(board, cons, work, p, clearance=0.2):
+    """The verdict on a board that is routed to the end with the plan `p` on it: every supply measured on the copper as it
+    is now, the ground counted with and without the plan's copper, every pair looked under.  -> p, with "measured", "met",
+    "ground_measured" and "fail" of this board."""
+    judged = sorted(n for n, r in p["roles"].items() if r in ("G", "R"))
+    judge(board, cons, work, p)
+    p["ground_measured"], p["fail"] = _ground_verdict(p, ground(board, judged, clearance, without=p), ground(board, judged, clearance))
+    p["fail"] += under_pairs(board, cons, p["roles"])
+    return p
 
 
 def _put(board, p, out, clearance=0.2):

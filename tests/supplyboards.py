@@ -97,10 +97,11 @@ NEAR = {"J1": (14, 80), "UA": (34, 62), "UB": (34, 92), "UC": (34, 108), "QD": (
         "LF": (84, 112), "LG": (72, 124), "LH": (72, 136)}
 
 
-def big_parts(at):
+def big_parts(at, supplies=None):
     """The power parts of the large board at the places `at`."""
-    out_of = {src: net for net, (src, _) in BIG.items()}
-    in_of = {ref: net for net, (_, loads) in BIG.items() for ref in loads}
+    supplies = supplies or BIG
+    out_of = {src: net for net, (src, _) in supplies.items()}
+    in_of = {ref: net for net, (_, loads) in supplies.items() for ref in loads}
     body = stud("J1", *at["J1"], "VBAT")
     for ref in sorted(set(in_of) | set(out_of) - {"J1"}):
         size = (8.0, 9.0) if ref in ("UA", "MA", "MB") else (6.0, 7.0)
@@ -149,6 +150,20 @@ def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb", at=None):
     holes = [(x, y, 13 if ref != "J1" else 14, 9 if ref != "J1" else 20) for ref, (x, y) in at.items()]
     text, count = filler((160, 160), holes, seed) if fill else ("", 0)
     return make(tmp_path, body + text, (160, 160), name=name), cons(BIG, peaks=PEAKS), count + len(at)
+
+
+MID = {"VBAT": ("J1", {"UA": 8.0, "UB": 5.0}), "VSW": ("UA", {"MA": 12.0, "MB": 10.0}), "VA": ("UB", {"LA": 3.0, "LB": 3.0, "LC": 3.0})}
+MID_AT = {"J1": (14, 50), "UA": (36, 30), "UB": (36, 70), "MA": (66, 22), "MB": (66, 40), "LA": (62, 60), "LB": (62, 74), "LC": (62, 88)}
+
+
+def mid(tmp_path, seed=1, **kw):
+    """120 x 100 mm, 8 layers, a feed of 13 A that lasts with 30 A for 0.1 s, a supply of 22 A and one of 9 A, each with a short
+    case, the parts of each near each other; with the small parts 129 parts whose signals the router lays.
+    -> (board, constraints, part count)"""
+    holes = [(x, y, 13 if ref != "J1" else 14, 9 if ref != "J1" else 20) for ref, (x, y) in MID_AT.items()]
+    text, count = filler((120, 100), holes, seed, pitch=(7.5, 6.5))
+    return (make(tmp_path, big_parts(MID_AT, MID) + text, (120, 100), name="mid.kicad_pcb"), cons(MID, peaks=PEAKS, **kw),
+            count + len(MID_AT))
 
 
 # ------------------------------------------------------------------ small boards, one decision each

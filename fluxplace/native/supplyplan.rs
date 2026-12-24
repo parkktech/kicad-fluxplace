@@ -1393,6 +1393,36 @@ fn check(q: &Input, b: &mut Board, jobs: &mut [Job]) {
     }
 }
 
+/// Copper of a supply that holds neither a pad nor a via of it carries nothing and joins nothing: it goes back to the board,
+/// however small.  Left in the plan it is a loose piece of the net that the router has to reach.
+fn strays(q: &Input, b: &mut Board, jobs: &[Job]) -> usize {
+    let (g, mut gone) = (b.g.clone(), 0);
+    for j in jobs { for l in 0..q.layers.len() {
+        let id = (j.net + 1) as u16;
+        let mut tied = vec![false; g.n];
+        for v in b.vias.iter().filter(|v| v.0 == j.net) { near(&g, v.2, 1.5, |m| tied[m] = true) }
+        for t in &j.terms { for (pl, k) in near_cells(q, &g, t, g.h) { if pl == l { tied[k] = true } } }
+        let mut seen = vec![false; g.n];
+        for k0 in 0..g.n {
+            if seen[k0] || b.own[l][k0] != id { continue }
+            let (mut part, mut at) = (vec![k0], 0);
+            seen[k0] = true;
+            while at < part.len() {
+                let k = part[at];
+                at += 1;
+                let (x, y) = (k % g.nx, k / g.nx);
+                for m in [(x > 0).then(|| k - 1), (x + 1 < g.nx).then(|| k + 1), (y > 0).then(|| k - g.nx), (y + 1 < g.ny).then(|| k + g.nx)].into_iter().flatten() {
+                    if !seen[m] && b.own[l][m] == id { seen[m] = true; part.push(m) }
+                }
+            }
+            if part.iter().any(|&c| tied[c]) { continue }
+            gone += part.len();
+            for c in part { (b.own[l][c], b.eid[l][c]) = (0, u16::MAX) }
+        }
+    } }
+    gone
+}
+
 /// Outlines of the cells of one supply on one layer: the outer ring of every piece, corner to corner.
 fn rings(g: &Grid, m: &dyn Fn(usize, usize) -> bool) -> Vec<Vec<P2>> {
     let on = |x: i64, y: i64| x >= 0 && y >= 0 && (x as usize) < g.nx && (y as usize) < g.ny && m(x as usize, y as usize);
@@ -1542,6 +1572,8 @@ fn main() {
         if s < best.0 { best = (s, board.clone(), jobs.clone()) }
     }
     (board, jobs) = (best.1, best.2);
+    let stray = strays(&q, &mut board, &jobs);
+    if stray > 0 { println!("supplyplan: {stray} cells of copper without a pad or via of their supply given back") }
     if net_check { check(&q, &mut board, &mut jobs) }
     report(&q, &board, cell, &jobs, &mut out);
     let _ = writeln!(out, "TIME secs={:.2}", t0.elapsed().as_secs_f32());
