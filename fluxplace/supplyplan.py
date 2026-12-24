@@ -10,13 +10,22 @@ have to move or the last resorts.  Nothing here asks a person: the router takes 
     links(plan)                    what the placer keeps together, in current order: (from, to, limit_mm, weight)
     lay(board, plan, out)          the plan as filled areas and vias on a board (proof boards and the router's last step)
     judge(board, cons, work)       what the copper on a board carries, measured (native/supplymeasure.rs): the only source of "met"
+    ground(board, layers)          pieces and area of the ground on planes, as KiCad fills it: counted before and after lay()
+    under_pairs(board, cons, roles) pairs, laid or planned, that have a heavy supply under them on their reference plane
 
 Two cases per supply.  `current_a` of `[power.NET]` is the current that lasts.  `peak_a` with `peak_s` is a current that is over
 after that many seconds: a trip limit, a start-up or a cranking peak.  Every branch is as wide as the larger of the two asks; the
 peak is rated as if it lasted or as if the copper kept all its heat for that time, whichever asks less (both overrate its heat, so
 the temperature rise of the project holds).  A peak without a time is sized as a current that lasts, and said so.
+
+Ground.  A plane is ground, or a supply's own, by the areas the board file has on it; a file without areas is read by the
+`planes` of the constraints (the first stays ground, the last may give area).  A ground plane gives area to a supply only when
+`[flow.autoroute] ground_gives = ["In6.Cu"]` names it, and then only where its ground stays one piece.  lay() counts the ground
+on every such plane before and after, on KiCad's own fill: a piece more (`ground_cut`), area gone from a plane that is not named
+(`ground_taken`) or a supply under a pair (`supply_under_pair`) is a row in plan["fail"] and a FAIL line of report().
 """
 import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -88,13 +97,68 @@ def terminals(board, cons, layers=None):
     return rows
 
 
+def _pairs(b, cons):
+    """The nets of the board's pairs, as the router finds them, laid or not."""
+    from . import autoroute as AR, constraints as C, graph as G
+    count = {}
+    for f in b.GetFootprints():
+        for pad in f.Pads():
+            count[pad.GetNetname()] = count.get(pad.GetNetname(), 0) + 1
+    found = G.diff_pairs(sorted(n for n in count if n and count[n] > 1), exclude=C.not_pairs(cons))
+    plus = AR.nets_plus(count, set((cons or {}).get("power") or {}), C.not_pairs(cons))
+    return sorted(set(found) | set(found.values()) | set(plus) | {n[:-1] + "-" for n in plus})
+
+
+def _ways(b, nets):
+    """Where the nets run: their track segments, or, for a net not laid yet, the straight lines from pad to pad.
+    -> [(net, layer id, (x0, y0), (x1, y1), width)] in mm."""
+    import pcbnew
+    mm, out = pcbnew.ToMM, []
+    xy = lambda v: (mm(v.x), mm(v.y))                     # noqa: E731
+    laid = set()
+    for t in b.GetTracks():
+        if t.GetNetname() in nets and t.Type() != pcbnew.PCB_VIA_T:
+            laid.add(t.GetNetname())
+            out.append((t.GetNetname(), t.GetLayer(), xy(t.GetStart()), xy(t.GetEnd()), mm(t.GetWidth())))
+    pads = {}
+    for f in b.GetFootprints():
+        for pad in f.Pads():
+            if pad.GetNetname() in nets and pad.GetNetname() not in laid:
+                pads.setdefault(pad.GetNetname(), []).append(pad)
+    for net, ps in sorted(pads.items()):
+        ps.sort(key=lambda q: xy(q.GetPosition()))
+        for a, c in zip(ps, ps[1:]):
+            both = [i for i in (pcbnew.F_Cu, pcbnew.B_Cu) if a.IsOnLayer(i) and c.IsOnLayer(i)] or [pcbnew.F_Cu, pcbnew.B_Cu]
+            out += [(net, i, xy(a.GetPosition()), xy(c.GetPosition()), 0.0) for i in both]
+    return out
+
+
+def ground_rows(board, cons):
+    """What the planner is told about the ground: PLANE rows (the planes on which the board file has an area, G with ground on
+    it, P without), GIVES rows (ground planes the constraints name in `[flow.autoroute] ground_gives`: only these give area to a
+    supply) and KEPT rows (the tracks of pairs that are laid: the ground under them stays)."""
+    import pcbnew
+    from .autoroute import is_ground
+    b = pcbnew.LoadBoard(board)
+    ids = list(b.GetEnabledLayers().CuStack())
+    zones = [z for z in b.Zones() if not z.GetIsRuleArea()]
+    rows = []
+    for i in ids:
+        on = [z for z in zones if z.IsOnLayer(i)]
+        if on:
+            rows.append(f"PLANE {b.GetLayerName(i)} {'G' if any(is_ground(z.GetNetname()) for z in on) else 'P'}")
+    rows += [f"GIVES {n}" for n in ((cons.get("flow") or {}).get("autoroute") or {}).get("ground_gives") or []]
+    return rows + [f"KEPT {a[0]:.4f} {a[1]:.4f} {c[0]:.4f} {c[1]:.4f} {w:.4f}" for _, _, a, c, w in _ways(b, set(_pairs(b, cons))) if w > 0]
+
+
 def _fields(words):
     return {k: v for k, _, v in (w.partition("=") for w in words)}
 
 
 def read(path):
     """The engine's answer as a dict."""
-    p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "ground": [], "secs": 0.0}
+    p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "ground": [], "secs": 0.0,
+         "roles": {}, "ground_measured": [], "fail": []}
     num = lambda d, keys: {k: (float(v) if k in keys else v) for k, v in d.items()}      # noqa: E731
     with open(path) as f:
         for line in f:
@@ -126,6 +190,9 @@ def read(path):
             elif w[0] == "MISSING":
                 d = _fields(w[1:])
                 p["missing"].append((d["net"], d["text"].replace("_", " ")))
+            elif w[0] == "ROLE":
+                d = _fields(w[1:])
+                p["roles"][d["layer"]] = d["role"]
             elif w[0] == "GROUND":
                 d = _fields(w[1:])
                 p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"])})
@@ -141,7 +208,7 @@ def plan(txt, board, cons, work, log=None, hints=(), **opts):
     """Plan the heavy supplies of the router input `txt` (made from `board`).  `hints`: (net, x, y) places where a check found the
     copper too hot or too narrow; the branch there gets more.  -> the plan (see read), None when there is nothing to plan."""
     exe = binary()
-    rows = terminals(board, cons) if exe else []
+    rows = terminals(board, cons) + ground_rows(board, cons) if exe else []
     if not exe or not heavy(cons):
         return None
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
@@ -307,6 +374,114 @@ def _measured(path):
     return out
 
 
+PIECE_MM2 = 1.0                                           # a scrap of ground under this is not counted as a piece of the plane
+
+
+def ground(board, layers):
+    """The ground on `layers` as KiCad fills it: {layer: {"pieces": n, "mm2": all of it, "parts": [mm2 of each piece]}}.  A
+    layer without a ground area in the file gets one over the whole board, below every other area: what the router lays there
+    after the supplies.  Nothing is written."""
+    import pcbnew
+    from .autoroute import is_ground
+    b = pcbnew.LoadBoard(board)
+    ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
+    zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
+    count = {}
+    for f in b.GetFootprints():
+        for pad in f.Pads():
+            if is_ground(pad.GetNetname()):
+                count[pad.GetNetname()] = count.get(pad.GetNetname(), 0) + 1
+    main = max(sorted(count), key=count.get, default=None)
+    box = b.GetBoardEdgesBoundingBox()
+    for name in layers:
+        if main and not any(z.IsOnLayer(ids[name]) for z in zones):
+            z = pcbnew.ZONE(b)
+            z.SetLayer(ids[name])
+            z.SetNet(b.FindNet(main))
+            z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+            z.SetMinThickness(pcbnew.FromMM(0.2))
+            o = z.Outline()
+            o.NewOutline()
+            for x, y in ((box.GetLeft(), box.GetTop()), (box.GetRight(), box.GetTop()), (box.GetRight(), box.GetBottom()), (box.GetLeft(), box.GetBottom())):
+                o.Append(x, y)
+            b.Add(z)
+            zones.append(z)
+    for z in zones:
+        z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)          # a piece cut off is counted, not dropped
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    out = {}
+    for name in layers:
+        parts = []
+        for z in (z for z in zones if z.IsOnLayer(ids[name])):
+            fill = z.GetFilledPolysList(ids[name])
+            for i in range(fill.OutlineCount()):
+                parts.append((fill.Outline(i).Area() - sum(fill.Hole(i, j).Area() for j in range(fill.HoleCount(i)))) / 1e12)
+        parts = sorted((round(a, 1) for a in parts if a >= PIECE_MM2), reverse=True)
+        out[name] = {"pieces": len(parts), "mm2": round(sum(parts), 1), "parts": parts}
+    return out
+
+
+def _ground_verdict(p, before, after):
+    """Ground counted by KiCad before and after the plan -> (one row per ground plane, the FAIL findings).  More pieces than
+    before is a FAIL on every ground plane; area of a supply on a ground plane that does not give is a FAIL."""
+    rows, fail = [], []
+    for layer in sorted(before):
+        was, now, role = before[layer], after[layer], p["roles"].get(layer, "G")
+        took = sorted({net for net, on, _ in p["areas"] if on == layer})
+        rows.append({"layer": layer, "gives": role == "R", "pieces_before": was["pieces"], "pieces_after": now["pieces"],
+                     "mm2_before": was["mm2"], "mm2_after": now["mm2"], "parts_after": now["parts"]})
+        if now["pieces"] > was["pieces"]:
+            fail.append({"kind": "ground_cut", "layer": layer, "nets": took, "limit": was["pieces"], "value": now["pieces"],
+                         "text": f"ground on {layer} is in {now['pieces']} pieces ({', '.join(f'{a:.0f}' for a in now['parts'][:4])} mm2), {was['pieces']} before"})
+        if took and role != "R" and now["mm2"] < was["mm2"]:
+            fail.append({"kind": "ground_taken", "layer": layer, "nets": took, "limit": was["mm2"], "value": now["mm2"],
+                         "text": f"{', '.join(took)} took {was['mm2'] - now['mm2']:.0f} of {was['mm2']:.0f} mm2 of the ground on {layer}, "
+                                 "which [flow.autoroute] ground_gives does not name"})
+    return rows, fail
+
+
+STEP_MM = 0.25                                            # a pair's way is looked at every so far
+
+
+def under_pairs(board, cons, roles):
+    """FAIL findings for every pair, laid or planned, that has copper of a heavy supply under it on the plane next to its
+    layer (on both, where two planes are as near): measured on the fill of `board`, in mm of the pair's way."""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    ids = list(b.GetEnabledLayers().CuStack())
+    planes = [k for k, i in enumerate(ids) if roles.get(b.GetLayerName(i)) in ("G", "R", "P")]
+    ways = _ways(b, set(_pairs(b, cons)))
+    rails = heavy(cons)
+    if not ways or not planes or not rails:
+        return []
+    fills = {}
+    for z in b.Zones():
+        if z.GetNetname() in rails and not z.GetIsRuleArea():
+            for k in (k for k in planes if z.IsOnLayer(ids[k])):
+                fills.setdefault(k, []).append((z.GetNetname(), pcbnew.SHAPE_POLY_SET(z.GetFilledPolysList(ids[k]))))
+    found = {}
+    for net, layer, a, c, _w in ways:
+        at = ids.index(layer)
+        near = min(abs(k - at) for k in planes)
+        refs = [k for k in planes if abs(k - at) == near]
+        n = max(1, round(math.hypot(c[0] - a[0], c[1] - a[1]) / STEP_MM))
+        d = found.setdefault(net, {"under": 0.0, "of": 0.0, "layers": set(), "nets": set(), "at": None})
+        for i in range(n):
+            x, y = (a[0] + (c[0] - a[0]) * (i + 0.5) / n, a[1] + (c[1] - a[1]) * (i + 0.5) / n)
+            pt = pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+            over = [[s for s, poly in fills.get(k, []) if poly.Contains(pt)] for k in refs]
+            d["of"] += math.hypot(c[0] - a[0], c[1] - a[1]) / n
+            if all(over):
+                d["under"] += math.hypot(c[0] - a[0], c[1] - a[1]) / n
+                d["layers"] |= {b.GetLayerName(ids[k]) for k in refs}
+                d["nets"] |= {s for o in over for s in o}
+                d["at"] = d["at"] or (round(x, 2), round(y, 2))
+    return [{"kind": "supply_under_pair", "layer": ",".join(sorted(d["layers"])), "nets": sorted(d["nets"]), "limit": 0.0, "value": round(d["under"], 2),
+             "at": d["at"], "text": f"pair net {net} has {', '.join(sorted(d['nets']))} under it on {', '.join(sorted(d['layers']))} for "
+                                    f"{d['under']:.1f} of {d['of']:.1f} mm, first at {d['at'][0]}, {d['at'][1]}"}
+            for net, d in sorted(found.items()) if d["under"] > 0]
+
+
 def tightest(m):
     """The set of loads of one measured supply that its copper carries least of; None when no set was measured."""
     return min(m["sets"], key=lambda d: (d["carried"] / d["amps"] if d["amps"] else 1.0, -d["amps"]), default=None)
@@ -335,6 +510,10 @@ def report(p):
         for e in (e for e in p["edges"] if e["net"] == net):
             lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm, plan reaches {e['got']:.1f} mm on {e['layers']}"
                          + (" SHORT" if e["short"] else ""))
+    for g in p.get("ground_measured") or []:
+        lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
+                     f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after, as KiCad fills it")
+    lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
     lines += [f"move {m['ref']} by {m['dx']:.1f}, {m['dy']:.1f} mm ({m['why'].replace('_', ' ')}, {m['net']})" for m in p["moves"]]
     lines += [f"last resort {r['kind']} for {r['net']} {r['from']} -> {r['to']}: {r['text']}" for r in p["last_resort"]]
@@ -343,8 +522,11 @@ def report(p):
 
 def lay(board, p, out, clearance=0.2, cons=None):
     """Write `board` with the plan on it as filled areas and vias.  Areas of the plan come before every other area.  With the
-    constraints, the copper KiCad filled is measured afterwards (judge): only that says which supplies are met."""
+    constraints, the copper KiCad filled is measured afterwards (judge): only that says which supplies are met; and the ground
+    of every ground plane is counted before and after, and every pair looked under: p["ground_measured"], p["fail"]."""
     import pcbnew
+    judged = sorted(n for n, r in p.get("roles", {}).items() if r in ("G", "R"))
+    before = ground(board, judged) if cons is not None else None
     b = pcbnew.LoadBoard(board)
     names = {n.replace(" ", "_"): n for n in (str(k) for k in b.GetNetsByName().keys())}
     ds = b.GetDesignSettings()
@@ -376,4 +558,6 @@ def lay(board, p, out, clearance=0.2, cons=None):
     pcbnew.SaveBoard(out, b)
     if cons is not None:
         judge(out, cons, os.path.dirname(os.path.abspath(out)), p)
+        p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged))
+        p["fail"] += under_pairs(out, cons, p["roles"])
     return {"areas": len(p["areas"]), "vias": len(p["vias"])}

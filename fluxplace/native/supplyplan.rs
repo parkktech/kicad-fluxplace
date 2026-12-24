@@ -18,6 +18,8 @@ const BIG: i32 = 1 << 29;
 const AXIS: f32 = 0.4142;      // share of a cell's width that a link to a side neighbour carries; DIAG to a corner neighbour.
 const DIAG: f32 = 0.2929;      // One of the first and two of the second cross any straight cut: a cut measures as its real length
 const SINGLE_MM: f32 = 20.;    // a branch this narrow on one plane tries one plane before it spreads over several
+const WEB_MM: f32 = 2.;        // how far round a via's hole the ground is followed to see that it stays joined
+const PAIR_MM: f32 = 1.;       // ground kept this far beside the tracks of a laid pair
 const RING_MM: f32 = 3.;       // ground kept whole along the board edge on a plane that gives area to a supply
 const SMALL_A: f32 = 0.3;      // a load below this is fed by the copper of the nearest larger one
 const MAIN_PAD: f32 = 1.2;     // mm2: pads from this size on make a part a terminal when no source or load is declared
@@ -41,7 +43,8 @@ struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
-    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)> }
+    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>,
+    planes: Vec<(usize, u8)>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
 fn seg_pt(a: P2, b: P2, p: P2) -> f32 {
@@ -121,6 +124,9 @@ fn load(path: &str) -> Input {
             "LOAD" => if let Some(&n) = id.get(w[1]) { q.load.push((n, w[2].into(), w[3].parse().ok())) },
             "PEAK" => if let Some(&n) = id.get(w[1]) { q.peaks.push((n, f(w[2]), f(w[3]))) },
             "HINT" => if let Some(&n) = id.get(w[1]) { q.hints.push((n, [f(w[2]), f(w[3])])) },
+            "PLANE" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) { q.planes.push((l, w[2].as_bytes()[0])) },
+            "GIVES" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) { q.gives.push(l) },
+            "KEPT" => q.kept.push([f(w[1]), f(w[2]), f(w[3]), f(w[4]), f(w[5])]),
             _ => {}
         }
     }
@@ -157,12 +163,16 @@ impl Grid {
 struct Board { g: Grid, blk: Vec<Vec<u16>>, who: Vec<Vec<u32>>, via: Vec<u16>, own: Vec<Vec<u16>>, eid: Vec<Vec<u16>>, edge_d: Vec<f32>, take: Vec<bool>, keep: Vec<u16>, home: Vec<u32>, role: Vec<u8>,
     vias: Vec<(usize, P2, usize)>, pitch: f32, site_o: P2, clmax: f32 }
 
-/// What each layer is to a supply: G the ground plane that stays whole, P a supply plane, R a second ground plane that may
-/// give area, O an outer layer, - anything else (inner signal layers are left to the signals).
+/// What each layer is to a supply: G a ground plane that stays whole, P a supply plane, R a ground plane that may give area,
+/// O an outer layer, - anything else (inner signal layers are left to the signals).  Where the board file has areas on its
+/// planes (PLANE rows), a plane with ground on it is ground and gives area only when the constraints name it (GIVES); without
+/// such areas the first plane is the ground that stays whole and the last one gives.
 fn roles(q: &Input) -> Vec<u8> {
     let last = q.layers.len() - 1;
     let planes: Vec<usize> = (0..=last).filter(|&l| q.layers[l].kind == b'P').collect();
+    let ground = |l: usize| q.planes.contains(&(l, b'G'));
     (0..=last).map(|l| match q.layers[l].kind {
+        b'P' if !q.planes.is_empty() => if !ground(l) { b'P' } else if q.gives.contains(&l) { b'R' } else { b'G' },
         b'P' if l == planes[0] => b'G',
         b'P' if l == planes[planes.len() - 1] => b'R',
         b'P' => b'P',
@@ -230,6 +240,14 @@ fn statics(q: &Input, cell: f32, only: Option<usize>) -> Board {
         if cs.is_empty() { continue }
         let (x0, y0, x1, y1) = g.window(bbox(&cs), 1.);
         for y in y0..=y1 { for x in x0..=x1 { b.take[y * g.nx + x] = false } }
+    }
+    for t in q.kept.iter().filter(|_| only.is_none()) {       // a pair that is laid keeps the ground under its tracks
+        let ends = [[t[0], t[1]], [t[2], t[3]]];
+        let (x0, y0, x1, y1) = g.window(bbox(&ends), t[4] / 2. + PAIR_MM);
+        for y in y0..=y1 { for x in x0..=x1 {
+            let k = y * g.nx + x;
+            if seg_pt(ends[0], ends[1], g.xy(k)) < t[4] / 2. + PAIR_MM { b.take[k] = false }
+        } }
     }
     b
 }
@@ -495,9 +513,34 @@ fn zone_cells(q: &Input, b: &Board, id: u16, t: &Term) -> Vec<usize> {
     v.sort(); v.dedup(); v
 }
 
-/// A through via of the net at `p`, with the room it takes from the others.
+/// Would the hole a via at `p` leaves in the ground planes part ground that is joined now?  Looked at within WEB_MM round the
+/// hole: ground on two sides of it that does not meet there counts as parted, so a field of vias never closes the last web
+/// between itself and a pad, an edge or another field.
+fn via_cuts(q: &Input, b: &Board, p: P2) -> bool {
+    let g = &b.g;
+    let r = q.vd / 2. + q.gap + 0.5 * g.h;
+    let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], r + WEB_MM);
+    let (wx, wy) = (x1 - x0 + 1, y1 - y0 + 1);
+    let cell = |i: usize| (y0 + i / wx) * g.nx + x0 + i % wx;
+    let hole: Vec<bool> = (0..wx * wy).map(|i| far(g.xy(cell(i)), p) < r).collect();
+    let near = |i: usize| [(i % wx > 0).then(|| i - 1), (i % wx + 1 < wx).then(|| i + 1), (i >= wx).then(|| i - wx), (i + wx < wx * wy).then(|| i + wx)].into_iter().flatten();
+    for l in (0..q.layers.len()).filter(|&l| b.role[l] == b'G' || b.role[l] == b'R') {
+        let gnd: Vec<bool> = (0..wx * wy).map(|i| is_ground(q, b, l, cell(i))).collect();
+        let rim: Vec<usize> = (0..wx * wy).filter(|&i| gnd[i] && !hole[i] && near(i).any(|m| hole[m] && gnd[m])).collect();
+        if rim.len() < 2 { continue }
+        let (mut seen, mut todo) = (vec![false; wx * wy], vec![rim[0]]);
+        seen[rim[0]] = true;
+        while let Some(i) = todo.pop() {
+            for m in near(i) { if gnd[m] && !hole[m] && !seen[m] { seen[m] = true; todo.push(m) } }
+        }
+        if rim.iter().any(|&i| !seen[i]) { return true }
+    }
+    false
+}
+
+/// A through via of the net at `p`, with the room it takes from the others.  None is put where it would part the ground.
 fn put_via(q: &Input, b: &mut Board, net: usize, p: P2, c: usize) -> bool {
-    if b.vias.iter().any(|v| v.0 == net && v.2 == c) { return false }
+    if b.vias.iter().any(|v| v.0 == net && v.2 == c) || via_cuts(q, b, p) { return false }
     let (id, g) = ((net + 1) as u16, b.g.clone());
     b.vias.push((net, p, c));
     let (a0, c0, a1, c1) = g.window([p[0], p[1], p[0], p[1]], q.vd + b.clmax + g.h);
@@ -844,12 +887,13 @@ fn settle(q: &Input, b: &mut Board, net: usize, terms: &[Term], e: &mut Edge, ei
     let wn = fd.m.wx * fd.m.wy;
     let gives = (0..fd.layers.len()).find(|&li| b.role[fd.layers[li]] == b'R' && fd.used[li * wn..(li + 1) * wn].iter().any(|&u| u));
     let Some(r) = gives.map(|li| fd.layers[li]) else { return claim(q, b, net, terms, e, ei, fd) };
-    let (old, before, was) = (b.clone(), pieces(b, r), e.layers);
+    let (old, before, was) = (b.clone(), pieces(q, b, r), e.layers);
+    let there: Vec<(usize, usize)> = grounds(q, b, r).iter().map(|p| (p[0], p.len())).collect();
     claim(q, b, net, terms, e, ei, fd);
-    close_islands(b, (net + 1) as u16, r, ei);
-    if pieces(b, r) <= before { return }
+    close_islands(q, b, (net + 1) as u16, r, ei, &there);
+    if pieces(q, b, r) <= before { return }
     if std::env::var("SUPPLYPLAN_TRACE").is_ok() {
-        let mut parts = grounds(b, r);
+        let mut parts = grounds(q, b, r);
         parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
         let sizes: Vec<String> = parts.iter().take(6).map(|p| format!("{:.0} mm2 at {:.1},{:.1}", p.len() as f32 * b.g.h * b.g.h, b.g.xy(p[0])[0], b.g.xy(p[0])[1])).collect();
         eprintln!("ground cut by {}: {before} -> {} pieces: {}", q.nets[net].name, parts.len(), sizes.join("; "));
@@ -859,11 +903,12 @@ fn settle(q: &Input, b: &mut Board, net: usize, terms: &[Term], e: &mut Edge, ei
     e.layers = was | e.layers & !(1 << r);
 }
 
-/// Ground of plane `l` that a supply has cut off from the rest (under ISLAND_MM2) becomes that supply's copper.
-fn close_islands(b: &mut Board, id: u16, l: usize, ei: usize) {
-    let mut parts = grounds(b, l);
+/// Ground of plane `l` that a supply has cut off from the rest (under ISLAND_MM2) becomes that supply's copper.  `there`: the
+/// pieces from before the supply came (first cell, cells): what other parts had cut off already is not this supply's to take.
+fn close_islands(q: &Input, b: &mut Board, id: u16, l: usize, ei: usize, there: &[(usize, usize)]) {
+    let mut parts = grounds(q, b, l);
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    for part in parts.iter().skip(1).filter(|p| (p.len() as f32) * b.g.h * b.g.h < ISLAND_MM2) {
+    for part in parts.iter().skip(1).filter(|p| (p.len() as f32) * b.g.h * b.g.h < ISLAND_MM2 && !there.contains(&(p[0], p.len()))) {
         for &c in part { if free_for(b, id, l, c) { b.own[l][c] = id; b.eid[l][c] = ei as u16 } }
     }
 }
@@ -1376,20 +1421,27 @@ fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
             j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, per_via, j.via_over, j.vias, j.mm2, j.peak.0, j.peak.1);
         for e in j.edges.iter().filter(|e| e.short()) { remedy(q, b, cell, j, e, out) }
     }
+    for l in 0..q.layers.len() { let _ = writeln!(out, "ROLE layer={} role={}", q.layers[l].name, b.role[l] as char); }
     for l in (0..q.layers.len()).filter(|&l| b.role[l] == b'R') {
         let taken = b.own[l].iter().filter(|&&o| o != 0).count() as f32 * g.h * g.h;
-        if taken > 0. { let _ = writeln!(out, "GROUND layer={} taken_mm2={:.0} pieces={}", q.layers[l].name, taken, pieces(b, l)); }
+        if taken > 0. { let _ = writeln!(out, "GROUND layer={} taken_mm2={:.0} pieces={}", q.layers[l].name, taken, pieces(q, b, l)); }
     }
 }
 
 /// Pieces the ground of a plane is left in after the supplies took their areas.  Islands under ISLAND_MM2 are not pieces: what
 /// a supply could not close stands at the ground vias of small parts, which tie it to the whole ground plane.
-fn pieces(b: &Board, l: usize) -> usize { grounds(b, l).iter().filter(|p| p.len() as f32 * b.g.h * b.g.h >= ISLAND_MM2).count() }
+fn pieces(q: &Input, b: &Board, l: usize) -> usize { grounds(q, b, l).iter().filter(|p| p.len() as f32 * b.g.h * b.g.h >= ISLAND_MM2).count() }
 
-/// The connected pieces of ground on plane `l`, as cells.
-fn grounds(b: &Board, l: usize) -> Vec<Vec<usize>> {
+fn is_ground(q: &Input, b: &Board, l: usize, k: usize) -> bool {
+    let s = b.blk[l][k];
+    b.own[l][k] == 0 && b.edge_d[k] >= 0. && (s == FREE || s != WALL && q.nets[s as usize - 1].kind == b'G')
+}
+
+/// The connected pieces of ground on plane `l`, as cells.  Ground is where no supply took the cell and nothing of another net
+/// stands with its clearance: a pad, a hole, an area that forbids copper.
+fn grounds(q: &Input, b: &Board, l: usize) -> Vec<Vec<usize>> {
     let g = &b.g;
-    let ground = |k: usize| b.own[l][k] == 0 && b.edge_d[k] >= 0.;
+    let ground = |k: usize| is_ground(q, b, l, k);
     let mut seen = vec![false; g.n];
     let mut out = vec![];
     for k0 in 0..g.n {

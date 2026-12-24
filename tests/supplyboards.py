@@ -243,3 +243,50 @@ def close_pads(tmp_path, gap=2.6, open_mm=1.0):
     x = 22 + gap / 2
     body, c = _pair(part("U1", 20) + part("U2", 24 + gap) + keepout(x - 0.15, 0.2, x + 0.15, 15 - open_mm / 2) + keepout(x - 0.15, 15 + open_mm / 2, x + 0.15, 29.8))
     return make(tmp_path, body, (60, 30)), c
+
+
+# ---- boards on which the ground or a pair is at stake (the count of KiCad's own fill has to say so) ----
+
+def ground_area(layer, size=(60, 30), net="GND"):
+    """A copper area of `net` over the whole board on one layer, as a board file has it."""
+    w, h = size
+    return (f'(zone (net_name "{net}") (net "{net}") (layer "{layer}") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.2) '
+            f'(fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy 0.5 0.5) (xy {w - 0.5} 0.5) (xy {w - 0.5} {h - 0.5}) (xy 0.5 {h - 0.5}))))\n')
+
+
+def pins_across(x=30):
+    """Through pins of other nets in a column: a loose row in the middle and, at both ends, pins so close to each other and to
+    the board edge that no copper passes between them."""
+    loose = "".join(PG.fp(f"J{i}", x, 6 + 2.0 * i, [thru("1", 0, 0, f"N{i}", 1.0, 0.5)]) for i in range(10))
+    tight = "".join(PG.fp(f"K{i}", x, y, [thru("1", 0, 0, f"M{i}", 1.5, 0.8)]) for i, y in enumerate([1.3, 2.9, 4.3, 25.7, 27.1, 28.7]))
+    return loose + tight
+
+
+def across_pins(tmp_path, amps=6.0):
+    """Source and load on either side of a column of pins.  The file has ground on In1 and In6, and the constraints let In6 give
+    area: what a supply takes there across the column leaves the ground joined only by the strips along the edge, and those
+    the pins close."""
+    body = power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + pins_across() + ground_area("In1.Cu") + ground_area("In6.Cu")
+    return make(tmp_path, body, (60, 30)), cons({"VP": ("U1", {"U2": amps})}, ground_gives=["In6.Cu"])
+
+
+def ground_in_file(tmp_path, gives=(), walled=False):
+    """The board file has ground on In3 and In4 and the supply on In1: not where the position in the stack would put them.
+    `walled`: a wall on every layer but the two ground planes stands between source and load."""
+    wall = keepout(29, 0.2, 31, 29.8, '" "'.join(n for n in EIGHT if n not in ("In3.Cu", "In4.Cu"))) if walled else ""
+    body = power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + ground_area("In3.Cu") + ground_area("In4.Cu") + ground_area("In1.Cu", net="VP") + wall
+    return make(tmp_path, body, (60, 30)), cons({"VP": ("U1", {"U2": 14.0})}, **({"ground_gives": list(gives)} if gives else {}))
+
+
+def pair_over(tmp_path, is_laid=True):
+    """The board of across_pins with a pair on the back, from one short edge to the other, between source and load: laid and
+    held by the constraints, or only its pads."""
+    net = lambda n, dx: f'(pad "{n}" smd rect (at {dx} 0) (size 0.3 0.6) (layers "B.Cu") (net "USB_{"P" if n == "1" else "N"}"))'    # noqa: E731
+    ends = "".join(PG.fp(f"R{i}", 24.25, y, [net("1", -0.25), net("2", 0.25)]) for i, y in ((1, 2.2), (2, 27.8)))
+    track = lambda n, x: f'(segment (start {x} 2.2) (end {x} 27.8) (width 0.2) (layer "B.Cu") (net "{n}"))\n'                      # noqa: E731
+    body = (power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP") + pins_across() + ends + ground_area("In1.Cu") + ground_area("In6.Cu")
+            + (track("USB_P", 24) + track("USB_N", 24.5) if is_laid else ""))
+    c = cons({"VP": ("U1", {"U2": 5.5})}, ground_gives=["In6.Cu"])
+    if is_laid:
+        c["route"] = {"controlled": ["USB_P", "USB_N"]}
+    return make(tmp_path, body, (60, 30)), c

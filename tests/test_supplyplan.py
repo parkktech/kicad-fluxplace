@@ -364,3 +364,59 @@ def test_a_copper_weight_that_is_not_declared_is_not_met(tmp_path):
     m = SP.judge(out, blank, str(tmp_path), p)
     assert p["met"] == [] and m["VP"]["why"] == "copper_weight_unknown:In3.Cu"
     assert "NOT MET (copper weight unknown:In3.Cu)" in "\n".join(SP.report(p))
+
+
+# ---- the ground and the pairs, counted on KiCad's own fill ----
+
+def strip_on(p, layer, x0, x1, net="VP"):
+    """The plan with one more area of the supply: a strip from one long edge to the other."""
+    more = dict(p, areas=p["areas"] + [(net, layer, [(x0, 0.6), (x1, 0.6), (x1, 29.4), (x0, 29.4)])])
+    return more
+
+
+def test_ground_that_pins_would_cut_off_gives_no_area(tmp_path):
+    board, c = SB.across_pins(tmp_path)
+    p, _, _ = laid(tmp_path, (board, c))
+    out = str(tmp_path / "laid.kicad_pcb")
+    assert p["roles"]["In1.Cu"] == "G" and p["roles"]["In6.Cu"] == "R"
+    assert SP.ground(out, ["In1.Cu", "In6.Cu"])["In6.Cu"]["pieces"] == SP.ground(board, ["In6.Cu"])["In6.Cu"]["pieces"] == 1
+    assert p["fail"] == [] and [g["pieces_after"] for g in p["ground_measured"]] == [1, 1]
+
+
+def test_an_area_across_a_ground_plane_is_a_fail_of_the_plan(tmp_path):
+    board, c = SB.across_pins(tmp_path)
+    p, _, _ = solve(tmp_path, (board, c))
+    for layer, kinds in (("In6.Cu", ["ground_cut"]), ("In1.Cu", ["ground_cut", "ground_taken"])):       # In6 may give area, never be cut
+        cut = strip_on(p, layer, 27.0, 33.0)
+        SP.lay(board, cut, str(tmp_path / "cut.kicad_pcb"), cons=c)
+        assert [f["kind"] for f in cut["fail"] if f["layer"] == layer] == kinds
+        row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
+        assert (row["pieces_before"], row["pieces_after"]) == (1, 2) and row["mm2_after"] < row["mm2_before"] - 150
+        assert any(r.startswith("FAIL ground cut: ground on " + layer + " is in 2 pieces") for r in SP.report(cut))
+
+
+@pytest.mark.parametrize("gives, walled, takes", [((), True, False), (("In4.Cu",), True, True), (("In4.Cu",), False, False)])
+def test_a_ground_plane_of_the_board_file_gives_area_only_when_it_is_named(tmp_path, gives, walled, takes):
+    """Ground on In3 and In4, the supply's own plane on In1.  Behind a wall that only the ground planes pass, the supply gets
+    across on the plane the constraints name and stays short without a name; with no wall the named plane is left alone."""
+    p, _, _ = laid(tmp_path, SB.ground_in_file(tmp_path, gives, walled))
+    assert [p["roles"][n] for n in ("In1.Cu", "In3.Cu", "In4.Cu")] == ["P", "G", "R" if gives else "G"]
+    on = {layer for _, layer, _ in p["areas"]}
+    assert "In3.Cu" not in on and ("In4.Cu" in on) == takes and p["fail"] == []
+    assert (p["short"] == ["VP"]) == (walled and not gives)
+    lost = {g["layer"]: g["mm2_before"] - g["mm2_after"] for g in p["ground_measured"]}
+    vias = len(p["vias"]) * 1.2                           # what the holes for the supply's vias take, at most
+    assert lost["In3.Cu"] <= vias and (lost["In4.Cu"] > 400 if takes else lost["In4.Cu"] <= vias)
+    assert all(g["pieces_after"] == 1 for g in p["ground_measured"])
+
+
+@pytest.mark.parametrize("is_laid", [True, False])
+def test_no_supply_is_laid_under_a_pair(tmp_path, is_laid):
+    board, c = SB.pair_over(tmp_path, is_laid)
+    p, _, _ = laid(tmp_path, (board, c))
+    assert "In6.Cu" in {layer for _, layer, _ in p["areas"]}                     # the plane gives area, only not under the pair
+    assert p["fail"] == [] and SP.under_pairs(str(tmp_path / "laid.kicad_pcb"), c, p["roles"]) == []
+    under = strip_on(p, "In6.Cu", 21.0, 27.0)
+    SP.lay(board, under, str(tmp_path / "under.kicad_pcb"), cons=c)
+    found = [f for f in under["fail"] if f["kind"] == "supply_under_pair"]
+    assert len(found) == 2 and all(f["layer"] == "In6.Cu" and f["nets"] == ["VP"] and 24.0 < f["value"] <= 25.6 for f in found)
