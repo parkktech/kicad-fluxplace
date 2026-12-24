@@ -668,6 +668,18 @@ def test_ground_between_the_vias_of_a_field_is_not_left_hanging(tmp_path):
     assert [(g["pieces_after"], g["loose_after"]) for g in p["ground_measured"]] == [(1, 0), (1, 0)] and p["fail"] == []
 
 
+@pytest.mark.parametrize("apart", [0.3, 0.4, 0.5])
+def test_a_supply_in_a_class_with_a_wide_clearance_leaves_no_ground_closed_in_between_its_vias(tmp_path, apart):
+    """The fill keeps the larger clearance of the two classes round a via, not the least gap of the board: with 0.4 mm three
+    vias close a piece of ground in that 0.2 mm would leave joined to the plane."""
+    made = SB.neck(tmp_path, ground=("In1.Cu", "In6.Cu"), apart={"VP": apart})
+    p, _, _ = laid(tmp_path, made)
+    out = str(tmp_path / "laid.kicad_pcb")
+    assert len(p["vias"]) > 50 and [kicad_pieces(made[0], n) for n in ("In1.Cu", "In6.Cu")] == [1, 1]
+    assert [kicad_pieces(out, n) for n in ("In1.Cu", "In6.Cu")] == [1, 1]
+    assert [(g["pieces_after"], g["loose_after"]) for g in p["ground_measured"]] == [(1, 0), (1, 0)] and p["fail"] == []
+
+
 @pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 1.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
                                                              ("In1.Cu", 2.0, True, ["ground_cut", "ground_taken"], (2, 0))])
 def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):

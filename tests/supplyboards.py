@@ -45,8 +45,9 @@ def keepout(x0, y0, x1, y1, layers="*.Cu", vias="not_allowed"):
             f'(polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n')
 
 
-def make(tmp_path, body, outline, layers=EIGHT, name="b.kicad_pcb", via=(0.6, 0.3)):
-    """The board file and its project (net class, least sizes).  `outline`: (w, h) or a list of corner points."""
+def make(tmp_path, body, outline, layers=EIGHT, name="b.kicad_pcb", via=(0.6, 0.3), apart=None):
+    """The board file and its project (net class, least sizes).  `outline`: (w, h) or a list of corner points.
+    `apart` = {net: clearance}: these nets get a class of their own with that clearance."""
     pts = outline if isinstance(outline, list) else [(0, 0), (outline[0], 0), (outline[0], outline[1]), (0, outline[1])]
     p = PG.board(tmp_path, body, name=name, edge=edge(pts))
     t = open(p).read()
@@ -56,7 +57,9 @@ def make(tmp_path, body, outline, layers=EIGHT, name="b.kicad_pcb", via=(0.6, 0.
     least = {"min_clearance": 0.15, "min_track_width": 0.15, "min_via_diameter": via[0], "min_through_hole_diameter": via[1],
              "min_hole_clearance": 0.25, "min_hole_to_hole": 0.25, "min_copper_edge_clearance": 0.5, "min_via_annular_width": 0.125}
     with open(p[:-len("kicad_pcb")] + "kicad_pro", "w") as f:
-        json.dump({"board": {"design_settings": {"rules": least}}, "net_settings": {"classes": [cls]}}, f)
+        own = [dict(cls, name=f"Apart{i}", clearance=mm) for i, mm in enumerate((apart or {}).values())]
+        named = [{"netclass": f"Apart{i}", "pattern": net} for i, net in enumerate(apart or {})]
+        json.dump({"board": {"design_settings": {"rules": least}}, "net_settings": {"classes": [cls] + own, "netclass_patterns": named}}, f)
     return p
 
 
@@ -191,14 +194,14 @@ def tree(tmp_path, loads=(6.0, 3.0, 1.5), unknown=False):
     return make(tmp_path, body, (40 + 20 * len(loads), 40 if unknown else 24)), c
 
 
-def neck(tmp_path, amps=40.0, waist=6.0, ground=()):
+def neck(tmp_path, amps=40.0, waist=6.0, ground=(), apart=None):
     """The outline itself narrows between source and load: no placement and no layer gives the width.
-    `ground`: planes with a ground area in the file; all but the first give area."""
+    `ground`: planes with a ground area in the file; all but the first give area.  `apart`: see make()."""
     a, b = 20 - waist / 2, 20 + waist / 2
     pts = [(0, 0), (30, 0), (30, a), (40, a), (40, 0), (70, 0), (70, 40), (40, 40), (40, b), (30, b), (30, 40), (0, 40)]
     body = power("U1", 14, 20, "VP", w=8.0, h=9.0) + power("U2", 56, 20, "VP", w=8.0, h=9.0)
     body += "".join(ground_area(n, size=(70, 40)) for n in ground)
-    return make(tmp_path, body, pts), cons({"VP": ("U1", {"U2": amps})}, ground_gives=list(ground[1:]))
+    return make(tmp_path, body, pts, apart=apart), cons({"VP": ("U1", {"U2": amps})}, ground_gives=list(ground[1:]))
 
 
 def crowd(tmp_path, amps=20.0, moved=None):

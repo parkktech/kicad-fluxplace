@@ -6,7 +6,7 @@
 //        4 every branch as a flow through the free copper, the heaviest first, layer after layer  5 another order while one is short
 //        6 the result as a resistor network: drop, densest place, current of every via  7 what has to move, or the last resorts
 // One thread, no clock in any decision: the same input gives the same output.
-use std::{collections::{HashMap, HashSet, VecDeque}, env, fmt::Write as _, fs, rc::Rc, time::Instant};
+use std::{collections::{HashMap, VecDeque}, env, fmt::Write as _, fs, rc::Rc, time::Instant};
 
 type P2 = [f32; 2];
 const FREE: u16 = 0;
@@ -27,6 +27,8 @@ const SMALL_A: f32 = 0.3;      // a load below this is fed by the copper of the 
 const MAIN_PAD: f32 = 1.2;     // mm2: pads from this size on make a part a terminal when no source or load is declared
 const RHO: f64 = 1.72e-5;      // ohm mm, copper at 20 C
 const MM_OZ: f32 = 0.035;
+const FINE_MM: f32 = 0.05;     // the step at which ground between holes is followed: a quarter of the least width of a fill
+const ISLE_MM: f32 = 1.0;      // how far round a via's hole a piece of ground closed in between holes is looked for
 const SHUT: usize = 32;         // free places on the via grid followed from a via: more of them joined are open ground
 const FILL_MM: f32 = 0.2;          // the least width an area is filled with: a neck of ground under it is no copper
 const VIA_ROUNDS: usize = 4;      // times the network is solved again after vias were added beside an overloaded one
@@ -41,7 +43,7 @@ const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the in
 #[derive(Default)]
 struct Pad { part: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
-struct Net { name: String, kind: u8, cl: f32, amps: f32, mate: usize, pads: Vec<usize> }
+struct Net { name: String, kind: u8, cl: f32, gap: f32, amps: f32, mate: usize, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
@@ -143,7 +145,7 @@ fn load(path: &str) -> Input {
             "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: w[3].parse().unwrap_or(0.) }),
             "OZ" => if let Some(y) = q.layers.iter_mut().find(|y| y.name == w[1]) { y.oz = f(w[2]) },
             "LOOP" => q.loops.push(poly(&w[1..])),
-            "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
+            "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], cl: f(w[4]), gap: 0., amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
             "PAD" => {
                 let p = poly(&w[9..]);
                 let n = id.get(w[3]).copied().unwrap_or(usize::MAX);
@@ -168,7 +170,15 @@ fn load(path: &str) -> Input {
         }
     }
     for (i, m) in mates.iter().enumerate() { if let Some(&k) = id.get(m) { q.nets[i].mate = k } }
+    ground_gaps(&mut q);
     q
+}
+
+/// What every net keeps from the ground: the larger clearance of the two classes, as the fill cuts it, never under the
+/// board's least.  A supply in a class with a wide clearance leaves less ground between its vias than the least gap says.
+fn ground_gaps(q: &mut Input) {
+    let ground = q.nets.iter().filter(|n| n.kind == b'G').fold(q.gap, |m, n| m.max(n.cl));
+    for n in &mut q.nets { n.gap = ground.max(n.cl) }
 }
 
 // ------------------------------------------------------------------ the board as cells
@@ -201,7 +211,7 @@ type Site = (i32, i32);
 /// `own` / `eid`: the supply that took the cell and the branch it was taken for.  `who`: the pad that blocks a cell.
 #[derive(Clone)]
 struct Board { g: Grid, blk: Vec<Vec<u16>>, who: Vec<Vec<u32>>, via: Vec<u16>, own: Vec<Vec<u16>>, eid: Vec<Vec<u16>>, edge_d: Vec<f32>, take: Vec<bool>, keep: Vec<u16>, home: Vec<u32>, role: Vec<u8>,
-    firm: Rc<Vec<Vec<u16>>>, vias: Vec<(usize, P2, usize)>, stood: HashSet<Site>, pitch: f32, site_o: P2, clmax: f32 }
+    firm: Rc<Vec<Vec<u16>>>, vias: Vec<(usize, P2, usize)>, stood: HashMap<Site, usize>, wide: f32, pitch: f32, site_o: P2, clmax: f32 }
 
 /// What each layer is to a supply: G a ground plane that stays whole, P a supply plane, R a ground plane that may give area,
 /// O an outer layer, - anything else (inner signal layers are left to the signals).  Where the board file has areas on its
@@ -232,7 +242,7 @@ fn statics(q: &Input, cell: f32, only: Option<usize>) -> Board {
     let pitch = ((0.7f32.max(q.vd + 0.1)) / q.grid - 1e-3).ceil() * q.grid;
     let site_o = [(bb[0] / q.grid).floor() * q.grid, (bb[1] / q.grid).floor() * q.grid];
     let mut b = Board { blk: vec![vec![FREE; g.n]; nl], who: vec![vec![NONE; g.n]; nl], via: vec![FREE; g.n], own: vec![vec![0; g.n]; nl], eid: vec![vec![u16::MAX; g.n]; nl],
-        edge_d: vec![0.; g.n], take: vec![], keep: vec![0; g.n], home: vec![u32::MAX; g.n], role: roles(q), firm: Rc::new(vec![]), vias: vec![], stood: HashSet::new(), pitch, site_o, clmax, g };
+        edge_d: vec![0.; g.n], take: vec![], keep: vec![0; g.n], home: vec![u32::MAX; g.n], role: roles(q), firm: Rc::new(vec![]), vias: vec![], stood: HashMap::new(), wide: 0., pitch, site_o, clmax, g };
     let g = b.g.clone();
     let l0 = &q.loops[0];
     let plain = q.loops.len() == 1 && l0.len() == 4 && l0.iter().all(|p| (p[0] == bb[0] || p[0] == bb[2]) && (p[1] == bb[1] || p[1] == bb[3]));
@@ -574,9 +584,9 @@ fn zone_cells(q: &Input, b: &Board, id: u16, t: &Term) -> Vec<usize> {
 /// Would the hole a via at `p` leaves in the ground planes part ground that is joined now?  Looked at within WEB_MM round the
 /// hole: ground on two sides of it that does not meet there counts as parted, so a field of vias never closes the last web
 /// between itself and a pad, an edge or another field.
-fn via_cuts(q: &Input, b: &Board, p: P2) -> bool {
+fn via_cuts(q: &Input, b: &Board, net: usize, p: P2) -> bool {
     let g = &b.g;
-    let r = q.vd / 2. + q.gap + 0.5 * g.h;
+    let r = q.vd / 2. + q.nets[net].gap + 0.5 * g.h;
     let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], r + WEB_MM);
     let (wx, wy) = (x1 - x0 + 1, y1 - y0 + 1);
     let cell = |i: usize| (y0 + i / wx) * g.nx + x0 + i % wx;
@@ -596,11 +606,81 @@ fn via_cuts(q: &Input, b: &Board, p: P2) -> bool {
     false
 }
 
-/// A through via of the net at `p`, with the room it takes from the others.  None is put where it would part the ground;
-/// where it would close a spot of ground in between vias, the spot gets a via as well.
+/// Would a via of the net at `p`, with more of it at the places `with`, close a piece of ground in between holes that hangs
+/// on no barrel?  The ground round the via is followed at FINE_MM: a piece left between three holes is smaller than a
+/// cell, and the fill keeps it all the same.
+fn closes(q: &Input, b: &Board, net: usize, p: P2, with: &[Site]) -> bool {
+    let (g, own) = (&b.g, hole_mm(q, net));
+    let n = ((own + ISLE_MM) / FINE_MM).ceil() as i32;
+    let w = (2 * n + 1) as usize;
+    let at = |i: usize| [p[0] + ((i % w) as i32 - n) as f32 * FINE_MM, p[1] + ((i / w) as i32 - n) as f32 * FINE_MM];
+    let on_board = |x: P2| x[0] >= g.o[0] && x[1] >= g.o[1] && x[0] <= g.o[0] + (g.nx - 1) as f32 * g.h && x[1] <= g.o[1] + (g.ny - 1) as f32 * g.h;
+    let near = |v: &&(usize, P2, usize)| far(v.1, p) < 2. * (own + ISLE_MM) + b.wide;
+    let holes: Vec<(P2, f32)> = b.vias.iter().filter(near).filter(|v| q.nets[v.0].kind != b'G').map(|v| (v.1, hole_mm(q, v.0))).collect();
+    let barrels: Vec<P2> = b.vias.iter().filter(near).filter(|v| q.nets[v.0].kind == b'G').map(|v| v.1).collect();
+    let new: Vec<P2> = std::iter::once(p).chain(with.iter().map(|&s| site_p(b, s))).collect();
+    for l in (0..q.layers.len()).filter(|&l| b.role[l] == b'G' || b.role[l] == b'R') {
+        if !stands_ground(q, b, l, g.at(p)) { continue }
+        let rims = rims(q, b, l, p, n as f32 * FINE_MM);
+        let solid: Vec<bool> = (0..w * w).map(|i| at(i)).map(|x| on_board(x) && stands_ground(q, b, l, g.at(x))).collect();
+        let cells: Vec<bool> = (0..w * w).map(|i| solid[i] && rims.iter().all(|&(c, r)| off_square(at(i), c, g.h / 2.) > r)).collect();
+        let was: Vec<bool> = (0..w * w).map(|i| cells[i] && holes.iter().all(|&(c, r)| far(at(i), c) > r + 1e-3)).collect();
+        let now: Vec<bool> = (0..w * w).map(|i| was[i] && new.iter().all(|&c| far(at(i), c) > own + 1e-3)).collect();
+        // a piece that ends at a pad or the edge is left to the cells: only holes and areas are known this finely
+        let ends = |i: usize| [(i % w > 0).then(|| i - 1), (i % w + 1 < w).then(|| i + 1), (i >= w).then(|| i - w), (i + w < w * w).then(|| i + w)].into_iter().flatten().any(|m| !solid[m]);
+        let tied: Vec<bool> = (0..w * w).map(|i| cells[i] && (ends(i) || b.firm[l][g.at(at(i))] != FREE || barrels.iter().any(|&c| far(at(i), c) < q.vd / 2.))).collect();
+        let (hung, hangs) = (hanging(&was, &tied, w), hanging(&now, &tied, w));
+        if (0..w * w).any(|i| now[i] && hung[i] && !hangs[i]) { return true }
+    }
+    false
+}
+
+/// The cells of supply area on plane `l` that keep ground off the square of half side `half` round `p`: the middle of
+/// each and how far it keeps the ground off its own square.  Only cells at the rim of an area count.
+fn rims(q: &Input, b: &Board, l: usize, p: P2, half: f32) -> Vec<(P2, f32)> {
+    let g = &b.g;
+    let own = |k: usize| b.own[l][k] != 0;
+    let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], half + b.clmax + FILL_MM / 2. + g.h);
+    let inner = |k: usize, x: usize, y: usize| x > 0 && y > 0 && x + 1 < g.nx && y + 1 < g.ny && own(k - 1) && own(k + 1) && own(k - g.nx) && own(k + g.nx);
+    let mut found = vec![];
+    for y in y0..=y1 { for x in x0..=x1 {
+        let k = y * g.nx + x;
+        if own(k) && !inner(k, x, y) { found.push((g.xy(k), q.nets[b.own[l][k] as usize - 1].gap + FILL_MM / 2.)) }
+    } }
+    found
+}
+
+/// How far point `x` is from the square of half side `half` round `c`.
+fn off_square(x: P2, c: P2, half: f32) -> f32 {
+    let (dx, dy) = (((x[0] - c[0]).abs() - half).max(0.), ((x[1] - c[1]).abs() - half).max(0.));
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// The points of a square of `w` by `w` points of ground that hang on something: joined to the rim of the square, where
+/// the ground goes on, or to a barrel.
+fn hanging(ground: &[bool], tied: &[bool], w: usize) -> Vec<bool> {
+    let rim = |i: usize| i % w == 0 || i % w + 1 == w || i < w || i + w >= w * w;
+    let mut todo: Vec<usize> = (0..w * w).filter(|&i| ground[i] && (rim(i) || tied[i])).collect();
+    let mut hangs = vec![false; w * w];
+    for &i in &todo { hangs[i] = true }
+    while let Some(i) = todo.pop() {
+        // across a corner too: two points of ground this near are one piece of copper
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        for (u, v) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)].map(|d| (x + d.0, y + d.1)) {
+            if u < 0 || v < 0 || u >= w as i32 || v >= w as i32 { continue }
+            let m = v as usize * w + u as usize;
+            if ground[m] && !hangs[m] { hangs[m] = true; todo.push(m) }
+        }
+    }
+    hangs
+}
+
+/// A through via of the net at `p`, with the room it takes from the others.  None is put where it would part the ground or
+/// close a piece of it in between holes; where it would close a spot of ground in between vias, the spot gets a via as well.
 fn put_via(q: &Input, b: &mut Board, net: usize, p: P2, c: usize) -> bool {
-    if b.vias.iter().any(|v| v.0 == net && v.2 == c) || via_cuts(q, b, p) { return false }
+    if b.vias.iter().any(|v| v.0 == net && v.2 == c) || via_cuts(q, b, net, p) { return false }
     let Some(shut) = shut_in(q, b, net, p) else { return false };
+    if closes(q, b, net, p, &shut) { return false }
     stand_via(q, b, net, p, c);
     for s in shut { let at = site_p(b, s); stand_via(q, b, net, at, b.g.at(at)) }
     true
@@ -616,38 +696,69 @@ fn site_cell(b: &Board, s: Site) -> Option<usize> {
     inside.then(|| g.at(p))
 }
 
-/// How far from the middle of a via the ground of a plane starts: half the via, the clearance, half the least width of a fill.
-fn hole_mm(q: &Input) -> f32 { q.vd / 2. + q.gap + FILL_MM / 2. }
+/// How far from the middle of a via of the net the ground of a plane starts: half the via, the clearance the net keeps
+/// from the ground, half the least width of a fill.
+fn hole_mm(q: &Input, net: usize) -> f32 { q.vd / 2. + q.nets[net].gap + FILL_MM / 2. }
 
-/// Whether a place without a via keeps a spot of ground between the vias beside it.
-fn spots(q: &Input, b: &Board) -> bool { b.pitch > hole_mm(q) + 1e-3 }
+/// The holes round a place on the via grid: the middle and the reach of every via that stands near enough to matter to
+/// the place or to the way to a place beside it.  `more`: a via to come.
+fn holes(q: &Input, b: &Board, s: Site, more: Option<(Site, usize)>) -> Vec<(P2, f32)> {
+    let wide = more.map_or(b.wide, |m| b.wide.max(hole_mm(q, m.1)));
+    let n = (wide / b.pitch).ceil() as i32 + 1;
+    let mut found = vec![];
+    for j in -n..=n { for i in -n..=n {
+        let t = (s.0 + i, s.1 + j);
+        let net = more.filter(|m| m.0 == t).map(|m| m.1).or_else(|| b.stood.get(&t).copied());
+        if let Some(net) = net { found.push((site_p(b, t), hole_mm(q, net))) }
+    } }
+    found
+}
 
-/// The places whose spot of ground joins the spot of place `s`: the next in its row and column, and the next across a
-/// corner only where two vias beside each other across it would leave a fill between them.
-fn beside(q: &Input, b: &Board, s: Site) -> Vec<Site> {
-    let mut v = vec![(s.0 - 1, s.1), (s.0 + 1, s.1), (s.0, s.1 - 1), (s.0, s.1 + 1)];
-    if b.pitch * 0.7071 > hole_mm(q) { v.extend([(s.0 - 1, s.1 - 1), (s.0 + 1, s.1 - 1), (s.0 - 1, s.1 + 1), (s.0 + 1, s.1 + 1)]) }
-    v
+/// Whether a place keeps a spot of ground between the vias: it holds no via and no hole reaches it.
+fn spot(q: &Input, b: &Board, s: Site, more: Option<(Site, usize)>) -> bool {
+    let p = site_p(b, s);
+    holes(q, b, s, more).iter().all(|&(c, r)| far(p, c) > r + 1e-3)
+}
+
+/// The places round `s`, each with whether ground can run to it from `s` in a straight line: no hole reaches the line.
+fn beside(q: &Input, b: &Board, s: Site, more: Option<(Site, usize)>) -> Vec<(Site, bool)> {
+    let (p, near) = (site_p(b, s), holes(q, b, s, more));
+    let way = |t: Site| near.iter().all(|&(c, r)| far(c, site_p(b, t)) < 1e-3 || seg_pt(p, site_p(b, t), c) > r);
+    [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)].iter().map(|d| (s.0 + d.0, s.1 + d.1)).map(|t| (t, way(t))).collect()
+}
+
+/// The places a via of the net at `at` can take ground from: those its hole does not cover but comes near.
+fn ring(q: &Input, b: &Board, at: Site, net: usize) -> Vec<Site> {
+    let (p, reach) = (site_p(b, at), hole_mm(q, net) + 0.5 * b.pitch);
+    let n = (reach / b.pitch).ceil() as i32;
+    let mut found = vec![];
+    for j in -n..=n { for i in -n..=n {
+        let t = (at.0 + i, at.1 + j);
+        if t != at && far(p, site_p(b, t)) < reach { found.push(t) }
+    } }
+    found
 }
 
 /// The free places on the via grid whose ground a via at `p` would close in between vias on a ground plane, with no barrel
 /// to hang on: they get a via of the net too.  None when one of them may not hold it: then no via stands at `p` either.
 fn shut_in(q: &Input, b: &Board, net: usize, p: P2) -> Option<Vec<Site>> {
     let at = site_of(b, p);
-    if !spots(q, b) || far(site_p(b, at), p) > 1e-3 { return Some(vec![]) }
+    if far(site_p(b, at), p) > 1e-3 { return Some(vec![]) }
+    let more = Some((at, net));
     let mut shut: Vec<Site> = vec![];
     for l in (0..q.layers.len()).filter(|&l| b.role[l] == b'G' || b.role[l] == b'R') {
         let ground = |s: Site| site_cell(b, s).is_some_and(|k| stands_ground(q, b, l, k));
         if !ground(at) { continue }
-        let via = |s: Site| s == at || b.stood.contains(&s);
-        let open = |s: Site| !via(s) && ground(s);
-        for s in beside(q, b, at) {
+        let via = |s: Site| s == at || b.stood.contains_key(&s);
+        let open = |s: Site| ground(s) && spot(q, b, s, more);
+        for s in ring(q, b, at, net) {
             if !open(s) || shut.contains(&s) { continue }
-            // closed in means: vias all round.  Past a pad, an area or the edge the cells see whether the ground goes on
+            // closed in means: holes all round.  Past a pad, an area or the edge the cells see whether the ground goes on
             let (mut part, mut n, mut closed) = (vec![s], 0, true);
             while closed && n < part.len() {
-                for t in beside(q, b, part[n]) {
-                    if open(t) { if !part.contains(&t) { part.push(t) } } else if !via(t) { closed = false }
+                for (t, way) in beside(q, b, part[n], more) {
+                    if !way { continue }
+                    if open(t) { if !part.contains(&t) { part.push(t) } } else if !via(t) && !ground(t) { closed = false }
                 }
                 n += 1;
                 closed &= part.len() <= SHUT;
@@ -665,13 +776,13 @@ fn shut_in(q: &Input, b: &Board, net: usize, p: P2) -> Option<Vec<Site>> {
 fn stand_via(q: &Input, b: &mut Board, net: usize, p: P2, c: usize) {
     let (id, g) = ((net + 1) as u16, b.g.clone());
     b.vias.push((net, p, c));
-    if q.nets[net].kind != b'G' { b.stood.insert(site_of(b, p)); }
+    if q.nets[net].kind != b'G' { b.stood.insert(site_of(b, p), net); b.wide = b.wide.max(hole_mm(q, net)) }
     let (a0, c0, a1, c1) = g.window([p[0], p[1], p[0], p[1]], q.vd + b.clmax + g.h);
     for y in c0..=c1 { for x in a0..=a1 {
         let m = y * g.nx + x;
         let d = far(g.xy(m), p);
         if d < q.vd + b.clmax + 0.5 * g.h { put(&mut b.via[m], id) }
-        if d < q.vd / 2. + q.gap + 0.5 * g.h { for l in 0..q.layers.len() { put(&mut b.blk[l][m], id) } }
+        if d < q.vd / 2. + q.nets[net].gap + 0.5 * g.h { for l in 0..q.layers.len() { put(&mut b.blk[l][m], id) } }
     } }
 }
 
@@ -709,11 +820,11 @@ fn via_legal(q: &Input, b: &Board, id: u16, p: P2) -> bool {
     let g = &b.g;
     let k = g.at(p);
     if far(g.xy(k), p) > g.h || (b.via[k] != FREE && b.via[k] != id) || (b.keep[k] != 0 && b.keep[k] != id) { return false }
-    let r = q.vd / 2. + q.gap;
-    let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], r);
+    let gap = |o: u16| q.nets[id as usize - 1].gap.max(q.nets[o as usize - 1].gap);
+    let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], q.vd / 2. + b.clmax);
     for y in y0..=y1 { for x in x0..=x1 {
-        let m = y * g.nx + x;
-        if far(g.xy(m), p) < r + 0.5 * g.h && b.own.iter().any(|o| o[m] != 0 && o[m] != id) { return false }
+        let (m, d) = (y * g.nx + x, far(g.xy(y * g.nx + x), p));
+        if b.own.iter().any(|o| o[m] != 0 && o[m] != id && d < q.vd / 2. + gap(o[m]) + 0.5 * g.h) { return false }
     } }
     true
 }
@@ -1058,7 +1169,7 @@ fn mend(q: &Input, b: &mut Board, net: usize, l: usize, ei: usize, was: &[bool])
 /// A piece of ground and the strip between it and the copper around it become the supply's, where the supply may stand.
 fn give(q: &Input, b: &mut Board, id: u16, l: usize, ei: usize, part: &[usize]) {
     let g = b.g.clone();
-    let (rc, mut cells) = (fill_cells(q, &g), part.to_vec());
+    let (rc, mut cells) = (fill_cells(q, &g, id as usize - 1), part.to_vec());
     for &k in part { near(&g, k, rc, |m| if stands_ground(q, b, l, m) { cells.push(m) }) }
     // a place kept for a via to come is no copper yet: the area covers it, and the via cuts its own room when it comes
     let may = |b: &Board, c: usize| b.own[l][c] == 0 && b.firm[l][c] == FREE && (b.keep[c] == 0 || b.keep[c] == id) && b.take[c];
@@ -1659,8 +1770,9 @@ fn is_ground(q: &Input, b: &Board, l: usize, k: usize) -> bool {
     b.own[l][k] == 0 && b.edge_d[k] >= 0. && (s == FREE || s != WALL && q.nets[s as usize - 1].kind == b'G')
 }
 
-/// How many cells from a supply's copper the ground starts: the clearance and half the least width a fill has.
-fn fill_cells(q: &Input, g: &Grid) -> f32 { (q.gap + FILL_MM / 2.) / g.h + 0.5 }
+/// How many cells from the copper of a supply the ground starts: the clearance the net keeps from the ground and half the
+/// least width a fill has.
+fn fill_cells(q: &Input, g: &Grid, net: usize) -> f32 { (q.nets[net].gap + FILL_MM / 2.) / g.h + 0.5 }
 
 /// `f` for every cell nearer than `rc` cells to cell `k`.
 fn near(g: &Grid, k: usize, rc: f32, mut f: impl FnMut(usize)) {
@@ -1710,17 +1822,17 @@ fn ringed(b: &Board, l: usize) -> Vec<bool> {
 /// names the cells of the places whose spots join.
 fn ground_fill(q: &Input, b: &Board, l: usize) -> (Vec<bool>, Vec<(usize, usize)>) {
     let g = &b.g;
-    let (rc, ring) = (fill_cells(q, g), ringed(b, l));
+    let ring = ringed(b, l);
     let own = |k: usize| b.own[l][k] != 0;
     let mut fill: Vec<bool> = (0..g.n).map(|k| !ring[k] && stands_ground(q, b, l, k)).collect();
     for k in (0..g.n).filter(|&k| own(k)) {
         let (x, y) = (k % g.nx, k / g.nx);
         let rim = x == 0 || y == 0 || x + 1 == g.nx || y + 1 == g.ny || !(own(k - 1) && own(k + 1) && own(k - g.nx) && own(k + g.nx));
-        if rim { near(g, k, rc, |m| fill[m] = false) }
+        if rim { near(g, k, fill_cells(q, g, b.own[l][k] as usize - 1), |m| fill[m] = false) }
     }
     let (joined, spot) = between_vias(q, b, &fill);
-    let hole = hole_mm(q);
     for v in b.vias.iter().filter(|v| q.nets[v.0].kind != b'G') {
+        let hole = hole_mm(q, v.0);
         let (x0, y0, x1, y1) = g.window([v.1[0], v.1[1], v.1[0], v.1[1]], hole);
         for y in y0..=y1 { for x in x0..=x1 { if far(g.xy(y * g.nx + x), v.1) < hole { fill[y * g.nx + x] = false } } }
     }
@@ -1731,16 +1843,17 @@ fn ground_fill(q: &Input, b: &Board, l: usize) -> (Vec<bool>, Vec<(usize, usize)
 /// The spots of ground between vias on the via grid, where `fill` has ground without them: (the cells of two places whose
 /// spots join, the cells of all those places).
 fn between_vias(q: &Input, b: &Board, fill: &[bool]) -> (Vec<(usize, usize)>, Vec<usize>) {
-    if !spots(q, b) { return (vec![], vec![]) }
-    let open = |s: Site| if b.stood.contains(&s) { None } else { site_cell(b, s).filter(|&k| fill[k]) };
-    let mut first: Vec<Site> = b.stood.iter().flat_map(|&s| [(s.0 - 1, s.1), (s.0 + 1, s.1), (s.0, s.1 - 1), (s.0, s.1 + 1)]).filter(|&s| open(s).is_some()).collect();
+    let open = |s: Site| site_cell(b, s).filter(|&k| fill[k] && spot(q, b, s, None));
+    let mut first: Vec<Site> = b.stood.iter().flat_map(|(&s, &net)| ring(q, b, s, net)).filter(|&s| open(s).is_some()).collect();
     first.sort();
     first.dedup();
     let (mut joined, mut spot) = (vec![], vec![]);
     for s in first {
         let k = open(s).unwrap();
         spot.push(k);
-        for m in beside(q, b, s).into_iter().filter_map(open) { joined.push((k, m)); spot.push(m) }
+        for (t, way) in beside(q, b, s, None) {
+            if let Some(m) = open(t).filter(|_| way) { joined.push((k, m)); spot.push(m) }
+        }
     }
     spot.sort();
     spot.dedup();
