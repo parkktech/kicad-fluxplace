@@ -24,7 +24,8 @@ SUPPLIES = ("VA", "VB", "VC")
 
 
 def cons(planes=(), **kw):
-    c = {"flow": {"autoroute": dict({"enable": True, "threads": 4, "seconds": 40, "seed": 1}, **kw)}}
+    # the limit is a guard only: the engine ends by its rounds, so a busy machine changes how long a test takes, never what it finds
+    c = {"flow": {"autoroute": dict({"enable": True, "threads": 4, "seconds": 900, "seed": 1}, **kw)}}
     if planes:
         c["preroute"] = {"plane_layers": list(planes), "signal_layers": [n for n in EIGHT if n not in planes]}
         c["power"] = {n: {"pour": True, "max_current_ma": 500} for n in SUPPLIES}
@@ -337,7 +338,7 @@ def field(skip=lambda x, y: False):
 LIGHT = {"VA": 0.5, "VB": 0.5, "VC": 0.5}
 
 
-def engine(tmp_path, text, seconds=40, log=None):
+def engine(tmp_path, text, seconds=900, log=None):
     """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}."""
     txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
     with open(txt, "w") as f:
@@ -428,6 +429,37 @@ def test_a_track_is_as_wide_as_its_current_needs(tmp_path):
     r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + [("R1", "A", 10, 4, 1, 1), ("R2", "A", 30, 4, 1, 1)]))
     need = PW.ipc2221_width_mm(3, 10, 1, False)
     assert need > 0.8 and max(s[4] for s in segs(tmp_path, "W")) >= need and r["width_short"] == 0 and clean(r)
+
+
+@needs_rust
+@pytest.mark.parametrize("amps", [5, 8])
+def test_a_wide_track_leaves_its_pad_between_two_foreign_pads(tmp_path, amps):
+    """Where only a thin track fits beside the pad the wide one starts thin, and there it takes the room of a thin one: the tracks
+    of the two neighbours pass it."""
+    pads = [("J1", "W", 10, 10, 1.2, 1.2), ("J2", "W", 30, 10, 1.2, 1.2), ("J3", "A", 10, 8.5, 0.6, 0.6), ("J4", "B", 10, 11.5, 0.6, 0.6),
+            ("R1", "A", 20, 4, 0.6, 0.6), ("R2", "B", 20, 16, 0.6, 0.6)]
+    r, _, _ = engine(tmp_path, two((40, 20), {"W": (0.2, 0.2, amps), "A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads))
+    wide = [s[4] for s in segs(tmp_path, "W")]
+    assert clean(r) and r["width_short"] == 0 and max(wide) >= PW.ipc2221_width_mm(amps, 10, 1, False) and min(wide) < 0.3, (r, wide)
+
+
+def gate(gap):
+    """One layer, a wall with one opening of `gap` mm; a 3 A track and a thin one must both pass it."""
+    ys = [10 + s * (gap / 2 + 0.4 + i) for i in range(10) for s in (-1, 1)]
+    wall = [(f"F{i}", "-", 20, y, 0.8, 0.8) for i, y in enumerate(ys) if 0.4 < y < 19.6]
+    pads = ENDS + [("R1", "C", 5, 4, 1, 1), ("R2", "C", 35, 4, 1, 1)] + wall
+    return two((40, 20), dict(WIDE, C=(0.2, 0.2, 0)), pads) + f"AREA 1 1 2 {rect(20, 10, 40, 20)}\n"
+
+
+@needs_rust
+def test_a_wide_track_that_stays_in_conflict_gets_narrower_and_is_counted_short(tmp_path):
+    """The opening holds the wide track alone, not the wide and the thin one: no round ever ends without an overlap. The wide track
+    then takes the narrower class, as it does where no way exists, and is reported short. Where both fit it keeps its width."""
+    r, _, _ = engine(tmp_path, gate(2.2))
+    said = [ln for ln in r["notes"] if ln.startswith("width W ")]
+    assert clean(r) and r["width_short"] == 1 and len(said) == 1 and said[0].endswith("SHORT"), r
+    r, _, _ = engine(tmp_path, gate(2.4))
+    assert clean(r) and r["width_short"] == 0 and max(s[4] for s in segs(tmp_path, "W")) >= PW.ipc2221_width_mm(3, 10, 1, False), r
 
 
 @needs_rust
@@ -534,7 +566,7 @@ def test_a_small_net_with_a_wide_clearance_does_not_narrow_the_areas_of_the_othe
         parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP"), ("S1", 3, 3, 1.0, 0.8, "VS"), ("S2", 3, 7.2, 1.0, 0.8, "VS")]
         text = heavy((64, 33), dict(LIGHT, VP=amps, VS=0.5), parts + field()).replace("NET VS P 0.2 0.2 ", f"NET VS P 0.2 {cl} ")
         assert f"NET VS P 0.2 {cl} " in text
-        r, w, _ = engine(tmp_path, text, seconds=900)
+        r, w, _ = engine(tmp_path, text)
         assert clean(r), (cl, r)
         got[cl] = w["VP"][1]
         gaps = {ln.split()[1]: float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ") and " In" in ln}
