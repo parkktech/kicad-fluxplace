@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import tempfile
 
-from .lazynumpy import np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 SRC = r"""
 #include <stdint.h>

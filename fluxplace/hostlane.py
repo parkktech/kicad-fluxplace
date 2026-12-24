@@ -1,8 +1,8 @@
 """Lookups side by side: the network waits of several parts overlap, one request at a time per host.
 
 Fetching documents is waiting for many different manufacturer hosts, so `each` works on several parts at once. A host sees no
-more than before: inside a run `lane` lets one request at a time through per host and keeps the distributor's gap between two
-requests. Outside a run `lane` does nothing."""
+more than before: inside a run `lane` lets one request at a time through per host and keeps a gap between the starts of two
+requests, HOST_GAP or the distributor's own. Outside a run `lane` does not wait."""
 import collections
 import contextlib
 import threading
@@ -11,14 +11,45 @@ import urllib.parse
 from concurrent.futures import Future
 
 WORKERS = 6
+HOST_GAP = 0.5                                  # s; no host gets more than 2 requests a second, however many parts run side by side
+PASSING = (401, 403, 408, 425, 429)             # refusals that say nothing about the part: blocked, throttled or not logged in
+_last = {}                                      # {host: [epoch of the previous request]}
 _locks = collections.defaultdict(threading.RLock)
 _locks_guard = threading.Lock()
 _here = threading.local()                       # in a worker: `go` lets the next part start, `busy` marks the run
 
 
+def passing(status):
+    """This HTTP status may be another one in a minute; it does not mean that the document is not there."""
+    return status in PASSING or status >= 500
+
+
 @contextlib.contextmanager
-def lane(url, gap=0.0, last=None):
+def watch():
+    """-> list that gets every request of this thread that failed for a passing reason, also when its caller swallows the error."""
+    before, _here.trouble = getattr(_here, "trouble", None), []
+    try:
+        yield _here.trouble
+    finally:
+        _here.trouble = before
+
+
+@contextlib.contextmanager
+def lane(url, gap=None, last=None):
     """One request to the host of `url`. last: [epoch of the previous request], kept `gap` seconds apart from this one."""
+    try:
+        with _turn(url, HOST_GAP if gap is None else gap, last):
+            yield
+    except ImportError:                         # a client that is not installed: no request was made
+        raise
+    except Exception as e:
+        if getattr(_here, "trouble", None) is not None and passing(getattr(e, "code", 599)):
+            _here.trouble.append(e)
+        raise
+
+
+@contextlib.contextmanager
+def _turn(url, gap, last):
     if not getattr(_here, "busy", False):
         yield
         return
@@ -26,10 +57,10 @@ def lane(url, gap=0.0, last=None):
     host = urllib.parse.urlsplit(url).hostname or url
     with _locks_guard:
         lock = _locks[host]
+        last = _last.setdefault(host, [0.0]) if last is None else last
     with lock:
-        if last is not None:
-            time.sleep(max(0.0, min(gap, gap - (time.time() - last[0]))))
-            last[0] = time.time()
+        time.sleep(max(0.0, min(gap, gap - (time.time() - last[0]))))
+        last[0] = time.time()
         yield
 
 

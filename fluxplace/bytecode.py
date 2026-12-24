@@ -3,8 +3,9 @@
 The package installs pcbnew.py (1 MB) in a folder only root can write, often without its __pycache__ file. Python then
 compiles it again in every process that imports it: about 0.2 s each time. install() makes that one import use a
 bytecode file in the user's own fluxplace cache. Every KiCad build has its own folder there, named by the time and size of
-the module and of the compiled library beside it, and Python compares the source's time and size as always. Whatever goes
-wrong with the cache, the module is compiled as if there were none.
+the module and of the compiled library beside it, and Python compares the source's time and size as always. A cache file that
+is missing, out of date or does not load is passed over and the module compiled. There is no checksum, as in Python's own
+cache: a file that is damaged but still loads is not noticed.
 """
 import hashlib
 import importlib.machinery as machinery

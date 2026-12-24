@@ -57,38 +57,110 @@ def test_the_server_start_checks_the_core_only(monkeypatch):
     assert [r["key"] for r in deps.blocking()] == seen == ["pcbnew", "numpy", "kicad-cli"]
 
 
-def _fake_cli(path, version, counter, age=1000):
+def _script(path, version, counter, age=1000):
     path.write_text(f"#!/bin/sh\necho x >> {counter}\necho {version}\n")
     path.chmod(0o755)
     os.utime(path, (time.time() - age,) * 2)
 
 
-def test_the_kicad_version_is_asked_again_when_the_file_changes(tmp_path, monkeypatch):
+def _program(path, version, age=1000):
+    path.write_bytes(b"\x7fELF" + version.encode())
+    path.chmod(0o755)
+    os.utime(path, (time.time() - age,) * 2)
+
+
+@pytest.fixture
+def kicad(tmp_path, monkeypatch):
+    """bin/kicad-cli on the PATH and an empty cache. A program file "answers" with the version written in it, a script really runs;
+    kicad.asked counts both. The clock is an hour ahead, so a file written by the test is not one written this moment."""
+    (tmp_path / "bin").mkdir()
     monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    exe, counter = tmp_path / "kicad-cli", tmp_path / "calls"
-    _fake_cli(exe, "10.0.5", counter)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    real, now = deps.kicad_cli_version, time.time
+
+    class Kicad:
+        exe, cache, calls, ahead = tmp_path / "bin" / "kicad-cli", tmp_path / "cache", tmp_path / "calls", 3600
+
+        @property
+        def asked(self):
+            return self.calls.read_text().count("x") if self.calls.exists() else 0
+    k = Kicad()
+
+    def version(binary="kicad-cli"):
+        body = k.exe.read_bytes()
+        if not body.startswith(b"\x7fELF"):
+            return real(binary)
+        with open(k.calls, "a") as f:
+            f.write("x")
+        n = body[4:].decode().split(".")
+        return (int(n[0]), int(n[1])) if n[0].isdigit() else None
+    monkeypatch.setattr(deps, "kicad_cli_version", version)
+    monkeypatch.setattr(deps.time, "time", lambda: now() + k.ahead)
+    return k
+
+
+def test_the_kicad_version_is_asked_again_when_the_file_changes(kicad):
+    _program(kicad.exe, "10.0.5")
     assert [deps.known_kicad_cli_version() for _ in range(3)] == [(10, 0)] * 3
-    assert counter.read_text().count("x") == 1
-    _fake_cli(exe, "9.0.12", counter, age=500)
+    assert kicad.asked == 1
+    _program(kicad.exe, "9.0.12", age=500)
     assert deps.known_kicad_cli_version() == (9, 0)
     assert [r["key"] for r in deps.blocking() if r["key"] == "kicad-cli"] == ["kicad-cli"]
 
 
-def test_a_kicad_file_written_this_moment_is_not_remembered(tmp_path, monkeypatch):
-    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    _fake_cli(tmp_path / "kicad-cli", "10.0.5", tmp_path / "calls", age=0)
+def test_a_wrapper_script_is_asked_every_time(kicad):
+    """flatpak, snap or a plain `exec`: the KiCad behind the script changes and the script does not."""
+    _script(kicad.exe, "$(cat %s)" % (kicad.exe.parent / "behind"), kicad.calls)
+    (kicad.exe.parent / "behind").write_text("10.0.5")
     assert deps.known_kicad_cli_version() == (10, 0)
-    assert not (tmp_path / "cache").exists()
+    (kicad.exe.parent / "behind").write_text("9.0.12")
+    assert deps.known_kicad_cli_version() == (9, 0) and kicad.asked == 2
+    assert not kicad.cache.exists()
 
 
-def test_an_unreadable_kicad_version_is_not_remembered(tmp_path, monkeypatch):
-    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    _fake_cli(tmp_path / "kicad-cli", "no answer", tmp_path / "calls")
+def test_a_launcher_with_another_name_is_asked_every_time(kicad):
+    """snap links every command to its own launcher, one program file for all."""
+    _program(kicad.exe.parent / "snap", "10.0.5")
+    kicad.exe.symlink_to("snap")
+    assert [deps.known_kicad_cli_version() for _ in range(2)] == [(10, 0)] * 2
+    assert kicad.asked == 2 and not kicad.cache.exists()
+
+
+def test_a_kicad_file_written_this_moment_is_not_remembered(kicad):
+    kicad.ahead = 0
+    _program(kicad.exe, "10.0.5", age=1000)                    # an installer sets an old modification time; the change time tells
+    assert deps.known_kicad_cli_version() == (10, 0)
+    assert not kicad.cache.exists()
+
+
+def test_an_unreadable_kicad_version_is_not_remembered(kicad):
+    _program(kicad.exe, "no answer")
     assert deps.known_kicad_cli_version() is None
-    assert not (tmp_path / "cache").exists()
+    assert not kicad.cache.exists()
+
+
+BROKEN = "raise ImportError('libopenblas.so.0: cannot open shared object file')\n"
+
+
+@pytest.fixture
+def broken_numpy(tmp_path):
+    (tmp_path / "broken" / "numpy").mkdir(parents=True)
+    (tmp_path / "broken" / "numpy" / "__init__.py").write_text(BROKEN)
+    return {"PYTHONPATH": str(tmp_path / "broken")}
+
+
+def test_a_numpy_that_is_installed_but_broken_is_reported(broken_numpy):
+    out = _python("from fluxplace import deps; print([(r['key'], r['detail']) for r in deps.blocking() if r['key'] == 'numpy'])", **broken_numpy)
+    assert "numpy" in out and "does not load" in out and "libopenblas" in out
+
+
+@pytest.mark.parametrize("command", ["route-ready", "floorplan-check", "anchor-check", "clusters", "plan-route"])
+def test_a_broken_numpy_stops_a_command_before_it_judges_a_board(broken_numpy, tmp_path, command):
+    from pcbgen import board, ic, two
+    b = board(tmp_path, ic("U1", 30, 30, ["VCC", "GND", "A", "B"]) + two("R1", 40, 30, "A", "VCC"))
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "cli.py"), command, str(b)], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, **broken_numpy})
+    assert r.returncode == 1 and "numpy does not load" in r.stderr and not r.stdout.strip()
 
 
 @pytest.fixture

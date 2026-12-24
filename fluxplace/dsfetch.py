@@ -2,7 +2,8 @@
 
 Order (each step is recorded with its URL and outcome, so a failure names what was tried):
   1. distributor APIs     DigiKey / Mouser / Nexar datasheet URL fields (sourcing.datasheet_urls_by_source)
-  2. element14 / Farnell  the free product API (needs ELEMENT14_API_KEY; recorded as skipped without one), PDFs from its CDN
+  2. element14 / Farnell  the free product API (needs ELEMENT14_API_KEY; without one it is recorded as skipped when its turn comes),
+                          PDFs from its CDN
   3. LCSC / JLCPCB        jlcsearch (community) gives the LCSC code, JLCPCB's part-detail endpoint gives the PDF link
   4. manufacturer         URL templates for manufacturers that publish stable, programmatic PDF links (MFR_TEMPLATES)
   5. series               any candidate that carries only the series/base code is kept as a last resort and flagged "series"
@@ -13,7 +14,9 @@ chain for PUBLIC datasheet/document PDFs only: a browser-fingerprinted client, n
 
 Validation (validate_pdf): `%PDF` header, a minimum size, pdftotext text, and the part number (or its base code with the
 packaging suffix removed) in the text -> "part"; only the series prefix -> "series"; neither -> rejected with the reason.
-Results are cached in the datasheet manifest (and a 24 h negative cache); a valid file on disk is never fetched again.
+Results are cached in the datasheet manifest; a valid file on disk is never fetched again. A part nobody has is not asked for again for
+24 h, but only when every source gave a real answer: a block, a throttle or a timeout says nothing about the part (hostlane.passing).
+A source is asked only when the ones before it did not serve the part; a source that was not reached is not in `tried`.
 """
 import hashlib
 import json
@@ -27,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .hostlane import each, lane as _lane
+from .hostlane import each, lane as _lane, passing, watch
 from .redact import urlopen as _urlopen, redact
 
 CLIENT_UA = "fluxplace-parts/1.0 (datasheet fetch for a PCB build; honest client)"
@@ -305,12 +308,12 @@ def local_match(mpn, ds_dir, man, min_prefix=LOCAL_PREFIX):
     return None
 
 
-def _candidates(mpn, creds, given, sources, notes):
+def _candidates(mpn, creds, given, sources, notes, trouble):
     """Yield (source, url), asking each source only when the URLs before it did not serve the part; a source without an offer
-    leaves its reason in `notes`."""
+    leaves its reason in `notes`, one that failed also in `trouble`. trouble: the list of hostlane.watch."""
     yield from (("given", u) for u in given)
     for name, ask in sources:
-        offered = False
+        offered, faults = False, len(trouble)
         try:
             for cand in ask(mpn, creds):
                 offered = True
@@ -319,16 +322,23 @@ def _candidates(mpn, creds, given, sources, notes):
             notes.append({"source": name, "url": None, "outcome": str(e)})
             continue
         except Exception as e:                                         # noqa: BLE001 - a source failing is an outcome
+            trouble.append(e)
             notes.append({"source": name, "url": None, "outcome": redact(f"{type(e).__name__}: {e}")[:160]})
             continue
         if not offered:
-            notes.append({"source": name, "url": None, "outcome": "no datasheet URL offered"})
+            why = "".join(f"; {type(e).__name__}: {e}" for e in trouble[faults:][:1])
+            notes.append({"source": name, "url": None, "outcome": redact("no datasheet URL offered" + why)[:160]})
 
 
 def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, extra_urls=(), sources=None, now=time.time):
     """Run the chain for one MPN.  -> {"mpn", "ok", "level" ('part'|'series'|None), "file", "source", "url", "cached", "tried": [...]}.
     `tried` entries: {"source", "url", "outcome"}.  The manifest entry gets `level` and the successful URL; failures are written
-    to ds_dir/.fetch_attempts.json (24 h negative cache) with everything that was tried."""
+    to ds_dir/.fetch_attempts.json with everything that was tried, and hold for 24 h unless one of them was a passing one."""
+    with watch() as trouble:
+        return _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now, trouble)
+
+
+def _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now, trouble):
     from .models import credentials
     creds = creds if creds is not None else credentials()
     os.makedirs(ds_dir, exist_ok=True)
@@ -341,7 +351,7 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
                     "url": ent.get("source"), "cached": True, "tried": []}
     _apath, att = _attempts(ds_dir)
     old = att.get(mpn)
-    if old and not refresh and now() - old.get("at", 0) < NEG_TTL:
+    if old and not refresh and not old.get("passing") and now() - old.get("at", 0) < NEG_TTL:
         return {**old["result"], "cached": True}
     tried, series_hit = [], None
     dest = os.path.join(ds_dir, _safe(mpn) + ".pdf")
@@ -352,7 +362,7 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
         _record(ds_dir, mpn, {**ent, "via": "local", "level": "part", "fetched": time.strftime("%Y-%m-%d")})
         return {"mpn": mpn, "ok": True, "level": "part", "file": hit, "source": "local", "url": hit, "cached": False, "tried": tried}
     notes, seen = [], set()
-    for name, url in _candidates(mpn, creds, extra_urls, SOURCES if sources is None else sources, notes):
+    for name, url in _candidates(mpn, creds, extra_urls, SOURCES if sources is None else sources, notes, trouble):
         if url in seen:
             continue
         seen.add(url)
@@ -360,9 +370,12 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
         try:
             st, ct, data = get(url)
         except Exception as e:                                         # noqa: BLE001
+            trouble.append(e)
             tried.append({"source": name, "url": redact(url), "outcome": redact(f"{type(e).__name__}: {e}")[:120]})
             continue
         if st != 200:
+            if passing(st):
+                trouble.append(st)
             tried.append({"source": name, "url": redact(url), "outcome": f"HTTP {st}"})
             continue
         with open(tmp, "wb") as fh:
@@ -385,7 +398,7 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
         return _finish(mpn, ds_dir, dest, name, url, "series", notes + tried)
     tried = notes + tried
     res = {"mpn": mpn, "ok": False, "level": None, "file": None, "source": None, "url": None, "cached": False, "tried": tried}
-    _record(ds_dir, mpn, attempt={"at": now(), "result": res})
+    _record(ds_dir, mpn, attempt={"at": now(), "result": res, **({"passing": True} if trouble else {})})
     if os.path.exists(dest + ".series"):
         os.remove(dest + ".series")
     log(f"    {mpn}: not fetched; tried " + "; ".join(f"{t['source']}: {t['outcome']}" for t in tried))

@@ -4802,10 +4802,25 @@ def _own_defaults(a):
             setattr(a, k, copy.copy(v))
 
 
+NO_BOARD_CMDS = {"help-brief", "doctor", "versions", "mcp", "calls", "progress", "route-status", "route-wait"}      # answer without numpy
+
+
+def _need_numpy(cmd):
+    """Modules load numpy at first use, often inside code that takes a failure for a check that found nothing. A broken numpy stops
+    the command here instead, before it judges or writes anything."""
+    if cmd in NO_BOARD_CMDS:
+        return
+    try:
+        import numpy  # noqa: F401
+    except Exception as e:                                # noqa: BLE001 - whatever a broken install raises
+        raise SystemExit(f"fluxplace {cmd}: numpy does not load in {sys.executable} ({type(e).__name__}: {e}); see `fluxplace doctor`")
+
+
 def _main(argv=None, parser=None):
     ap = parser or build_parser()
     a = ap.parse_args(argv)
     _own_defaults(a)
+    _need_numpy(a.cmd)
     if a.cmd == "help-brief":
         a.parser = ap
     from fluxplace import constraints as _CP, outputs as OUT

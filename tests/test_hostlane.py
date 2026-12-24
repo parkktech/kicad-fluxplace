@@ -5,11 +5,19 @@ import os
 import sys
 import threading
 import time
+import urllib.error
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fluxplace import dossier as DS, dsfetch as DF, hostlane as HL, partdocs as PD, sourcing as S  # noqa: E402
+from fluxplace.redact import HostSkipped  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _short_gap(monkeypatch):
+    monkeypatch.setattr(HL, "HOST_GAP", 0.01)
+    monkeypatch.setattr(HL, "_last", {})
+
 
 CREDS = {"DIGIKEY_CLIENT_ID": "x", "DIGIKEY_CLIENT_SECRET": "x", "MOUSER_API_KEY": "x"}
 
@@ -79,6 +87,25 @@ def test_the_gap_between_two_requests_is_kept_inside_a_run_only():
     t = time.time()
     fetch(0, None)
     assert time.time() - t < 0.04
+
+
+def test_every_host_gets_a_gap_between_the_starts_of_two_requests(monkeypatch):
+    monkeypatch.setattr(HL, "HOST_GAP", 0.05)
+    at = collections.defaultdict(list)
+
+    def fetch(i, log):
+        with HL.lane(f"https://api{i % 2}.example/{i}"):
+            at[i % 2].append(time.time())
+
+    HL.each(range(10), fetch, key=lambda i: i)
+    for times in at.values():
+        assert len(times) == 5 and all(b - a >= 0.045 for a, b in zip(times, times[1:]))
+
+
+def test_no_host_is_asked_faster_than_twice_a_second_unless_it_has_its_own_gap():
+    import re
+    src = open(HL.__file__).read()
+    assert float(re.search(r"^HOST_GAP = ([\d.]+)", src, re.M).group(1)) >= 0.5
 
 
 def test_the_first_failure_in_order_is_raised_after_the_lines_before_it():
@@ -189,3 +216,64 @@ def test_a_metered_source_is_left_alone_when_an_earlier_one_served_the_part(web,
     r = DF.fetch_datasheet("ABC1", str(tmp_path), creds={}, sources=[("a", lambda m, c: [("a", "https://a.example/x.pdf")]),
                                                                      ("metered", lambda m, c: asked.append(m) or [])])
     assert r["ok"] and asked == []
+
+
+# ---------------------------------------------------------------- what is remembered as "nobody has it"
+def _http(code):
+    return urllib.error.HTTPError("https://api.example/x", code, "refused", {}, None)
+
+
+def _refusing(error):
+    def ask(req, timeout=30, **k):
+        raise error
+    return ask
+
+
+def _twice(tmp_path, **kw):
+    """How often the source is asked when the same part is fetched twice."""
+    asked = []
+    inner = kw.pop("source")
+
+    def source(mpn, creds):
+        asked.append(mpn)
+        return inner(mpn, creds)
+    got = [DF.fetch_datasheet("ABC12345", str(tmp_path), creds={}, sources=[("s", source)], **kw) for _ in range(2)]
+    assert not got[0]["ok"] and set(got[0]["tried"][0]) == {"source", "url", "outcome"}
+    return len(asked), got[0]["tried"]
+
+
+@pytest.mark.parametrize("status,times", [(404, 1), (410, 1), (401, 2), (403, 2), (408, 2), (429, 2), (500, 2), (503, 2)])
+def test_a_refusal_that_may_pass_is_not_remembered(tmp_path, monkeypatch, status, times):
+    monkeypatch.setattr(DF, "get", lambda url, timeout=30, headers=None: (status, "", b""))
+    n, tried = _twice(tmp_path, source=lambda m, c: [("s", "https://maker.example/a.pdf")])
+    assert n == times and tried == [{"source": "s", "url": "https://maker.example/a.pdf", "outcome": f"HTTP {status}"}]
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), HostSkipped("host skipped"), _http(429), _http(403)])
+def test_a_download_that_timed_out_or_was_blocked_is_not_remembered(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(DF, "_urlopen", _refusing(error))
+    assert _twice(tmp_path, source=lambda m, c: [("s", "https://maker.example/a.pdf")])[0] == 2
+
+
+@pytest.mark.parametrize("error,times", [(_http(429), 2), (_http(403), 2), (TimeoutError("timed out"), 2), (_http(404), 1)])
+@pytest.mark.parametrize("ask", ["digikey", "lcsc"])
+def test_a_distributor_error_its_caller_swallowed_is_not_remembered(tmp_path, monkeypatch, ask, error, times):
+    monkeypatch.setattr(DF, "_urlopen", _refusing(error))
+    monkeypatch.setattr(S, "_urlopen", _refusing(error))
+    monkeypatch.setattr(S, "_dk_token", lambda creds: "t")
+    monkeypatch.setattr(S, "_nexar_datasheets", lambda m, c: [])
+    monkeypatch.setattr(S, "_lcsc_datasheets", lambda m, c: [])
+    monkeypatch.setattr(DF, "packaging_variants", lambda m: [m])
+    source = {"digikey": lambda m, c: DF.src_distributors(m, {"DIGIKEY_CLIENT_ID": "x"}), "lcsc": DF.src_lcsc}[ask]
+    n, tried = _twice(tmp_path, source=source)
+    assert n == times and tried[0]["outcome"].startswith("no datasheet URL offered")
+    assert ("HTTP Error" in tried[0]["outcome"] or "TimeoutError" in tried[0]["outcome"]) == (times == 2)
+
+
+def test_a_part_nobody_has_is_remembered(tmp_path):
+    assert _twice(tmp_path, source=lambda m, c: [])[0] == 1
+
+
+def test_a_source_that_is_not_set_up_does_not_keep_a_part_open(tmp_path):
+    n, tried = _twice(tmp_path, source=DF.src_element14)
+    assert n == 1 and tried[0]["outcome"].startswith("skipped: no ELEMENT14_API_KEY")
