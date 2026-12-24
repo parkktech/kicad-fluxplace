@@ -53,6 +53,17 @@ at most), `kicad` (true), `check_seconds` (3 x `route_seconds`). At most `thread
 with its measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline
 tried with `routed_clean`. A board the router refuses (no layer to route on, no compiler) gets the plain step, and the record says so.
 
+Room a placement must leave (`fastplace.needs`, the engine's `NEED` records, counted as rules by the search and by the judge):
+- a pad joined to a copper area by spokes keeps enough of its four sides free of the copper of other nets for the area's relief gap, its spoke
+  and its least fill width (`min_resolved_spokes` of the project, KiCad's own 2 without it). The sizes are those of the area on the board; for an
+  area the router lays itself they are taken only when the router declares them (`autoroute.POUR`), otherwise the rule is not applied;
+- a small pad of a supply that lives as an area on another layer keeps one place for a via of the project's size beside it, a clearance away from every pad
+  (its own too: where the escape plan puts no via the search does not count one);
+- each pad of a net tie keeps one place for a via whose hole stays the hole clearance away from the bar (taken as what lies between the tied pads).
+What the part's own copper takes away and what parts that cannot move take from each other is not held against the search; the judge still
+counts it, and a placement is refused only when a count rises. Not checked: places for vias of different pads against each other, keep-out
+areas for vias, spokes of drilled pads on inner layers. A board with such records costs the search about 1.7 times the time per move.
+
 ### 4d. Local refinement - `place --strategy routable --refine [--seed N] [--time-limit S]`
 
 For an already good, dense placement the global rounds of `routable` can score worse than the input and

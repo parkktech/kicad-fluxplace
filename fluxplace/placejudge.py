@@ -344,6 +344,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
     log = log or (lambda m: None)
     pro = project or os.path.splitext(board)[0] + ".kicad_pro"
     B = RD.load(board, project=pro)
+    B["project"] = pro
     rec = {"status": "kept the old placement", "why": "", "moved": 0}
     if B["segs"] or B["vias"]:
         return dict(rec, status="not applicable", why="the board already carries tracks")
@@ -515,6 +516,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             box = None if c["box"] == full else c["box"]
             written(board, cand, c["mv"], box, pro)
             W = RD.load(cand, project=pro)
+            W["project"] = pro
             M = F.moved_board(B, c["mv"])
             as_written = c["grade"] if F.same_placement(W, with_outline(M, c["box"]) if box else M) else F.grade(W, cons, spec)
             why = F.worse(as_written, old)
@@ -533,7 +535,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             if not why and refuse:
                 why = [w for w in [refuse(board, cand)] if w]
             if not why and tc.get("kicad", True) and (box or (c["routed"]["faults"] == 0 and tries < 3)):
-                tries += 1
+                tries += not box                                       # the checks of smaller outlines do not use up those of the outline as it is
                 c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1)
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board

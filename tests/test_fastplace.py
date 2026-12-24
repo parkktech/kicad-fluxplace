@@ -318,3 +318,90 @@ def test_a_separation_from_a_named_keepout_is_kept(tmp_path):
     N, _s, _r = solved(B, cons, tmp_path)
     assert [r["verdict"] for r in BG.separation_rows(N, cons)] == ["ok"], BG.separation_rows(N, cons)
     assert "separation" in F.grade(B, cons)["rules"] and "separation" not in F.grade(N, cons)["rules"]
+
+
+# ---------------------------------------------------------------- room a placement must leave for spokes and vias
+AREA = ('(zone (net "GND") (net_name "GND") (layer "F.Cu") (connect_pads{} (clearance 0.2)) (min_thickness 0.2) '
+        '(fill (thermal_gap {}) (thermal_bridge_width 0.3)) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20))))\n')
+ROOM = {"flow": {"fastplace": dict(FAST, seconds=1)}}
+
+
+def grid(mid, **kw):
+    """Nine small parts side by side and courtyard to courtyard; the one in the middle carries the nets `mid`."""
+    return "".join(chip(f"C{i}{j}", 10 + 1.9 * i, 5 + 1.0 * j, *(mid if (i, j) == (1, 1) else (f"S{i}{j}", f"T{i}{j}")), **kw) for i in range(3) for j in range(3))
+
+
+def without_needs(B, cons, tmp_path):
+    """The engine's result when the room is not asked for: what the rule is for."""
+    text, refs = F.export(B, cons)
+    sols, _res = F.solve("".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("NEED")), refs, F.config(cons), str(tmp_path))
+    return F.moved_board(B, F.poses(B, sols[0]["at"]))
+
+
+@needs_rust
+def test_a_pad_in_a_copper_area_keeps_two_sides_free_for_its_spokes(tmp_path):
+    """A pad joined to a copper area by spokes with pads of other nets on three sides gets one spoke, which KiCad reports as a starved
+    thermal.  The sizes are the area's own; an area that joins its pads without spokes asks for nothing."""
+    row = "".join(chip(f"C{k}", 10, 5 + k * 1.0, f"S{k}", "GND" if k == 2 else f"T{k}") for k in range(5))
+    B = RD.load(g.board(tmp_path, AREA.format("", 0.3) + row, outline=(0, 0, 30, 20)))
+    (nd,) = F.needs(B, ROOM)
+    assert (nd["ref"], nd["pad"], nd["kind"], nd["need"], nd["layers"]) == ("C2", "2", "relief", 2, 1)
+    assert len(nd["rects"]) == 3                                         # the fourth side is the part's own other pad: no placement changes it
+    right = max(nd["rects"], key=lambda r: r[0])
+    assert right[2] - right[0] == pytest.approx(0.3 + 0.2 + 0.2)         # the area's gap, its least width and its clearance
+    wide = RD.load(g.board(tmp_path, AREA.format("", 0.5) + row, name="wide.kicad_pcb", outline=(0, 0, 30, 20)))
+    assert max(r[2] - r[0] for r in F.needs(wide, ROOM)[0]["rects"]) == pytest.approx(0.5 + 0.2 + 0.2)
+    solid = RD.load(g.board(tmp_path, AREA.format(" yes", 0.3) + row, name="solid.kicad_pcb", outline=(0, 0, 30, 20)))
+    assert F.needs(solid, ROOM) == []
+    name = F.ROOM["relief"]
+    assert F.lacking(B, ROOM, [nd]) == {name: 1} and F.grade(B, ROOM, quick=True)["rules"] == {name: 1}
+    N, sols, res = solved(B, ROOM, tmp_path)
+    assert sols[0]["hard"] == 0 and res["drift"] < 1e-6
+    assert F.grade(N, ROOM, quick=True)["rules"] == {} and not broken(N, ROOM)
+    assert F.worse(F.grade(B, ROOM, quick=True), F.grade(N, ROOM, quick=True))        # a placement that takes the room away is refused
+
+
+@needs_rust
+def test_a_pad_whose_net_lies_on_another_layer_keeps_room_for_its_via(tmp_path):
+    """A small pad of a supply that is laid as an area on another layer needs a via of the board's own size beside it."""
+    cons = dict(ROOM, power={"VCC": {"pour": True}})
+    body = grid(("X", "VCC")) + chip("C9", 25, 15, "VCC", "Y")
+    B = RD.load(g.board(tmp_path, body, outline=(0, 0, 30, 20)))
+    nd = F.needs(B, cons)
+    assert [(n["ref"], n["pad"], n["kind"], n["need"], n["layers"]) for n in nd] == [("C11", "2", "via", 1, 3), ("C9", "1", "via", 1, 3)]
+    side = nd[0]["rects"][0][2] - nd[0]["rects"][0][0]
+    assert side == pytest.approx(0.45 + 2 * B["clearance"])              # the least via of the plan and the board's clearance
+    pad = next(q for q in B["parts"]["C11"]["pads"] if q["num"] == "2")    # no via touches a pad, its own neither: the escape plan sets none there
+    assert all(max(abs((r[0] + r[2]) / 2 - pad["x"]) - pad["ex"], abs((r[1] + r[3]) / 2 - pad["y"]) - pad["ey"]) >= side / 2 - 1e-9 for r in nd[0]["rects"])
+    name = F.ROOM["via"]
+    assert F.lacking(B, cons, nd) == {name: 1}
+    N, sols, res = solved(B, cons, tmp_path)
+    assert sols[0]["hard"] == 0 and res["drift"] < 1e-6 and F.lacking(N, cons, F.needs(N, cons)) == {} and not broken(N, cons)
+    W = without_needs(B, cons, tmp_path)
+    assert F.lacking(W, cons, F.needs(W, cons)) == {name: 1}
+    # what parts that cannot move take from each other is counted by the judge but is nothing the search can be blamed for
+    L = RD.load(g.board(tmp_path, grid(("X", "VCC"), locked=True) + chip("C9", 25, 15, "VCC", "Y"), name="locked.kicad_pcb", outline=(0, 0, 30, 20)))
+    M, sols, _res = solved(L, cons, tmp_path)
+    assert sols[0]["hard"] == 0 and F.lacking(M, cons, F.needs(M, cons)) == {name: 1}
+    assert not F.worse(F.grade(M, cons, quick=True), F.grade(L, cons, quick=True))
+
+
+@needs_rust
+def test_a_net_tie_keeps_room_for_a_via_of_each_of_its_nets(tmp_path):
+    """Both pads of a net tie get a via whose hole keeps the hole clearance to the bar between them."""
+    body = grid(("GND", "AGND")).replace('(property "Reference" "C11"', '(net_tie_pad_groups "1, 2") (property "Reference" "C11"')
+    B = RD.load(g.board(tmp_path, body + chip("C9", 25, 15, "GND", "AGND"), outline=(0, 0, 30, 20)))
+    nd = [n for n in F.needs(B, ROOM) if n["kind"] == "tie"]
+    assert [(n["ref"], n["pad"], n["need"], n["layers"]) for n in nd] == [("C11", "1", 1, 3), ("C11", "2", 1, 3)]
+    keep = B["hole_clearance"] + 0.2 / 2                                 # the project's hole clearance and half its via drill
+    bar = (11.9 - 0.75, 6.0 - 0.25, 11.9 + 0.75, 6.0 + 0.25)            # between the two pads, their copper included
+    for n in nd:
+        for r in n["rects"]:
+            cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+            assert not (bar[0] - keep < cx < bar[2] + keep and bar[1] - keep < cy < bar[3] + keep), r
+    name = F.ROOM["tie"]
+    assert F.lacking(B, ROOM, F.needs(B, ROOM)) == {name: 2}
+    N, sols, _res = solved(B, ROOM, tmp_path)
+    assert sols[0]["hard"] == 0 and F.lacking(N, ROOM, F.needs(N, ROOM)) == {} and not broken(N, ROOM)
+    W = without_needs(B, ROOM, tmp_path)
+    assert F.lacking(W, ROOM, F.needs(W, ROOM)) == {name: 2}

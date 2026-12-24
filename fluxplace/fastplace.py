@@ -164,6 +164,9 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
                 GM.flip(p)
                 L.M.intent._for.pop(r, None)
     out += pads + forbid
+    for nd in needs(B, cons, spec, planes):                             # room for spokes and vias: counted as a rule, like a collision
+        (px, py), net = P[nd["ref"]]["pos"], nid.get(nd["net"], -1)
+        out.append(f"NEED {idx[nd['ref']]} {net} {nd['need']} {nd['layers']} {len(nd['rects'])} " + " ".join(f(r[0] - px, r[1] - py, r[2] - px, r[3] - py) for r in nd["rects"]))
     num = lambda r, q: next((pad_no[r, k] for k, x in enumerate(P[r]["pads"]) if x is q and (r, k) in pad_no), None)       # noqa: E731
     out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
     for a in IT.items(B, cons)["away"]:
@@ -212,6 +215,172 @@ def _links(B, cons, spec, num, f):
                 steps.append([((a, p), (b, q)) for p in pa for q in pb if not both or (p["net"] == q["net"] and p["net"] in both)])
             if pairs and all(a != b for a, b in pairs):
                 link(n["max"], min(4.0, n["weight"] / 5), n["hard"], False, steps)
+    return out
+
+
+# ---------------------------------------------------------------- room a placement must leave: spokes of copper areas, vias, net ties
+_FILE = {}
+SPOKES = 2                                                             # KiCad's own minimum of connected spokes when the project names none
+ROOM = {"relief": "copper area: a pad with too few free sides", "via": "no room for the via of a pad", "tie": "no room for a via at a net tie"}
+
+
+def _file(B):
+    """What the model does not carry, read once per board file: the settings of its copper areas, its net ties and the via of its rules."""
+    from . import boardfile as BF
+    path = B["file"]
+    pro = B.get("project") or os.path.splitext(path)[0] + ".kicad_pro"
+    key = (path, os.path.getmtime(path), pro, os.path.getmtime(pro) if os.path.exists(pro) else 0)
+    if key in _FILE:
+        return _FILE[key]
+    root = BF.parse(open(path, errors="replace").read())
+    copper = [a[1] for a in (BF._first(root, "layers") or [])[1:] if isinstance(a, list) and len(a) > 1 and a[1].endswith(".Cu")]
+    num = lambda node, tag: (BF._nums(BF._first(node or [], tag) or []) or [None])[0]             # noqa: E731
+    X = {"zones": [], "ties": {}, "via": None, "drill": None, "spokes": SPOKES}
+    for z in BF._kids(root, "zone"):
+        pts = [BF._nums(xy)[:2] for xy in BF._kids(BF._first(BF._first(z, "polygon") or [], "pts") or [], "xy")]
+        cp, fill = BF._first(z, "connect_pads") or [], BF._first(z, "fill") or []
+        if BF._first(z, "keepout") or not pts:
+            continue
+        lay = set()
+        for a in BF._atoms(BF._first(z, "layers")) + BF._atoms(BF._first(z, "layer")):
+            lay |= set(copper) if a == "*.Cu" else {copper[0], copper[-1]} if a == "F&B.Cu" else {a}
+        X["zones"].append({"net": (BF._atoms(BF._first(z, "net_name")) or [""])[0] or BF._net(z), "layers": lay,
+                           "box": (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)),
+                           "connect": (BF._atoms(cp) or ["thermal"])[0], "clearance": num(cp, "clearance"), "min": num(z, "min_thickness"),
+                           "gap": num(fill, "thermal_gap"), "spoke": num(fill, "thermal_bridge_width")})
+    for fp in BF._kids(root, "footprint"):
+        groups = [[s.strip() for s in a.split(",")] for a in BF._atoms(BF._first(fp, "net_tie_pad_groups"))]
+        if groups:
+            ref = next((a[1] for a in map(BF._atoms, BF._kids(fp, "property")) if len(a) >= 2 and a[0] == "Reference"), "")
+            X["ties"][ref] = groups
+    try:
+        with open(pro) as fh:
+            doc = json.load(fh)
+        rules = ((doc.get("board") or {}).get("design_settings") or {}).get("rules") or {}
+        X["spokes"] = int(rules.get("min_resolved_spokes", SPOKES))
+        c = next((c for c in (doc.get("net_settings") or {}).get("classes") or [] if c.get("name") == "Default"), {})
+        X["via"] = max(float(c.get("via_diameter") or 0), float(rules.get("min_via_diameter") or 0)) or None
+        X["drill"] = max(float(c.get("via_drill") or 0), float(rules.get("min_through_hole_diameter") or 0)) or None
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    _FILE[key] = X
+    return X
+
+
+def _cut(a, b):
+    return min(a[2], b[2]) - max(a[0], b[0]) > 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-6
+
+
+def needs(B, cons, spec=None, planes=None):
+    """[{ref, pad, net, kind, need, layers, rects}]: of `rects` (board coordinates) at least `need` must stay free of the copper of other
+    nets and of other parts' holes on `layers` (1 front, 2 back, 3 through the board), or the placement cannot be routed and poured:
+      relief  a pad joined to a copper area by spokes: the gap, the spoke and the least width of the fill on enough of its four sides
+      via     a pad of a net that lives on another layer: a place for its via, a clearance away from every pad as the escape plan asks
+      tie     a pad of a net tie: a place for its via that keeps the hole clearance to the bar, which for a hole has no net
+    What the part's own copper takes away is left out: only what a placement can change is asked for.  Every size comes from the copper
+    areas of the board (or the router's, where it declares the areas it will lay) and from the board's rules."""
+    from . import autoroute as AR, escapeplan as EP, geom as GM, netclass as NC
+    cons, X, pr, out = cons or {}, _file(B), EP.plan_params(cons), []
+    if planes is None:
+        planes = EP.plane_nets(B, cons, NC.classify(B, cons, spec), pr)
+    clr, hclr = float(B.get("clearance") or pr["clearance_mm"]), float(B.get("hole_clearance") or 0.0)
+    via, drill = X["via"] or pr["via_mm"], X["drill"] or pr["drill_mm"]
+    laid = getattr(AR, "POUR", None)                                    # the areas the router lays itself, when it says how
+    outer = (B["copper"][0], B["copper"][-1])
+
+    def area(net, lay, q):
+        """The copper area that takes pad `q` on `lay`: its settings, False when it joins without spokes, None when there is none."""
+        own = [z for z in X["zones"] if z["net"] == net and lay in z["layers"]]
+        for z in own:
+            if z["box"][0] <= q["x"] <= z["box"][2] and z["box"][1] <= q["y"] <= z["box"][3]:
+                spoked = z["connect"] == "thermal" or (z["connect"] == "thru_hole_only" and q["tht"])
+                return z if spoked and None not in (z["gap"], z["spoke"], z["min"]) else False
+        if not own and laid and NC.is_ground(net) and len(B["copper"]) > 1:
+            return laid
+        return None
+
+    for ref in sorted(B["parts"]):
+        part = B["parts"][ref]
+        pads = [q for q in part["pads"] if not q.get("np")]
+        holes = [(h["x"] - h["drill"] / 2 - hclr, h["y"] - h["drill"] / 2 - hclr, h["x"] + h["drill"] / 2 + hclr, h["y"] + h["drill"] / 2 + hclr, h.get("net"))
+                 for h in GM.holes_of(part)]
+        tied = {n: g for g in X["ties"].get(ref, ()) for n in g}
+        for q in pads:
+            net, x, y, ex, ey = q["net"], q["x"], q["y"], q["ex"], q["ey"]
+            if not net:
+                continue
+            mine = lambda r, mask, through: (                                                     # noqa: E731,B023
+                any(o is not q and o["net"] != net and (through or mask & _mask(o, outer)) and _cut(r, _box(o)) for o in pads)          # noqa: B023
+                or any(_cut(r, h[:4]) for h in holes if through or h[4] != net))                  # noqa: B023
+            served = False
+            for lay in [v for v in outer if v in q["layers"]]:
+                z = area(net, lay, q)
+                served |= z is not None
+                if not z:
+                    continue
+                c = max(clr, float(z.get("clearance") or 0.0))
+                deep, hx, hy = z["gap"] + z["min"] + c, min(z["spoke"] / 2, ex) + c, min(z["spoke"] / 2, ey) + c
+                mask = 1 if lay == outer[0] else 2
+                sides = [(x + ex, y - hy, x + ex + deep, y + hy), (x - ex - deep, y - hy, x - ex, y + hy),
+                         (x - hx, y + ey, x + hx, y + ey + deep), (x - hx, y - ey - deep, x + hx, y - ey)]
+                rects = [r for r in sides if not mine(r, mask, False)]
+                if rects:
+                    out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "relief", "need": min(X["spokes"], len(rects)), "layers": mask, "rects": rects})
+            tie = q["num"] in tied
+            if q["tht"] or not (tie or (net in planes and not served and 4 * ex * ey < pr["thermal_pad_mm2"])):
+                continue
+            half, keep, far = via / 2 + clr, hclr + drill / 2, []
+            step = pr["slot_mm"]
+            if tie:                                                     # for a hole the whole bar is foreign copper: here it is taken as
+                bar = [_box(o) for o in pads if o["num"] in tied[q["num"]]]                       # what lies between the tied pads
+                far.append((min(b[0] for b in bar) - keep, min(b[1] for b in bar) - keep, max(b[2] for b in bar) + keep, max(b[3] for b in bar) + keep))
+            rects = []
+            for sx, sy, ring in [(a, b, 0) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b] + [(1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1)]:
+                cx, cy = x + sx * (ex + half + ring * step), y + sy * (ey + half + ring * step)
+                r = (cx - half, cy - half, cx + half, cy + half)
+                if not mine(r, 3, True) and not any(o is not q and _cut(r, _box(o)) for o in pads) and not any(f[0] < cx < f[2] and f[1] < cy < f[3] for f in far):
+                    rects.append(r)
+            if rects:
+                out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "tie" if tie else "via", "need": 1, "layers": 3, "rects": rects})
+    return out
+
+
+def _box(q):
+    return (q["x"] - q["ex"], q["y"] - q["ey"], q["x"] + q["ex"], q["y"] + q["ey"])
+
+
+def _mask(q, outer):
+    return 3 if q["tht"] else (outer[0] in q["layers"]) + 2 * (outer[1] in q["layers"])
+
+
+def lacking(B, cons, recs):
+    """{kind: free rectangles missing} for the needs `recs` as the parts stand in `B`: what the engine prices, counted for the judge."""
+    from . import geom as GM
+    em = float(((cons or {}).get("placement") or {}).get("edge_clearance_mm", 0.3))
+    hclr, outer = float(B.get("hole_clearance") or 0.0), (B["copper"][0], B["copper"][-1])
+    x0, y0, x1, y1 = B["bbox"]
+    cell, grid = 2.0, {}
+    for ref, part in B["parts"].items():
+        items = [(_box(q), _mask(q, outer), q["net"] or None, False) for q in part["pads"] if not q.get("np")]
+        items += [((h["x"] - h["drill"] / 2 - hclr, h["y"] - h["drill"] / 2 - hclr, h["x"] + h["drill"] / 2 + hclr, h["y"] + h["drill"] / 2 + hclr), 3, h.get("net") or None, True)
+                  for h in GM.holes_of(part)]
+        for it in items:
+            b = it[0]
+            for cx in range(int(b[0] // cell), int(b[2] // cell) + 1):
+                for cy in range(int(b[1] // cell), int(b[3] // cell) + 1):
+                    grid.setdefault((cx, cy), []).append((ref,) + it)
+    out = {}
+    for nd in recs:
+        free = 0
+        for r in nd["rects"]:
+            if r[0] < x0 + em or r[1] < y0 + em or r[2] > x1 - em or r[3] > y1 - em:
+                continue
+            near = {id(it): it for cx in range(int(r[0] // cell), int(r[2] // cell) + 1) for cy in range(int(r[1] // cell), int(r[3] // cell) + 1)
+                    for it in grid.get((cx, cy), ())}
+            free += not any(ref != nd["ref"] and _cut(r, b) and ((nd["layers"] == 3 or net != nd["net"]) if hole else (mask & nd["layers"] and net != nd["net"]))
+                            for ref, b, mask, net, hole in near.values())
+        if free < nd["need"]:
+            out[ROOM[nd["kind"]]] = out.get(ROOM[nd["kind"]], 0) + nd["need"] - free
     return out
 
 
@@ -310,6 +479,8 @@ def grade(B, cons, spec=None, quick=False):
     for r in BG.separation_rows(B, cons):
         if r["verdict"] == "fail":
             add("separation")
+    for name, n in lacking(B, cons, needs(B, cons, spec)).items():
+        add(name, n)
     if quick:
         return {"rules": rules, "score": None}
     ps = PP.PlanState(B, cons, spec)
@@ -456,6 +627,7 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
     log = log or (lambda m: None)
     pro = project or os.path.splitext(board)[0] + ".kicad_pro"
     B = RD.load(board, project=pro)
+    B["project"] = pro
     rec = {"status": "kept the old placement", "why": "", "moved": 0}
     if B["segs"] or B["vias"]:
         return dict(rec, status="not applicable", why="the board already carries tracks")
@@ -488,7 +660,7 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
             why = [f"still {k[9:]}: {new['rules'][k]}" for k in crowd] or worse(new, old) or ([] if new["score"] < old["score"] - 0.005 else [f"PLAN_SCORE {old['score']:.1f} -> {new['score']:.1f}"])
             tried.append((bool(why), new["score"] if new["score"] is not None else math.inf, s["start"], mv, bool(crowd), why))
             models[s["start"]] = new
-        tried.sort(key=lambda t: t[:3])
+        tried.sort(key=lambda t: (t[0], any(not w.startswith("PLAN_SCORE") for w in t[5]), t[1], t[2]))   # of the refused, first those no rule holds back
         rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5]} for t in tried]
         if not legal and tried and all(t[4] for t in tried):           # (a hard limit nobody can meet is not a lack of room: legality decides)
             return dict(rec, status="no room", why=f"none of {len(sols)} starts seats all {rec['movable']} movable parts legally; best start: {', '.join(tried[0][5])}")
@@ -504,6 +676,7 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
                 elif os.path.exists(own):                              # pcbnew saves a default project with a flipped part: not this board's rules
                     os.remove(own)
             W = RD.load(cand, project=pro)                              # the file, not the model, is what the flow goes on with:
+            W["project"] = pro
             as_written = models[start] if same_placement(W, moved_board(B, mv)) else grade(W, cons, spec)   # judged again when they differ
             why = worse(as_written, old) or ([] if as_written["score"] < old["score"] else ["the written board scores no better"])
             if not why and check:
