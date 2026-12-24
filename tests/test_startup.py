@@ -122,6 +122,38 @@ def test_a_locked_pcbnew_is_compiled_once_and_follows_its_source(tmp_path, locke
     assert _python(code, **env).split() == ["changed", "None"]
 
 
+def _kept(tmp_path):
+    return sorted((tmp_path / "cache" / "pycache").rglob("*.pyc"))
+
+
+def test_another_kicad_build_does_not_use_the_bytecode_of_the_last_one(tmp_path, locked_pcbnew):
+    env = {"FLUXPLACE_CACHE_HOME": str(tmp_path / "cache"), "PYTHONDONTWRITEBYTECODE": ""}
+    code = SHOW.format(lib=str(locked_pcbnew))
+    source, library = locked_pcbnew / "pcbnew.py", locked_pcbnew / "_pcbnew.so"
+    os.utime(source, (1000, 1000))
+    locked_pcbnew.chmod(0o755)
+    library.write_bytes(b"build 1")
+    locked_pcbnew.chmod(0o555)
+    assert _python(code, **env).split()[0] == "42" and len(_kept(tmp_path)) == 1
+    source.write_text("ANSWER = 43\n")
+    os.utime(source, (1000, 1000))                             # same time and size as before: only the library tells the builds apart
+    library.write_bytes(b"build two")
+    assert _python(code, **env).split()[0] == "43" and len(_kept(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("damage", ["cut short", "folder is a file"])
+def test_a_broken_cache_is_passed_over_in_silence(tmp_path, locked_pcbnew, damage):
+    env = {"FLUXPLACE_CACHE_HOME": str(tmp_path / "cache"), "PYTHONDONTWRITEBYTECODE": ""}
+    code = SHOW.format(lib=str(locked_pcbnew))
+    if damage == "cut short":
+        _python(code, **env)
+        kept = _kept(tmp_path)[0]
+        kept.write_bytes(kept.read_bytes()[:20])
+    else:
+        (tmp_path / "cache").write_text("")
+    assert _python(code, **env).split() == ["42", "None"]
+
+
 def test_a_normal_pcbnew_keeps_pythons_own_loader(tmp_path, monkeypatch):
     (tmp_path / "pcbnew.py").write_text("ANSWER = 1\n")
     monkeypatch.setattr(sys, "path", [str(tmp_path)])

@@ -2,8 +2,11 @@
 
 The package installs pcbnew.py (1 MB) in a folder only root can write, often without its __pycache__ file. Python then
 compiles it again in every process that imports it: about 0.2 s each time. install() makes that one import use a
-bytecode file in the fluxplace cache. The source file stays the authority: Python compares its time and size as always.
+bytecode file in the user's own fluxplace cache. Every KiCad build has its own folder there, named by the time and size of
+the module and of the compiled library beside it, and Python compares the source's time and size as always. Whatever goes
+wrong with the cache, the module is compiled as if there were none.
 """
+import hashlib
 import importlib.machinery as machinery
 import importlib.util
 import os
@@ -17,11 +20,25 @@ def cache_dir():
     return os.path.join(base, "pycache")
 
 
+def _build(source):
+    """Names the installed KiCad build without starting it."""
+    library = os.path.join(os.path.dirname(source), "_" + MODULE)
+    stamps = []
+    for p in [source] + [library + suffix for suffix in machinery.EXTENSION_SUFFIXES]:
+        if os.path.exists(p):
+            st = os.stat(p)
+            stamps.append((p, st.st_mtime_ns, st.st_size))
+    return hashlib.sha1(repr(stamps).encode()).hexdigest()[:12]
+
+
 class _CachedLoader(machinery.SourceFileLoader):
     def get_code(self, fullname):
-        before, sys.pycache_prefix = sys.pycache_prefix, cache_dir()
+        before = sys.pycache_prefix
         try:
+            sys.pycache_prefix = os.path.join(cache_dir(), _build(self.path))
             return super().get_code(fullname)
+        except Exception:                               # noqa: BLE001 - a damaged cache file must not stop the import
+            return self.source_to_code(self.get_data(self.path), self.path)
         finally:
             sys.pycache_prefix = before
 
