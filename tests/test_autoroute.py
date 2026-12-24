@@ -341,6 +341,19 @@ def test_no_area_is_filled_in_the_mask_window_of_a_pad_of_another_net(tmp_path):
     assert len(rings) == 2 and all(z.GetZoneName() == AR.NOFILL and z.GetLayerName() == "F.Cu" for z in rings)
 
 
+def test_the_same_board_gives_the_same_input_whatever_the_order_in_its_file(tmp_path):
+    """The rows followed the order in which KiCad hands out parts and tracks, which a mere save can change; the engine's result
+    follows the order of its rows. Two files of one board, the items of the second written backwards."""
+    items = [PG.two(f"R{i}", 4 + 3 * (i % 4), 5 + 4 * (i // 4), f"N{i % 3}", f"N{(i + 1) % 3}") for i in range(8)]
+    items += [f'(segment (start 2 {y}) (end 14 {y}) (width 0.2) (locked yes) (layer "F.Cu") (net "N{k}"))\n' for k, y in enumerate((2, 14))]
+    texts = []
+    for k, order in enumerate((items, items[::-1])):
+        (tmp_path / str(k)).mkdir()
+        _, rows = lines(rules(make(tmp_path / str(k), "".join(order), (16, 16), layers=2)), tmp_path / str(k), cons(), "PAD")
+        texts.append(open(tmp_path / str(k) / "x.txt").read())
+    assert len(rows) == 18 and texts[0] == texts[1]
+
+
 def test_areas_that_would_be_lost_are_refused(tmp_path):
     """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'

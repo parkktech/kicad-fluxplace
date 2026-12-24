@@ -215,8 +215,7 @@ def export(board, txt, cons):
     if lost:
         return {"refuse": "copper areas the engine would not lay again (no plane layer, or not a pour in [power]): " + ", ".join(lost)[:120]}
     ring = lambda c: [(mm(c.CPoint(i).x), mm(c.CPoint(i).y)) for i in range(c.PointCount())]      # noqa: E731
-    for c in [out.Outline(0)] + [out.Hole(0, k) for k in range(out.HoleCount(0))]:
-        lines.append("LOOP " + _poly(ring(c)))
+    lines += ["LOOP " + _poly(ring(out.Outline(0)))] + sorted("LOOP " + _poly(ring(out.Hole(0, k))) for k in range(out.HoleCount(0)))
     pads = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
     count = {}
     for _, p in pads:
@@ -253,7 +252,7 @@ def export(board, txt, cons):
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
                      f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}"
                      + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
-    big_min = 2 * vd
+    big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
         hole = [mm(v) for v in (p.GetDrillSize().x, p.GetDrillSize().y)]
@@ -310,6 +309,9 @@ def export(board, txt, cons):
                 if any(n for n, _ in parts):                         # for KiCad's hole check the bar has no net: no drill beside it
                     lines.append("NOHOLE " + _poly(ring(ps.Outline(k))))
     lines += _windows(pcbnew, b, ids, drawn, name, ring, least)
+    # the same board gives the same input: KiCad hands out parts, tracks and shapes in an order that a mere save can change, and
+    # the engine's result follows the order of its rows
+    lines[first:] = sorted(lines[first:])
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
