@@ -477,3 +477,23 @@ def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path):
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
     how = {z.GetNetname(): z.GetPadConnection() for z in pcbnew.LoadBoard(out).Zones()}
     assert how["VA"] == pcbnew.ZONE_CONNECTION_THT_THERMAL and how["GND"] == pcbnew.ZONE_CONNECTION_THERMAL
+
+
+def fenced(cl, own=0.2):
+    """A 30 A supply from left to right through a row of drilled pins of another net with clearance `cl`; its own is `own`."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} {2 if k == 'P' else 1}" for n, k in STACK]
+    t += [f"LOOP {rect(20, 10, 40, 20)}", "NET GND G 0.2 0.2 0 - 0", f"NET VP P 0.2 {own} 30 - 0", f"NET HV S 0.2 {cl} 0 - 0"]
+    for ref, x in (("Q1", 5), ("Q2", 35)):
+        t += [f"PAD {ref} 1 VP 1 0 0 {x} 10 {rect(x, 10, 5, 4)}", f"PAD {ref} 2 GND 1 0 0 {x} 13.2 {rect(x, 13.2, 0.8, 0.8)}"]
+    t += [f"PAD J{i} 1 HV 255 0.6 0 20 {1.0 + 3.0 * i} {rect(20, 1.0 + 3.0 * i, 1.0, 1.0)}" for i in range(7)]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_an_area_keeps_the_clearance_of_the_net_it_passes(tmp_path):
+    near = engine(tmp_path, fenced(0.2))[1]["VP"][1]
+    r, w, _ = engine(tmp_path, fenced(0.7))
+    assert clean(r) and 0 < w["VP"][1] < 0.5 * near
+    engine(tmp_path, fenced(0.2, own=0.5))
+    gaps = [float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE VP In")]
+    assert gaps and min(gaps) >= 0.5
