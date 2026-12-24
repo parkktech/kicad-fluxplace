@@ -113,7 +113,7 @@ def read(path):
             elif w[0] == "SUPPLYNET":
                 d = _fields(w[1:])
                 p["nets"][d["net"]] = dict(num(d, ("amps", "carried", "drop_mv", "dense", "dense_mm2", "via_max", "via_limit", "mm2", "peak_a", "peak_s")),
-                                           short=d["short"] == "1", vias=int(d["vias"]))
+                                           short=d["short"] == "1", vias=int(d["vias"]), via_over=int(d.get("via_over", 0)))
             elif w[0] == "MOVE":
                 p["moves"].append(num(_fields(w[1:]), ("dx", "dy", "limit")))
             elif w[0] == "RESORT":
@@ -128,6 +128,7 @@ def read(path):
             elif w[0] == "TIME":
                 p["secs"] = float(_fields(w[1:])["secs"])
     p["short"] = sorted(n for n, d in p["nets"].items() if d["short"])
+    p["via_over"] = sorted(n for n, d in p["nets"].items() if d["via_over"])        # carried, but some via above its own limit
     return p
 
 
@@ -189,7 +190,7 @@ def report(p):
     for net, d in sorted(p["nets"].items(), key=lambda kv: -kv[1]["amps"]):
         lines.append(f"supply {net}: {d['amps']:.1f} A, carried {d['carried']:.1f} A, drop {d['drop_mv']:.1f} mV, densest place {d['dense']:.2f} of the "
                      f"rule, via {d['via_max']:.2f} of {d['via_limit']:.2f} A, {d['vias']} vias, {d['mm2']:.0f} mm2"
-                     + (f", peak {d['peak_a']:.1f} A for {d['peak_s']:g} s" if d.get("peak_a") else "") + f": {'SHORT' if d['short'] else 'met'}")
+                     + (f", peak {d['peak_a']:.1f} A for {d['peak_s']:g} s" if d.get("peak_a") else "") + f": {'SHORT' if d['short'] else 'met'}" + (f", {d['via_over']} vias above their limit" if d["via_over"] else ""))
         for e in (e for e in p["edges"] if e["net"] == net):
             lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm, reaches {e['got']:.1f} mm on {e['layers']}"
                          + (" SHORT" if e["short"] else ""))

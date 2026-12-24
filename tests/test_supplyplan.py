@@ -61,6 +61,8 @@ def test_a_narrow_channel_is_carried_on_layers_in_parallel_with_their_vias(tmp_p
     assert len(e["layers"].split(",")) >= 3
     assert e["vias"] >= 12.0 / p["nets"]["VP"]["via_limit"]
     assert p["nets"]["VP"]["carried"] == pytest.approx(12.0, abs=0.01)
+    d = p["nets"]["VP"]                                     # a via above its own limit is counted, never passed over
+    assert (d["via_max"] > d["via_limit"] * 1.001) == bool(d["via_over"]) == (p["via_over"] == ["VP"])
 
 
 def test_supplies_that_cross_are_both_met(tmp_path):
@@ -80,6 +82,20 @@ def test_a_placement_that_cannot_carry_it_names_the_parts_to_move(tmp_path):
     assert m["U2"]["dx"] < -5 and m["U2"]["net"] == "VP"
     assert {"J0", "U2"} <= set(m) and m["J0"]["why"] == "stands_in_the_cut"
     assert [(a, b, net) for a, b, net, _, _ in SP.links(p)] == [("U1", "U2", "VP")]
+
+
+def test_following_the_named_moves_ends_in_a_placement_that_carries_it(tmp_path):
+    moved, rounds = {}, 0
+    for rounds in range(4):
+        d = tmp_path / str(rounds)
+        d.mkdir()
+        p = solve(d, SB.crowd(d, moved=moved))[0]
+        if not p["short"]:
+            break
+        for m in p["moves"]:
+            x, y = moved.get(m["ref"], (0.0, 0.0))
+            moved[m["ref"]] = (x + m["dx"], y + m["dy"])
+    assert rounds >= 1 and not p["short"] and not p["last_resort"] and not p["moves"]
 
 
 def test_a_last_resort_only_when_no_layout_carries_it_and_with_numbers(tmp_path):

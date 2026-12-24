@@ -139,10 +139,10 @@ def filler(size, holes, seed=1, pitch=(6.0, 5.0), supply="V3"):
     return body, count
 
 
-def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb"):
+def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb", at=None):
     """160 x 160 mm, 8 layers (4 planes of 2 oz, 4 signal layers of 1 oz), seven supplies from 48 A to 4.4 A, some 680 parts.
-    -> (board, constraints, part count)"""
-    at = NEAR if near else SPREAD
+    `at`: other places for the power parts.  -> (board, constraints, part count)"""
+    at = at or (NEAR if near else SPREAD)
     body = big_parts(at)
     holes = [(x, y, 13 if ref != "J1" else 14, 9 if ref != "J1" else 20) for ref, (x, y) in at.items()]
     text, count = filler((160, 160), holes, seed) if fill else ("", 0)
@@ -177,11 +177,15 @@ def neck(tmp_path, amps=40.0, waist=6.0):
     return make(tmp_path, body, pts), cons({"VP": ("U1", {"U2": amps})})
 
 
-def crowd(tmp_path, amps=20.0):
-    """A row of through-hole pins of other nets stands across the way between source and load: they have to step aside."""
-    pins = "".join(PG.fp(f"J{i}", 30, 2.2 + 2.0 * i, [thru("1", 0, 0, f"N{i}", 1.7, 1.0)]) for i in range(13))
-    tails = "".join(PG.two(f"R{i}", 36, 2.2 + 2.0 * i, f"N{i}", "GND") for i in range(13))
-    body = power("U1", 12, 14, "VP") + power("U2", 48, 14, "VP") + pins + tails
+def crowd(tmp_path, amps=20.0, moved=None):
+    """A row of through-hole pins of other nets stands across the way between source and load: they have to step aside.
+    `moved` = {part: (dx, dy)}: the same board after a placer has followed the moves a plan named."""
+    def at(ref, x, y):
+        dx, dy = (moved or {}).get(ref, (0.0, 0.0))
+        return x + dx, y + dy
+    pins = "".join(PG.fp(f"J{i}", *at(f"J{i}", 30, 2.2 + 2.0 * i), [thru("1", 0, 0, f"N{i}", 1.7, 1.0)]) for i in range(13))
+    tails = "".join(PG.two(f"R{i}", *at(f"R{i}", 36, 2.2 + 2.0 * i), f"N{i}", "GND") for i in range(13))
+    body = power("U1", *at("U1", 12, 14), "VP") + power("U2", *at("U2", 48, 14), "VP") + pins + tails
     return make(tmp_path, body, (60, 28)), cons({"VP": ("U1", {"U2": amps})})
 
 

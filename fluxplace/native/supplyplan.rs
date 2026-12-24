@@ -24,6 +24,7 @@ const MAIN_PAD: f32 = 1.2;     // mm2: pads from this size on make a part a term
 const RHO: f64 = 1.72e-5;      // ohm mm, copper at 20 C
 const MM_OZ: f32 = 0.035;
 const ISLAND_MM2: f32 = 150.;      // ground cut off by a supply on the giving plane, up to this size, goes to the supply
+const VIA_ROUNDS: usize = 4;      // times the network is solved again after vias were added beside an overloaded one
 const HEAT: f32 = 3.45e-3;      // J per mm3 and K, copper
 const NODES: usize = 40_000;   // a branch is solved on blocks of cells large enough that its graph has no more nodes
 const ROUGH: usize = 10_000;
@@ -367,7 +368,7 @@ struct Term { part: String, pads: Vec<usize>, amps: f32, src: bool, c: P2, thru:
 #[derive(Default, Clone)]
 struct Edge { a: usize, b: usize, amps: f32, need: f32, got: f32, margin: f32, layers: u32, vias: usize, out: Vec<f32>, into: Vec<f32>, cut: P2, cut_layer: usize, blockers: Vec<usize>, at_edge: bool, peak: (f32, f32) }
 #[derive(Default, Clone)]
-struct Job { net: usize, terms: Vec<Term>, edges: Vec<Edge>, notes: Vec<String>, total: f32, carried: f32, drop_mv: f32, dense: f32, dense_at: P2, dense_layer: usize, dense_mm2: f32, via_max: f32, vias: usize, mm2: f32, peak: (f32, f32) }
+struct Job { net: usize, terms: Vec<Term>, edges: Vec<Edge>, notes: Vec<String>, total: f32, carried: f32, drop_mv: f32, dense: f32, dense_at: P2, dense_layer: usize, dense_mm2: f32, via_max: f32, via_over: usize, vias: usize, mm2: f32, peak: (f32, f32) }
 impl Edge {
     fn short(&self) -> bool { self.got < self.need - 0.02 }
     fn wide(&self, oz: f32, inner: bool, rise: f32) -> f32 { need_mm(self.amps, self.peak, oz, inner, rise) }
@@ -1088,6 +1089,7 @@ fn network(q: &Input, b: &Board, j: &mut Job) -> Vec<usize> {
         if amps > limit * 1.001 { over.extend(b.vias.iter().enumerate().filter(|w| w.1.0 == j.net && ms.m.block(g, w.1.2) == Some(block)).map(|w| w.0)) }
     }
     over.sort(); over.dedup();
+    j.via_over = over.len();
     over
 }
 
@@ -1180,7 +1182,7 @@ fn attempt(q: &Input, base: &Board, jobs: &mut [Job], order: &[usize]) -> Board 
 /// Step 6 for every supply: the copper as a resistor network; a via that carries too much gets neighbours.
 fn check(q: &Input, b: &mut Board, jobs: &mut [Job]) {
     for j in jobs.iter_mut().filter(|j| j.edges.iter().any(|e| e.got > 0.)) {
-        for _ in 0..4 {
+        for _ in 0..VIA_ROUNDS {
             let t = Instant::now();
             let over = network(q, b, j);
             if env::var("SUPPLYPLAN_TRACE").is_ok() { eprintln!("  network {} {:?}", q.nets[j.net].name, t.elapsed()) }
@@ -1372,8 +1374,8 @@ fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
             let _ = writeln!(out, "EDGE net={name} from={} to={} amps={:.3} need={:.2} got={:.2} short={} layers={} vias={} cut={:.2},{:.2},{}",
                 j.terms[e.a].part, j.terms[e.b].part, e.amps, e.need, e.got, e.short() as u8, layers.join(","), e.vias, e.cut[0], e.cut[1], q.layers[e.cut_layer].name);
         }
-        let _ = writeln!(out, "SUPPLYNET net={name} amps={:.3} carried={:.3} short={} drop_mv={:.2} dense={:.2} dense_at={:.2},{:.2},{} dense_mm2={:.1} via_max={:.3} via_limit={:.3} vias={} mm2={:.0} peak_a={:.3} peak_s={:.3}",
-            j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, per_via, j.vias, j.mm2, j.peak.0, j.peak.1);
+        let _ = writeln!(out, "SUPPLYNET net={name} amps={:.3} carried={:.3} short={} drop_mv={:.2} dense={:.2} dense_at={:.2},{:.2},{} dense_mm2={:.1} via_max={:.3} via_limit={:.3} via_over={} vias={} mm2={:.0} peak_a={:.3} peak_s={:.3}",
+            j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, per_via, j.via_over, j.vias, j.mm2, j.peak.0, j.peak.1);
         for e in j.edges.iter().filter(|e| e.short()) { remedy(q, b, cell, j, e, out) }
     }
     for l in (0..q.layers.len()).filter(|&l| b.role[l] == b'R') {
