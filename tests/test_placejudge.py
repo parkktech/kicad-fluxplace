@@ -1,0 +1,198 @@
+"""tournament: the router judges competing placements; a smaller outline only with a clean route.  Synthetic boards only."""
+import os
+import shutil
+
+import pytest
+
+import boardgen as G
+from fluxplace import autoroute as AR, fastplace as F, routediag as RD, placejudge as T
+
+pytestmark = pytest.mark.skipif(F.binary() is None or AR.binary() is None, reason="no Rust compiler (rustc)")
+
+FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 3}}
+
+
+@pytest.fixture(scope="module")
+def small(tmp_path_factory):
+    """A board of 3 chips with their small parts and a locked connector; its constraints with the tournament on."""
+    d = tmp_path_factory.mktemp("small")
+    return G.board(d, ics=3), G.cons(fast=FAST)
+
+
+def fresh(small, tmp_path):
+    board, cons = small
+    for ext in ("kicad_pcb", "kicad_pro"):
+        shutil.copy(board[:-len("kicad_pcb")] + ext, tmp_path / ("b." + ext))
+    return str(tmp_path / "b.kicad_pcb"), cons
+
+
+def routed(board, cons, tmp_path):
+    """The router's own numbers for a board file."""
+    txt, sol = str(tmp_path / "check.txt"), str(tmp_path / "check.sol")
+    assert not AR.export(board, txt, cons).get("refuse")
+    return AR.solve(txt, sol, dict(AR.config(cons), seconds=10), budget_s=10)
+
+
+def test_off_without_the_key(small, tmp_path, monkeypatch):
+    """Without `tournament` the step is the plain one; with it, the tournament runs."""
+    board, cons = fresh(small, tmp_path)
+    calls = []
+    monkeypatch.setattr(F, "place", lambda *a, **k: calls.append("place") or {"status": "kept the old placement", "why": "", "moved": 0})
+    monkeypatch.setattr(T, "run", lambda *a, **k: calls.append("tournament") or {"status": "kept the old placement", "why": "", "moved": 0})
+    F.stage_step(board, G.cons(fast={}))
+    F.stage_step(board, cons)
+    F.stage_step(board, G.cons(fast={"tournament": True}))
+    assert calls == ["place", "tournament", "tournament"]
+    assert F.stage_step(board, G.cons()) is None
+
+
+def test_judged_text_is_the_written_board(small, tmp_path):
+    """The router's input made in memory equals its export of the written board, for a moved, a turned and a flipped part."""
+    board, cons = fresh(small, tmp_path)
+    B = RD.load(board, project=board[:-3] + "pro")
+    held = F.held_parts(B, cons, None)
+    J = T.Judge(board, cons, B, held, str(tmp_path))
+    assert J.why is None and not J.exact
+    P = B["parts"]
+    free = sorted(r for r in P if r not in held and not P[r]["tht"])
+    a, b, c = free[0], free[1], free[-1]
+    mv = {a: (P[a]["pos"][0] + 1.0, P[a]["pos"][1], P[a]["angle"], False),
+          b: (*P[b]["pos"], (P[b]["angle"] + 90.0) % 360.0, False),
+          c: (P[c]["pos"][0], P[c]["pos"][1] + 0.5, (180.0 - P[c]["angle"] + 270.0) % 360.0, True)}
+    box = (B["bbox"][0], B["bbox"][1], B["bbox"][2] - 1.0, B["bbox"][3] - 0.5)
+    made, real = J.text(mv, box), J.exported(mv, box)
+    assert T.same_text(made, real)
+    assert not T.same_text(J.text({a: mv[a]}, box), real) and not T.same_text(J.text(mv), real)
+    assert [ln for ln in made.splitlines() if ln.startswith("LOOP")] == ["LOOP 4 " + " ".join(f"{v:.4f}" for v in (box[0], box[1], box[2], box[1], box[2], box[3], box[0], box[3]))]
+    assert not T.same_text(made.replace(f"{box[2]:.4f}", f"{box[2] + 0.1:.4f}"), real)
+
+
+def test_rank_is_faults_widths_area_vias_length():
+    def cand(faults=0, misses=0, widths=0, box=(0, 0, 10, 10), vias=5, length=100.0):
+        return {"routed": {"faults": faults, "widths": widths, "vias": vias, "length_mm": length}, "box": box, "grade": {"rules": {"X": misses, "intent soft": 9}, "score": 1.0}}
+    order = [cand(), cand(length=120.0), cand(vias=6, length=50.0), cand(box=(0, 0, 11, 10), vias=0), cand(widths=1, box=(0, 0, 5, 5)),
+             cand(misses=1, box=(0, 0, 2, 2), vias=0), cand(faults=2, box=(0, 0, 1, 1), vias=0, length=1.0)]
+    assert sorted(reversed(order), key=T.key) == order
+    assert T.misses(cand(misses=3)["grade"]) == 3                      # a soft wish is no hard fault
+
+
+def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
+    board, cons = fresh(small, tmp_path)
+    before = RD.load(board)
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    assert rec["status"] == "placed" and tn["shrink"] == "not asked"
+    assert tn["winner"]["routed"]["faults"] == 0 and tn["winner"]["rule_misses"] == 0
+    assert tn["losers"] and all(x["reason"] for x in tn["losers"])
+    assert any(x["name"] == "the board as it is" and x.get("routed") for x in tn["losers"])
+    assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 3   # only the finalists reach the router
+    after = RD.load(board)
+    assert after["bbox"] == before["bbox"] and after["parts"]["J1"]["pos"] == before["parts"]["J1"]["pos"]
+    r = routed(board, cons, tmp_path)                                  # the file routes as the record says
+    assert sum(r[k] for k in T.FAULTS) == 0
+    assert (r["vias"], round(r["length"])) == (tn["winner"]["routed"]["vias"], round(tn["winner"]["routed"]["length_mm"]))
+    assert not F.worse(F.grade(after, cons), rec["before"])
+
+
+def test_outline_shrinks_only_to_a_routed_size(small, tmp_path):
+    board, cons = fresh(small, tmp_path)
+    cons = G.cons(fast=dict(FAST, smallest=True))
+    before = RD.load(board)
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    after = RD.load(board)
+    w, h = after["bbox"][2] - after["bbox"][0], after["bbox"][3] - after["bbox"][1]
+    assert tn["shrink"] == "outline made smaller" and w * h < 0.8 * before["diag"] ** 2 / 2
+    assert [round(w, 2), round(h, 2)] == tn["winner"]["outline_mm"]
+    assert {"outline_mm": tn["winner"]["outline_mm"], "routed_clean": True} in tn["sizes"]
+    assert all(not s["routed_clean"] for s in tn["sizes"] if s["outline_mm"][0] * s["outline_mm"][1] < w * h)
+    assert after["parts"]["J1"]["pos"] == before["parts"]["J1"]["pos"] and T.plain_outline(after)
+    r = routed(board, cons, tmp_path)
+    assert sum(r[k] for k in T.FAULTS) == 0
+    g = F.grade(after, cons)
+    assert not F.worse(g, rec["before"]) and not [k for k in g["rules"] if k.startswith("legality")]
+    assert "smallest_mm" not in rec                                    # no size is reported that was not routed
+
+
+def test_no_smaller_outline_without_a_clean_route(small, tmp_path, monkeypatch):
+    """The router finds a fault in every smaller outline: the outline stays, whatever the placer could seat."""
+    board, cons = fresh(small, tmp_path)
+    cons = G.cons(fast=dict(FAST, smallest=True))
+    before = RD.load(board)
+    real = T.Judge.route
+
+    def route(self, text, *a):
+        r = real(self, text, *a)
+        loop = [float(v) for v in next(ln for ln in text.splitlines() if ln.startswith("LOOP")).split()[2:]]
+        if max(loop[0::2]) - min(loop[0::2]) < before["bbox"][2] - before["bbox"][0] - 0.01:
+            r.update(open=1, faults=r["faults"] + 1)
+        return r
+    monkeypatch.setattr(T.Judge, "route", route)
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    assert RD.load(board)["bbox"] == before["bbox"]
+    assert tn["shrink"] == "no smaller outline was routed clean" and tn["winner"]["outline_mm"] == tn["sizes"][0]["outline_mm"]
+    assert len(tn["sizes"]) > 1 and not any(s["routed_clean"] for s in tn["sizes"][1:])
+    assert any("not routed clean in" in x["reason"] for x in tn["losers"])
+
+
+def test_core_box_keeps_what_may_not_move(small):
+    board, cons = small
+    B = RD.load(board, project=board[:-3] + "pro")
+    held = F.held_parts(B, cons, None)
+    j = B["parts"]["J1"]
+    core = T.core_box(B, cons, held)
+    assert core[0] <= j["court"][0] - 0.3 or core[0] == B["bbox"][0]
+    assert core[1] <= j["court"][1] - 0.3 and core[3] >= j["court"][3] + 0.3 and core[2] >= j["court"][2] + 0.3
+    assert core[2] < B["bbox"][2] - 5
+    zone = dict(cons, placement={"height_region": [{"rect": [20.0, 3.0, 24.0, 6.0], "max_height_mm": 2.0}]})
+    wide = T.core_box(B, zone, held)
+    assert wide[2] >= 24.0 and wide[1] <= 3.0
+    notch = dict(B, edge=B["edge"] + B["edge"][:2])
+    assert T.plain_outline(B) and not T.plain_outline(notch)
+
+
+def test_no_shrink_of_an_outline_that_is_no_rectangle(small, tmp_path, monkeypatch):
+    board, cons = fresh(small, tmp_path)
+    monkeypatch.setattr(T, "plain_outline", lambda B: False)
+    before = RD.load(board)["bbox"]
+    rec = F.stage_step(board, G.cons(fast=dict(FAST, smallest=True)))
+    assert rec["tournament"]["shrink"] == "the outline is not a plain rectangle" and RD.load(board)["bbox"] == before
+    assert len(rec["tournament"]["sizes"]) == 1
+
+
+def test_no_router_no_tournament(small, tmp_path, monkeypatch):
+    """A board the router refuses gets the plain step, and the record says why."""
+    board, cons = fresh(small, tmp_path)
+    monkeypatch.setattr(AR, "export", lambda *a, **k: {"refuse": "no layer to route on"})
+    rec = F.stage_step(board, cons)
+    assert "tournament" not in rec and "no tournament: the router cannot judge this board (no layer to route on)" in rec["why"]
+
+
+def test_crossings_are_priced_and_counted_exactly(small, tmp_path):
+    """The start that prices crossings ends with fewer of them, and the price the single steps add up is the price from scratch."""
+    board, cons = small
+    B = RD.load(board, project=board[:-3] + "pro")
+    text, refs = F.export(B, cons, starts=[(2, 1.0, 0.0, 1.0), (2, 1.0, 3.0, 1.0), (0, 1.0, 0.0, 1.0), (0, 1.0, 3.0, 1.0)])
+    assert text.count("\nSTART ") == 4
+    sols, res = F.solve(text, refs, dict(F.config(cons), seconds=1.0, seed=5), str(tmp_path))
+    by = {s["start"]: s for s in sols}
+    assert len(by) == 4 and all(s["hard"] < 1e-6 for s in sols)
+    assert by[1]["crossings"] < by[0]["crossings"] and by[3]["crossings"] <= by[2]["crossings"]
+    assert res["drift"] < 1e-3
+    again, _ = F.solve(text, refs, dict(F.config(cons), seconds=1.0, seed=5, threads=1), str(tmp_path))
+    assert again == sols                                               # the same with any number of threads
+
+
+def test_grades_together_are_the_grades_one_by_one(small, tmp_path):
+    board, cons = small
+    B = RD.load(board, project=board[:-3] + "pro")
+    text, refs = F.export(B, cons)
+    sols, _ = F.solve(text, refs, dict(F.config(cons), starts=3), str(tmp_path))
+    moves = [F.poses(B, s["at"]) for s in sols] + [{}]
+    one = [F.grade(F.moved_board(B, mv), cons) for mv in moves]
+    assert F.grades(B, cons, None, moves, workers=3) == one
+    quick = F.grades(B, cons, None, moves, workers=3, quick=True)
+    for q, g in zip(quick, one):                                       # the cheap part: the same counts for the rules it knows
+        assert q["score"] is None and all(g["rules"].get(k) == v for k, v in q["rules"].items())
+    assert F.same_placement(B, F.moved_board(B, {})) and not F.same_placement(B, F.moved_board(B, moves[0]))

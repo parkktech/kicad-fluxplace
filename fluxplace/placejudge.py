@@ -1,0 +1,477 @@
+"""tournament: several placements of the whole board compete, and the router is the judge.
+
+Why: the annealing engine (fastplace.py) prices a placement with an estimate; whether it can be routed is only known when it is routed.
+Here every candidate that passes the cheap checks is laid by the whole-board router (autoroute.py) in memory, with a short budget, and
+the candidates are ranked by what was measured:
+
+  1. hard faults = 0 first: conflicts, sealed pins, open connections and rule errors of the router, and placement rules that are missed
+  2. supply widths met
+  3. board area
+  4. vias, then track length
+
+Candidates = ways to weigh the price (VARIANTS) x where the search begins (the board as it is, or parts scattered) x seeds x outlines.
+The engine runs them at once; what breaks a rule is dropped by the engine's own count, then by the cheap part of the gate; the best few
+get the whole gate and the router.  The placement on the board is a candidate too: the result is never worse than what came in.
+
+With `smallest = true` the outline may shrink (a plain rectangle only): towards the smallest box that still holds everything that may
+not move (held parts with their copper, keep-outs, regions, height regions, rule areas).  A smaller outline wins only when a placement
+in it passed every rule AND was routed with zero hard faults; a size that was not routed is never claimed.
+
+  [flow.fastplace]
+  enable = true
+  tournament = true          # or the table below
+  smallest = true            # allow a smaller outline
+  [flow.fastplace.tournament]
+  variants = ["plain", "uncrossed", "open", "tight"]
+  seeds = 1                  # per variant and beginning
+  finalists = 3              # how many placements per outline are routed
+  route_seconds = 20         # the router's budget for one of them
+  sizes = 5                  # how many smaller outlines are tried
+
+The record names the winner with its measured numbers and every loser with the reason.
+"""
+import concurrent.futures as CF
+import os
+import shutil
+import tempfile
+import time
+
+from . import fastplace as F
+
+# name: (channel room, mm per crossed pair of connections, pin escape room) as multiples of the plain price
+VARIANTS = {"plain": (1.0, 0.0, 1.0), "uncrossed": (1.0, 3.0, 1.0), "open": (2.0, 1.5, 3.0), "tight": (0.5, 0.0, 0.5)}
+BEGIN = {"board": 0, "fresh": 2}                # improve the placement on the board / scatter every free part first
+FAULTS = ("conflicts", "sealed", "open", "rule_errors", "blind")
+SOFT = ("intent soft", "intent not judged")     # rules that are wishes: counted, never a hard fault
+
+
+def config(cons):
+    t = F.config(cons).get("tournament")
+    return t if isinstance(t, dict) else {}
+
+
+def plain_outline(B):
+    """True when the outline is one rectangle along the axes."""
+    edge, (x0, y0, x1, y1) = B.get("edge") or [], B["bbox"]
+    corners = {(round(p[0], 3), round(p[1], 3)) for s in edge for p in s}
+    return len(edge) == 4 and corners == {(round(a, 3), round(b, 3)) for a in (x0, x1) for b in (y0, y1)}
+
+
+def with_outline(B, box):
+    """The model `B` (changed in place, returned) with the rectangle `box` as its outline."""
+    import math
+    x0, y0, x1, y1 = box
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    B["bbox"], B["edge"], B["diag"] = tuple(box), list(zip(pts, pts[1:] + pts[:1])), math.hypot(x1 - x0, y1 - y0)
+    return B
+
+
+def core_box(B, cons, held):
+    """The smallest rectangle the outline may shrink to: everything that may not move stays inside with its clearances.
+    -> (x0, y0, x1, y1), or None when nothing holds the outline (then the middle of the board is kept)."""
+    from . import budget as BG, intent as IT, legality as LGL
+    L = LGL.Legal(B, cons, held)
+    em, cem = L.M.em + 1e-3, L.cem + 1e-3
+    keep = []
+    for r in held:
+        p = B["parts"][r]
+        c = p["court"]
+        keep.append((c[0] - em, c[1] - em, c[2] + em, c[3] + em))
+        keep += [(q["x"] - q["ex"] - cem, q["y"] - q["ey"] - cem, q["x"] + q["ex"] + cem, q["y"] + q["ey"] + cem) for q in p["pads"]]
+    keep += [tuple(k["rect"]) for k in BG.keepouts(B, cons) if not k.get("owner")]
+    keep += [tuple(float(v) for v in k["rect"]) for k in (cons.get("placement") or {}).get("height_region") or [] if k.get("rect")]
+    keep += [tuple(float(v) for v in k["rect"]) for k in cons.get("keepout") or [] if isinstance(k, dict) and k.get("rect")]
+    for r in IT.items(B, cons)["region"]:
+        rect = IT.region_rect(B, r)
+        if rect:
+            keep.append(tuple(rect))
+    for z in B.get("zones") or []:
+        if z.get("pts"):
+            keep.append((min(p[0] for p in z["pts"]), min(p[1] for p in z["pts"]), max(p[0] for p in z["pts"]), max(p[1] for p in z["pts"])))
+    x0, y0, x1, y1 = B["bbox"]
+    if not keep:
+        return None
+    return (max(x0, min(k[0] for k in keep)), max(y0, min(k[1] for k in keep)), min(x1, max(k[2] for k in keep)), min(y1, max(k[3] for k in keep)))
+
+
+def write_outline(path, box):
+    """Replace the Edge.Cuts drawings of the board file `path` by the rectangle `box` (text only)."""
+    from . import boardwrite as BW
+    with open(path, errors="surrogateescape") as f:
+        text = f.read()
+    old = [(s, e) for s, e in BW._children(text, 0, len(text)) if text.startswith("(gr_", s) and '(layer "Edge.Cuts")' in text[s:e]]
+    if not old:
+        raise RuntimeError("no outline drawing to replace")
+    x0, y0, x1, y1 = box
+    pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    new = "".join(f'(gr_line (start {a[0]:.4f} {a[1]:.4f}) (end {b[0]:.4f} {b[1]:.4f}) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n\t'
+                  for a, b in zip(pts, pts[1:] + pts[:1]))
+    out, at = [], 0
+    for k, (s, e) in enumerate(old):
+        out.append(text[at:s] + (new if k == 0 else ""))
+        at = e
+    with open(path, "w", errors="surrogateescape") as f:
+        f.write("".join(out) + text[at:])
+
+
+# ---------------------------------------------------------------- the router as judge
+class Judge:
+    """The router's input of the board, written once; a candidate is that text with the pads of the moved parts moved (no board file)."""
+
+    def __init__(self, board, cons, B, held, workdir):
+        from . import autoroute as AR
+        self.B, self.cons, self.wd, self.board = B, cons, workdir, board
+        self.cfg = dict(AR.config(cons))
+        self.why = None if AR.binary() else "no Rust compiler"
+        txt = os.path.join(workdir, "judge-base.txt")
+        r = {} if self.why else AR.export(board, txt, cons)
+        self.why = self.why or r.get("refuse")
+        if self.why:
+            return
+        with open(txt) as f:
+            self.lines = f.read().splitlines()
+        self.layers = sum(1 for ln in self.lines if ln.startswith("LAYER "))
+        self.by_ref, self.loops, loose = {}, [], []
+        for i, ln in enumerate(self.lines):
+            w = ln.split(" ", 2)
+            if w[0] == "PAD" and w[1] in ("@copper", "@lock"):
+                loose.append(self._box(ln.split(" ")[9:]))
+            elif w[0] == "PAD":
+                self.by_ref.setdefault(w[1], []).append(i)
+            elif w[0] == "AREA":
+                loose.append(self._box(ln.split(" ")[4:]))
+            elif w[0] == "LOOP":
+                self.loops.append(i)
+        free = [p["court"] for r, p in B["parts"].items() if r not in held]
+        hit = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]            # noqa: E731
+        # copper drawings and rule areas carry no part name: where one lies on a part that may move, the candidates are written as
+        # boards and read by the router's own export (slower, exact)
+        self.exact = any(hit(a, c) for a in loose for c in free)
+
+    @staticmethod
+    def _box(w):
+        v = [float(x) for x in w[1:1 + 2 * int(w[0])]]
+        return (min(v[0::2]), min(v[1::2]), max(v[0::2]), max(v[1::2]))
+
+    def text(self, mv, box=None):
+        """The router's input after the moves `mv` ({ref: (x, y, angle, flipped)}), in the outline `box`."""
+        from . import boardfile as BF
+        if self.exact:
+            return self.exported(mv, box)
+        out = list(self.lines)
+        for ref, (x, y, ang, flip) in mv.items():
+            p = self.B["parts"][ref]
+            (ox, oy), turn = p["pos"], ang - ((180.0 - p["angle"]) % 360.0 if flip else p["angle"])
+            for i in self.by_ref.get(ref.replace(" ", "_") or "?", ()):
+                w = out[i].split(" ")
+                if flip:
+                    w[4] = str(int(format(int(w[4]), f"0{self.layers}b")[::-1], 2))
+                n = int(w[9])
+                xy = [float(v) for v in w[7:9] + w[10:10 + 2 * n]]
+                for k in range(0, len(xy), 2):
+                    rx, ry = BF._rot((ox - xy[k]) if flip else (xy[k] - ox), xy[k + 1] - oy, turn)
+                    xy[k], xy[k + 1] = x + rx, y + ry
+                out[i] = " ".join(w[:7] + [f"{v:.4f}" for v in xy[:2]] + [w[9]] + [f"{v:.4f}" for v in xy[2:]])
+        if box and tuple(box) != tuple(self.B["bbox"]):
+            x0, y0, x1, y1 = box
+            out[self.loops[0]] = "LOOP 4 " + " ".join(f"{v:.4f}" for v in (x0, y0, x1, y0, x1, y1, x0, y1))
+            out = [ln for i, ln in enumerate(out) if i not in self.loops[1:]]
+        return "\n".join(out) + "\n"
+
+    def exported(self, mv, box=None, keep=None):
+        """The same through a board file: what the router's own export reads from the written candidate."""
+        from . import autoroute as AR
+        with tempfile.TemporaryDirectory(prefix="judge-", dir=self.wd) as d:
+            cand = keep or os.path.join(d, "cand.kicad_pcb")
+            if not keep:
+                written(self.board, cand, mv, box if box and tuple(box) != tuple(self.B["bbox"]) else None, self.board)
+            txt = os.path.join(d, "x.txt")
+            r = AR.export(cand, txt, self.cons)
+            if r.get("refuse"):
+                raise RuntimeError("the router refuses the candidate: " + r["refuse"])
+            with open(txt) as f:
+                return f.read()
+
+    def route(self, text, tag, seconds, threads):
+        """A short run of the router on `text`. -> its numbers, with `faults` (hard) and `widths` (supplies laid too narrow)."""
+        from . import autoroute as AR
+        d = os.path.join(self.wd, "judge-" + tag)
+        os.makedirs(d, exist_ok=True)
+        txt, sol = os.path.join(d, "in.txt"), os.path.join(d, "out.sol")
+        with open(txt, "w") as f:
+            f.write(text)
+        r = AR.solve(txt, sol, dict(self.cfg, seconds=seconds, threads=threads), budget_s=seconds)
+        notes = r.pop("notes", [])
+        shutil.rmtree(d, ignore_errors=True)
+        return dict({k: int(r.get(k, 0)) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length", 0.0), seconds=r.get("time", 0.0),
+                    faults=int(sum(r.get(k, 0) for k in FAULTS)), widths=sum(1 for n in notes if n.startswith("width ")))
+
+
+def same_text(a, b, tol=2e-3):
+    """True when two router inputs describe the same board: the same records with every number within `tol`."""
+    def rows(t):
+        out = []
+        for ln in t.splitlines():
+            w = ln.split(" ")
+            if w[0] == "PAD":                                          # a mirrored shape is the same shape: compare its box
+                n = int(w[9])
+                v = [float(x) for x in w[10:10 + 2 * n]]
+                w = w[:9] + [min(v[0::2]), min(v[1::2]), max(v[0::2]), max(v[1::2])]
+            elif w[0] == "LOOP":                                       # a ring may begin at any corner
+                v = [float(x) for x in w[2:]]
+                w = w[:2] + [x for p in sorted(zip(v[0::2], v[1::2])) for x in p]
+            out.append(w)
+        return sorted(out, key=lambda w: [str(x) if not isinstance(x, float) else "" for x in w[:5]] + [str(round(float(x), 1)) for x in w[7:9]] if w[0] == "PAD" else [str(x) for x in w])
+    ra, rb = rows(a), rows(b)
+    if len(ra) != len(rb):
+        return False
+    for u, v in zip(ra, rb):
+        if len(u) != len(v):
+            return False
+        for x, y in zip(u, v):
+            if x == y:
+                continue
+            try:
+                if abs(float(x) - float(y)) > tol:
+                    return False
+            except ValueError:
+                return False
+    return True
+
+
+def written(src, dst, mv, box, rules_from):
+    """`src` with the moves and the outline `box` (None = as it is) written to `dst`, the project rules of `rules_from` beside it."""
+    if mv:
+        F.write(src, dst, mv)
+    else:
+        shutil.copyfile(src, dst)
+    if box:
+        write_outline(dst, box)
+    for ext in (".kicad_pro", ".kicad_dru"):
+        rules, own = os.path.splitext(rules_from)[0] + ext, os.path.splitext(dst)[0] + ext
+        if os.path.exists(rules):
+            shutil.copy(rules, own)
+        elif os.path.exists(own):                                      # pcbnew saves a default project with a flipped part: not this board's rules
+            os.remove(own)
+
+
+# ---------------------------------------------------------------- ranking
+def misses(grade):
+    """Placement rules a candidate misses (hard ones)."""
+    return sum(v for k, v in grade["rules"].items() if v and not k.startswith(SOFT))
+
+
+def area(box):
+    return round((box[2] - box[0]) * (box[3] - box[1]), 2)
+
+
+def key(c):
+    """Smaller is better: hard faults, supply widths, area, vias, length."""
+    r = c["routed"]
+    return (r["faults"] + misses(c["grade"]), r["widths"], area(c["box"]), r["vias"], r["length_mm"])
+
+
+def numbers(c):
+    """What was measured on a candidate, for the record."""
+    out = {"name": c["name"], "outline_mm": [round(c["box"][2] - c["box"][0], 2), round(c["box"][3] - c["box"][1], 2)], "area_mm2": area(c["box"])}
+    if c.get("engine"):
+        out["engine"] = c["engine"]
+    if c.get("grade"):
+        out.update(rule_misses=misses(c["grade"]), score=c["grade"]["score"])
+    if c.get("routed"):
+        out["routed"] = c["routed"]
+    return out
+
+
+# ---------------------------------------------------------------- the tournament
+def starts_of(tc, small=False):
+    """[(name, kind, crowd, cross, allow)] of the engine's starts."""
+    names = [v for v in tc.get("variants") or VARIANTS if v in VARIANTS] or list(VARIANTS)
+    seeds = max(1, int(tc.get("seeds", 1)))
+    out = []
+    for s in range(seeds):
+        for begin, kind in BEGIN.items():
+            for v in names:
+                out.append((f"{v}/{begin}/{s + 1}", kind, *VARIANTS[v]))
+    if small and len(out) > 4:                                         # a smaller outline: half of them, both beginnings
+        half = len(out) // 2
+        out = out[:half:2] + out[half + 1::2]
+    return out
+
+
+def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, project=None):
+    """The tournament on `board`; the winner is written in its place. -> the record of fastplace.place() plus `tournament`."""
+    from . import routediag as RD
+    cons, t0 = cons or {}, time.time()
+    cfg, tc = F.config(cons), config(cons)
+    log = log or (lambda m: None)
+    pro = project or os.path.splitext(board)[0] + ".kicad_pro"
+    B = RD.load(board, project=pro)
+    rec = {"status": "kept the old placement", "why": "", "moved": 0}
+    if B["segs"] or B["vias"]:
+        return dict(rec, status="not applicable", why="the board already carries tracks")
+    if F.binary() is None:
+        return dict(rec, status="not applicable", why="no Rust compiler (rustc)")
+    if fixed is not None and callable(fixed):
+        fixed = fixed(B, cons)
+    held = F.held_parts(B, cons, fixed)
+    if len(held) == len(B["parts"]):
+        return dict(rec, status="not applicable", why="no part may move")
+    n = F.threads(cfg)
+    with tempfile.TemporaryDirectory(prefix="tournament-") as wd:
+        judge = Judge(board, cons, B, held, wd)
+        if judge.why:                                                  # no judge, no tournament: the plain step with its own gate
+            rec = F.place(board, cons, spec, fixed, check, refuse, log, project)
+            rec["why"] = (rec.get("why") + "; " if rec.get("why") else "") + f"no tournament: the router cannot judge this board ({judge.why})"
+            return rec
+        old = F.grade(B, cons, spec)
+        rec.update(before=old, after=old, movable=len(B["parts"]) - len(held))
+        full = tuple(B["bbox"])
+        finalists, secs = max(1, int(tc.get("finalists", 3))), float(tc.get("route_seconds", 20))
+        losers, judged, sizes = [], [], []
+        lost = lambda c, why: losers.append(dict(numbers(c), reason=why))                         # noqa: E731
+
+        def routed(cands, workers):
+            """The router on each candidate, `workers` at a time within the thread budget."""
+            per = max(1, n // max(1, min(workers, len(cands))))
+            with CF.ThreadPoolExecutor(max(1, min(workers, len(cands)))) as pool:
+                jobs = [pool.submit(judge.route, judge.text(c["mv"], c["box"]), f"{len(judged)}-{k}", secs, per) for k, c in enumerate(cands)]
+                for c, j in zip(cands, jobs):
+                    c["routed"] = j.result()
+
+        def contest(box, small):
+            """One outline: engine, cheap checks, whole gate, router. -> the candidates that were routed."""
+            shape = (lambda M: with_outline(M, box)) if box != full else None
+            entries = starts_of(tc, small)
+            text, refs = F.export(B, cons, spec, fixed, box=None if box == full else box, starts=[e[1:] for e in entries])
+            fast = dict(cfg, seconds=max(0.2, float(cfg.get("seconds", 20)) / 2)) if small else cfg
+            if small and sum((p["court"][2] - p["court"][0]) * (p["court"][3] - p["court"][1]) for p in B["parts"].values() if not p["tht"]) > 2 * area(box):
+                return []                                              # more courtyard than both sides of the box hold: no search
+            sols, _res = F.solve(text, refs, fast, wd, tag=f"t{len(sizes)}")
+            cands, seen = [], set()
+            for s in sols:
+                c = {"name": entries[s["start"]][0], "box": box, "mv": F.poses(B, s["at"]),
+                     "engine": {"rule_violations": round(s["hard"], 3), "crossings": s["crossings"], "wire_mm": s["wire_mm"]}}
+                same = tuple(sorted((r, round(v[0], 2), round(v[1], 2), v[2], v[3]) for r, v in c["mv"].items()))
+                if s["hard"] > 1e-6:
+                    lost(c, f"dropped by the engine: it breaks a placement rule (weight {s['hard']:.2f})")
+                elif not c["mv"] and box == full:
+                    lost(c, "no part moved: it is the placement on the board")
+                elif same in seen:
+                    lost(c, "the same placement as another candidate")
+                else:
+                    seen.add(same)
+                    cands.append(c)
+            first = F.grades(B, cons, spec, [c["mv"] for c in cands], n, quick=True, outline=shape)
+            alive = []
+            for c, g in zip(cands, first):
+                bad = [f"{k} {v}" for k, v in g["rules"].items() if v and k.startswith("legality")] or F.worse(g, old)
+                if bad:
+                    lost(c, "dropped by the cheap checks: " + "; ".join(bad[:3]))
+                else:
+                    alive.append(c)
+            alive.sort(key=lambda c: (c["engine"]["wire_mm"] + 3.0 * c["engine"]["crossings"], c["name"]))
+            for c in alive[finalists:]:
+                lost(c, f"not among the best {finalists} by wire and crossings ({c['engine']['wire_mm']:.0f} mm, {c['engine']['crossings']} crossings)")
+            alive = alive[:finalists]
+            ok = []
+            for c, g in zip(alive, F.grades(B, cons, spec, [c["mv"] for c in alive], n, outline=shape)):
+                c["grade"] = g
+                bad = F.worse(g, old)
+                if bad:
+                    lost(c, "refused by the gate: " + "; ".join(bad[:3]))
+                else:
+                    ok.append(c)
+            routed(ok, finalists)
+            return ok
+
+        # --- the outline as it is: the board itself and the engine's candidates
+        here = {"name": "the board as it is", "box": full, "mv": {}, "grade": old}
+        routed([here], 1)
+        judged.append(here)
+        sizes.append({"outline_mm": numbers(here)["outline_mm"], "routed_clean": here["routed"]["faults"] == 0})
+        got = contest(full, False)
+        judged += got
+        sizes[-1]["routed_clean"] = any(c["routed"]["faults"] + misses(c["grade"]) == 0 for c in [here] + got)
+        log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {len(got)} routed, best "
+            f"{min(c['routed']['faults'] for c in [here] + got)} fault(s), {time.time() - t0:.0f} s")
+
+        # --- smaller outlines: halving between the box that must stay and the last size that was routed clean
+        why_not = None
+        if cfg.get("smallest"):
+            core = core_box(B, cons, held)
+            if not plain_outline(B):
+                why_not = "the outline is not a plain rectangle"
+            elif not sizes[-1]["routed_clean"]:
+                why_not = "no placement routes without faults in the outline as it is"
+            else:
+                core = core or tuple(v for _ in (0, 1) for v in ((full[0] + full[2]) / 2, (full[1] + full[3]) / 2))
+                at = lambda t: tuple(round(a + (b - a) * t, 2) for a, b in zip(core, full))       # noqa: E731
+                lo, hi = 0.0, 1.0
+                for _ in range(max(0, int(tc.get("sizes", 5)))):
+                    mid = (lo + hi) / 2
+                    box = at(mid)
+                    if box == at(hi) or box[2] - box[0] < 1.0 or box[3] - box[1] < 1.0:
+                        break
+                    got = contest(box, True)
+                    clean = [c for c in got if c["routed"]["faults"] + misses(c["grade"]) == 0]
+                    for c in got:
+                        if c not in clean:                              # a smaller outline is only claimed with a clean route
+                            lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s), {misses(c['grade'])} rule miss(es)")
+                    judged += clean
+                    sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": bool(clean)})
+                    log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {'routed clean' if clean else 'no clean route'}, {time.time() - t0:.0f} s")
+                    lo, hi = (lo, mid) if clean else (mid, hi)
+
+        # --- the winner: best by what was measured, written, and checked as written
+        judged.sort(key=lambda c: (key(c), c["name"]))
+        rec["search_s"] = round(time.time() - t0, 1)
+        winner = None
+        for c in judged:
+            if c is here:
+                winner = c
+                break
+            cand = os.path.join(wd, "cand.kicad_pcb")
+            box = None if c["box"] == full else c["box"]
+            written(board, cand, c["mv"], box, pro)
+            W = RD.load(cand, project=pro)
+            M = F.moved_board(B, c["mv"])
+            exact = F.same_placement(W, with_outline(M, c["box"]) if box else M)
+            as_written = c["grade"] if exact else F.grade(W, cons, spec)
+            why = F.worse(as_written, old)
+            if not why:                                                # the router's input of the written file against the one that was judged
+                real = judge.exported(c["mv"], keep=cand)
+                if not judge.exact and not same_text(real, judge.text(c["mv"], c["box"])):
+                    c["routed"] = judge.route(real, "written", secs, n)
+                    c["judged_again"] = True
+                    if box and c["routed"]["faults"]:
+                        why = [f"the written board does not route clean: {c['routed']['faults']} fault(s)"]
+                    elif key(c) > key(here):
+                        why = ["the written board routes worse than the board as it is"]
+            if not why and check:
+                b0, b1 = check(board), check(cand)
+                why = [f"the fan-out blocks {b1} pin(s), {b0} before"] if b1 > b0 else []
+            if not why and refuse:
+                why = [w for w in [refuse(board, cand)] if w]
+            if why:
+                lost(c, "refused as written: " + "; ".join(why[:3]))
+                continue
+            shutil.copyfile(cand, board)
+            c["grade"] = as_written
+            winner = c
+            break
+        for c in judged:
+            if c is not winner and not any(x["name"] == c["name"] and x["area_mm2"] == area(c["box"]) for x in losers):
+                more = [f"{a} {u} > {v}" for a, u, v in zip(("hard faults (router and placement rules)", "supply widths missed", "area", "vias", "length"), key(c), key(winner)) if u != v][:1]
+                lost(c, "routed, ranked behind the winner: " + (more[0] if more else "equal numbers, later name"))
+        w = numbers(winner)
+        r = winner["routed"]
+        smaller = winner["box"] != full
+        rec["tournament"] = {"winner": w, "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": len(judged),
+                             "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean")),
+                             "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
+                                      + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else ""))}
+        if winner is here:
+            return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "area", "vias", "length"), key(here))))
+        mv = winner["mv"]
+        return dict(rec, status="placed", after=winner["grade"], start=winner["name"], moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]))
