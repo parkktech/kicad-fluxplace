@@ -24,8 +24,9 @@ SUPPLIES = ("VA", "VB", "VC")
 
 
 def cons(planes=(), **kw):
-    # the limit is a guard only: the engine ends by its rounds, so a busy machine changes how long a test takes, never what it finds
-    c = {"flow": {"autoroute": dict({"enable": True, "threads": 4, "seconds": 900, "seed": 1}, **kw)}}
+    # the limit is a guard only: the engine ends by its rounds, so a busy machine changes how long a test takes, never what it finds.
+    # One thread: with more the same input and seed give another board every time, and one green run would prove little
+    c = {"flow": {"autoroute": dict({"enable": True, "threads": 1, "seconds": 900, "seed": 1}, **kw)}}
     if planes:
         c["preroute"] = {"plane_layers": list(planes), "signal_layers": [n for n in EIGHT if n not in planes]}
         c["power"] = {n: {"pour": True, "max_current_ma": 500} for n in SUPPLIES}
@@ -458,7 +459,7 @@ def field(skip=lambda x, y: False):
 LIGHT = {"VA": 0.5, "VB": 0.5, "VC": 0.5}
 
 
-def engine(tmp_path, text, seconds=900, log=None, threads=2):
+def engine(tmp_path, text, seconds=900, log=None, threads=1):
     """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}. With one thread the
     engine gives the same result every time: for a test that compares two runs."""
     txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
@@ -670,10 +671,11 @@ def test_a_heavy_supply_joins_its_pads_solid_and_a_light_one_with_spokes_at_dril
 
 @needs_rust
 @needs_cli
-def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path):
+@pytest.mark.parametrize("threads, seed", [(1, 1), (4, 1), (4, 2)])       # the rule holds for the many boards several threads give
+def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path, threads, seed):
     pin = '(pad "{}" thru_hole circle (at {} 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
     more = PG.fp("J1", 9, 9, [pin.format(1, -1.27, "VA"), pin.format(2, 1.27, "GND")])
-    r, out, _ = run(supplies(tmp_path, more=more), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    r, out, _ = run(supplies(tmp_path, more=more), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), threads=threads, seed=seed))
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
     how = {z.GetNetname(): z.GetPadConnection() for z in pcbnew.LoadBoard(out).Zones()}
     assert how["VA"] == pcbnew.ZONE_CONNECTION_THT_THERMAL and how["GND"] == pcbnew.ZONE_CONNECTION_THERMAL
