@@ -40,8 +40,8 @@ def nets_plus(count, *out):
 
 
 def _tie_parts(f, ps, k, ring):
-    """[(net, points)] of a net-tie bar: the half beside the pads of each of its two nets belongs to that net, as KiCad's check sees it.
-    Anything else that is drawn in copper has no net."""
+    """[(net, points)] of a net-tie bar: the half beside the pads of each of its two nets belongs to that net, as KiCad's check sees it
+    for copper. For holes it sees the whole bar without a net (the `NOHOLE` row). Anything else that is drawn in copper has no net."""
     import pcbnew
     whole, mm = [("", ring(ps.Outline(k)))], pcbnew.ToMM
     at = {}
@@ -246,8 +246,11 @@ def export(board, txt, cons):
                 d.TransformShapeToPolygon(ps, l, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
             for k in range(ps.OutlineCount()):
                 c = d.GetPosition()
-                for n, o in _tie_parts(f, ps, k, ring):
+                parts = _tie_parts(f, ps, k, ring)
+                for n, o in parts:
                     lines.append(f"PAD @copper _ {name(n or net)} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(o))
+                if any(n for n, _ in parts):                         # for KiCad's hole check the bar has no net: no drill beside it
+                    lines.append("NOHOLE " + _poly(ring(ps.Outline(k))))
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
