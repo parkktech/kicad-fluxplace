@@ -2,7 +2,9 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -258,7 +260,7 @@ def test_a_net_that_owns_a_filled_area_is_never_taken_out_whole(tmp_path, monkey
     bare = TA.supplies(tmp_path, seed=1, nx=2, ny=2)
     assert files.pours(bare) == set() and "GND" in files.pours(laid(tmp_path, bare, TA.cons(("In1.Cu", "In2.Cu"))))   # the lay makes the areas
     files._pours["b"] = {"GND"}
-    assert (f["nets"], f["action"]) == (["GND"], "area")
+    assert (f["nets"], f["action"]) == (["GND"], "adjust")
     assert LP.lay_nets(files, cons(), 1, LP.Budget(9)).run("b", f, 0, None) is None and asked == []
     LP.lay_group(files, cons(), 1, LP.Budget(9)).run("b", dict(gap, like=[f]), 0, None)
     LP.lay_area(files, cons(), 1, LP.Budget(9)).run("b", f, 0, None)
@@ -336,3 +338,130 @@ def test_a_group_lay_that_keeps_being_kept_takes_twice_as_many_findings(monkeypa
     for streak in (0, 1, 2, 9):
         lay.run("b", {"nets": ["N"], "like": like, "streak": streak}, 0, [])
     assert took == [LP.GROUP_NETS, 2 * LP.GROUP_NETS, 4 * LP.GROUP_NETS, LP.GROUP_NETS << LP.GROUP_GROWS]
+
+
+def pour(b, net, box, clearance=0.25, layer="F.Cu"):
+    """A filled area the way the engine writes it."""
+    z = pcbnew.ZONE(b)
+    z.SetLayer(b.GetLayerID(layer))
+    z.SetNet(b.FindNet(net))
+    z.SetLocalClearance(pcbnew.FromMM(clearance))
+    z.SetMinThickness(pcbnew.FromMM(0.2))
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+    z.SetThermalReliefGap(pcbnew.FromMM(0.2))
+    z.SetThermalReliefSpokeWidth(pcbnew.FromMM(0.3))
+    z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
+    z.Outline().NewOutline()
+    x0, y0, x1, y1 = box
+    for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        z.Outline().Append(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)))
+    b.Add(z)
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+
+
+def starved(tmp_path):
+    """A ground pad with pads of other nets on three sides: one spoke into the area, room for a second one only at a slant."""
+    pads = [PG.pad("1", 0, 0, "GND"), PG.pad("2", 0, -0.95, "A", 0.2, 0.5), PG.pad("3", 0, 0.95, "B", 0.2, 0.5), PG.pad("4", 0.95, 0, "C", 0.5, 0.2)]
+    b = TA.make(tmp_path, PG.fp("U1", 8, 6, pads) + PG.two("R1", 13, 9, "GND", "S"), (16, 12), layers=2)
+    return edit(b, lambda bd: pour(bd, "GND", (1, 1, 15, 11)))
+
+
+def pocket(tmp_path):
+    """A ground pad that reaches its net by its own track through a slot too narrow for the area; its one spoke goes into a pocket
+    of the area that pads of other nets wall in."""
+    pads = [PG.pad("1", 0, 0, "GND"), PG.pad("2", 1.125, -0.72, "A", 2.95, 0.3), PG.pad("3", 1.125, 0.72, "B", 2.95, 0.3),
+            PG.pad("4", 2.97, 0, "C", 0.3, 1.2), PG.pad("5", -1.0, -0.47, "D", 0.8, 0.3), PG.pad("6", -1.0, 0.47, "E", 0.8, 0.3)]
+    b = TA.make(tmp_path, PG.fp("U1", 8, 6, pads) + PG.two("R1", 13, 9, "GND", "S"), (16, 12), layers=2)
+
+    def lay(bd):
+        track(bd, "GND", (8, 6), (7, 6))                                            # ends in the slot: KiCad counts no spoke for it
+        track(bd, "GND", (7, 6), (5.5, 6))
+        pour(bd, "GND", (1, 1, 15, 11))
+    return edit(b, lay)
+
+
+def thermal(tmp_path, b):
+    work = tmp_path / "w"
+    work.mkdir()
+    rec = L.Loop(without_signoff(cons(), LP.Files(str(work)), b, LP.Budget(150)), seconds=150).run(b)
+    kept = [h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"]
+    u1 = pcbnew.LoadBoard(rec["board"]).FindFootprintByReference("U1").FindPadByNumber("1")
+    return rec, kept, u1, [t for t in pcbnew.LoadBoard(rec["board"]).GetTracks() if t.GetNetname() == "GND"]
+
+
+def test_a_pad_with_one_spoke_into_its_area_gets_an_own_spoke_where_there_is_room(tmp_path):
+    b = starved(tmp_path)
+    assert faults(b) == ["starved_thermal"]
+    rec, kept, pad, tracks = thermal(tmp_path, b)
+    assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and kept == ["adjust:thermal"]
+    assert len(tracks) == 1 and pad.GetLocalZoneConnection() != pcbnew.ZONE_CONNECTION_NONE
+    assert 0.5 < tracks[0].GetLength() / 1e6 <= LP.SPOKE_REACH_MM and tracks[0].GetStart() == pad.GetPosition()
+
+
+def test_a_pad_with_its_own_track_whose_only_spoke_goes_into_a_pocket_is_taken_off_the_area(tmp_path):
+    b = pocket(tmp_path)
+    assert faults(b) == ["starved_thermal"]
+    rec, kept, pad, tracks = thermal(tmp_path, b)
+    assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and kept == ["adjust:thermal"]
+    assert len(tracks) == 2 and pad.GetLocalZoneConnection() == pcbnew.ZONE_CONNECTION_NONE
+    assert TA.violations(rec["board"]) == ({}, 0)                                    # the pad still reaches its net: by its track
+
+
+def test_an_engine_that_does_not_end_is_ended_at_the_loops_time(tmp_path, monkeypatch):
+    from fluxplace import scoperoute as SR
+    monkeypatch.setattr(LP, "KILL_AFTER_S", 0.2)
+    monkeypatch.setattr(SR, "run", lambda *a, **k: subprocess.run(["sleep", "60"], check=True))
+    t0 = time.monotonic()
+    with pytest.raises(L.FAILS):                                                     # the loop counts such a step as one that offered nothing
+        LP._scoped(LP.Files(str(tmp_path)), cons(), 1, LP.Budget(0.5), "b.kicad_pcb", nets=["A"])
+    assert time.monotonic() - t0 < 10
+
+
+def boxed(tmp_path):
+    """A fine pin between its two neighbours, the large pad of its part behind it and two small parts in front of it that leave
+    0.37 mm between them where a track needs 0.39: its track was laid across the pads of the nearer one.  The small parts hang on
+    a ground area on the back by their own holes."""
+    pins = [PG.pad(str(i + 1), -2.0, -0.75 + 0.5 * i, n, 0.8, 0.3) for i, n in enumerate(("V1", "S", "V2", "T"))]
+    body = PG.fp("U1", 10, 6, pins + [PG.pad("5", 0.15, 0, "GND", 2.8, 2.8)])
+    body += PG.two("C1", 6.7, 5.58, "GND", "V1", court=(-0.9, -0.3, 0.9, 0.3)) + PG.two("C2", 6.7, 6.45, "GND", "V2", court=(-0.9, -0.3, 0.9, 0.3))
+    b = TA.rules(TA.make(tmp_path, body + PG.two("R1", 3, 5.75, "X", "S"), (14, 12), layers=2))
+
+    def lay(bd):
+        track(bd, "V1", (8.0, 5.25), (7.2, 5.4))
+        track(bd, "V2", (8.0, 6.25), (7.2, 6.3))
+        for y, to in ((5.58, 4.7), (6.45, 7.2)):
+            track(bd, "GND", (6.2, y), (6.2, to))
+            via(bd, "GND", (6.2, to), 0.45, 0.2)
+        via(bd, "GND", (10.15, 6.0), 0.45, 0.2)
+        track(bd, "S", (8.0, 5.75), (3.5, 5.75), 0.13)
+        pour(bd, "GND", (1, 1, 13, 11), 0.2, "B.Cu")
+    return edit(b, lay)
+
+
+def test_a_fine_pin_boxed_in_gets_room_by_a_shifted_small_part_whose_feed_moves_with_it(tmp_path, monkeypatch):
+    b = boxed(tmp_path)
+    assert faults(b) and set(faults(b)) <= {"shorting_items", "clearance"} and TA.violations(b)[1] == 0     # nothing open: the engine's "nearly"
+    monkeypatch.setattr(LP, "VARIATIONS", 1)                                         # one try per rung on the way up: a short test
+    c, work = cons(300), tmp_path / "w"
+    c["flow"]["autoroute"]["seconds"] = 3
+    work.mkdir()
+    was = {r: pcbnew.LoadBoard(b).FindFootprintByReference(r).GetPosition() for r in ("U1", "C1", "C2", "R1")}
+    rec = L.Loop(without_signoff(c, LP.Files(str(work)), b, LP.Budget(300)), seconds=300).run(b)
+    kept = [h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"]
+    assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and TA.violations(rec["board"]) == ({}, 0)
+    assert kept[-1] == "parts:make-room" and all(h["hard"] for h in rec["history"][:-1])       # no lay of the net or the area cures it
+    bd = pcbnew.LoadBoard(rec["board"])
+    moved = [r for r in was if bd.FindFootprintByReference(r).GetPosition() != was[r]]
+    assert moved == ["C1"]
+    pad = bd.FindFootprintByReference("C1").FindPadByNumber("1")
+    assert any(t.GetClass() == "PCB_TRACK" and t.GetNetname() == "GND" and pad.HitTest(t.GetStart()) for t in bd.GetTracks())
+
+
+def test_a_part_the_constraints_hold_is_not_shifted_to_make_room(tmp_path):
+    b = boxed(tmp_path)
+    c, files = cons(), LP.Files(str(tmp_path / "w"))
+    f = [f for f in LP.report_findings(LP.kicad_reports(files)(b)) if f["hard"]][0]
+    bd = pcbnew.LoadBoard(b)
+    assert {p.GetReference() for p in LP._beside(bd, f, LP._held(b, c))} == {"C1", "C2"}
+    c["lock"] = {"at": {"C1": [6.7, 5.58], "C2": [6.7, 6.45]}}
+    assert LP._beside(bd, f, LP._held(b, c)) == []

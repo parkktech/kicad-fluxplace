@@ -24,6 +24,7 @@ per board, the second is answered from memory).  The texts are checked by silk.p
 `[flow.signoff]`) and the look (quality.py, never hard) are taken when they can be imported; a check that is missing says so as
 "not checked", which is never a pass.
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -31,6 +32,8 @@ import math
 import os
 import re
 import shutil
+import signal
+import threading
 import time
 
 from . import loop as L
@@ -40,6 +43,12 @@ GROUP_NETS = 32             # findings asking for the same cure whose nets are l
 GROUP_GROWS = 4             # times that number doubles while the group lay keeps being kept
 AREA_MM = 2.0               # the box of a finding grows by this much per variation
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
+ROOM_MM = 1.0               # a small part this near to a finding may be shifted to make room for its copper
+ROOM_PADS = 4               # a part with more pads than this is not shifted for that
+ROOM_PARTS = 3              # so many of the nearest such parts are tried, each along both axes
+KILL_AFTER_S = 30.0         # an engine still running this long after the end of the loop's time is ended
+SPOKE_REACH_MM = 1.5        # an own spoke is no longer than this
+SPOKE_TURNS = 16            # directions tried for it
 FIRST_SHARE = 0.25           # the first whole-board lay may take this part of the loop's time, when that is more than its own
 LOOK_POOR = 0.5             # a number of the look nearer to a poor board than to a good one is a finding
 VIA_MM = 2.0                # one hole counts like this much track when two passing boards are compared
@@ -47,6 +56,7 @@ COPPER = ("open", "drc", "electrical", "heat", "making", "look")     # what layi
 
 _NET = re.compile(r"\[([^\]]+)\]")
 _REF = re.compile(r"(?:^Footprint | of )([A-Za-z_]+[0-9]+\w*)")
+_LAYER = re.compile(r"\(layer ([^;)]+)")
 _LIMIT = re.compile(r"([0-9.]+) mm; actual (-?[0-9.]+) mm")
 PLACING = ("courtyards_overlap", "pth_inside_courtyard", "npth_inside_courtyard", "malformed_courtyard")
 KIND = {"unconnected_items": "open", "silk_over_copper": "silk", "silk_overlap": "silk", "silk_edge_clearance": "silk",
@@ -58,7 +68,7 @@ CURE = {"widen": "net", "reroute": "net", "widen_gap": "net", "lengthen": "net",
 ACTION = {"unconnected_items": "net", "clearance": "net", "shorting_items": "net", "tracks_crossing": "net", "hole_clearance": "net",
           "hole_to_hole": "net", "copper_edge_clearance": "net", "track_width": "net", "track_dangling": "net", "via_dangling": "net",
           "courtyards_overlap": "parts", "pth_inside_courtyard": "parts", "npth_inside_courtyard": "parts",
-          "starved_thermal": "area", "isolated_copper": "area", "silk_over_copper": "adjust", "silk_overlap": "adjust"}
+          "starved_thermal": "adjust", "isolated_copper": "area", "silk_over_copper": "adjust", "silk_overlap": "adjust"}
 
 
 class Files:
@@ -105,12 +115,45 @@ class Files:
             GP._sidecars(path, out)
 
 
+def _children():
+    """The processes this one has started (Linux; elsewhere none are known and the engines' own time watch stands alone)."""
+    out = []
+    try:
+        for tid in os.listdir("/proc/self/task"):
+            with open(f"/proc/self/task/{tid}/children") as f:
+                out += [int(v) for v in f.read().split()]
+    except OSError:
+        pass
+    return out
+
+
 class Budget:
     def __init__(self, seconds):
         self.end = time.monotonic() + float(seconds)
 
     def left(self):
         return max(5.0, self.end - time.monotonic())
+
+    @contextlib.contextmanager
+    def limit(self, secs, grace=None):
+        """The hard end of a step that was given `secs`: a process started inside the block that still runs half as long again
+        plus 2 x `grace`, or `grace` after the end of the loop's time, is killed.  The step then fails and counts as one that
+        offered nothing."""
+        had, grace = set(_children()), KILL_AFTER_S if grace is None else grace
+
+        def end():
+            for pid in set(_children()) - had:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        t = threading.Timer(min(1.5 * secs + 2 * grace, self.left() + grace), end)
+        t.daemon = True
+        t.start()
+        try:
+            yield
+        finally:
+            t.cancel()
 
 
 # ----------------------------------------------------------------------------------------------------------------- checks
@@ -120,7 +163,9 @@ def _finding(v, open_=False):
     kind = "unconnected_items" if open_ else str(v.get("type", ""))
     items = v.get("items") or []
     text = [str(i.get("description", "")) for i in items]
-    pts = [(i["pos"]["x"], i["pos"]["y"]) for i in items if isinstance(i.get("pos"), dict)]
+    at = [i for i in items if isinstance(i.get("pos"), dict)]
+    at = [i for i in at if not str(i.get("description", "")).startswith("Zone ")] or at       # an area's own place is a corner of it
+    pts = [(i["pos"]["x"], i["pos"]["y"]) for i in at]
     box = [min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)] if pts else None
     m = _LIMIT.search(str(v.get("description", "")))
     lim, act = (float(m.group(1)), float(m.group(2))) if m else (None, None)
@@ -276,11 +321,17 @@ def _seeded(cons, seed):
     return c
 
 
+def _given(cons, budget):
+    """The seconds an engine run gets: its own, or what is left of the loop's when that is less."""
+    return min(float(cons["flow"]["autoroute"].get("seconds", 120)), budget.left())
+
+
 def _scoped(files, cons, seed, budget, board, **scope):
     """A scoped lay of `board` into a new file. -> (path, record) or (None, record)."""
     from . import scoperoute as SR
-    out = files.new()
-    r = SR.run(board, out, _seeded(cons, seed), rip=True, work=files.work, budget_s=budget.left(), **scope)
+    out, c = files.new(), _seeded(cons, seed)
+    with budget.limit(_given(c, budget)):
+        r = SR.run(board, out, c, rip=True, work=files.work, budget_s=budget.left(), **scope)
     if r["status"] not in ("ran", "partial") or not os.path.exists(out):
         return None, r
     return out, r
@@ -347,8 +398,9 @@ def lay_area(files, cons, seed, budget):
 
 def _whole(files, cons, seed, budget, board):
     from . import autoroute as AR
-    out = files.new()
-    r = AR.repair(board, out, _seeded(cons, seed), files.work, budget_s=budget.left())
+    out, c = files.new(), _seeded(cons, seed)
+    with budget.limit(_given(c, budget)):
+        r = AR.repair(board, out, c, files.work, budget_s=budget.left())
     return (out, r) if os.path.exists(out) else (None, r)
 
 
@@ -376,6 +428,148 @@ def fit_silk(files, cons):
             return None
         return {"board": out, "changed": {"refs": res["moved"]}, "note": f"{len(res['moved'])} text(s) moved, {len(res['hidden'])} hidden"}
     return L.Repair("adjust", "silk-fit", run, "board", ("silk",))
+
+
+def _row(report, board, f):
+    """KiCad's own row of a finding: its text says what the finding does not carry."""
+    for v in report(board).get("violations") or []:
+        if v.get("type") == f["rule"] and sorted(str(i.get("uuid", "")) for i in v.get("items") or []) == f["items"]:
+            return v
+    return None
+
+
+def _thermal(b, row):
+    """The pad, the filled area and the layer of a row about too few spokes."""
+    ids = {str(i.get("uuid", "")) for i in row.get("items") or []}
+    pads = [p for fp in b.GetFootprints() for p in fp.Pads() if p.m_Uuid.AsString() in ids]
+    zones = [z for z in b.Zones() if z.m_Uuid.AsString() in ids]
+    m = _LAYER.search(str(row.get("description", "")))
+    layer = b.GetLayerID(m.group(1)) if m else -1
+    if not pads or not zones or layer < 0 or not pads[0].IsOnLayer(layer):
+        return None
+    return pads[0], zones[0], layer
+
+
+def _far(p, item, layer, hole):
+    """Distance in mm from the point `p` to the copper of a track, a hole or a pad (a pad as its box: never too small).  What has
+    a hole counts as `hole` mm nearer: the room a hole asks for beyond the room copper asks for."""
+    import pcbnew
+    mm = pcbnew.ToMM
+    if item.GetClass() == "PCB_VIA":
+        c = item.GetPosition()
+        return math.dist(p, (mm(c.x), mm(c.y))) - mm(item.GetWidth(layer)) / 2 - hole
+    if item.GetClass() == "PAD":
+        bb = item.GetBoundingBox()
+        dx = max(mm(bb.GetLeft()) - p[0], 0, p[0] - mm(bb.GetRight()))
+        dy = max(mm(bb.GetTop()) - p[1], 0, p[1] - mm(bb.GetBottom()))
+        return math.hypot(dx, dy) - (hole if item.HasHole() else 0.0)
+    a, c = item.GetStart(), item.GetEnd()
+    ax, ay, cx, cy = mm(a.x), mm(a.y), mm(c.x), mm(c.y)
+    n = (cx - ax) ** 2 + (cy - ay) ** 2
+    k = 0.0 if not n else max(0.0, min(1.0, ((p[0] - ax) * (cx - ax) + (p[1] - ay) * (cy - ay)) / n))
+    return math.dist(p, (ax + k * (cx - ax), ay + k * (cy - ay))) - mm(item.GetWidth()) / 2
+
+
+def _foreign(b, pad, layer):
+    """The copper of other nets near the pad on its layer and the fills of other nets there, each with the room in mm that a
+    track of the pad's net has to keep from it."""
+    import pcbnew
+    near = pad.GetBoundingBox()
+    near.Inflate(pcbnew.FromMM(SPOKE_REACH_MM + 1.0))
+    least = max(pad.GetOwnClearance(layer), b.GetDesignSettings().m_MinClearance)
+    room = lambda i: pcbnew.ToMM(max(least, i.GetOwnClearance(layer)))                                                      # noqa: E731
+    other = lambda i: i.GetNetCode() != pad.GetNetCode() and i.IsOnLayer(layer) and near.Intersects(i.GetBoundingBox())    # noqa: E731
+    items = [t for t in b.GetTracks() if other(t)] + [p for fp in b.GetFootprints() for p in fp.Pads() if other(p)]
+    fills = [z for z in b.Zones() if z.GetNetCode() != pad.GetNetCode() and z.IsOnLayer(layer) and not z.GetIsRuleArea()]
+    return [(i, room(i)) for i in items], [(z.GetFilledPolysList(layer), pcbnew.ToMM(max(least, z.GetLocalClearance() or 0))) for z in fills]
+
+
+def _blocked(way, w, items, fills, layer, hole):
+    """Whether a track of width `w` along the points `way` comes nearer to other copper than it may; `hole`: what a hole asks."""
+    import pcbnew
+    V = lambda p: pcbnew.VECTOR2I(pcbnew.FromMM(p[0]), pcbnew.FromMM(p[1]))                       # noqa: E731
+    return any(_far(p, i, layer, max(0.0, hole - room)) < w / 2 + room for i, room in items for p in way) or \
+        any(f.Contains(V(p), -1, pcbnew.FromMM(w / 2 + room)) for f, room in fills for p in way)
+
+
+def _spokes(b, pad, zone, layer):
+    """Straight ways from the middle of the pad into the copper of its area where no spoke is and no other copper is nearer than
+    the rules allow, the shortest first: [(x, y)] in mm, the far ends."""
+    import pcbnew
+    V = lambda p: pcbnew.VECTOR2I(pcbnew.FromMM(p[0]), pcbnew.FromMM(p[1]))                       # noqa: E731
+    fill, hole = zone.GetFilledPolysList(layer), pcbnew.ToMM(b.GetDesignSettings().m_HoleClearance)
+    c = (pcbnew.ToMM(pad.GetPosition().x), pcbnew.ToMM(pad.GetPosition().y))
+    w = min(pcbnew.ToMM(zone.GetThermalReliefSpokeWidth()), pcbnew.ToMM(min(pad.GetSize().x, pad.GetSize().y)))
+    items, fills = _foreign(b, pad, layer)
+    step, out = 0.02, []
+    rs = [i * step for i in range(1, int(SPOKE_REACH_MM / step))]
+    for k in range(SPOKE_TURNS):
+        ux, uy = math.cos(2 * math.pi * k / SPOKE_TURNS), math.sin(2 * math.pi * k / SPOKE_TURNS)
+        at = lambda r: (c[0] + r * ux, c[1] + r * uy)                                             # noqa: E731
+        left = next((r for r in rs if not pad.HitTest(V(at(r)))), None)
+        met = next((r for r in rs if left is not None and r >= left and fill.Contains(V(at(r)))), None)
+        if met is None or met - left < 3 * step:                       # no copper of the area that way, or a spoke is there already
+            continue
+        end = met + w / 2 + step
+        way = [at(r) for r in rs if r <= end] + [at(end)]
+        if not fill.Contains(V(at(end))) or _blocked(way, w, items, fills, layer, hole):
+            continue
+        out.append((round(end, 6), k, at(end)))
+    return [e for _, _, e in sorted(out)]
+
+
+def _own_track(b, pad, layer):
+    """Whether a track of the pad's net begins on the pad: it reaches its net without the filled area."""
+    return any(t.GetClass() == "PCB_TRACK" and t.GetNetCode() == pad.GetNetCode() and t.GetLayer() == layer and
+               (pad.HitTest(t.GetStart()) or pad.HitTest(t.GetEnd())) for t in b.GetTracks())
+
+
+def _spoke(b, pad, zone, layer, end):
+    import pcbnew
+    t = pcbnew.PCB_TRACK(b)
+    t.SetStart(pad.GetPosition())
+    t.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(end[0]), pcbnew.FromMM(end[1])))
+    t.SetWidth(min(zone.GetThermalReliefSpokeWidth(), pad.GetSize().x, pad.GetSize().y))
+    t.SetLayer(layer)
+    t.SetNet(pad.GetNet())
+    b.Add(t)
+
+
+def join_thermal(files, report):
+    """A pad with too few spokes into its filled area gets an own spoke: a short track from its middle into the area where there
+    is room, the shortest first.  A pad that reaches its net by an own track is, as the last way, taken off the area; at once when
+    the copper it touches there hangs on this pad alone (a pocket, which goes with the next fill)."""
+    def run(board, f, v, room):
+        import pcbnew
+        from . import gaps as GP
+        row = _row(report, board, f) if f["rule"] == "starved_thermal" else None
+        if row is None or v >= VARIATIONS:
+            return None
+        b = pcbnew.LoadBoard(board)
+        found = _thermal(b, row)
+        if found is None:
+            return None
+        pad, zone, layer = found
+        name = f"{pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}"
+        pocket = "isolated island" in row["description"]
+        ways = [] if pocket else _spokes(b, pad, zone, layer)[:VARIATIONS - 1]
+        ways += [None] * _own_track(b, pad, layer)
+        if v >= len(ways):
+            return None
+        if ways[v] is None:
+            pad.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_NONE)
+            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+            note = f"{name} has its own track{' and of its area only a pocket' if pocket else ' and no room for a spoke'}: taken off the area"
+        else:
+            _spoke(b, pad, zone, layer, ways[v])
+            note = f"{name}: own spoke to ({ways[v][0]:.2f}, {ways[v][1]:.2f})"
+        out = files.new()
+        GP._sidecars(board, out)
+        b.Save(out)
+        bb, m = pad.GetBoundingBox(), pcbnew.FromMM(SPOKE_REACH_MM)
+        box = [pcbnew.ToMM(x) for x in (bb.GetLeft() - m, bb.GetTop() - m, bb.GetRight() + m, bb.GetBottom() + m)]
+        return {"board": out, "changed": {"nets": [pad.GetNetname()], "box": box}, "note": note}
+    return L.Repair("adjust", "thermal", run, kinds=("making",))
 
 
 def _bare(board, out):
@@ -474,14 +668,99 @@ def push_parts(files, cons, seed, budget, lay=True):
     return L.Repair("parts", "push-apart", run)
 
 
+def _held(board, cons):
+    """The parts that may not move: locked on the board or held by the constraints."""
+    from . import preroute as PR, routediag as RD
+    return set(PR.fixed_parts(RD.load(board), cons))
+
+
+def _beside(b, f, held):
+    """The small parts at a finding that may move: its own first, then the nearest."""
+    import pcbnew
+    x0, y0, x1, y1 = f["box"]
+
+    def far(fp):
+        bb = fp.GetBoundingBox(False, False)
+        return math.hypot(max(pcbnew.ToMM(bb.GetLeft()) - x1, 0, x0 - pcbnew.ToMM(bb.GetRight())),
+                          max(pcbnew.ToMM(bb.GetTop()) - y1, 0, y0 - pcbnew.ToMM(bb.GetBottom())))
+    small = [fp for fp in b.GetFootprints() if not fp.IsLocked() and fp.GetReference() not in held and len(fp.Pads()) <= ROOM_PADS]
+    near = sorted((fp.GetReference() not in f["refs"], round(far(fp), 3), fp.GetReference()) for fp in small if far(fp) <= ROOM_MM)
+    return [b.FindFootprintByReference(r) for _, _, r in near[:ROOM_PARTS]]
+
+
+def _lane(b, nets):
+    """What one more track of the thinnest of `nets` needs between two coppers: its width and its room on both sides."""
+    import pcbnew
+    w = [t.GetWidth() + 2 * t.GetOwnClearance(t.GetLayer()) for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" and t.GetNetname() in nets]
+    return max(min(w) if w else 0, pcbnew.FromMM(GAP_MM))
+
+
+def _feeds(b, part, pours):
+    """What moves with a part: the tracks that go from its pads on a net with a filled area straight to a hole, and those holes.
+    A scoped lay never lays such a net, so the feed of a moved part would stay behind."""
+    vias = {(v.GetPosition().x, v.GetPosition().y, v.GetNetCode()): v for v in b.GetTracks() if v.GetClass() == "PCB_VIA" and not v.IsLocked()}
+    out = {}
+    for p in [p for p in part.Pads() if p.GetNetname() in pours]:
+        for t in [t for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" and t.GetNetCode() == p.GetNetCode() and p.IsOnLayer(t.GetLayer())]:
+            for near, end in ((t.GetStart(), t.GetEnd()), (t.GetEnd(), t.GetStart())):
+                v = vias.get((end.x, end.y, t.GetNetCode()))
+                if v is not None and p.HitTest(near) and not t.IsLocked():
+                    out[t.m_Uuid.AsString()], out[v.m_Uuid.AsString()] = t, v
+    return [out[k] for k in sorted(out)]
+
+
+def _shift(b, part, f, across, pours):
+    """Move `part` with its feeds away from the place of the finding by one lane: along the axis in which it lies less far from
+    that place (a track squeezed past its side gets room), `across`: along the other."""
+    import pcbnew
+    c = part.GetBoundingBox(False, False).Centre()
+    dx = pcbnew.ToMM(c.x) - (f["box"][0] + f["box"][2]) / 2
+    dy = pcbnew.ToMM(c.y) - (f["box"][1] + f["box"][3]) / 2
+    step = _lane(b, set(f["nets"]) - pours)
+    along_y = (abs(dy) <= abs(dx)) != across
+    vec = pcbnew.VECTOR2I(0, int(math.copysign(step, dy or 1))) if along_y else pcbnew.VECTOR2I(int(math.copysign(step, dx or 1)), 0)
+    for item in [part] + _feeds(b, part, pours):
+        item.Move(vec)
+
+
+def make_room(files, cons, seed, budget):
+    """A small part beside a finding shifted by the room one more track needs, its feeds to the filled areas with it; the copper
+    of its other nets and of the finding's nets is taken out and laid again.  Variation 2k and 2k + 1: the k-th nearest part along
+    the one and the other axis.  A part that is locked or held by the constraints is never shifted."""
+    def run(board, f, v, room):
+        import pcbnew
+        from . import gaps as GP
+        b, pours = pcbnew.LoadBoard(board), files.pours(board)
+        near = _beside(b, f, _held(board, cons))
+        if v >= 2 * len(near):
+            return None
+        part = near[v // 2]
+        _shift(b, part, f, bool(v % 2), pours)
+        own = {p.GetNetname() for p in part.Pads() if p.GetNetname()}
+        nets = sorted((own | set(f["nets"])) - pours)
+        for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]:
+            b.Delete(t)
+        if not nets and len(b.Zones()):
+            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+        moved = files.new()
+        GP._sidecars(board, moved)
+        b.Save(moved)
+        out, r = _scoped(files, cons, seed, budget, moved, nets=nets) if nets else (None, {"status": "not laid"})
+        if out:
+            files.discard(moved)
+        changed = {"refs": [part.GetReference()], "nets": sorted(own | set(f["nets"]))}
+        return {"board": out or moved, "changed": changed, "note": f"{part.GetReference()} shifted to make room, {len(nets)} net(s): {r['status']}"}
+    return L.Repair("parts", "make-room", run, kinds=COPPER)
+
+
 def today(cons, files, origin, budget):
     """The pieces this tree has."""
     seed = int(L.config(cons).get("seed", 1))
     report = kicad_reports(files)
     own = native_check(cons) or kicad_check(report, "drc", final=False)
     checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), kicad_check(report)]
-    repairs = [fit_silk(files, cons), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
-               push_parts(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
+    repairs = [fit_silk(files, cons), join_thermal(files, report), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
+               push_parts(files, cons, seed, budget), make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
     return L.Pieces(files, checks, repairs)
 
