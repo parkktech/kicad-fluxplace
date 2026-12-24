@@ -5,3 +5,7 @@ places components so routing falls out as a tree. Core is pcbnew-free and testab
 `kicad_io` is the only module that touches pcbnew.
 """
 __version__ = "0.30.0"
+
+from . import bytecode as _bytecode
+
+_bytecode.install()                   # every fluxplace process, workers included, imports pcbnew without compiling it again

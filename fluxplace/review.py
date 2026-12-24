@@ -2036,7 +2036,7 @@ def check_preroute(facts, spec, cons):
         found, _ = PR.run(RD.load(path), cons, spec, waivers=(), collide=True, surface=PR.surface_pins(path))
     except Exception as e:           # a gate that cannot run must say so, not crash the review
         return [_f(WARN, "PREROUTE_UNAVAILABLE", f"pre-route checks could not run: {e}")]
-    out = [dict(_f(x["level"], x["code"], x["msg"], refs=x["refs"]), **{k: x[k] for k in ("relevance", "pair_nets") if x.get(k)})
+    out = [dict(_f(x["level"], x["code"], x["msg"], refs=x["refs"]), **{k: x[k] for k in ("relevance", "pair_nets", "not_run") if x.get(k)})
            for x in found]
     codes = {f["code"] for f in out}
     try:                                                 # the coarse-route estimate predicts routing: on a routed board it is information
@@ -2407,9 +2407,10 @@ def check_silk(facts, cons, spec=None):
 
 
 def _waived(fnd, waivers):
-    """A waiver never applies to a footprint defect (FP_* / LANDPATTERN_*): fpcheck.REFUSED says why."""
+    """A waiver never applies to a footprint defect (FP_* / LANDPATTERN_*): fpcheck.REFUSED says why. Nor to a check that could not
+    run ("not_run"): nobody has seen what it would have found."""
     from . import fpcheck as FC
-    if FC.is_geometry(fnd["code"]):
+    if FC.is_geometry(fnd["code"]) or fnd.get("not_run"):
         return False
     for w in waivers or ():
         code, _, rx = w.partition(":")

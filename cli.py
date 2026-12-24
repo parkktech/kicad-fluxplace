@@ -9,7 +9,7 @@ Run with KiCad's python so pcbnew is importable, e.g.:
   PYTHONPATH=/usr/lib/python3/dist-packages /usr/bin/python3 cli.py place \
       --board board.kicad_pcb --strategy flux --rotate ortho --out out.kicad_pcb
 """
-import argparse, re, sys, os, subprocess
+import argparse, copy, re, sys, os, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fluxplace import graph as G, topology as T, placement as P
 
@@ -3419,10 +3419,15 @@ def cmd_pipeline(a):
         raise SystemExit(rc)
 
 
+def cmd_pour_island(a):
+    from fluxplace import pourisland         # pcbnew and numpy load here, not when the parser is built
+    return pourisland.cmd(a)
+
+
 def cmd_help_brief(a):
     """<= 15 lines per command from the live parser (all commands: one line each)."""
     from fluxplace import helpbrief as HB
-    print(HB.main_text(a.command))
+    print(HB.main_text(a.command, getattr(a, "parser", None)))
 
 
 def cmd_calls(a):
@@ -4109,8 +4114,15 @@ def build_parser():
 
     from fluxplace import hrcli as _hrcli
     _hrcli.register(sub)
-    from fluxplace import pourisland as _pourisland
-    _pourisland.add_parser(sub)
+    ppi = sub.add_parser("pour-island", help="join a same-net pour island with one guarded stitching via")
+    ppi.add_argument("board")
+    ppi.add_argument("--net", required=True)
+    ppi.add_argument("--out", default=None)
+    ppi.add_argument("--at", default=None, help="optional island-centre hint X,Y mm")
+    ppi.add_argument("--constraints", default=None)
+    ppi.add_argument("--report", default=None)
+    ppi.add_argument("--json", action="store_true")
+    ppi.set_defaults(fn=cmd_pour_island)
 
     pac = sub.add_parser("anchor-check",
                          help="evaluate every allowed rotation of each connector/module/socket "
@@ -4775,16 +4787,45 @@ def _guard_end(g, a, raised=False):
     return False
 
 
-def main(argv=None):
+def main(argv=None, parser=None):
+    """parser: one already built by build_parser(), for a server that runs many commands in one process."""
     from fluxplace import quietlog, calllog, procs
     procs.install()                              # atexit + SIGTERM/SIGHUP reap every child process group
     quietlog.install_stderr()                    # drop the repeated pcbnew assert line from fd 2 (FLUXPLACE_RAW_STDERR=1: off)
-    return calllog.run(_main, argv)              # one JSON line per call in .fluxplace/calls.jsonl
+    return calllog.run(lambda args: _main(args, parser), argv)              # one JSON line per call in .fluxplace/calls.jsonl
 
 
-def _main(argv=None):
-    ap = build_parser()
+def _own_defaults(a):
+    """Give the call its own copy of list and dict defaults, so a command cannot change the parser it came from."""
+    for k, v in vars(a).items():
+        if isinstance(v, (list, dict)):
+            setattr(a, k, copy.copy(v))
+
+
+# These answer without numpy and never load it. Everything else is a board command, one added tomorrow too (tests/test_startup_cache.py).
+NO_BOARD_CMDS = {"help-brief", "doctor", "mcp", "calls", "route-status", "versions start-context", "progress block", "progress show",
+                 "progress brief"}
+
+
+def _need_numpy(a):
+    """Modules load numpy at first use, often inside code that takes a failure for a check that found nothing. A broken numpy stops
+    the command here instead, before it judges or writes anything."""
+    cmd = a.cmd
+    if cmd in NO_BOARD_CMDS or f"{cmd} {getattr(a, 'vcmd', None) or getattr(a, 'action', None)}" in NO_BOARD_CMDS:
+        return
+    try:
+        import numpy  # noqa: F401
+    except Exception as e:                                # noqa: BLE001 - whatever a broken install raises
+        raise SystemExit(f"fluxplace {cmd}: numpy does not load in {sys.executable} ({type(e).__name__}: {e}); see `fluxplace doctor`")
+
+
+def _main(argv=None, parser=None):
+    ap = parser or build_parser()
     a = ap.parse_args(argv)
+    _own_defaults(a)
+    _need_numpy(a)
+    if a.cmd == "help-brief":
+        a.parser = ap
     from fluxplace import constraints as _CP, outputs as OUT
     _CP.set_project(getattr(a, "board", None) if isinstance(getattr(a, "board", None), str) else None)   # every C.load() finds the project's datasheets
     if a.cmd == "doctor" and getattr(a, "context", False):

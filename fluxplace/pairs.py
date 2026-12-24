@@ -23,7 +23,8 @@ import sys
 import time
 import uuid
 
-import numpy as np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 from . import pairgeo as G
 from . import pairlay as PL

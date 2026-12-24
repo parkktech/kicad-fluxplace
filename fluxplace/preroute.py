@@ -706,8 +706,10 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     try:
         from . import escres as ER
         f += ER.findings(B, cons, spec, cls) if escape else []      # escape=False: the same score, seconds faster (wlrefine.py)
-    except Exception as e:           # a gate that cannot run says so
-        f.append(_f(WARN, "PLACE_ESCAPE_UNRESERVED", f"escape reservation could not run: {e}"))
+    except ImportError:                                  # a broken installation is no finding of this board
+        raise
+    except Exception as e:                               # noqa: BLE001 - a check that could not run is never a pass, and no waiver covers it
+        f.append({**_f(FAIL, "PLACE_ESCAPE_UNRESERVED", f"escape reservation could not run: {type(e).__name__}: {e}"), "not_run": True})
     cg = congestion(B, cls, cons)
     f += congestion_findings(cg, cons)
     if cg.get("outside_refs"):
