@@ -317,7 +317,7 @@ class Layout:
         k = 0
         for g in sc["gfx"]:
             for poly in g["polys"]:
-                self.gfx[g["side"]].add(k, _aabb(poly), (g["owner"], poly))
+                self.gfx[g["side"]].add(k, _aabb(poly), (g["owner"], poly, g.get("inner") or ()))
                 k += 1
 
     def add_text(self, t, quad=None):
@@ -376,7 +376,9 @@ class Layout:
         for key, (t, tq) in self.texts[side].query(gb):
             if key != self_id and _quads_overlap(g, tq):
                 res.setdefault("SILK_OVERLAP", []).append(("text", t["id"]))
-        for _, (go, poly) in self.gfx[side].query(gb):
+        for _, (go, poly, inner) in self.gfx[side].query(gb):
+            if any(all(_inside_poly(c, h) for c in g) for h in inner):
+                continue                                  # wholly inside an unfilled outline: no ink touches
             if owner and go == owner:
                 if _quad_poly(g, poly, gb):
                     soft["own_gfx"] += 1
@@ -632,6 +634,10 @@ def check(sc, cfg, side="both"):
             elif code == "SILK_UNDER_PART":
                 out.append(_fnd(code, f"{lab} {where} {soft['under'] * 100:.0f}% inside the courtyard of {who[0]}",
                                 [own, who[0]], t["id"], x, y))
+        if soft["own_gfx"] and t["kind"] == "ref":
+            f = _fnd("SILK_OVERLAP", f"{lab} {where} runs over the silk outline of its own part", [own], t["id"], x, y)
+            f["level"] = WARN
+            out.append(f)
         if t["h"] < cfg["min_height_mm"] - 1e-6 or t["t"] < cfg["min_stroke_mm"] - 1e-6:
             out.append(_fnd("SILK_TOO_SMALL", f"{lab} {where} height {t['h']:.2f} mm / stroke {t['t']:.2f} mm "
                             f"(min {cfg['min_height_mm']:g} / {cfg['min_stroke_mm']:g})", [own], t["id"], x, y))

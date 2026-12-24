@@ -12,6 +12,7 @@ import pcbnew
 
 mm = pcbnew.ToMM
 ERR = 15000                                   # nm, polygon approximation error
+TEXT_ERR = 2000                               # nm, the same for text strokes
 MARK = "@@SILK@@"
 
 
@@ -51,7 +52,7 @@ def _ink(t):
     """Ink bounding box of a text in the text's own frame (angle 0), relative to its position, mm:
     (x0, y0, x1, y1) or None for blank text."""
     ps = pcbnew.SHAPE_POLY_SET()
-    t.TransformTextToPolySet(ps, 0, ERR, pcbnew.ERROR_INSIDE)
+    t.TransformTextToPolySet(ps, 0, TEXT_ERR, pcbnew.ERROR_OUTSIDE)        # never smaller than the ink KiCad's check measures
     if ps.OutlineCount() == 0:
         return None
     bb = ps.BBox()
@@ -119,10 +120,15 @@ def _text(t, kind, owner, side):
             "pos": _p(pos), "quad": corners, "model": model}
 
 
-def _shape_poly(item, layer):
+def _shape_rings(item, layer):
+    """(outlines, holes) of a graphic: the inside of an unfilled circle or rectangle is a hole, not ink."""
     ps = pcbnew.SHAPE_POLY_SET()
-    item.TransformShapeToPolygon(ps, layer, 0, ERR, pcbnew.ERROR_INSIDE)
-    return _outer(ps)
+    item.TransformShapeToPolygon(ps, layer, 0, TEXT_ERR, pcbnew.ERROR_OUTSIDE)
+    return _outer(ps), [r["pts"] for r in _rings(ps) if r["hole"] and len(r["pts"]) >= 3]
+
+
+def _shape_poly(item, layer):
+    return _shape_rings(item, layer)[0]
 
 
 def scene(path):
@@ -176,9 +182,9 @@ def scene(path):
                     part["silk_gfx"] += 1
                     part["silk_marks"] += 1
             else:
-                polys = _shape_poly(g, g.GetLayer())
+                polys, inner = _shape_rings(g, g.GetLayer())
                 if polys:
-                    out["gfx"].append({"owner": ref, "side": lay, "polys": polys, "gi": gi, "mark": _is_mark(g)})
+                    out["gfx"].append({"owner": ref, "side": lay, "polys": polys, "inner": inner, "gi": gi, "mark": _is_mark(g)})
                 if lay == fside:
                     part["silk_gfx"] += 1
                     if g.GetClass() == "PCB_SHAPE" and g.GetShapeStr() in ("Circle", "Polygon", "Arc"):

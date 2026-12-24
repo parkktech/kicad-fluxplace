@@ -483,3 +483,47 @@ def test_both_strokes_of_a_plus_are_nudged_together(tmp_path):
     it = res["plan"]["@gfxmove:U9"]["items"]
     assert len(it) == 2 and len({tuple(d) for d in it.values()}) == 1, it
     assert not [x for x in a if x["code"] == "SILK_OVER_PAD" and x["msg"].startswith("U9 ")]
+
+
+# ------------------------------------------------------------------ the same answer as KiCad's own check
+def _line(x0, y0, x1, y1, w=0.12):
+    return (f'(fp_line (start {x0} {y0}) (end {x1} {y1}) (stroke (width {w}) (type solid)) (layer "F.SilkS"))')
+
+
+def _circle(r, w=0.12):
+    return f'(fp_circle (center 0 0) (end {r} 0) (stroke (width {w}) (type solid)) (fill none) (layer "F.SilkS"))'
+
+
+def _kicad(p):
+    out = p + ".json"
+    r = subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "--severity-all", "--output", out, p], capture_output=True)
+    if not os.path.exists(out):
+        pytest.skip("kicad-cli gave no report: " + r.stderr.decode()[-200:])
+    return sum(v["type"] == "silk_overlap" for v in json.load(open(out))["violations"])
+
+
+@pytest.mark.parametrize("gap", [1.06, 1.08, 1.10, 1.12])
+def test_texts_kicad_calls_overlapping_are_never_missed(tmp_path, gap):
+    p = brd(tmp_path, part("R8021", 10, 10, ref_at=(8, 0)) + part("R8027", 10, 16, ref_at=(8, -6 + gap)))
+    if _kicad(p):
+        assert codes(p)[3]["SILK_OVERLAP"] >= 1
+
+
+def test_a_reference_over_its_own_outline_is_reported(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, -2), extra=_line(-2, -2, 2, -2)))
+    assert _kicad(p) >= 1
+    f = [x for x in codes(p)[2] if x["code"] == "SILK_OVERLAP"]
+    assert f and all(x["level"] == SK.WARN for x in f)
+
+
+def test_a_reference_inside_its_own_open_circle_is_clear(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, 0), ref_h=0.8, pads=False, extra=_circle(2.5)))
+    assert _kicad(p) == 0
+    assert codes(p)[3]["SILK_OVERLAP"] == 0
+
+
+def test_the_fit_moves_a_reference_off_its_own_outline(tmp_path):
+    p = brd(tmp_path, part("R1", 10, 10, ref_at=(0, -2), extra=_line(-2, -2, 2, -2)))
+    q = str(tmp_path / "o.kicad_pcb")
+    SK.fix_board(p, q)
+    assert _kicad(q) == 0
