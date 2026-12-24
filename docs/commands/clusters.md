@@ -11,6 +11,8 @@ treated as rail decoupling. A rail cap is never handed to an arbitrary far IC. A
 part whose two pads reach two ICs is a chain link, not support. `route-diagnose`
 `FAR_SUPPORT_PART` uses the same ownership (it used to blame the nearest IC).
 
+`[lock.at]` rows are applied first, and parts in `[placement] fixed` stay where they are.
+
 `--apply` re-seats only the parts beyond their limit (switch-node 6 mm, bypass
 3 mm, crystal 8 mm, other 5 mm; `--all` re-seats everything, `--guess` includes
 guessed owners), ICs never move. A part keeps its footprint; origin and rotation

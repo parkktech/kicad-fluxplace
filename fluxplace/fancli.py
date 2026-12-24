@@ -8,6 +8,7 @@ MODULES += ("joingaps",)
 MODULES += ("intent", "intentdraft")          # placement intent: gate + draft (docs/INTENT.md)
 MODULES += ("wlrefine",)
 MODULES += ("placementcheck",)                # keep-out / hardware / module rule report (docs/commands/placement-check.md)
+MODULES += ("workorders",)                    # work plan/claim/submit/merge (docs/commands/work.md)
 MODULES += ("thermal",)                       # [thermal.NAME]: locked GND vias + rule area (pre), mask opening (post)
 MODULES += ("blocks",)
 MODULES += ("fpcheck",)                     # fp-check: footprint geometry + pad table (docs/commands/fp-check.md)                        # functional-block inventory (fluxplace/blocks.py)                      # wire-length refinement of a legal placement

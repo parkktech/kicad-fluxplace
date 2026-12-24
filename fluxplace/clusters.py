@@ -861,7 +861,8 @@ def reseat(B, cl, everything=False, guess=False, bounds=None, log=None, isolate=
     """Seat the far support parts of every cluster around their ICs (ICs never
     move). Mutates the board model B as it goes so later clusters see earlier
     moves. Parts already within their limit stay put unless `everything`;
-    guessed ownership (`spread`) is skipped unless `guess`. -> {ref: (x, y, angle)}"""
+    guessed ownership (`spread`) is skipped unless `guess`; the caller leaves the parts of `[placement] fixed`
+    out with `only` (only a footprint's own lock is seen here). -> {ref: (x, y, angle)}"""
     allm = {}
     for c in cl:
         sup = [s for s in c["supports"]

@@ -360,8 +360,11 @@ def cmd_pcbway(a):
 
 def _routable_place(a, board_in, board_out):
     """Connection-driven placement on the text model; returns (moves, before, after)."""
-    from fluxplace import routediag as RD, routable as RB, boardwrite as BW, preroute as PR
+    from fluxplace import routediag as RD, routable as RB, boardwrite as BW, preroute as PR, lockat as LA
     cons, spec = _text_ctx(a)
+    if LA.rows(cons):                               # the written positions first: everything else is placed around them
+        import tempfile
+        board_in = LA.stage(board_in, cons, tempfile.mkdtemp(prefix="lock-"), "place")
     B0 = RD.load(board_in)
     f0, c0 = PR.run(B0, cons, spec)
     from fluxplace import intent as IT              # --- intent: hard items seated and held before the placer runs
@@ -2483,9 +2486,13 @@ def _text_ctx(a):
 
 def cmd_clusters(a):
     """IC support clusters; --apply re-seats far support parts, ICs never move."""
-    from fluxplace import routediag as RD, clusters as CL, boardwrite as BW
+    from fluxplace import routediag as RD, clusters as CL, boardwrite as BW, lockat as LA
     cons, spec = _text_ctx(a)
-    B = RD.load(a.board)
+    src = a.board
+    if a.apply and a.out and LA.rows(cons):
+        import tempfile
+        src = LA.stage(src, cons, tempfile.mkdtemp(prefix="lock-"), "clusters")
+    B = RD.load(src)
     cl, links = CL.build(B, cons, spec)
     far0 = CL.far_parts(cl)
     print(CL.format_text(cl, links))
@@ -2502,12 +2509,12 @@ def cmd_clusters(a):
     fx = RB._fixed_set(B, cons)
     iss0, org = LGL.issue_set(B, cons, fx), LGL.origin_of(B)
     left = []
-    moves = CL.reseat(B, cl, everything=a.all, guess=a.guess, bounds=(x0 + 0.2, y0 + 0.2, x1 - 0.2, y1 - 0.2),
+    moves = CL.reseat(B, cl, everything=a.all, guess=a.guess, only=set(B["parts"]) - set(fx), bounds=(x0 + 0.2, y0 + 0.2, x1 - 0.2, y1 - 0.2),
                       log=print, legal=L, strict=not a.best_effort, left=left)
     rev, whole = LGL.self_audit(B, cons, fx, iss0, org, log=print)
     if rev:
         moves = LGL.moves_since(B, org)
-    BW.move_file(a.board, a.out, moves)
+    BW.move_file(src, a.out, moves)
     cl2, _ = CL.build(B, cons, spec)
     after = LGL.Legal(B, cons, RB._fixed_set(B, cons)).issues()
     new = {k: sorted(set(after[k]) - set(before[k])) for k in after}

@@ -553,6 +553,18 @@ def _spiral(radius, step):
     return [(dx, dy) for d, dx, dy in sorted(pts) if d <= radius + 1e-9]
 
 
+def _seats_near(B, x0, y0, step, turns, turn_cost=1.0, reach=60.0):
+    """[(cost, x, y, turn)] round (x0, y0), nearest first. A part that stands off the board reaches the whole board, from the nearest point
+    of the outline: the way there is not part of the cost."""
+    bx0, by0, bx1, by1 = B["bbox"]
+    ox, oy = min(max(x0, bx0), bx1), min(max(y0, by0), by1)
+    if (ox, oy) == (x0, y0):
+        return [(math.hypot(dx, dy) + (turn_cost if dth else 0.0), x0 + dx, y0 + dy, dth) for dth in turns for dx, dy in _spiral(min(B["diag"], reach), step)]
+    nx, ny = int((bx1 - bx0) / step), int((by1 - by0) / step)
+    return [(math.hypot(bx0 + i * step - ox, by0 + j * step - oy) + (turn_cost if dth else 0.0), bx0 + i * step, by0 + j * step, dth)
+            for dth in (0, 90, 180, 270) for i in range(nx + 1) for j in range(ny + 1)]
+
+
 class Seater:
     """Seats the hard intent on the board model `B` (mutated). After `run()`: `held` (refs to hold from now on), `bodies`
     (rigid groups of movable parts), `moves` ({ref: (x, y, angle)} that changed), `notes`."""
@@ -810,24 +822,35 @@ class Seater:
             order = ([(ch[i], ch[i - 1]) for i in range(1, len(ch))] if base is None else
                      [(ch[i], ch[i - 1]) for i in range(base + 1, len(ch))] + [(ch[i], ch[i + 1]) for i in range(base - 1, -1, -1)])
             share = n["max"] / max(1, len(ch) - 1)
+            total = 0.0
             for b, a in order:
                 d = self.pull(b, a, share)
+                total += d
                 if base is not None:
                     self.hold(self.unit(b), f"{n['name']}: {b} seated {d:.1f} mm from {a}")
-            if base is None:
+            if base is None and total > n["max"] + 1e-6:
+                self.notes.append(f"{n['name']}: {' - '.join(ch)} {total:.1f} mm, limit {n['max']:g}: not made one body, the search brings them together")
+            elif base is None:
                 refs = sorted({r for c in ch for r in self.unit(c)})
                 self.bodies.append((n["name"], refs))
                 self.notes.append(f"{n['name']}: {' - '.join(ch)} made one rigid body ({len(refs)} parts), no member is held")
         else:
             to = n["to"]
+            far, met = [], []
             for r in n["refs"]:
                 d = self.pull(r, to, n["max"])
                 if to in sol:
                     self.hold(self.unit(r), f"{n['name']}: {r} seated {d:.1f} mm from {to}")
-            if to not in sol:
-                refs = sorted({x for c in [to] + n["refs"] for x in self.unit(c)})
+                elif d > n["max"] + 1e-6:
+                    far.append(f"{r} {d:.1f} mm")
+                else:
+                    met.append(r)
+            if far:                                 # a distance that is broken now must not be frozen: these stay free, their pull to the pin is in the search's cost
+                self.notes.append(f"{n['name']}: {', '.join(far)} from {to}, limit {n['max']:g}: not made one body, the search brings them together")
+            if to not in sol and met:
+                refs = sorted({x for c in [to] + met for x in self.unit(c)})
                 self.bodies.append((n["name"], refs))
-                self.notes.append(f"{n['name']}: {', '.join(n['refs'])} + {to} made one rigid body, not held")
+                self.notes.append(f"{n['name']}: {', '.join(met)} + {to} made one rigid body, not held")
 
     def evict(self, only=None):
         """movable parts that now sit on a held part, in a forbidden zone or too close to a held part move to the nearest
@@ -871,8 +894,7 @@ class Seater:
                 r = ic
             unit = [u for u in self.unit(r, alone=r in self.owner) if u not in cl]
             x0, y0 = self.parts[r]["pos"]
-            cands = [(math.hypot(dx, dy) + (1.0 if dth else 0.0), x0 + dx, y0 + dy, dth) for dth in (0, 90)
-                     for dx, dy in _spiral(min(self.B["diag"], 60.0), 0.5 if len(unit) == 1 else 1.0)]
+            cands = _seats_near(self.B, x0, y0, 0.5 if len(unit) == 1 else 1.0, (0, 90))
             if self.take(unit, r, cands, kinds=("away", "region", "group"), limit=30000, ghosts=False) or \
                     self.take(unit, r, cands, kinds=("away", "region", "group"), limit=30000, ghosts=True):
                 done += 1
@@ -925,7 +947,7 @@ class Seater:
             cl, _ = CL.build(self.B, self.cons, self.spec)
             self.refresh()
             bounds = (x0 + 0.2, y0 + 0.2, x1 - 0.2, y1 - 0.2)
-            mv = CL.reseat(self.B, cl, bounds=bounds, legal=self.L, strict=True)
+            mv = CL.reseat(self.B, cl, only=set(self.parts) - self.solid(), bounds=bounds, legal=self.L, strict=True)   # a fixed part stays where it is
             spread = {s["ref"] for c in cl for s in c["supports"] if s["how"] == "spread" and s["dist"] > s["limit"]
                       and s["ref"] not in self.solid()}
             if spread:                              # rail caps near no IC pin at all: seated at the pin they are assigned to
@@ -958,8 +980,7 @@ class Seater:
             a = self.parts[ic]
             if not self.legal(unit, self.poses(unit, ic, a["pos"][0], a["pos"][1], 0), ghosts=False):
                 x0, y0 = a["pos"]
-                cands = [(math.hypot(dx, dy) + (1.0 if dth else 0.0), x0 + dx, y0 + dy, dth) for dth in (0, 90, 180, 270)
-                         for dx, dy in _spiral(min(self.B["diag"], 60.0), 1.0)]
+                cands = _seats_near(self.B, x0, y0, 1.0, (0, 90, 180, 270))
                 if not self.take(unit, ic, cands, kinds=("away", "region", "group"), limit=6000, ghosts=False):
                     stuck.append(ic)
             n_cells += 1
@@ -1145,9 +1166,11 @@ def cmd_intent(a):
     if a.apply:
         if not a.out or os.path.abspath(a.out) == os.path.abspath(a.board):
             raise SystemExit("intent --apply needs --out (the input board is never overwritten)")
-        B = RD.load(a.board)
+        from . import lockat as LA
+        src = LA.stage(a.board, cons, os.path.splitext(a.out)[0] + ".work", "intent")
+        B = RD.load(src)
         st = Seater(B, cons, spec).run()
-        BW.move_file(a.board, a.out, st.moves, post=False)
+        BW.move_file(src, a.out, st.moves, post=False)
         S.mark(a.out)
         print(f"intent --apply: {len(st.moves)} part(s) moved, {len(st.held)} held; wrote {a.out}")
         for n in st.notes:

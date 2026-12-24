@@ -2,7 +2,7 @@
 
 ```
 fluxplace floorplan BOARD --constraints C [--spec S] --out O [--grow L,R,T,B] [--size] [--max-grow 10]
-                    [--iters 4000] [--rounds 3] [--seed 1] [--start both|construct|source] [--step 1.0]
+                    [--iters 4000] [--rounds 3] [--seed 1] [--start both|construct|source] [--step 1.0] [--jobs N]
 ```
 Places the modules of `fluxplace modules` as rigid blocks (translate, rotate 0/90/180/270; side flips are not searched) on the
 outline; fixed modules are held. Hard: every member legal by `legality.Legal`, and no block sits on another block's claimed
@@ -20,6 +20,28 @@ Channel overflow (plan-route) is reported by `plan-route` on the result, not sea
 
 Before the search the main parts are listed (`placed first: ...`, also `placed_first` in the JSON). `floorplan` and `modules` stop with the
 question `main-parts` (exit 3) when there is nothing to build around: see `questions.md`; for a part of a larger board: `floorplan-check.md`.
+
+## Explicit positions first (`[lock.at]`; `fluxplace/lockat.py`)
+`[lock.at] REF = [x, y, "F"|"B", angle]` rows are applied before anything is searched: the parts are moved on a copy and held there, also
+when they stood off the board. `intent --apply`, `clusters --apply` and `place --strategy routable` do the same. With `--grow` the board
+grows first, so a row may lie in the new part. When a board with copper only gets new parts, its placed parts are not moved.
+The small parts of a held chip are seated at its pins and written with it. A part listed in `[placement] fixed` is never re-seated.
+
+## Main parts first (`[placement] main_first`; `fluxplace/mainfirst.py`)
+`main_first = true`: connectors, modules, the main chip and the largest other parts (until half of the courtyard area is covered, 60 at
+most) are floorplanned alone, each with room for the small parts of its circuit. They are then held while the rest is placed.
+`main_first = ["U1", "L3"]` names the parts. `[placement.arrangement.NAME] REF = [x, y, "F"|"B", angle]` is an arrangement you wrote:
+no search. Several arrangements are compared only with `--jobs`; without it the first is used. Off by default.
+
+Parts that stand off the board are brought in before the search, largest module first, from anywhere on the board and in all four turns.
+A hard `[[intent.near]]` distance that is broken at the start is not frozen into a rigid body: the search brings the parts together.
+
+## Many tries side by side (`--jobs N`; `fluxplace/placesearch.py`)
+A try is an arrangement, a start and a seed. `[floorplan] tries` (16) sets how many there are; N only sets how many run at once, so the
+result is the same for every N and on every machine. Round 1 runs all tries with a tenth of `--iters`; round 2 runs the best quarter in
+full (at least one of every arrangement that was legal) and the usual judge picks the winner. Each try writes `TAG.log` in the work folder;
+the table is `search` in `<out>.floorplan.json`. Without `--jobs` the search is the single one described above.
+`--size` still tries one size after the other; only the tries of one size run side by side. To split a board between agents: [work.md](work.md).
 
 ## Block-first placement (`[placement] use_blocks = true`; `fluxplace/blockplan.py`)
 The annealing accepts legal moves only, and on a half-full board nearly no large move is legal (measured: 101 of 1500 tries on a

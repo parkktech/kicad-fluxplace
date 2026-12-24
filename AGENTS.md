@@ -24,13 +24,14 @@ Start: `fluxplace versions start-context`. Never script placement, copper or che
 | area budget | `floorplan-check BOARD` | `--constraints --spec` |
 | silk | `silk BOARD` | `--fix --out O` |
 | templates | `templates BOARD` | `--constraints --spec --out O` |
+| several agents | `work plan claim submit merge` | work.md |
 | rotate connectors | `anchor-check BOARD` | `--apply --out OUT` |
 | IC supports | `clusters BOARD` | `--apply --out OUT` |
-| place | `place --board B --strategy routable --out O` | `--constraints --spec --objective plan` |
+| place | `place --board B --strategy routable --out O` | `--objective plan` |
 | why not routed | `route-diagnose BOARD` | `--log --nets a,b --constraints --spec` |
 | last open nets | `open-nets window probe lay shove session` | `docs/AI-FINISH.md` |
-| wait for a router | `route-wait STATUS`, `route-status` | `--timeout S --until done\|stall` |
-| review | `--no-sourcing review --board B` | `--spec --no-api --waive --fail-on` |
+| wait for a router | `route-wait STATUS`, `route-status` | `--timeout S` |
+| review | `--no-sourcing review --board B` | `--spec --waive` |
 | tuning | `tune --board B --out O` | `--constraints` |
 | part count | `bom-opt --spec S` | `--constraints` |
 | docs/sourcing | `spec-check`, `sourcing`, `datasheets` | `--no-api` offline |

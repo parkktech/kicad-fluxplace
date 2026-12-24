@@ -42,7 +42,8 @@ takes only an ORDER hint from the plan (`[route] plan_map`, docs/commands/route.
 - Before a placement or routing run, read `docs/ROUTING-PLAYBOOK.md`: order of work, repair ladder, known limits.
 
 1. **One board owner at a time.** Exactly one agent writes a given board or workdir. Stages are sequential;
-   never run two stages, or two pipelines, on the same `W`. Parallel exploration copies the board to its own `W`.
+   never run two stages, or two pipelines, on the same `W`. Parallel exploration copies the board to its own `W`;
+   parallel placement uses work orders (below).
 2. **Never poll logs.** No `tail`, `grep`, `sleep` loops on router logs (one agent made 292 calls that way).
    Use `fluxplace route-status STATUS` (one line) or `fluxplace route-wait STATUS --timeout 900 [--until stall]`
    (blocks, one line plus the result and diagnosis paths). The `route` stage already waits internally.
@@ -129,6 +130,27 @@ run stage-group brief -> read its report + `fluxplace pipeline --workdir W --sta
   fail    -> stop at the first fail, forward the `next` items (with numbers) to the human
 ```
 Give each subagent only its brief and `W`; do not forward earlier stages' transcripts.
+
+## Several agents on one board (placement)
+
+First one agent places the main parts (`[lock.at]`, or `floorplan` with `[placement] main_first`). Then the rest is split by area:
+
+| role | does | writes |
+|---|---|---|
+| planner | `fluxplace work plan BOARD --constraints C --spec S --workdir W --areas K` (or `[work.area.NAME]` in C) | `W` |
+| worker, one per area | `work claim W --next --by NAME`, the commands in `order.json`, `work submit W AREA --by NAME --board RESULT` | its own order folder |
+| checker | reads the submitted boards and the figures; another agent than the worker | nothing |
+| merger | `work merge W --out O`: all areas on one copy, checked as a whole board, written only when it passes | `O` |
+| owner (a person) | answers the questions `work status W` lists, each once for all orders | the constraints |
+
+A worker never moves a part outside its order (`submit` refuses it) and never answers a question. Worker brief:
+```
+You are worker <NAME> on <W>. Run: fluxplace work claim <W> --next --by <NAME>. Read only the order.json it names.
+Run its commands in order. Work only in that folder. Exit 3: stop and report the question ids. Submit with its `finish.submit` line.
+Refused: read the reasons, correct, submit once more; refused again: `work release` and report the reasons.
+Report in under 8 lines: area, figures of `work submit`, questions.
+```
+One agent alone uses the cores with `floorplan --jobs N` instead. Routing is not split: one owner, `route`. `docs/commands/work.md`.
 
 ## Exit code 3 = open questions
 A stage (or `pipeline`) that exits 3 has questions in `<board>.questions.json` and wrote nothing. Relay them to the user and wait;

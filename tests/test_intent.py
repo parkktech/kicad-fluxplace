@@ -238,6 +238,14 @@ def test_decap_limit_is_a_hard_gate_with_offenders_and_the_engine_reseats(tmp_pa
     assert "C411" in S.moves and [x for x in IT.check(B, cons) if "decoupling" in x["name"]][0]["met"] is True
 
 
+def test_a_support_part_listed_as_fixed_is_not_reseated(tmp_path):
+    cons = {"intent": {}, "placement": {"fixed": ["C411"]}}
+    B = load(tmp_path, _ic_with_caps(far=True))
+    p0 = tuple(B["parts"]["C411"]["pos"])
+    S = IT.Seater(B, cons).run()
+    assert "C411" not in S.moves and tuple(B["parts"]["C411"]["pos"]) == p0
+
+
 # ------------------------------------------------------------------ connectors
 def test_connector_entry_from_name_geometry_and_declaration(tmp_path):
     body = (conn("J1", 20, 20, "USB_C_Receptacle_Horizontal", court=(-2, -2, 5, 2)) + conn("J2", 40, 20, "PinHeader_1x03_Vertical") +

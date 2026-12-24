@@ -2161,26 +2161,7 @@ def _stamp_not_ready(stage_dir, reasons):
 
 def _apply_lock_at(a, work, board):
     from . import lockat as LA, constraints as C_
-    cons = C_.load(a.constraints)
-    if not LA.rows(cons):
-        return board
-    from . import incplace as IP, routediag as RD
-    det = IP.detect(RD.load(board), cons)
-    if det["incremental"] and det["drift"]:         # a routed board with new parts: a locked part is never moved (its copper stays)
-        raise SystemExit("pipeline: REFUSED: [lock.at] would move locked part(s) of a board with copper: "
-                         + ", ".join(f"{r} ({p[0]:.2f},{p[1]:.2f}) -> ({q[0]:.2f},{q[1]:.2f})" for r, p, q in det["drift"][:6]))
-    out = os.path.join(work, "0-lock", "board.kicad_pcb")
-    try:
-        moved = LA.apply(board, out, cons)
-    except LA.LockError as e:
-        raise SystemExit(f"pipeline: {e}")
-    if not moved:
-        return board
-    _sidecar(board, out)
-    print("pipeline: [lock.at] moved " + ", ".join(f"{r} ({x0:.2f},{y0:.2f})->({x1:.2f},{y1:.2f})" for r, (x0, y0), (x1, y1) in moved), flush=True)
-    from . import questions as QS
-    QS.inherit(board, out)
-    return out
+    return LA.stage(board, C_.load(a.constraints), os.path.join(work, "0-lock"), "pipeline", name="board", copy=_sidecar)
 
 
 _EV_ENV = ("FLUXPLACE_EVENTS", "FLUXPLACE_RUN", "FLUXPLACE_STAGE", "FLUXPLACE_NESTED", "FLUXPLACE_ROUTER_DIR", "FLUXPLACE_ROUTER_PY")
