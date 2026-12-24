@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-import numpy as np
+from .lazynumpy import np
 
 SRC = r"""
 #include <stdint.h>

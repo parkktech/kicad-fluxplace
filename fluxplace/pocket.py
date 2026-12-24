@@ -13,13 +13,13 @@ Pad shapes are exact for rect / oval / circle (roundrect is taken as a rect: con
 escape reservation (escres.py).  Pure numpy; no pcbnew."""
 import math
 
-import numpy as np
+from .lazynumpy import np
 
 from . import routeaudit as RA
 from .geom import MASK_MARGIN
 
 CAP = 3.0                      # distances are clipped here (mm)
-INF = np.float32(1e9)
+INF = 1e9                     # exact in float32: the distance arrays stay float32
 
 
 def _rot(dx, dy, ang):

@@ -12,7 +12,7 @@ kept, so a rejected move costs almost nothing.  `Net.count()` is an integer equa
 """
 import math
 
-import numpy as np
+from .lazynumpy import np
 
 EPS = 1e-9            # orientation tolerance, relative to the two edge lengths (sine of the angle)
 Q = 1e6               # distances equal to the nanometre are a tie

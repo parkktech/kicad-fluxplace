@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 
-import numpy as np
+from .lazynumpy import np
 
 from . import pairgeo as G
 from . import pairlay as PL

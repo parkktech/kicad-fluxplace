@@ -18,12 +18,14 @@ subprocess.
 """
 
 import glob
+import hashlib
 import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 # --------------------------------------------------------------------------
 # The registry.
@@ -192,6 +194,40 @@ def find_freerouting():
     return max(candidates, key=version) if candidates else None
 
 
+def _version_note(exe):
+    """Where the version of this exact kicad-cli file is remembered."""
+    st = os.stat(exe)
+    base = os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
+    key = hashlib.sha1(repr((os.path.realpath(exe), st.st_mtime_ns, st.st_ctime_ns, st.st_size)).encode()).hexdigest()[:12]
+    return os.path.join(base, f"kicad-cli-{key}.version")
+
+
+def known_kicad_cli_version(binary="kicad-cli"):
+    """kicad_cli_version(), asked once per installed file: starting kicad-cli costs more than the rest of an MCP start."""
+    exe = shutil.which(binary)
+    if not exe:
+        return None
+    note = _version_note(exe)
+    try:
+        with open(note) as fh:
+            major, minor = fh.read().split()
+        return int(major), int(minor)
+    except (OSError, ValueError):
+        pass
+    ver = kicad_cli_version(binary)
+    settled = time.time() - os.stat(exe).st_mtime > 2      # a file written this moment may change again within the clock's tick
+    if ver and settled:
+        try:
+            os.makedirs(os.path.dirname(note), exist_ok=True)
+            tmp = f"{note}.{os.getpid()}"
+            with open(tmp, "w") as fh:
+                fh.write("%d %d" % ver)
+            os.replace(tmp, note)
+        except OSError:
+            pass
+    return ver
+
+
 def kicad_cli_version(binary="kicad-cli"):
     """(major, minor) of the kicad-cli on PATH, or None."""
     exe = shutil.which(binary)
@@ -207,7 +243,7 @@ def kicad_cli_version(binary="kicad-cli"):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def check_one(req):
+def check_one(req, cli_version=None):
     """-> dict(key, label, tier, ok, detail, fixable)."""
     kind, ok, detail = req["kind"], False, ""
 
@@ -221,7 +257,7 @@ def check_one(req):
         ok = path is not None
         detail = path or "not on PATH"
         if ok and req["key"] == "kicad-cli":
-            ver = kicad_cli_version(req["binary"])
+            ver = (cli_version or kicad_cli_version)(req["binary"])
             if ver:
                 detail += "  (v%d.%d)" % ver
                 if ver < KICAD_MIN:
@@ -288,7 +324,9 @@ def pip_installable(results=None):
 
 
 def blocking(results=None):
-    """Core misses — the suite genuinely cannot run."""
+    """Core misses — the suite genuinely cannot run. Without results only the core rows are checked."""
+    if results is None:
+        results = [check_one(r, known_kicad_cli_version) for r in REQUIREMENTS if r["tier"] == "core"]
     return missing(results, tiers=("core",))
 
 

@@ -26,7 +26,7 @@ import json
 import math
 import os
 
-import numpy as np
+from .lazynumpy import np
 
 from . import constraints as C
 from . import geom as GM

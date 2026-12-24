@@ -12,7 +12,7 @@ Nothing here knows a board: sizes come from the caller's rules, obstacles from t
 import heapq
 import math
 
-import numpy as np
+from .lazynumpy import np
 
 from . import pairgeo as G
 from . import pairpath as PP
