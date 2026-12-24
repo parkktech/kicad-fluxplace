@@ -444,6 +444,38 @@ def test_a_load_names_its_own_peak_in_its_row_of_the_constraints(tmp_path):
     assert [r[4:] for r in rows if r[2] == first["to"]] == [["9.0000"]] and all(len(r) == 4 for r in rows if r[2] != first["to"])
 
 
+def test_the_plan_sizes_a_branch_for_the_peak_its_own_loads_declare(tmp_path):
+    """Three loads in a row, 10.5 A that last and 25 A for 0.1 s.  The measurement counts the whole peak on the way to a load
+    unless every load behind declares its own; the plan took the whole peak for every branch all the same and asked the last
+    branch of 1.5 A for the copper of 25 A, which no load there can draw.  The widths are reckoned here from the two laws."""
+    rise, oz, secs = 10.0, 2.0, 0.1
+    warm = lambda amps, mm: (amps / (0.024 * (mm * oz * 0.035 / 0.0254 ** 2) ** 0.725)) ** (1 / 0.44)                 # noqa: E731
+    jump = lambda top, last, mm: 1.41 * 1.72e-5 * (top ** 2 - last ** 2) * secs / (3.45e-3 * (mm * oz * 0.035) ** 2)   # noqa: E731
+
+    def width(last, top):
+        lo, hi = 0.01, 200.0
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if warm(last, mid) + jump(max(top, last), last, mid) <= rise else (mid, hi)
+        return hi
+
+    def needs(name, own):
+        (tmp_path / name).mkdir()
+        board, c = SB.tree(tmp_path / name)
+        c["power"]["VP"].update(peak_a=25, peak_s=secs)
+        for row, a in zip(c["dcdrop"], own):
+            if a:
+                row["peak_a"] = a
+        return [e["need"] for e in branches(solve(tmp_path / name, (board, c))[0])]
+
+    whole = [width(a, 25) for a in (10.5, 4.5, 1.5)]
+    assert needs("none", (0, 0, 0)) == pytest.approx(whole, abs=0.03) and whole[2] > 3 * width(1.5, 2)
+    assert needs("first", (12, 0, 0)) == pytest.approx(whole, abs=0.03)                 # one load behind every branch declares none
+    assert needs("last", (0, 0, 2)) == pytest.approx(whole[:2] + [width(1.5, 2)], abs=0.03)
+    assert needs("all", (12, 5, 2)) == pytest.approx([width(10.5, 19), width(4.5, 7), width(1.5, 2)], abs=0.03)
+    assert needs("above", (20, 9, 2)) == pytest.approx([width(10.5, 25), width(4.5, 11), width(1.5, 2)], abs=0.03)   # never above the supply's
+
+
 def plates(amps):
     """A pad on the front and one on the back, joined by four barrels: each lies between the same two potentials."""
     vias = "".join(f"VIA V {x} {y} 0.6 0.3 F.Cu B.Cu\n" for x in (12, 18) for y in (12, 18))

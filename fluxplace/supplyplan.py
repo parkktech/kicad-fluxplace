@@ -34,8 +34,8 @@ after that many seconds: a trip limit, a start-up or a cranking peak.  The peak 
 lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
 leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
 without a time is sized as a current that lasts, and said so.  The whole peak is counted on the way to every load, since a fault
-can sit at one load; only a load whose single-load `[[dcdrop]]` row declares its own `peak_a` is measured with that one (the plan
-still gives it the copper of the whole peak).
+can sit at one load; less only on the way to loads that every one declare their own `peak_a` in their single-load `[[dcdrop]]`
+row: their sum, never above the supply's.  The plan sizes each branch and the measurement judges it by this one rule.
 
 Sized by the measurement.  A plan is a proposal: fit() lays it, lets KiCad fill it and measures every supply (judge).  A set of
 loads that measures narrower than it needs is planned again for the width the fill lost (`WIDER` row), a supply whose vias
@@ -227,7 +227,7 @@ def _overfed(cons, rails, feeds, drawn):
 
 def _load_peak(drows, ref):
     """The peak one load declares for itself: `peak_a` of its single-load [[dcdrop]] rows, summed; None unless every such row
-    of the part carries one.  Without it the load is sized for the whole peak of its supply: a fault can sit at one load."""
+    of the part carries one.  Without it the load is sized and measured for the whole peak of its supply: a fault can sit at one load."""
     one = [d for d in drows if [str(t).split(".")[0] for t in (d["to"] if isinstance(d.get("to"), list) else [d.get("to")])] == [ref]]
     own = [_number(d.get("peak_a")) for d in one if d.get("current_a")]
     return sum(own) if own and all(a and a > 0 for a in own) else None

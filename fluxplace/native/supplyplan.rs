@@ -46,7 +46,7 @@ struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
-    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>,
+    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>,
     planes: Vec<(usize, u8)>, plane_net: Vec<(usize, usize)>, ground: Option<usize>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
@@ -152,7 +152,7 @@ fn load(path: &str) -> Input {
             }
             "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
             "SRC" => if let Some(&n) = id.get(w[1]) { q.src.push((n, w[2].into())) },
-            "LOAD" => if let Some(&n) = id.get(w[1]) { q.load.push((n, w[2].into(), w[3].parse().ok())) },
+            "LOAD" => if let Some(&n) = id.get(w[1]) { q.load.push((n, w[2].into(), w[3].parse().ok(), w.get(4).and_then(|x| x.parse().ok()))) },
             "PEAK" => if let Some(&n) = id.get(w[1]) { q.peaks.push((n, f(w[2]), f(w[3]))) },
             "HINT" => if let Some(&n) = id.get(w[1]) { q.hints.push((n, [f(w[2]), f(w[3])])) },
             "WIDER" => if let Some(&n) = id.get(w[1]) { q.wider.push((n, w[2].into(), f(w[3]).max(1.))) },
@@ -421,7 +421,7 @@ impl Flow {
 
 // ------------------------------------------------------------------ supplies, their terminals and branches
 #[derive(Clone)]
-struct Term { part: String, pads: Vec<usize>, amps: f32, src: bool, c: P2, thru: bool, reach: f32 }
+struct Term { part: String, pads: Vec<usize>, amps: f32, src: bool, c: P2, thru: bool, reach: f32, own: Option<f32> }
 #[derive(Default, Clone)]
 struct Edge { a: usize, b: usize, amps: f32, need: f32, got: f32, margin: f32, layers: u32, vias: usize, out: Vec<f32>, into: Vec<f32>, cut: P2, cut_layer: usize, blockers: Vec<usize>, at_edge: bool, peak: (f32, f32), more: f32, tight: f32 }
 #[derive(Default, Clone)]
@@ -447,6 +447,12 @@ fn main_parts(q: &Input, t: &Net) -> Vec<String> {
     ps.into_iter().enumerate().filter(|(i, p)| *i == 0 || p.1 >= least).take(5).map(|(_, p)| p.0.to_string()).collect()
 }
 
+/// The peak on the way to a set of loads, by the rule of the measurement: the whole peak of the supply, since a fault can sit
+/// at one load; less only where every load behind declares its own (`own`: their sum).
+fn peak_of(net: (f32, f32), own: Option<f32>) -> (f32, f32) {
+    match own { Some(p) if net.0 > 0. => (p.min(net.0), net.1), Some(p) => (p, net.1), None => net }
+}
+fn both(a: Option<f32>, b: Option<f32>) -> Option<f32> { a.zip(b).map(|(x, y)| x + y) }
 /// Step 3.  Terminals from the declared source and loads, a tree from the source through the nearest terminals, and in every
 /// branch the sum of the loads behind it.  A load without a figure is named; it is sized for the most it can draw: what the
 /// supply's current leaves after the loads that are known, and not more than the rim of its own pads carries.
@@ -456,7 +462,7 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
     let mut j = Job { net, tight, peak: q.peaks.iter().find(|p| p.0 == net).map_or((0., 0.), |p| (p.1, p.2)), ..Default::default() };
     if j.peak.0 > 0. && j.peak.1 <= 0. { j.notes.push(format!("peak of {:.2} A has no time: it is sized as a current that lasts", j.peak.0)) }
     let mut srcs: Vec<String> = q.src.iter().filter(|s| s.0 == net).map(|s| s.1.clone()).collect();
-    let mut loads: Vec<(String, Option<f32>)> = q.load.iter().filter(|l| l.0 == net && !srcs.contains(&l.1)).map(|l| (l.1.clone(), l.2)).collect();
+    let mut loads: Vec<(String, Option<f32>, Option<f32>)> = q.load.iter().filter(|l| l.0 == net && !srcs.contains(&l.1)).map(|l| (l.1.clone(), l.2, l.3)).collect();
     if srcs.is_empty() || loads.is_empty() {
         let mains = main_parts(q, t);
         if srcs.is_empty() {
@@ -464,7 +470,7 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
             srcs.extend(mains.first().cloned());
         }
         loads.retain(|l| !srcs.contains(&l.0));
-        if loads.is_empty() { loads = mains.iter().filter(|m| !srcs.contains(m)).map(|m| (m.clone(), None)).collect() }
+        if loads.is_empty() { loads = mains.iter().filter(|m| !srcs.contains(m)).map(|m| (m.clone(), None, None)).collect() }
     }
     let known: f32 = loads.iter().filter_map(|l| l.1).sum();
     let bound = (t.amps - known).max(0.);
@@ -477,14 +483,15 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
         let pads: Vec<usize> = t.pads.iter().copied().filter(|&p| q.pads[p].part == part).collect();
         if pads.is_empty() { return None }
         let c = pads.iter().fold([0f32; 2], |c, &p| [c[0] + q.pads[p].c[0] / pads.len() as f32, c[1] + q.pads[p].c[1] / pads.len() as f32]);
-        Some(Term { part: part.to_string(), pads, amps, src, c, thru: false, reach: 0. })
+        Some(Term { part: part.to_string(), pads, amps, src, c, thru: false, reach: 0., own: None })
     };
     for s in &srcs { match term(s, 0., true) { Some(x) => j.terms.push(x), None => j.notes.push(format!("source {s} has no pad on the net")) } }
     let mut small: Vec<Term> = vec![];
-    for (l, a) in &loads {
+    for (l, a, own) in &loads {
         let Some(mut x) = term(l, 0., false) else { j.notes.push(format!("load {l} has no pad on the net")); continue };
         let rim: f32 = x.pads.iter().map(|&p| perimeter(&q.pads[p].poly)).sum();
         x.amps = a.unwrap_or(bound.min(amps_of(rim, q.layers[0].oz, false, q.rise)));
+        x.own = *own;
         if x.amps >= SMALL_A { j.terms.push(x) } else if x.amps > 0. { small.push(x) }
     }
     if !j.terms.iter().any(|t| !t.src) && !small.is_empty() {
@@ -493,7 +500,7 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
     }
     for x in small {
         let near = (0..j.terms.len()).filter(|&i| !j.terms[i].src).min_by(|&a, &b| far(j.terms[a].c, x.c).partial_cmp(&far(j.terms[b].c, x.c)).unwrap());
-        if let Some(i) = near { j.terms[i].amps += x.amps }
+        if let Some(i) = near { j.terms[i].amps += x.amps; j.terms[i].own = both(j.terms[i].own, x.own) }
     }
     if !j.terms.iter().any(|t| t.src) || !j.terms.iter().any(|t| !t.src) { j.notes.push("no source or no load with a pad: nothing is planned".into()); j.terms.clear(); return j }
     let n = j.terms.len();
@@ -510,9 +517,10 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
         inn[c] = true; parent[c] = a; order.push(c);
     }
     let mut flow: Vec<f32> = j.terms.iter().map(|t| t.amps).collect();
-    for &c in order.iter().rev() { let f = flow[c]; flow[parent[c]] += f }
+    let mut own: Vec<Option<f32>> = j.terms.iter().map(|t| t.own).collect();
+    for &c in order.iter().rev() { let f = flow[c]; flow[parent[c]] += f; own[parent[c]] = both(own[parent[c]], own[c]) }
     j.total = j.terms.iter().map(|t| t.amps).sum();
-    j.edges = order.iter().map(|&c| Edge { a: parent[c], b: c, amps: flow[c], need: need_mm(flow[c], j.peak, ref_oz, true, q.rise), margin: MARGIN, peak: j.peak, more: 1., tight, ..Default::default() }).collect();
+    j.edges = order.iter().map(|&c| { let peak = peak_of(j.peak, own[c]); Edge { a: parent[c], b: c, amps: flow[c], need: need_mm(flow[c], peak, ref_oz, true, q.rise), margin: MARGIN, peak, more: 1., tight, ..Default::default() } }).collect();
     for w in q.wider.iter().filter(|w| w.0 == net) {
         for e in j.edges.iter_mut().filter(|e| j.terms[e.b].part == w.1) { e.more = e.more.max(w.2); e.margin = MARGIN * e.more }
     }
@@ -1132,7 +1140,7 @@ fn cut_of(q: &Input, b: &Board, f: &Flow, e: &mut Edge, s: usize, (cand, m): (&[
 }
 
 /// A supply's finished copper on blocks: what the checks of the whole supply work on.
-struct Mesh { m: Blocks, ls: Vec<usize>, nv: Vec<u32>, cols: Vec<usize>, amps: Vec<f32> }
+struct Mesh { m: Blocks, ls: Vec<usize>, nv: Vec<u32>, cols: Vec<usize>, amps: Vec<f32>, peak: Vec<f32> }
 
 fn mesh(q: &Input, b: &Board, j: &Job, nodes: usize) -> Option<Mesh> {
     let (g, id) = (&b.g, (j.net + 1) as u16);
@@ -1142,18 +1150,20 @@ fn mesh(q: &Input, b: &Board, j: &Job, nodes: usize) -> Option<Mesh> {
     for &l in &ls { for c in (0..g.n).filter(|&c| b.own[l][c] == id) { win = (win.0.min(c % g.nx), win.1.min(c / g.nx), win.2.max(c % g.nx), win.3.max(c / g.nx)) } }
     let m = blocks(g, win, ls.len(), nodes, &|li, c| b.own[ls[li]][c] == id);
     let (wx, wn, k) = (m.wx, m.wx * m.wy, m.k);
-    let amps = (0..ls.len() * wn).map(|n| {          // the current a block was laid for: the largest among its branches
-        let (l, i, mut amps) = (ls[n / wn], n % wn, 0f32);
+    let (amps, peak) = (0..ls.len() * wn).map(|n| {          // the current and peak a block was laid for: the largest among its branches
+        let (l, i, mut most) = (ls[n / wn], n % wn, (0f32, 0f32));
         for y in 0..k { for x in 0..k {
             let (cx, cy) = (m.x0 + i % wx * k + x, m.y0 + i / wx * k + y);
-            if cx < g.nx && cy < g.ny && b.own[l][cy * g.nx + cx] == id { amps = amps.max(j.edges.get(b.eid[l][cy * g.nx + cx] as usize).map_or(j.total, |e| e.amps)) }
+            if cx >= g.nx || cy >= g.ny || b.own[l][cy * g.nx + cx] != id { continue }
+            let (a, p) = j.edges.get(b.eid[l][cy * g.nx + cx] as usize).map_or((j.total, j.peak.0), |e| (e.amps, e.peak.0));
+            most = (most.0.max(a), most.1.max(p));
         } }
-        amps
-    }).collect();
+        most
+    }).unzip();
     let mut nv = vec![0u32; wn];
     for v in b.vias.iter().filter(|v| v.0 == j.net) { if let Some(i) = m.block(g, v.2) { nv[i] += 1 } }
     let cols = (0..wn).filter(|&i| nv[i] > 0).collect();
-    Some(Mesh { m, ls, nv, cols, amps })
+    Some(Mesh { m, ls, nv, cols, amps, peak })
 }
 
 impl Mesh {
@@ -1185,7 +1195,7 @@ fn carry(q: &Input, b: &Board, j: &Job) -> (f32, Vec<(usize, f32)>) {
     let g = &b.g;
     let Some(ms) = mesh(q, b, j, NODES) else { return (0., j.terms.iter().enumerate().filter(|t| !t.1.src).map(|(i, t)| (i, t.amps)).collect()) };
     let (lc, wn, last) = (ms.ls.len(), ms.m.wx * ms.m.wy, q.layers.len() - 1);
-    let unit: Vec<f32> = (0..lc * wn).map(|n| { let (l, a) = (ms.ls[n / wn], ms.amps[n]); if a == 0. { 0. } else { AMP * a * g.h / need_mm(a, j.peak, q.layers[l].oz, l != 0 && l != last, q.rise) } }).collect();
+    let unit: Vec<f32> = (0..lc * wn).map(|n| { let (l, a) = (ms.ls[n / wn], ms.amps[n]); if a == 0. { 0. } else { AMP * a * g.h / need_mm(a, (ms.peak[n], j.peak.1), q.layers[l].oz, l != 0 && l != last, q.rise) } }).collect();
     let loads: Vec<usize> = (0..j.terms.len()).filter(|&i| !j.terms[i].src).collect();
     let (vb, lb) = (lc * wn, lc * wn + ms.cols.len() * lc);
     let (s, t) = (lb + loads.len(), lb + loads.len() + 1);
@@ -1275,9 +1285,9 @@ fn network(q: &Input, b: &Board, j: &mut Job) -> Vec<usize> {
     // the densest place: the current of a link over the copper that crosses there, against what the rule allows
     (j.dense, j.dense_mm2) = (0., 0.);
     for (i, &(a, c, cross, _)) in links.iter().enumerate() {
-        let (l, amps) = (ms.ls[a / wn], ms.amps[a].max(ms.amps[c]));
+        let (l, amps, peak) = (ms.ls[a / wn], ms.amps[a].max(ms.amps[c]), (ms.peak[a].max(ms.peak[c]), j.peak.1));
         if solid[a] && solid[c] || amps == 0. { continue }
-        let allowed = amps as f64 / (need_mm(amps, j.peak, q.layers[l].oz, l != 0 && l != last, q.rise) as f64 * thick(a / wn));
+        let allowed = amps as f64 / (need_mm(amps, peak, q.layers[l].oz, l != 0 && l != last, q.rise) as f64 * thick(a / wn));
         let ratio = ((eg[i] * (v[a] - v[c])).abs() / (cross as f64 * g.h as f64 * thick(a / wn)) / allowed) as f32;
         if ratio > 1. { j.dense_mm2 += cross as f32 * g.h * k as f32 * g.h }
         if ratio > j.dense {
