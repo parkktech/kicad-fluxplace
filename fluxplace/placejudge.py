@@ -50,6 +50,8 @@ from . import fastplace as F
 VARIANTS = {"plain": (1.0, 0.0, 1.0), "uncrossed": (1.0, 3.0, 1.0), "open": (2.0, 1.5, 3.0), "tight": (0.5, 0.0, 0.5)}
 BEGIN = {"board": 0, "fresh": 2}                # improve the placement on the board / scatter every free part first
 FAULTS = ("conflicts", "sealed", "open", "rule_errors", "blind")
+PLAIN = "plain step"                            # what the step writes without the tournament: always a finalist
+OF_THE_ROUTE = {"starved_thermal"}              # KiCad errors that one route makes and another of the same placement need not
 SOFT = ("intent soft", "intent not judged")     # rules that are wishes: counted, never a hard fault
 
 
@@ -218,15 +220,16 @@ class Judge:
                     faults=int(sum(r.get(k, 0) for k in FAULTS)), widths=sum(1 for n in notes if n.startswith("width ")))
 
 
-def kicad_check(judge, cand, seconds, threads):
-    """Route the written candidate `cand` in full and let KiCad's design rule check read it.
+def kicad_check(judge, cand, seconds, threads, again=0):
+    """Route the written candidate `cand` in full (`again`: with the seed that many further on) and let KiCad's design rule check read it.
     -> {"faults": the router's, "unconnected": n, "errors": {kind: n}, "bad": their sum} (a board the router cannot lay clean has no file)."""
     import collections
     from . import autoroute as AR, drcguard as DG
     out = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
     if os.path.exists(out):
         os.remove(out)
-    cons = dict(judge.cons, flow=dict(judge.cons.get("flow") or {}, autoroute=dict(judge.cfg, seconds=seconds, threads=threads)))
+    cons = dict(judge.cons, flow=dict(judge.cons.get("flow") or {}, autoroute=dict(judge.cfg, seconds=seconds, threads=threads,
+                                                                                    seed=int(judge.cfg.get("seed", 1)) + again)))
     r = AR.repair(cand, out, cons, os.path.dirname(cand), budget_s=seconds)
     faults = int(sum(r.get(k) or 0 for k in FAULTS))
     if not os.path.exists(out):
@@ -448,6 +451,19 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         routed([here])
         judged.append(here)
         sizes.append({"outline_mm": numbers(here)["outline_mm"], "routed_clean": here["routed"]["faults"] == 0})
+        took, own = {}, os.path.join(wd, "plain.kicad_pcb")            # what the step writes without the tournament: the winner is never worse
+        shutil.copyfile(board, own)
+        alone = dict(cons, flow=dict(cons.get("flow") or {}, fastplace={k: v for k, v in cfg.items() if k not in ("tournament", "smallest")}))
+        try:
+            step = F.place(own, alone, spec, fixed, check, refuse, None, pro, taken=took)
+        except Exception as e:                                         # the contest goes on without it; the record says so
+            step, took = {"status": f"failed ({str(e)[:120]})"}, {}
+        plain = here
+        if step.get("status") == "placed" and took:
+            plain = {"name": PLAIN, "box": full, "mv": took, "grade": step["after"]}
+            routed([plain])
+            judged.append(plain)
+        log(f"tournament: the plain step: {step.get('status')}, routed with {plain['routed']['faults']} fault(s), {time.time() - t0:.0f} s")
         got, rounds = [], 0
         while rounds < max(1, int(tc.get("rounds", 3))):               # until a placement is routed clean and passes the whole gate
             more = contest(full, False, rounds)
@@ -538,6 +554,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 why = [w for w in [refuse(board, cand)] if w]
             if not why and tc.get("kicad", True) and (box or c["routed"]["faults"] == 0):   # every clean one in turn: none wins unread
                 c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1)
+                for k in range(1, max(1, int(tc.get("route_tries", 3)))):   # an error of the route alone: the same placement is routed again
+                    k0 = c["kicad"]
+                    if not (k0["bad"] and not k0["faults"] and not k0["unconnected"] and set(k0["errors"]) <= OF_THE_ROUTE):
+                        break
+                    k1 = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1, k)
+                    c["kicad"] = dict(k1 if k1["bad"] < k0["bad"] else k0, routes=k + 1)
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
                     why = [c["kicad"]["why"]]
@@ -569,7 +591,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         w = numbers(winner)
         r = winner["routed"]
         smaller = winner["box"] != full
-        rec["tournament"] = {"winner": w, "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": sum(count),
+        rec["tournament"] = {"winner": w, "plain": numbers(plain), "losers": losers, "sizes": sizes, "candidates": len(losers) + 1, "routed": sum(count),
                              "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean and passed as written")),
                              "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
                                       + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")

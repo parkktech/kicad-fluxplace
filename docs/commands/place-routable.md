@@ -39,7 +39,11 @@ refused) judges the candidates that were routed without a fault, side by side; w
 search follows (`rounds`, 3). Rank: hard faults (the router's conflicts, sealed pins, open
 connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. The winner is
 written and checked as a file: the gate, the router's export of the file against what was judged, a full route, and KiCad's design rule check on that
-routed copy (the board keeps no tracks). Every candidate routed without a fault is read by KiCad in its turn until one passes: none wins unread. When
+routed copy (the board keeps no tracks). What the step writes without the tournament (`plain step`, searched with the step's own keys) and the board
+as it is are always routed and ranked with the candidates, so the winner is never worse than either by that rank. Every candidate routed without a
+fault is read by KiCad in its turn until one passes: none wins unread. An error that one route makes and another of the same placement need not
+(`starved_thermal`, a spoke cut off by a track) does not cost the placement its rank at once: it is routed again with the next seed, `route_tries`
+(3) times in all, and the record says how often (`routes`). When
 KiCad passes none, the one with the fewest findings wins (the first by the router's numbers among equals), its findings on record. The routed copy KiCad passed is kept beside the board as
 `NAME.tournament.kicad_pcb` with its project (`routed_board` of the record; removed when a later run has none). PLAN_SCORE is reported but does not decide.
 
@@ -51,8 +55,8 @@ in the outline as it is no smaller one is tried.
 
 Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `seeds` (1), `finalists` (as many as `threads`), `rounds` (3), `seconds` (search per outline: 0.08 s
 per movable part, 1 s at least, `seconds` of the step at most), `route_seconds` (20, the judge's budget for one placement), `sizes` (5 smaller outlines
-at most), `kicad` (true), `check_seconds` (3 x `route_seconds`). At most `threads` threads run at any time. The record gains `tournament`: the winner
-with its measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline
+at most), `kicad` (true), `check_seconds` (3 x `route_seconds`), `route_tries` (3). At most `threads` threads run at any time. The record gains `tournament`: the winner
+and the plain step (`plain`) with their measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline
 tried with `routed_clean`. A board the router refuses (no layer to route on, no compiler) gets the plain step, and the record says so.
 
 Room a placement must leave (`fastplace.needs`, the engine's `NEED` records, counted as rules by the search and by the judge):

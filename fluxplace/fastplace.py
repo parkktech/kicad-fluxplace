@@ -770,10 +770,11 @@ def write(src, dst, mv):
             raise RuntimeError(f"model and pcbnew disagree about a flip: {bad[0]}")
 
 
-def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, project=None):
+def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, project=None, taken=None):
     """Anneal `board` and put the result in its place when the flow's checks prefer it. -> the record (`status`, `why`, `line`, ...).
     `check(path)` -> blocked pins and `refuse(before, after)` -> a reason: the calling stage's own tests, as for the wire-length step.
-    `project` = the .kicad_pro with the board's rules when it does not lie beside `board` yet: both placements are judged by the same rules."""
+    `project` = the .kicad_pro with the board's rules when it does not lie beside `board` yet: both placements are judged by the same rules.
+    `taken` = a dict that receives the moves of the placement that was written ({ref: (x, y, angle, flipped)})."""
     from . import routediag as RD
     cfg, cons, t0 = config(cons), cons or {}, time.time()
     log = log or (lambda m: None)
@@ -838,6 +839,8 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
                 why = [w for w in [refuse(board, cand)] if w]
             if not why:
                 shutil.copyfile(cand, board)
+                if taken is not None:
+                    taken.update(mv)
                 return dict(rec, status="placed", after=as_written, start=start, moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]))
             rec["judged"][[j["start"] for j in rec["judged"]].index(start)]["refused"] = why
         first = rec["judged"][0] if tried else {"refused": ["no part moved"]}

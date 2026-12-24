@@ -87,7 +87,7 @@ def test_winner_is_routed_and_losers_have_reasons(small, tmp_path):
     assert tn["winner"]["kicad"]["bad"] == 0 and tn["winner"]["kicad"]["unconnected"] == 0 and "KiCad's check" in rec["line"]
     assert tn["losers"] and all(x["reason"] for x in tn["losers"])
     assert any(x["name"] == "the board as it is" and x.get("routed") for x in tn["losers"])
-    assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 2   # only the finalists reach the router
+    assert sum(1 for x in tn["losers"] if x.get("routed")) + 1 == tn["routed"] <= 1 + 2 + 1   # only the board, the finalists and the plain step reach the router
     assert sum(1 for x in tn["losers"] if "not among the best 2" in x["reason"]) >= 1
     after = RD.load(board)
     assert after["bbox"] == before["bbox"] and after["parts"]["J1"]["pos"] == before["parts"]["J1"]["pos"]
@@ -146,7 +146,7 @@ def test_a_search_that_fails_in_a_smaller_outline_keeps_what_was_routed(small, t
     before, real, calls = RD.load(board)["bbox"], F.solve, []
 
     def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
-        calls.append(tag)
+        calls.extend([tag] if tag != "fastplace" else [])                    # the plain step's own search is not one of the contest
         if len(calls) > 1:
             raise RuntimeError("the engine stopped (exit -9)")
         return real(text, refs, cfg, workdir, log, tag)
@@ -167,14 +167,14 @@ def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatc
     def check(judge, cand, *a):
         r = real(judge, cand, *a)
         if RD.load(cand)["bbox"] != before["bbox"]:
-            r.update(bad=1, errors={"starved_thermal": 1}, why="KiCad's check of the routed board: 0 unconnected, 1 starved_thermal")
+            r.update(bad=1, errors={"clearance": 1}, why="KiCad's check of the routed board: 0 unconnected, 1 clearance")
         return r
     monkeypatch.setattr(T, "kicad_check", check)
     rec = F.stage_step(board, G.cons(fast=dict(FAST, smallest=True)))
     tn = rec["tournament"]
     assert RD.load(board)["bbox"] == before["bbox"] and tn["winner"]["kicad"]["bad"] == 0
     assert any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"] == "no smaller outline was routed clean and passed as written"
-    assert any("1 starved_thermal" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
+    assert any("1 clearance" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
     kept = tn["routed_board"]                                           # the routed board KiCad passed is kept beside the placed one
     assert kept == board[:-len("kicad_pcb")] + "tournament.kicad_pcb" and os.path.exists(kept[:-3] + "pro")
     K = RD.load(kept)
@@ -190,14 +190,14 @@ def test_no_winner_that_kicad_has_not_read(small, tmp_path, monkeypatch):
     def check(judge, cand, *a):
         calls.append(cand)
         bad = int(len(calls) <= 3)
-        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": 1} if bad else {}, "bad": bad, "vias": 0, "length_mm": 0.0,
-                "why": "KiCad's check of the routed board: 0 unconnected, " + ("1 starved_thermal" if bad else "no error")}
+        return {"faults": 0, "unconnected": 0, "errors": {"clearance": 1} if bad else {}, "bad": bad, "vias": 0, "length_mm": 0.0,
+                "why": "KiCad's check of the routed board: 0 unconnected, " + ("1 clearance" if bad else "no error")}
     monkeypatch.setattr(T, "kicad_check", check)
     tn = F.stage_step(board, cons)["tournament"]
     clean = [x for x in [tn["winner"]] + tn["losers"] if x.get("routed") and x["routed"]["faults"] + x["rule_misses"] == 0]
     assert len(clean) > 3, "this board must give more than three clean candidates"
     assert len(calls) == 4 and tn["winner"]["kicad"]["bad"] == 0
-    assert sum("1 starved_thermal" in x["reason"] for x in tn["losers"]) == 3
+    assert sum("1 clearance" in x["reason"] for x in tn["losers"]) == 3
     assert "routed_board" not in tn and not os.path.exists(board[:-len("kicad_pcb")] + "tournament.kicad_pcb")   # no file of this check: none claimed
 
 
@@ -209,15 +209,56 @@ def test_kicad_passes_none_the_best_read_one_wins(small, tmp_path, monkeypatch):
     def check(judge, cand, *a):
         calls.append(cand)
         n = 1 if len(calls) == 2 else 3
-        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": n}, "bad": n, "vias": 0, "length_mm": 0.0,
-                "why": f"KiCad's check of the routed board: 0 unconnected, {n} starved_thermal"}
+        return {"faults": 0, "unconnected": 0, "errors": {"clearance": n}, "bad": n, "vias": 0, "length_mm": 0.0,
+                "why": f"KiCad's check of the routed board: 0 unconnected, {n} clearance"}
     monkeypatch.setattr(T, "kicad_check", check)
     tn = F.stage_step(board, cons)["tournament"]
     rows = [tn["winner"]] + tn["losers"]
     clean = [x for x in rows if x.get("routed") and x["routed"]["faults"] == 0 and "refused" not in x.get("reason", "") and x["name"] != "the board as it is"]
     assert len(calls) > 3 and tn["winner"]["kicad"]["bad"] == 1 and "routed_board" not in tn
-    assert sum("3 starved_thermal" in x["reason"] for x in tn["losers"]) == len(calls) - 1
+    assert sum("3 clearance" in x["reason"] for x in tn["losers"]) == len(calls) - 1
     assert all(x.get("kicad") for x in clean), [x["name"] for x in clean if not x.get("kicad")]
+
+
+def test_an_error_of_the_route_alone_gets_another_route(small, tmp_path, monkeypatch):
+    """KiCad finds a starved spoke in the first route of the best placement and none in its second: it wins, no later candidate is read."""
+    board, cons = fresh(small, tmp_path)
+    calls = []
+
+    def check(judge, cand, seconds, threads, again=0):
+        calls.append(again)
+        bad = int(again == 0)
+        return {"faults": 0, "unconnected": 0, "errors": {"starved_thermal": 1} if bad else {}, "bad": bad, "vias": 0, "length_mm": 0.0,
+                "why": "KiCad's check of the routed board: 0 unconnected, " + ("1 starved_thermal" if bad else "no error")}
+    monkeypatch.setattr(T, "kicad_check", check)
+    tn = F.stage_step(board, cons)["tournament"]
+    rows = [tn["winner"]] + tn["losers"]
+    first = min((x for x in rows if x.get("routed") and "refused" not in x.get("reason", "")), key=lambda x: (rank(x), x["name"]))
+    assert calls == [0, 1] and tn["winner"]["kicad"] == dict(check(None, None, 0, 1, 1), routes=2)
+    assert tn["winner"]["name"] == first["name"] and not any("starved_thermal" in x["reason"] for x in tn["losers"])
+
+
+def rank(x):
+    """The order of the tournament from a record: hard faults (KiCad's too), supply widths, area, vias, length."""
+    r = x["routed"]
+    return (r["faults"] + x["rule_misses"] + x.get("kicad", {}).get("bad", 0), r["widths"], x["area_mm2"], r["vias"], r["length_mm"])
+
+
+def test_the_plain_step_and_the_board_are_finalists_and_the_winner_is_no_worse(small, tmp_path, monkeypatch):
+    """What the step writes without the tournament is routed and ranked like every candidate, and so is the board as given."""
+    board, cons = fresh(small, tmp_path)
+    tn = F.stage_step(board, cons)["tournament"]
+    rows = {x["name"]: x for x in [tn["winner"]] + tn["losers"]}
+    assert tn["plain"]["name"] == T.PLAIN and rows[T.PLAIN].get("routed") and rows["the board as it is"].get("routed")
+    assert rank(tn["winner"]) <= rank(rows[T.PLAIN]) and rank(tn["winner"]) <= rank(rows["the board as it is"])
+    board, cons = fresh(small, tmp_path)                                # the engine's own candidates all lost: the plain step is still there
+    real = F.solve
+    monkeypatch.setattr(F, "solve", lambda text, refs, cfg, wd, log=None, tag=None: ([], real(text, refs, cfg, wd, log)[1]) if tag else real(text, refs, cfg, wd, log))
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    rows = {x["name"]: x for x in [tn["winner"]] + tn["losers"]}
+    assert set(rows) == {T.PLAIN, "the board as it is"} and tn["winner"]["name"] == min(rows.values(), key=lambda x: (rank(x), x["name"]))["name"]
+    assert rank(rows[T.PLAIN]) < rank(rows["the board as it is"]) and rec["status"] == "placed" and rec["start"] == T.PLAIN
 
 
 def test_the_whole_gate_judges_what_was_routed_clean_and_has_the_last_word(small, tmp_path, monkeypatch):
