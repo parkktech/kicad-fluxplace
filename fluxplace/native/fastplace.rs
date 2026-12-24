@@ -77,6 +77,14 @@ struct Need {
     rects: Vec<Rect>,
     watch: Rect, // around them
     at: usize,   // of the counter of its first rectangle
+    group: usize,
+    side: u8, // the face of its pad (as the part stands in the file), for a group that is asked for only on both faces
+}
+
+/// Needs that are counted together: the free rectangles of all of them are one sum.
+struct Group {
+    needs: Vec<usize>,
+    faces: bool, // asked for only while its pads lie on both faces of the board
 }
 
 /// A heavy supply from its source to one load.  The copper between the two needs `width`; what other parts put in its way takes from
@@ -130,6 +138,8 @@ struct Board {
     clusters: Vec<Vec<usize>>,
     needs: Vec<Need>,
     needy: Vec<usize>, // the parts that have needs
+    groups: Vec<Group>,
+    named: Vec<(i64, usize)>, // the groups the input names: its number, ours
     ways: Vec<Way>,
     slots: usize,
     free: HashSet<(usize, usize)>,
@@ -343,8 +353,13 @@ struct State<'a> {
     seen_way: Vec<u32>,
     ways: Vec<usize>,
     shade: Vec<(f64, f64)>,
-    blocked: Vec<i32>, // per rectangle of a need: how many parts (and the outline) stand in it
-    want: Vec<usize>,  // per need: how many free rectangles it asks for here
+    blocked: Vec<i32>, // per rectangle of a need: how many parts, supplies (and the outline) stand in it; all 0 while its group is not asked for
+    want: Vec<usize>,  // per group: how many free rectangles it asks for here
+    lacks: Vec<f64>,   // per group: what it lacks now
+    seen_group: Vec<u32>,
+    groups: Vec<usize>, // the groups a step touched
+    whole: Vec<u32>,    // per group: the step that counts it from scratch
+    again: Vec<usize>,  // those groups
 }
 
 impl<'a> State<'a> {
@@ -384,7 +399,12 @@ impl<'a> State<'a> {
             ways: vec![],
             shade: vec![],
             blocked: vec![0; b.slots],
-            want: b.needs.iter().map(|q| q.need).collect(),
+            want: b.groups.iter().map(|g| b.needs[g.needs[0]].need).collect(),
+            lacks: vec![0.0; b.groups.len()],
+            seen_group: vec![0; b.groups.len()],
+            groups: vec![],
+            whole: vec![0; b.groups.len()],
+            again: vec![],
         };
         for i in 0..n {
             s.put(i, pose[i]);
@@ -392,9 +412,9 @@ impl<'a> State<'a> {
         }
         // what parts that cannot move take from each other is nobody's fault here: a need asks for no more than they leave
         s.recount(true);
-        for (k, q) in b.needs.iter().enumerate() {
-            if b.parts[q.part].fixed {
-                s.want[k] = q.need.min(s.open(k));
+        for (g, q) in b.groups.iter().enumerate() {
+            if q.needs.iter().all(|&k| b.parts[b.needs[k].part].fixed) {
+                s.want[g] = s.want[g].min(q.needs.iter().map(|&k| s.open(k)).sum());
             }
         }
         s.recount(false);
@@ -637,9 +657,31 @@ impl<'a> State<'a> {
         self.blocked[q.at..q.at + q.rects.len()].iter().filter(|&&c| c == 0).count()
     }
 
-    /// Free rectangles a need lacks.
-    fn lack(&self, k: usize) -> f64 {
-        self.want[k].saturating_sub(self.open(k)) as f64
+    /// True while a group is asked for.
+    fn live(&self, g: usize) -> bool {
+        let q = &self.b.groups[g];
+        !q.faces || q.needs.iter().fold(0u8, |m, &k| m | swapped(self.b.needs[k].side, self.pose[self.b.needs[k].part].flip)) == 3
+    }
+
+    /// Free rectangles a group lacks.
+    fn lack(&self, g: usize) -> f64 {
+        if !self.live(g) {
+            return 0.0;
+        }
+        self.want[g].saturating_sub(self.b.groups[g].needs.iter().map(|&k| self.open(k)).sum()) as f64
+    }
+
+    /// True when need `k` is counted pair by pair in this step.
+    fn counted(&self, k: usize) -> bool {
+        let g = self.b.needs[k].group;
+        self.whole[g] != self.stamp && self.live(g)
+    }
+
+    fn touch(&mut self, g: usize) {
+        if self.seen_group[g] != self.stamp {
+            self.seen_group[g] = self.stamp;
+            self.groups.push(g);
+        }
     }
 
     /// True when part `j` stands in rectangle `r` of need `k`.
@@ -672,61 +714,148 @@ impl<'a> State<'a> {
         false
     }
 
-    /// One blocker more or less in a rectangle of a need: the change of what the need lacks.
-    fn bump(&mut self, k: usize, s: usize, sign: i32) -> f64 {
-        let before = self.lack(k);
+    /// One blocker more or less in a rectangle of a need.
+    fn bump(&mut self, k: usize, s: usize, sign: i32) {
         self.blocked[self.b.needs[k].at + s] += sign;
-        self.lack(k) - before
+        self.touch(self.b.needs[k].group);
     }
 
     /// What two parts take from each other's needs, counted in (`sign` 1) or out (-1).
-    fn tally(&mut self, i: usize, j: usize, sign: i32) -> f64 {
+    fn tally(&mut self, i: usize, j: usize, sign: i32) {
         let b = self.b;
-        let mut d = 0.0;
         for (a, o) in [(i, j), (j, i)] {
             if b.parts[a].needs.is_empty() || !meet(&self.watch[a], &self.span[o]) {
                 continue;
             }
             for &k in &b.parts[a].needs {
                 let q = &b.needs[k];
-                if !meet(&placed(&q.watch, self.pose[a]), &self.span[o]) {
+                if !meet(&placed(&q.watch, self.pose[a]), &self.span[o]) || !self.counted(k) {
                     continue;
                 }
                 for s in 0..q.rects.len() {
                     let r = self.spot[q.at + s];
                     if self.blocks(k, &r, o) {
-                        d += self.bump(k, s, sign);
+                        self.bump(k, s, sign);
                     }
                 }
             }
         }
-        d
     }
 
     /// The same for what the outline takes from the needs of a part.
-    fn fenced(&mut self, i: usize, sign: i32) -> f64 {
+    fn fenced(&mut self, i: usize, sign: i32) {
         let b = self.b;
-        let mut d = 0.0;
         for &k in &b.parts[i].needs {
+            if !self.counted(k) {
+                continue;
+            }
             for s in 0..b.needs[k].rects.len() {
                 if b.outside(&self.spot[b.needs[k].at + s]) > 0.0 {
-                    d += self.bump(k, s, sign);
+                    self.bump(k, s, sign);
                 }
             }
         }
-        d
     }
 
-    /// The needs around the parts of a move, counted out where they stand (before the move) or in (after it).
-    fn needs(&mut self, moves: &[(usize, Pose)], sign: i32) -> f64 {
+    /// The copper way `w` needs, from end to end and half its width to either side: where it starts, its direction, length and half
+    /// width.  None when its ends share no layer: where it will run is not known then.
+    fn lane(&self, w: usize) -> Option<(f64, f64, f64, f64, f64, f64)> {
+        let ((ax, ay), (cx, cy), layers) = self.run(w);
+        let len = (cx - ax).hypot(cy - ay);
+        if layers == 0 || len < 1e-6 {
+            return None;
+        }
+        Some((ax, ay, (cx - ax) / len, (cy - ay) / len, len, self.b.ways[w].width / 2.0))
+    }
+
+    /// True when rectangle `r` reaches into that copper.
+    fn inside(l: &(f64, f64, f64, f64, f64, f64), r: &Rect) -> bool {
+        let &(ax, ay, dx, dy, len, h) = l;
+        let (mut u, mut v) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+        for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+            let (pu, pv) = ((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy);
+            (u, v) = ((u.0.min(pu), u.1.max(pu)), (v.0.min(pv), v.1.max(pv)));
+        }
+        u.1 > 1e-6 && u.0 < len - 1e-6 && v.1 > -h + 1e-6 && v.0 < h - 1e-6
+    }
+
+    /// What the copper of way `w` takes from the needs of part `i` that go through the board (a via of another net cannot stand in it).
+    fn banded(&mut self, w: usize, i: usize, sign: i32) {
         let b = self.b;
-        let mut d = 0.0;
+        if b.parts[i].needs.is_empty() {
+            return;
+        }
+        let Some(l) = self.lane(w) else { return };
+        let (cx, cy) = (l.0 + l.2 * l.4, l.1 + l.3 * l.4);
+        let around = [l.0.min(cx) - l.5, l.1.min(cy) - l.5, l.0.max(cx) + l.5, l.1.max(cy) + l.5];
+        if !meet(&self.watch[i], &around) {
+            return;
+        }
+        for &k in &b.parts[i].needs {
+            let q = &b.needs[k];
+            if q.layers != 3 || q.net == b.ways[w].net || !self.counted(k) {
+                continue;
+            }
+            for s in 0..q.rects.len() {
+                let r = self.spot[q.at + s];
+                if meet(&r, &around) && Self::inside(&l, &r) {
+                    self.bump(k, s, sign);
+                }
+            }
+        }
+    }
+
+    /// Every rectangle of the needs of group `g` counted from scratch.
+    fn count(&mut self, g: usize) {
+        let b = self.b;
+        for n in 0..b.groups[g].needs.len() {
+            let k = b.groups[g].needs[n];
+            let q = &b.needs[k];
+            let lanes: Vec<_> = if q.layers == 3 { (0..b.ways.len()).filter(|&w| b.ways[w].net != q.net).filter_map(|w| self.lane(w)).collect() } else { vec![] };
+            for s in 0..q.rects.len() {
+                let r = self.spot[q.at + s];
+                let mut c = (b.outside(&r) > 0.0) as i32 + lanes.iter().filter(|l| Self::inside(l, &r)).count() as i32;
+                for j in 0..b.parts.len() {
+                    c += (j != q.part && self.blocks(k, &r, j)) as i32;
+                }
+                self.blocked[q.at + s] = c;
+            }
+        }
+    }
+
+    /// The needs around the parts of a move, counted out where they stand (before the move, `sign` -1) or in (after it).  A group that is
+    /// asked for only on both faces is counted as a whole when one of its parts changes face.
+    fn needs(&mut self, moves: &[(usize, Pose)], sign: i32) {
+        let b = self.b;
+        if sign < 0 {
+            self.again.clear();
+            for m in moves {
+                for &k in &b.parts[m.0].needs {
+                    let g = b.needs[k].group;
+                    self.touch(g);
+                    if b.groups[g].faces && m.1.flip != self.pose[m.0].flip && self.whole[g] != self.stamp {
+                        self.whole[g] = self.stamp;
+                        self.again.push(g);
+                        for &n in &b.groups[g].needs {
+                            self.blocked[b.needs[n].at..b.needs[n].at + b.needs[n].rects.len()].iter_mut().for_each(|c| *c = 0);
+                        }
+                    }
+                }
+            }
+        } else {
+            for n in 0..self.again.len() {
+                let g = self.again[n];
+                if self.live(g) {
+                    self.count(g);
+                }
+            }
+        }
         for (n, m) in moves.iter().enumerate() {
             let (i, (w, e)) = (m.0, (self.watch[m.0], self.span[m.0]));
-            d += self.fenced(i, sign);
+            self.fenced(i, sign);
             for &j in &b.needy {
                 if j != i && (meet(&w, &self.span[j]) || meet(&e, &self.watch[j])) && !moves[..n].iter().any(|x| x.0 == j) {
-                    d += self.tally(i, j, sign);
+                    self.tally(i, j, sign);
                 }
             }
             if b.parts[i].needs.is_empty() {
@@ -734,9 +863,32 @@ impl<'a> State<'a> {
             }
             for j in 0..b.parts.len() {
                 if j != i && b.parts[j].needs.is_empty() && meet(&w, &self.span[j]) && !moves[..n].iter().any(|x| x.0 == j) {
-                    d += self.tally(i, j, sign);
+                    self.tally(i, j, sign);
                 }
             }
+        }
+        for w in 0..b.ways.len() {
+            let e = &b.ways[w].ends;
+            if moves.iter().any(|m| m.0 == e[0].0 || m.0 == e[1].0) {
+                for n in 0..b.needy.len() {
+                    self.banded(w, b.needy[n], sign);
+                }
+            } else {
+                for m in moves {
+                    self.banded(w, m.0, sign);
+                }
+            }
+        }
+    }
+
+    /// What the groups a step touched lack now: the change.
+    fn lacked(&mut self) -> f64 {
+        let mut d = 0.0;
+        for n in 0..self.groups.len() {
+            let g = self.groups[n];
+            let now = self.lack(g);
+            d += now - self.lacks[g];
+            self.lacks[g] = now;
         }
         d
     }
@@ -748,6 +900,7 @@ impl<'a> State<'a> {
         if b.needs.is_empty() {
             return 0.0;
         }
+        self.stamp += 1; // no group is counted as a whole here
         for i in 0..b.parts.len() {
             if fixed && !b.parts[i].fixed {
                 continue;
@@ -759,7 +912,20 @@ impl<'a> State<'a> {
                 }
             }
         }
-        (0..b.needs.len()).map(|k| self.lack(k)).sum()
+        for w in 0..b.ways.len() {
+            if fixed && !b.ways[w].ends.iter().all(|e| b.parts[e.0].fixed) {
+                continue;
+            }
+            for n in 0..b.needy.len() {
+                if !(fixed && !b.parts[b.needy[n]].fixed) {
+                    self.banded(w, b.needy[n], 1);
+                }
+            }
+        }
+        for g in 0..b.groups.len() {
+            self.lacks[g] = self.lack(g);
+        }
+        self.lacks.iter().sum()
     }
 
     /// Price of two parts near each other: courtyards, copper, holes, and the escape room of their pins.
@@ -1015,7 +1181,11 @@ impl<'a> State<'a> {
         for n in 0..self.nets.len() {
             crowd += self.smear(self.nets[n], -1.0);
         }
-        let mut room = if self.b.needs.is_empty() { 0.0 } else { self.needs(moves, -1) };
+        let mut room = 0.0;
+        self.groups.clear();
+        if !self.b.needs.is_empty() {
+            self.needs(moves, -1);
+        }
         self.ways.clear();
         self.near(moves);
         for m in moves {
@@ -1024,7 +1194,8 @@ impl<'a> State<'a> {
             crowd += self.cover(m.0, 1.0);
         }
         if !self.b.needs.is_empty() {
-            room += self.needs(moves, 1);
+            self.needs(moves, 1);
+            room += self.lacked();
         }
         self.near(moves);
         room += self.widths();
@@ -1209,7 +1380,7 @@ impl<'a> State<'a> {
     /// True when a part breaks a rule where it stands.
     fn breaks(&self, i: usize) -> bool {
         self.alone(i, &[]).hard + self.b.parts[i].aways.iter().map(|&k| self.away_cost(k).hard).sum::<f64>() > 0.0
-            || self.b.parts[i].needs.iter().any(|&k| self.lack(k) > 0.0)
+            || self.b.parts[i].needs.iter().any(|&k| self.lack(self.b.needs[k].group) > 0.0)
     }
 
     /// True when a part would break no rule at `q`; it stays at `home`.
@@ -1357,14 +1528,30 @@ fn read(path: &str) -> Board {
             }),
             "WAY" => b.ways.push(Way { ends: [(n(0), v[1], v[2], v[3] as u8), (n(4), v[5], v[6], v[7] as u8)], net: v[8] as i64, width: v[9], weight: v[10] }),
             "NEED" => {
-                let (i, at) = (n(0), b.slots);
-                let rects: Vec<Rect> = (0..n(4)).map(|k| rect(5 + 4 * k)).collect();
+                let (i, at, k) = (n(0), b.slots, b.needs.len());
+                let rects: Vec<Rect> = (0..n(6)).map(|k| rect(7 + 4 * k)).collect();
                 let w = rects.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |w, r| [w[0].min(r[0]), w[1].min(r[1]), w[2].max(r[2]), w[3].max(r[3])]);
+                let w = if rects.is_empty() { [0.0; 4] } else { w };
+                let had = b.parts[i].needs.iter().any(|&k| !b.needs[k].rects.is_empty());
                 let q = &mut b.parts[i];
-                q.watch = if q.needs.is_empty() { w } else { [q.watch[0].min(w[0]), q.watch[1].min(w[1]), q.watch[2].max(w[2]), q.watch[3].max(w[3])] };
-                q.needs.push(b.needs.len());
+                if !rects.is_empty() {
+                    q.watch = if had { [q.watch[0].min(w[0]), q.watch[1].min(w[1]), q.watch[2].max(w[2]), q.watch[3].max(w[3])] } else { w };
+                }
+                q.needs.push(k);
                 b.slots += rects.len();
-                b.needs.push(Need { part: i, net: v[1] as i64, need: n(2), layers: v[3] as u8, rects, watch: w, at });
+                // a group number of 0 or more joins the needs of that number, which are asked for only while their pads lie on both faces
+                let group = match b.named.iter().find(|x| v[4] >= 0.0 && x.0 == v[4] as i64) {
+                    Some(x) => x.1,
+                    None => {
+                        if v[4] >= 0.0 {
+                            b.named.push((v[4] as i64, b.groups.len()));
+                        }
+                        b.groups.push(Group { needs: vec![], faces: v[4] >= 0.0 });
+                        b.groups.len() - 1
+                    }
+                };
+                b.groups[group].needs.push(k);
+                b.needs.push(Need { part: i, net: v[1] as i64, need: n(2), layers: v[3] as u8, rects, watch: w, at, group, side: v[5] as u8 });
             }
             "START" => b.starts.push((v[0] as u8, Tune { crowd: v[1], cross: v[2], allow: v[3] })),
             "PAD" | "HOLE" => {

@@ -60,9 +60,15 @@ Room a placement must leave (`fastplace.needs`, the engine's `NEED` records, cou
 - a small pad of a supply that lives as an area on another layer keeps one place for a via of the project's size beside it, a clearance away from every pad
   (its own too: where the escape plan puts no via the search does not count one);
 - each pad of a net tie keeps one place for a via whose hole stays the hole clearance away from the bar (taken as what lies between the tied pads).
+- a net of at most four pads with pads on both faces and no drilled pad keeps one place for the via it needs, beside one of its pads and
+  outside the width the heavy supplies need (their lanes of the next paragraph, from end to end, on every layer: a via goes through). The
+  places of all its pads are one sum (`no room for the via of a net on both faces`). The search is told of it for every part that may
+  change face and counts it only while the net lies on both faces, so it may move the part or turn it over.
 What the part's own copper takes away and what parts that cannot move take from each other is not held against the search; the judge still
 counts it, and a placement is refused only when a count rises. Not checked: places for vias of different pads against each other, keep-out
-areas for vias, spokes of drilled pads on inner layers. A board with such records costs the search about 1.7 times the time per move.
+areas for vias, spokes of drilled pads on inner layers, the way from a pad to the via of its net on the pad's own layer (a thin track through a
+supply's lanes is not judged), nets of more than four pads. A board with such records costs the search 1.5 to 2.5 times the time per move
+(measured on a loaded machine).
 
 The width of a heavy supply (`fastplace.ways`, the engine's `WAY` records): for every supply that is laid as an area, from its source part
 to each load with a declared current (the supply planner's list of ends when that module is there, else the `[[dcdrop]]` rows, each from

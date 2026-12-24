@@ -460,3 +460,65 @@ def test_the_ends_of_a_supply_come_from_what_is_declared(tmp_path, monkeypatch):
     stub = types.SimpleNamespace(terminals=lambda board, cons, layers=None: seen.append(board) or ["SRC VBUS J1", "LOAD VBUS U2 6.0000", "LOAD VBUS R0 ?"])
     monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
     assert [(w["a"], w["b"], w["amps"]) for w in F.ways(B, dict(SUPPLY, dcdrop=[]))] == [("J1", "U2", 6.0)] and seen == [B["file"]]
+
+
+def switch(ref, x, y, **kw):
+    """A power switch: two heavy supplies leave on one edge with the small boost pin between them, an exposed pad lies under the body."""
+    nets = ["VIN", "VIN", "BOOT", "SW", "SW", "GND", "EN", "FB", "PG", "GND"]
+    pads = [g.pad(str(i + 1), -2.0 if i < 5 else 2.0, ((i if i < 5 else 9 - i) - 2) * 0.5, n, 0.8, 0.3) for i, n in enumerate(nets)]
+    return g.fp(ref, x, y, pads + [g.pad("11", 0, 0, "GND", 2.4, 2.0)], court=(-2.7, -1.6, 2.7, 1.6), **kw)
+
+
+def boost(side="B", **cap):
+    """The switch between its source J1 and its load U5, and the boost capacitor straight behind the boost pin."""
+    return big("J1", 5, 6, "VIN") + big("U5", 5, 14, "SW") + switch("U1", 20, 10, locked=True) + chip("C1", 18.5, 10.25, "BOOT", "SW", side=side, **cap)
+
+
+HEAVY = dict(ROOM, power={"VIN": {"current_a": 9, "source": "J1", "pour": True}, "SW": {"current_a": 9, "source": "U1", "pour": True}},
+             dcdrop=[{"net": "VIN", "from": "J1", "to": "U1", "current_a": 9}, {"net": "SW", "from": "U1", "to": "U5", "current_a": 9}])
+
+
+@needs_rust
+def test_a_small_net_on_both_faces_keeps_a_via_place_outside_the_heavy_supplies(tmp_path):
+    """A pin between two heavy supplies, its capacitor behind it on the other face: every place for the one via the net needs lies in the
+    width one of the supplies needs.  That is a fault of the placement, seen before any routing, and the capacitor is moved."""
+    B = RD.load(g.board(tmp_path, boost(), outline=(0, 0, 30, 20)))
+    assert sorted((w["net"], w["a"], w["b"]) for w in F.ways(B, HEAVY)) == [("SW", "U1", "U5"), ("VIN", "J1", "U1")]
+    nd = F.needs(B, HEAVY)
+    assert [(n["ref"], n["pad"], n["side"], n["group"], n["need"]) for n in nd if n["kind"] == "hop"] == [("C1", "1", 2, "BOOT", 1), ("U1", "3", 1, "BOOT", 1)]
+    assert all(n["rects"] for n in nd if n["kind"] == "hop")             # the part's own copper leaves places: it is the supplies that take them
+    name = F.ROOM["hop"]
+    assert F.lacking(B, HEAVY, nd) == {name: 1} and F.grade(B, HEAVY, quick=True)["rules"][name] == 1
+    assert F.lacking(B, dict(HEAVY, dcdrop=[]), F.needs(B, dict(HEAVY, dcdrop=[]))) == {}          # no declared current, no width, no fault
+    for seed in range(1, 6):
+        cons = dict(HEAVY, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
+        N, sols, res = solved(B, cons, tmp_path)
+        assert sols[0]["hard"] == 0 and res["drift"] < 1e-6, seed
+        assert F.lacking(N, cons, F.needs(N, cons)) == {} and F.narrowed(N, cons) == [] and not broken(N, cons), seed
+    W = without_needs(B, HEAVY, tmp_path)
+    assert name in F.lacking(W, HEAVY, F.needs(W, HEAVY))                # without the record the capacitor stays where no via can stand
+    assert F.worse(F.grade(B, HEAVY, quick=True), F.grade(N, HEAVY, quick=True))
+    # a capacitor that cannot move: counted by the judge, not held against the search
+    L = RD.load(g.board(tmp_path, boost(locked=True) + chip("R9", 25, 4, "EN", "PG"), name="locked.kicad_pcb", outline=(0, 0, 30, 20)))
+    M, sols, _res = solved(L, HEAVY, tmp_path)
+    assert sols[0]["hard"] == 0 and F.lacking(M, HEAVY, F.needs(M, HEAVY)) == {name: 1}
+    assert not F.worse(F.grade(M, HEAVY, quick=True), F.grade(L, HEAVY, quick=True))
+
+
+@needs_rust
+def test_a_part_that_may_turn_over_is_asked_for_the_via_only_on_the_other_face(tmp_path):
+    """On the face of its pin the capacitor needs no via: the judge asks for none.  The search knows the need for the case that it turns
+    the part over, and whether it moves or turns it, the result has a place for every via it needs."""
+    turn = dict(HEAVY, placement={"side": {"flip_cost": 0.0}})
+    for side in "FB":
+        B = RD.load(g.board(tmp_path, boost(side=side), name=side + ".kicad_pcb", outline=(0, 0, 30, 20)))
+        hop = [n for n in F.needs(B, turn) if n["kind"] == "hop"]
+        assert bool(hop) == (side == "B")                                 # what the judge counts: the faces as they are
+        text, _refs = F.export(B, turn)
+        groups = {ln.split()[5] for ln in text.splitlines() if ln.startswith("NEED")}
+        assert groups == {"-1", "0"}                                     # what the search is told: the net's via, whichever face the part ends on
+        assert {ln.split()[5] for ln in F.export(B, HEAVY)[0].splitlines() if ln.startswith("NEED")} == ({"-1", "0"} if side == "B" else {"-1"})
+        for seed in (1, 2, 3):
+            cons = dict(turn, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
+            N, sols, res = solved(B, cons, tmp_path)
+            assert sols[0]["hard"] == 0 and res["drift"] < 1e-6 and F.lacking(N, cons, F.needs(N, cons)) == {} and not broken(N, cons), (side, seed)

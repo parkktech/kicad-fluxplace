@@ -136,7 +136,7 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
     side = (cons.get("placement") or {}).get("side") or {}
     pinned = list(side.get("override") or {})
     may_flip = side.get("flip_cost") is not None
-    pad_no, forbid, pads = {}, [], []
+    pad_no, forbid, pads, turn = {}, [], [], set()
     for r in refs:
         p, (px, py) = P[r], P[r]["pos"]
         i, free = idx[r], r not in held
@@ -159,14 +159,18 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
         if free:
             forbid += [f"FORBID {i} 0 {f(*z)}" for z in _forbidden(B, cons, L, r)]
             if flips:
+                turn.add(r)
                 GM.flip(p)
                 forbid += [f"FORBID {i} 1 {f(*z)}" for z in _forbidden(B, cons, L, r)]
                 GM.flip(p)
                 L.M.intent._for.pop(r, None)
     out += pads + forbid
-    for nd in needs(B, cons, spec, planes):                             # room for spokes and vias: counted as a rule, like a collision
+    joint = {}
+    for nd in needs(B, cons, spec, planes, turn):                       # room for spokes and vias: counted as a rule, like a collision
         (px, py), net = P[nd["ref"]]["pos"], nid.get(nd["net"], -1)
-        out.append(f"NEED {idx[nd['ref']]} {net} {nd['need']} {nd['layers']} {len(nd['rects'])} " + " ".join(f(r[0] - px, r[1] - py, r[2] - px, r[3] - py) for r in nd["rects"]))
+        group = -1 if nd["group"] is None else joint.setdefault(nd["group"], len(joint))
+        out.append(f"NEED {idx[nd['ref']]} {net} {nd['need']} {nd['layers']} {group} {nd['side']} {len(nd['rects'])} "
+                   + " ".join(f(r[0] - px, r[1] - py, r[2] - px, r[3] - py) for r in nd["rects"]))
     for w in ways(B, cons):                                             # the width of a heavy supply: a rule as well
         (ax, ay), (bx, by) = P[w["a"]]["pos"], P[w["b"]]["pos"]
         out.append(f"WAY {idx[w['a']]} {f(w['pa'][0] - ax, w['pa'][1] - ay)} {w['la']} {idx[w['b']]} {f(w['pb'][0] - bx, w['pb'][1] - by)} {w['lb']} "
@@ -225,7 +229,9 @@ def _links(B, cons, spec, num, f):
 # ---------------------------------------------------------------- room a placement must leave: spokes of copper areas, vias, net ties
 _FILE = {}
 SPOKES = 2                                                             # KiCad's own minimum of connected spokes when the project names none
-ROOM = {"relief": "copper area: a pad with too few free sides", "via": "no room for the via of a pad", "tie": "no room for a via at a net tie"}
+ROOM = {"relief": "copper area: a pad with too few free sides", "via": "no room for the via of a pad", "tie": "no room for a via at a net tie",
+        "hop": "no room for the via of a net on both faces"}
+SMALL = 4                                                              # pads: a larger net has many places for its via and is not counted
 
 
 def _file(B):
@@ -275,12 +281,16 @@ def _cut(a, b):
     return min(a[2], b[2]) - max(a[0], b[0]) > 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-6
 
 
-def needs(B, cons, spec=None, planes=None):
-    """[{ref, pad, net, kind, need, layers, rects}]: of `rects` (board coordinates) at least `need` must stay free of the copper of other
-    nets and of other parts' holes on `layers` (1 front, 2 back, 3 through the board), or the placement cannot be routed and poured:
+def needs(B, cons, spec=None, planes=None, turn=None):
+    """[{ref, pad, net, kind, need, layers, rects, group, side}]: of `rects` (board coordinates) at least `need` must stay free of the
+    copper of other nets and of other parts' holes on `layers` (1 front, 2 back, 3 through the board), or the placement cannot be routed
+    and poured:
       relief  a pad joined to a copper area by spokes: the gap, the spoke and the least width of the fill on enough of its four sides
       via     a pad of a net that lives on another layer: a place for its via, a clearance away from every pad as the escape plan asks
       tie     a pad of a net tie: a place for its via that keeps the hole clearance to the bar, which for a hole has no net
+      hop     a pad of a small net that has pads on both faces and no drilled pad: a place for the one via the net needs.  The rows of
+              one net share a `group`: their free rectangles are one sum.  `side` is the face of the pad.  With `turn` (the parts that
+              may change face) the nets that would come to lie on both faces are listed too, for the search.
     What the part's own copper takes away is left out: only what a placement can change is asked for.  Every size comes from the copper
     areas of the board (or the router's, where it declares the areas it will lay) and from the board's rules."""
     from . import autoroute as AR, escapeplan as EP, geom as GM, netclass as NC
@@ -303,16 +313,33 @@ def needs(B, cons, spec=None, planes=None):
             return laid
         return None
 
+    half, step = via / 2 + clr, pr["slot_mm"]
+
+    def sites(pads, holes, q, far=()):
+        """Places for a via at pad `q` which the part's own copper and holes leave: eight a clearance from the pad and four one via
+        further out, clear of every pad as the escape plan asks."""
+        rects = []
+        for sx, sy, ring in [(a, b, 0) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b] + [(1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1)]:
+            cx, cy = q["x"] + sx * (q["ex"] + half + ring * step), q["y"] + sy * (q["ey"] + half + ring * step)
+            r = (cx - half, cy - half, cx + half, cy + half)
+            own = any(o is not q and _cut(r, _box(o)) for o in pads) or any(_cut(r, h[:4]) for h in holes)
+            if not own and not any(f[0] < cx < f[2] and f[1] < cy < f[3] for f in far):
+                rects.append(r)
+        return rects
+
+    own, by, got = {}, {}, set()
     for ref in sorted(B["parts"]):
         part = B["parts"][ref]
         pads = [q for q in part["pads"] if not q.get("np")]
         holes = [(h["x"] - h["drill"] / 2 - hclr, h["y"] - h["drill"] / 2 - hclr, h["x"] + h["drill"] / 2 + hclr, h["y"] + h["drill"] / 2 + hclr, h.get("net"))
                  for h in GM.holes_of(part)]
         tied = {n: g for g in X["ties"].get(ref, ()) for n in g}
+        own[ref] = (pads, holes)
         for q in pads:
             net, x, y, ex, ey = q["net"], q["x"], q["y"], q["ex"], q["ey"]
             if not net:
                 continue
+            by.setdefault(net, []).append((ref, q))
             mine = lambda r, mask, through: (                                                     # noqa: E731,B023
                 any(o is not q and o["net"] != net and (through or mask & _mask(o, outer)) and _cut(r, _box(o)) for o in pads)          # noqa: B023
                 or any(_cut(r, h[:4]) for h in holes if through or h[4] != net))                  # noqa: B023
@@ -329,23 +356,29 @@ def needs(B, cons, spec=None, planes=None):
                          (x - hx, y + ey, x + hx, y + ey + deep), (x - hx, y - ey - deep, x + hx, y - ey)]
                 rects = [r for r in sides if not mine(r, mask, False)]
                 if rects:
-                    out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "relief", "need": min(X["spokes"], len(rects)), "layers": mask, "rects": rects})
+                    out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "relief", "need": min(X["spokes"], len(rects)), "layers": mask, "rects": rects,
+                                "group": None, "side": 0})
             tie = q["num"] in tied
             if q["tht"] or not (tie or (net in planes and not served and 4 * ex * ey < pr["thermal_pad_mm2"])):
                 continue
-            half, keep, far = via / 2 + clr, hclr + drill / 2, []
-            step = pr["slot_mm"]
+            keep, far = hclr + drill / 2, []
             if tie:                                                     # for a hole the whole bar is foreign copper: here it is taken as
                 bar = [_box(o) for o in pads if o["num"] in tied[q["num"]]]                       # what lies between the tied pads
                 far.append((min(b[0] for b in bar) - keep, min(b[1] for b in bar) - keep, max(b[2] for b in bar) + keep, max(b[3] for b in bar) + keep))
-            rects = []
-            for sx, sy, ring in [(a, b, 0) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b] + [(1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1)]:
-                cx, cy = x + sx * (ex + half + ring * step), y + sy * (ey + half + ring * step)
-                r = (cx - half, cy - half, cx + half, cy + half)
-                if not mine(r, 3, True) and not any(o is not q and _cut(r, _box(o)) for o in pads) and not any(f[0] < cx < f[2] and f[1] < cy < f[3] for f in far):
-                    rects.append(r)
-            if rects:
-                out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "tie" if tie else "via", "need": 1, "layers": 3, "rects": rects})
+            got.add(net)
+            if rects := sites(pads, holes, q, far):
+                out.append({"ref": ref, "pad": q["num"], "net": net, "kind": "tie" if tie else "via", "need": 1, "layers": 3, "rects": rects,
+                            "group": None, "side": 0})
+    for net, pq in sorted(by.items()):                                  # the one via of a small net that has pads on both faces
+        if net in planes or net in got or len(pq) > SMALL or any(q["tht"] for _r, q in pq) or any(h[4] == net for r in {r for r, _q in pq} for h in own[r][1]):
+            continue
+        faces = {_mask(q, outer) for _r, q in pq}
+        if not (faces >= {1, 2} or (faces <= {1, 2} and len({r for r, _q in pq}) > 1 and any(r in (turn or ()) for r, _q in pq))):
+            continue
+        rows = [{"ref": r, "pad": q["num"], "net": net, "kind": "hop", "need": 1, "layers": 3, "rects": sites(*own[r], q), "group": net, "side": _mask(q, outer)}
+                for r, q in pq]
+        if any(n["rects"] for n in rows):
+            out += rows
     return out
 
 
@@ -357,9 +390,29 @@ def _mask(q, outer):
     return 3 if q["tht"] else (outer[0] in q["layers"]) + 2 * (outer[1] in q["layers"])
 
 
+def _lanes(B, cons):
+    """[(net, ax, ay, dx, dy, length, half width)] of the copper the heavy supplies need, straight from the source to each load."""
+    out = []
+    for w in ways(B, cons):
+        (ax, ay), (cx, cy) = w["pa"], w["pb"]
+        ln = math.hypot(cx - ax, cy - ay)
+        if w["la"] & w["lb"] and ln > 1e-6:
+            out.append((w["net"], ax, ay, (cx - ax) / ln, (cy - ay) / ln, ln, w["width"] / 2))
+    return out
+
+
+def _inside(lane, r):
+    _net, ax, ay, dx, dy, ln, h = lane
+    pts = [((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy) for x in (r[0], r[2]) for y in (r[1], r[3])]
+    return (max(p[0] for p in pts) > 1e-6 and min(p[0] for p in pts) < ln - 1e-6 and max(p[1] for p in pts) > -h + 1e-6 and min(p[1] for p in pts) < h - 1e-6
+            and r[2] > min(ax, ax + dx * ln) - h and r[0] < max(ax, ax + dx * ln) + h and r[3] > min(ay, ay + dy * ln) - h and r[1] < max(ay, ay + dy * ln) + h)
+
+
 def lacking(B, cons, recs):
-    """{kind: free rectangles missing} for the needs `recs` as the parts stand in `B`: what the engine prices, counted for the judge."""
+    """{kind: free rectangles missing} for the needs `recs` as the parts stand in `B`: what the engine prices, counted for the judge.
+    A place for a via is not free either where it reaches into the copper a heavy supply of another net needs (`ways`)."""
     from . import geom as GM
+    lanes = _lanes(B, cons) if any(nd["layers"] == 3 for nd in recs) else []
     em = float(((cons or {}).get("placement") or {}).get("edge_clearance_mm", 0.3))
     hclr, outer = float(B.get("hole_clearance") or 0.0), (B["copper"][0], B["copper"][-1])
     x0, y0, x1, y1 = B["bbox"]
@@ -373,18 +426,26 @@ def lacking(B, cons, recs):
             for cx in range(int(b[0] // cell), int(b[2] // cell) + 1):
                 for cy in range(int(b[1] // cell), int(b[3] // cell) + 1):
                     grid.setdefault((cx, cy), []).append((ref,) + it)
-    out = {}
+    out, joint = {}, {}
     for nd in recs:
         free = 0
         for r in nd["rects"]:
             if r[0] < x0 + em or r[1] < y0 + em or r[2] > x1 - em or r[3] > y1 - em:
                 continue
+            if nd["layers"] == 3 and any(ln[0] != nd["net"] and _inside(ln, r) for ln in lanes):
+                continue
             near = {id(it): it for cx in range(int(r[0] // cell), int(r[2] // cell) + 1) for cy in range(int(r[1] // cell), int(r[3] // cell) + 1)
                     for it in grid.get((cx, cy), ())}
             free += not any(ref != nd["ref"] and _cut(r, b) and ((nd["layers"] == 3 or net != nd["net"]) if hole else (mask & nd["layers"] and net != nd["net"]))
                             for ref, b, mask, net, hole in near.values())
-        if free < nd["need"]:
+        if nd.get("group") is not None:                                # counted together, and only while the pads lie on both faces
+            g = joint.setdefault(nd["group"], [nd["kind"], nd["need"], 0, 0])
+            g[2], g[3] = g[2] + free, g[3] | nd["side"]
+        elif free < nd["need"]:
             out[ROOM[nd["kind"]]] = out.get(ROOM[nd["kind"]], 0) + nd["need"] - free
+    for kind, need, free, faces in joint.values():
+        if faces == 3 and free < need:
+            out[ROOM[kind]] = out.get(ROOM[kind], 0) + need - free
     return out
 
 
