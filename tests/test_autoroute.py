@@ -519,3 +519,30 @@ def test_custom_rules_that_ask_no_more_than_the_board_are_kept(tmp_path):
     r, out, _ = ruled(tmp_path, '(rule "loose" (condition "A.insideArea(\'x\')") (constraint clearance (min 2mil)) (constraint track_width (min 0.1mm)))\n'
                                 '(rule "ink" (constraint silk_clearance (min 0.2mm)))\n(rule "long" (constraint length (max 40mm)))\n')
     assert r["status"] == "ran" and r["open"] == 0 and os.path.exists(out)
+
+
+def through(back):
+    """One net from a front pad to a back pad on eight layers, a ground pad far away; `back` is the last word of its NET row."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK]
+    t += [f"LOOP {rect(15, 10, 30, 20)}", "NET GND G 0.2 0.2 0 - 0", f"NET S S 0.2 0.2 0 - 0 {back}"]
+    t += [f"PAD R1 1 S 1 0 0 8 10 {rect(8, 10, 0.6, 0.6)}", f"PAD R2 1 S 128 0 0 22 10 {rect(22, 10, 0.6, 0.6)}", f"PAD C1 1 GND 1 0 0 3 3 {rect(3, 3, 0.6, 0.6)}"]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_a_layer_change_between_reference_planes_gets_a_ground_via_beside_it(tmp_path):
+    def vias():
+        v = [ln.split() for ln in open(tmp_path / "h.sol") if ln.startswith("VIA ")]
+        return [(float(w[2]), float(w[3])) for w in v if w[1] == "S"], [(float(w[2]), float(w[3])) for w in v if w[1] == "GND"]
+    r = engine(tmp_path, through(2))[0]
+    own, ground = vias()
+    assert clean(r) and own and all(any(math.hypot(a[0] - b[0], a[1] - b[1]) <= 2 for b in ground) for a in own)
+    assert not [ln for ln in r["notes"] if ln.startswith("return ")]
+    r = engine(tmp_path, through(0.3))[0]                 # nearer than two vias can stand: said, not hidden
+    assert clean(r) and [ln for ln in r["notes"] if ln.startswith("return S ")]
+
+
+def test_pairs_carry_their_return_distance_into_the_engine(tmp_path):
+    b = rules(make(tmp_path, PG.two("R1", 3, 2, "D+", "D-") + PG.two("R2", 10, 8, "D+", "D-") + PG.two("R3", 3, 8, "A", "A"), (14, 10), layers=2))
+    rows = {w[1]: w for w in lines(b, tmp_path, dict(cons(), review={"return_via_mm": 1.5}), "NET")[1]}
+    assert float(rows["D+"][8]) == float(rows["D-"][8]) == 1.5 and float(rows["A"][8]) == 0

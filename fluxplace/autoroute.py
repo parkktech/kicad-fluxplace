@@ -9,6 +9,7 @@ Every number comes from the board file and the constraints:
   [stackup]  layers[].weight_oz               copper weight, for the width a current needs
   [power."NET"]                               current, width and pour as power.rail() reads them; a pour gets an area
   not_pairs, [route] controlled, [rf], ...     pairs and hard-locked nets as the rest of the flow reads them
+  [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
 
@@ -139,7 +140,7 @@ def export(board, txt, cons):
     b = pcbnew.LoadBoard(board)
     ids = list(b.GetEnabledLayers().CuStack())
     names = [b.GetLayerName(i) for i in ids]
-    from . import constraints as C, graph as G, lockpolicy as LP, power as PW, preroute as PR, routediag as RD
+    from . import constraints as C, graph as G, lockpolicy as LP, power as PW, preroute as PR, returnpath as RP, routediag as RD
     signal, planes = PR.layer_split(RD.load(board), cons)
     pre = cons.get("preroute") or {}
     if isinstance(pre.get("plane_layers"), list):                    # a layer in neither list carries nothing of ours
@@ -187,6 +188,7 @@ def export(board, txt, cons):
     for a in nets_plus(count, fixed, rails, C.not_pairs(cons)):       # X+ / X- as KiCad pairs them
         pairs[a], pairs[a[:-1] + "-"] = a[:-1] + "-", a
     nets = sorted(n for n in count if n and n not in fixed)
+    back = RP.controlled_nets({"net_pads": dict.fromkeys(nets)}, cons)   # these want a ground via beside every change of reference plane
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
         w, cl = mm(max(c.GetTrackWidth(), ds.m_TrackMinWidth)), mm(max(c.GetClearance(), ds.m_MinClearance))
@@ -198,7 +200,8 @@ def export(board, txt, cons):
         gap = 0
         if n in pairs and c.HasDiffPairWidth() and c.HasDiffPairGap():
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
-        lines.append(f"NET {n.replace(' ', '_')} {kind} {w:.4f} {cl:.4f} {amps:.3f} {pairs.get(n, '-').replace(' ', '_')} {gap:.4f}")
+        lines.append(f"NET {n.replace(' ', '_')} {kind} {w:.4f} {cl:.4f} {amps:.3f} {pairs.get(n, '-').replace(' ', '_')} {gap:.4f} "
+                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}")
     big_min = 2 * vd
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
@@ -290,7 +293,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair"):
+        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return"):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}

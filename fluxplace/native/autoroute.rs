@@ -8,7 +8,7 @@ const STEPS: [f32; 13] = [0.15, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0
 const SPOKE: f32 = 0.3;     // mm, width of one spoke of a thermal relief (autoroute.py writes the same)
 const FREE: u16 = 0; const WALL: u16 = u16::MAX; const EPS: f32 = 0.0005;
 struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4] }
-struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, pads: Vec<usize> }
+struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area> }
@@ -35,7 +35,7 @@ fn load(path: &str) -> Input {
         "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)) }
         "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: f(w[3]) }),
         "LOOP" => q.loops.push(poly(&w[1..])),
-        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), pads: vec![] }) }
+        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), pads: vec![] }) }
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
             q.pads.push(Pad { grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: w[4].parse().unwrap(), hole: f(w[5]), big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), poly: p }) }
         "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
@@ -307,13 +307,14 @@ fn main() {
     println!("units {} blind pads {blind}", us.len());
     let left = e.negotiate(&mut us, threads, iters, until, "route", None);
     via_rows(&q, &e, &mut us, &role, per_via);
+    return_vias(&q, &e, &mut us, ground, &sl, &pl, true);
     // supplies whose areas were cut in pieces by vias: only the main piece counts, pins on the others look for a new way down
     let mut left = left; let mut pcs: Vec<Vec<u32>> = vec![]; let mut npc = 0; let mut pnet: Vec<u16> = vec![];
     if let (Some(c), Some(g0)) = (coarse.as_ref(), ground) {
         let mut last = usize::MAX;
         let mut stuck = true;
         for round in 0..12 {
-            if round > 0 { via_rows(&q, &e, &mut us, &role, per_via) }
+            if round > 0 { via_rows(&q, &e, &mut us, &role, per_via); return_vias(&q, &e, &mut us, ground, &sl, &pl, true); }
             // the areas are laid through the vias that stand now; the wide corridors of the first plan stay.
             // Once is enough as a rule: pins laid again stand on the main piece and their vias keep off every corridor.
             if stuck {
@@ -369,6 +370,9 @@ fn main() {
     }
     // a net laid as a track narrower than its current or its class asks for is short as well
     let mut short = supplies.iter().filter(|s| s.short()).count();
+    for (i, p) in return_vias(&q, &e, &mut us, ground, &sl, &pl, false) {
+        println!("return {} at {:.1},{:.1}: no ground via within {:.1} mm of the layer change", q.nets[i].name, p[0], p[1], q.nets[i].ret);
+    }
     for u in us.iter().filter(|u| !u.plane && !u.fixed && !u.paths.is_empty() && matches!(role[u.net], b'S' | b'O')) {
         let (w, laid, amps) = (need(u.net), e.cls[u.cls].0 * 2., q.nets[u.net].amps);
         let few = if u.rows && u.fewest > 0 && u.fewest < via_need(amps, per_via) { format!(", {} of {} vias at a layer change", u.fewest, via_need(amps, per_via)) } else { String::new() };
@@ -890,6 +894,53 @@ fn via_rows(q: &Input, e: &Eng, us: &mut [Unit], role: &[u8], per_via: f32) {
         u.vias = vias; u.paths.extend(stubs);
         e.stamp(&mut t, u);
     }
+}
+
+/// A net with a return distance (`ret` in its NET row) that changes between layers with different reference planes gets a via of
+/// the main ground within that distance of the change. -> the changes left without one: [(net, place)].
+fn return_vias(q: &Input, e: &Eng, us: &mut Vec<Unit>, ground: Option<usize>, sl: &[usize], pl: &[usize], place: bool) -> Vec<(usize, P2)> {
+    let wanted = |u: &Unit| !u.plane && !u.fixed && q.nets[u.net].ret > 0. && !u.vias.is_empty();
+    let Some(g) = ground else { return vec![] };
+    if pl.is_empty() || !us.iter().any(wanted) { return vec![] }
+    let (n, nx, gid) = (e.n, e.nx, (g + 1) as u32);
+    // the planes next to a signal layer: where its return current flows
+    let refs = |l: usize| -> Vec<usize> {
+        let near = pl.iter().map(|&p| p.abs_diff(sl[l])).min().unwrap();
+        pl.iter().copied().filter(|&p| p.abs_diff(sl[l]) == near).collect()
+    };
+    let mut have: Vec<P2> = us.iter().filter(|u| u.net == g).flat_map(|u| u.vias.iter().map(|&v| e.xy(v as usize))).collect();
+    have.extend(q.pads.iter().filter(|d| d.net == g && d.hole > 0.).map(|d| d.c));
+    let site = |k: usize| {
+        let s = e.sv[k];
+        (s == FREE || s == gid as u16) && foreign(e.ov[k].load(Relaxed), gid) == 0 && e.oh[k].load(Relaxed) == 0
+            && (e.land.is_empty() || e.land.iter().any(|m| m[k] == gid as u16))
+    };
+    let (mut new, mut left) = (vec![], vec![]);
+    for u in us.iter().filter(|u| wanted(u)) {
+        let ret = q.nets[u.net].ret;
+        for &v in &u.vias {
+            let (v, p) = (v as usize, e.xy(v as usize));
+            let on: Vec<Vec<usize>> = (0..e.nl).filter(|&l| u.paths.iter().flatten().any(|&m| m as usize == l * n + v)).map(refs).collect();
+            let near = |o: &P2, r: f32| (o[0] - p[0]).hypot(o[1] - p[1]) <= r;
+            if on.windows(2).all(|w| w[0] == w[1]) || have.iter().any(|o| near(o, ret)) { continue }
+            let (x0, y0, x1, y1) = e.window([p[0], p[1], p[0], p[1]], ret);
+            let mut cand: Vec<(f32, usize)> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y * nx + x))
+                .map(|k| { let o = e.xy(k); ((o[0] - p[0]).hypot(o[1] - p[1]), k) }).filter(|c| c.0 <= ret && c.0 >= VIA_PITCH).collect();
+            cand.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let apart = |k: usize| new.iter().all(|&o: &u32| { let (a, b) = (e.xy(o as usize), e.xy(k)); (a[0] - b[0]).hypot(a[1] - b[1]) >= VIA_PITCH });
+            match cand.iter().find(|c| place && site(c.1) && apart(c.1)) {
+                Some(c) => { new.push(c.1 as u32); have.push(e.xy(c.1)) }
+                None => left.push((u.net, p)),
+            }
+        }
+    }
+    if !new.is_empty() {
+        let mut t = Thr::new(e);
+        let mut u = Unit { net: g, vias: new, fixed: true, mate: usize::MAX, ..Default::default() };
+        e.stamp(&mut t, &mut u);
+        us.push(u);
+    }
+    left
 }
 
 /// Current one via carries at the board's temperature rise: IPC-2221 inner conductor, cross-section of the plated barrel.
