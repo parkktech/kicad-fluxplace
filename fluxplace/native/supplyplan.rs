@@ -75,22 +75,40 @@ fn width(a: f32, oz: f32, inner: bool, rise: f32) -> f32 {
 }
 /// Current per mm2 that heats copper by `rise` in `secs` when no heat leaves it (copper at 125 C: the worse case).
 fn brief(rise: f32, secs: f32) -> f32 { (rise * HEAT / (1.41 * RHO as f32 * secs)).sqrt() }
-/// Width for a current that lasts and for a peak that is over after a time.  The peak is rated as if it lasted, or as if
-/// the copper kept all its heat, whichever asks less: both overrate its heat, so the rise is kept either way.
+/// Between a bound that fails and one that passes, the last value found to pass.
+fn split(mut no: f32, mut yes: f32, ok: impl Fn(f32) -> bool) -> f32 {
+    for _ in 0..40 {
+        let m = (no + yes) / 2.;
+        if ok(m) { yes = m } else { no = m }
+    }
+    yes
+}
+/// Width for a current that lasts with a peak on top that is over after a time.  When the peak comes the copper is as warm
+/// as the lasting current makes it at that width; what the peak loses beyond that heats it with nothing cooling it.  The two
+/// shares of the allowed rise together stay within one.  Never more than the width the peak asks if it lasted.
 fn need_mm(a: f32, peak: (f32, f32), oz: f32, inner: bool, rise: f32) -> f32 {
     let w = width(a, oz, inner, rise);
     if peak.0 <= a { return w }
     let lasts = width(peak.0, oz, inner, rise);
     if peak.1 <= 0. { return lasts }
-    w.max(lasts.min(peak.0 / (brief(rise, peak.1) * oz * MM_OZ)))
+    let alone = (peak.0 * peak.0 - a * a).sqrt() / (brief(rise, peak.1) * oz * MM_OZ);       // the width at which the peak's part takes the whole rise
+    let fits = |x: f32| (w / x).powf(0.725 / 0.44) + (alone / x).powi(2) <= 1.;
+    if fits(lasts) { split(w, lasts, fits) } else { lasts }
 }
-/// The current a branch's vias are counted for: its own, or the part of the peak a barrel takes as easily.
-fn via_load(q: &Input, e: &Edge) -> f32 {
+/// The current vias are counted for where `amps` last and `peak` comes on top: `amps`, or more where the peak asks more
+/// barrels.  A barrel is rated like a width: the lasting part of its current and the peak's part share the allowed rise.
+fn via_load(q: &Input, amps: f32, peak: (f32, f32)) -> f32 {
     let per_via = via_amps(q.vh, q.plate, q.rise);
-    if e.peak.0 <= e.amps { return e.amps }
-    let brief_via = if e.peak.1 <= 0. { per_via } else { per_via.max(brief(q.rise, e.peak.1) * barrel_mm2(q.vh, q.plate)) };
-    e.amps.max(e.peak.0 * per_via / brief_via)
+    if peak.0 <= amps { return amps }
+    if peak.1 <= 0. { return peak.0 }
+    let (part, alone) = (amps / peak.0, brief(q.rise, peak.1) * barrel_mm2(q.vh, q.plate));
+    let fits = |i: f32| (i * part / per_via).powf(1. / 0.44) + (1. - part * part) * (i / alone).powi(2) <= 1.;       // i: one barrel's current in the peak
+    let most = (alone / (1. - part * part).sqrt()).min(per_via / part.max(1e-6));
+    let barrel = if fits(per_via) && most > per_via { split(most, per_via, fits) } else { per_via };
+    peak.0 * per_via / barrel
 }
+/// What one barrel may carry of the current that lasts, with the supply's peak on top.
+fn via_limit(q: &Input, j: &Job) -> f32 { via_amps(q.vh, q.plate, q.rise) * j.total / via_load(q, j.total, j.peak).max(1e-6) }
 /// The current a width carries: the same rule the other way round.
 fn amps_of(w: f32, oz: f32, inner: bool, rise: f32) -> f32 { (if inner { 0.024 } else { 0.048 }) * rise.powf(0.44) * (w * 1.378 * oz / 0.0254).powf(0.725) }
 fn perimeter(p: &[P2]) -> f32 { (0..p.len()).map(|i| far(p[i], p[(i + 1) % p.len()])).sum() }
@@ -567,7 +585,7 @@ fn junctions(q: &Input, b: &mut Board, j: &mut Job) {
         on.sort(); on.dedup();
         for &l in &on { net[l] -= tm.amps / on.len() as f32 }
         let change: f32 = net.iter().map(|a| a.max(0.)).sum();
-        let times = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| via_load(q, e) / e.amps.max(1e-6)).fold(1f32, f32::max);
+        let times = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| via_load(q, e.amps, e.peak) / e.amps.max(1e-6)).fold(1f32, f32::max);
         let zone = zone_cells(q, b, id, tm);
         let have = b.vias.iter().filter(|v| v.0 == j.net && zone.binary_search(&v.2).is_ok()).count();
         let want = (1.4 * change * times / per_via).ceil() as usize;
@@ -739,13 +757,13 @@ fn flow_edge(q: &Input, b: &Board, net: usize, terms: &[Term], e: &mut Edge, who
     let last_run = hint.is_some() || k == 1;
     let hinted = |li: usize, i: usize| hint.map_or(false, |h| h.m.block(&g, m.mid(&g, i)).map_or(false, |r| h.used[li * h.m.wx * h.m.wy + r]));
     // the outer layers are open from the start where the current has to get from a pad to its vias
-    let reach = fan_reach(via_load(q, e), per_via) + 0.5 * k as f32 * g.h;
+    let reach = fan_reach(via_load(q, e.amps, e.peak), per_via) + 0.5 * k as f32 * g.h;
     let near: Vec<bool> = (0..wn).map(|i| { let p = mid(i); ends.iter().any(|d| p[0] > d.bb[0] - reach && p[0] < d.bb[2] + reach && p[1] > d.bb[1] - reach && p[1] < d.bb[3] + reach && dist(&d.poly, p) < reach) }).collect();
     let planes: Vec<usize> = (0..lc).filter(|&li| b.role[cand[li]] == b'P').collect();
     let room = |li: usize| m.cnt[li].iter().map(|&c| c as usize).sum::<usize>();
     let single = planes.len() > 1 && planes.iter().all(|&li| e.wide(q.layers[cand[li]].oz, true, q.rise) <= SINGLE_MM);
     let best = planes.iter().copied().max_by_key(|&li| (room(li), std::cmp::Reverse(li)));
-    let via_cap = ((UNIT as f32 * per_via / via_load(q, e)).round() as i64).clamp(1, BIG as i64);
+    let via_cap = ((UNIT as f32 * per_via / via_load(q, e.amps, e.peak)).round() as i64).clamp(1, BIG as i64);
     // the via places of a block are one column of nodes, one per layer, joined by as many barrels as the block has places
     let sites = via_sites(q, b, id, (x0, y0, (wx * k).min(g.nx - x0), (wy * k).min(g.ny - y0)));
     let mut cols: Vec<(usize, Vec<usize>)> = vec![];
@@ -1117,7 +1135,7 @@ fn network(q: &Input, b: &Board, j: &mut Job) -> Vec<usize> {
             (j.dense, j.dense_at, j.dense_layer) = (ratio, [(p[0] + r[0]) / 2., (p[1] + r[1]) / 2.], l);
         }
     }
-    let limit = via_amps(q.vh, q.plate, q.rise) as f64;
+    let limit = via_limit(q, j) as f64;
     let mut over = vec![];
     j.via_max = 0.;
     for i in flat..ea.len() {
@@ -1349,7 +1367,7 @@ fn main() {
     let per_via = via_amps(q.vh, q.plate, q.rise);
     for j in &mut jobs { for ti in 0..j.terms.len() {
         let at = |e: &&Edge| e.a == ti || e.b == ti;
-        j.terms[ti].reach = fan_reach(j.edges.iter().filter(at).map(|e| via_load(&q, e)).fold(0f32, f32::max), per_via);
+        j.terms[ti].reach = fan_reach(j.edges.iter().filter(at).map(|e| via_load(&q, e.amps, e.peak)).fold(0f32, f32::max), per_via);
         j.terms[ti].thru = !j.terms[ti].src && j.edges.iter().any(|e| e.a == ti);
     } }
     let mut base = statics(&q, cell, None);
@@ -1391,7 +1409,6 @@ fn main() {
 fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
     let g = &b.g;
     let _ = writeln!(out, "SGRID {} {:.4} {:.4} {} {}", g.h, g.o[0], g.o[1], g.nx, g.ny);
-    let per_via = via_amps(q.vh, q.plate, q.rise);
     for j in jobs {
         let (name, id) = (&q.nets[j.net].name, (j.net + 1) as u16);
         for n in &j.notes { let _ = writeln!(out, "MISSING net={name} text={}", n.replace(' ', "_")); }
@@ -1418,7 +1435,7 @@ fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
                 j.terms[e.a].part, j.terms[e.b].part, e.amps, e.need, e.got, e.short() as u8, layers.join(","), e.vias, e.cut[0], e.cut[1], q.layers[e.cut_layer].name);
         }
         let _ = writeln!(out, "SUPPLYNET net={name} amps={:.3} carried={:.3} short={} drop_mv={:.2} dense={:.2} dense_at={:.2},{:.2},{} dense_mm2={:.1} via_max={:.3} via_limit={:.3} via_over={} vias={} mm2={:.0} peak_a={:.3} peak_s={:.3}",
-            j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, per_via, j.via_over, j.vias, j.mm2, j.peak.0, j.peak.1);
+            j.total, j.carried, j.short() as u8, j.drop_mv, j.dense, j.dense_at[0], j.dense_at[1], q.layers[j.dense_layer].name, j.dense_mm2, j.via_max, via_limit(&q, j), j.via_over, j.vias, j.mm2, j.peak.0, j.peak.1);
         for e in j.edges.iter().filter(|e| e.short()) { remedy(q, b, cell, j, e, out) }
     }
     for l in 0..q.layers.len() { let _ = writeln!(out, "ROLE layer={} role={}", q.layers[l].name, b.role[l] as char); }

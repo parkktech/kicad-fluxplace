@@ -137,6 +137,29 @@ def test_the_short_case_is_sized_by_its_time(tmp_path):
             assert [n for n, text in p["missing"] if "no time" in text] == ["VP"]
 
 
+def test_a_peak_comes_on_top_of_the_rise_of_the_lasting_current(tmp_path):
+    """13 A that last and 30 A for 0.1 s on top.  Reckoned here from the two laws alone (IPC-2221 for what lasts, copper that
+    keeps all its heat for the peak): at the width and at the via current the plan allows, both rises together use the 10 K
+    and no more; at the width of the lasting current alone, which a peak counted from cold copper asked, they pass it."""
+    last, top, secs, rise, oz = 13.0, 30.0, 0.1, 10.0, 2.0
+    warm = lambda amps, mm2: (amps / (0.024 * (mm2 / 0.0254 ** 2) ** 0.725)) ** (1 / 0.44)                       # noqa: E731
+    jump = lambda amps, mm2: 1.41 * 1.72e-5 * (amps ** 2 - (amps * last / top) ** 2) * secs / (3.45e-3 * mm2 ** 2)    # noqa: E731
+    both = lambda amps, mm2: warm(amps, mm2) + jump(amps * top / last, mm2)                                      # noqa: E731
+    (tmp_path / "cold").mkdir()
+    alone = branches(solve(tmp_path / "cold", SB.channel(tmp_path / "cold", amps=last, wide=24.0))[0])[0]["need"]
+    board, c = SB.channel(tmp_path, amps=last, wide=24.0)
+    c["power"]["VP"].update(peak_a=top, peak_s=secs)
+    p, m, tight = laid(tmp_path, (board, c))
+    need = branches(p)[0]["need"]
+    assert warm(last, alone * oz * 0.035) == pytest.approx(rise, abs=0.1) and both(last, alone * oz * 0.035) > rise + 0.4
+    assert rise - 0.2 < both(last, need * oz * 0.035) <= rise + 0.02
+    assert tight["need_mm"] == pytest.approx(need, rel=0.01)                 # the judge reckons the same need by its own code
+    barrel = math.pi / 4 * ((0.3 + 2 * 0.02) ** 2 - 0.3 ** 2)
+    for limit in (p["nets"]["VP"]["via_limit"], m["via_limit"]):
+        assert rise - 0.3 < both(limit, barrel) <= rise + 0.05 and limit < 0.75
+    assert m["met"] and m["via_over"] == 0 and m["via_max"] <= m["via_limit"]
+
+
 def test_the_same_board_gives_the_same_plan(tmp_path):
     board, c = SB.two_supplies(tmp_path)
     for sub in ("a", "b"):

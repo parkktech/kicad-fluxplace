@@ -14,9 +14,10 @@ have to move or the last resorts.  Nothing here asks a person: the router takes 
     under_pairs(board, cons, roles) pairs, laid or planned, that have a heavy supply under them on their reference plane
 
 Two cases per supply.  `current_a` of `[power.NET]` is the current that lasts.  `peak_a` with `peak_s` is a current that is over
-after that many seconds: a trip limit, a start-up or a cranking peak.  Every branch is as wide as the larger of the two asks; the
-peak is rated as if it lasted or as if the copper kept all its heat for that time, whichever asks less (both overrate its heat, so
-the temperature rise of the project holds).  A peak without a time is sized as a current that lasts, and said so.
+after that many seconds: a trip limit, a start-up or a cranking peak.  The peak comes on copper that is already as warm as the
+lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
+leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
+without a time is sized as a current that lasts, and said so.
 
 Ground.  A plane is ground, or a supply's own, by the areas the board file has on it; a file without areas is read by the
 `planes` of the constraints (the first stays ground, the last may give area).  A ground plane gives area to a supply only when
