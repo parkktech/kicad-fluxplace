@@ -1,7 +1,10 @@
 """autoroute: off by default, first on the ladder when enabled, clean boards by KiCad's own rule check, one test per rule learned."""
+import collections
 import json
+import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -11,7 +14,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as PG
-from fluxplace import autoroute as AR, closeexec as CX, gaps as GP
+from fluxplace import autoroute as AR, closeexec as CX, gaps as GP, power as PW
 
 pcbnew = pytest.importorskip("pcbnew")
 needs_rust = pytest.mark.skipif(not (shutil.which("rustc") or os.path.exists(os.path.expanduser("~/.cargo/bin/rustc"))), reason="no Rust compiler")
@@ -279,3 +282,93 @@ def test_locked_areas_are_refused(tmp_path):
     b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10), layers=2)
     r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "not applicable" and "locked" in r["why"] and not os.path.exists(out)
+
+
+# ---------------------------------------------------------------- heavy supplies: the engine's input is written directly
+STACK = [(n, "P" if n in ("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu") else "S") for n in EIGHT]
+
+
+def rect(x, y, w, h):
+    return f"4 {x - w / 2} {y - h / 2} {x + w / 2} {y - h / 2} {x + w / 2} {y + h / 2} {x - w / 2} {y + h / 2}"
+
+
+def heavy(size, supplies, parts, plating=None):
+    """Input of a board with 1 oz signal layers and 2 oz planes. supplies {net: amps}; parts [(ref, x, y, w, h, net)]: one pad of
+    the net on the front and a small ground pad below it."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10" + (f" {plating}" if plating else "")]
+    t += [f"LAYER {n} {k} {2 if k == 'P' else 1}" for n, k in STACK]
+    t += [f"LOOP {rect(size[0] / 2, size[1] / 2, *size)}", "NET GND G 0.2 0.2 0 - 0"] + [f"NET {n} P 0.2 0.2 {a} - 0" for n, a in supplies.items()]
+    for ref, x, y, w, h, net in parts:
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, w, h)}", f"PAD {ref} 2 GND 1 0 0 {x} {y + h / 2 + 1.2} {rect(x, y + h / 2 + 1.2, 0.8, 0.8)}"]
+    return "\n".join(t) + "\n"
+
+
+def field(skip=lambda x, y: False):
+    """Small parts on three light supplies all over a 64 x 33 mm board: their vias go through every plane."""
+    return [(f"C{i}_{j}", 11 + 4.2 * i, 3 + 4.2 * j, 1.0, 0.8, ("VA", "VB", "VC")[(i + 2 * j) % 3])
+            for i in range(11) for j in range(7) if not skip(11 + 4.2 * i, 3 + 4.2 * j)]
+
+
+LIGHT = {"VA": 0.5, "VB": 0.5, "VC": 0.5}
+
+
+def engine(tmp_path, text):
+    """-> the result numbers, {net: (needed, reached, what the pads allow, the whole line)}, {net: vias}."""
+    txt, sol = str(tmp_path / "h.txt"), str(tmp_path / "h.sol")
+    with open(txt, "w") as f:
+        f.write(text)
+    r = AR._run(AR.binary(), txt, sol, {"threads": 2, "seconds": 40, "seed": 1}, None, None)
+    w = {}
+    for ln in r["notes"]:
+        m = re.match(r"width (\S+) .*needs ([0-9.]+) mm, reaches ([0-9.]+) mm.*pads allow ([0-9.]+) mm", ln)
+        if m:
+            w[m.group(1)] = (float(m.group(2)), float(m.group(3)), float(m.group(4)), ln)
+    return r, w, collections.Counter(ln.split()[1] for ln in open(sol) if ln.startswith("VIA "))
+
+
+TWO = [("Q1", 6, 8, 4, 3, "VP"), ("Q2", 34, 8, 4, 3, "VP")]
+
+
+@needs_rust
+def test_a_supply_gets_the_vias_its_current_needs_and_its_width_is_measured(tmp_path):
+    r, w, vias = engine(tmp_path, heavy((40, 20), {"VP": 4}, TWO))
+    need, got, _, _ = w["VP"]
+    one = PW.via_current_a(0.2, 20, 10)                                # 0.2 mm drill, 20 um of plating, 10 K
+    assert r["width_short"] == 0 and got >= need - 0.05 and abs(need - PW.ipc2221_width_mm(4, 10, 2, True)) < 0.1
+    assert vias["VP"] >= 2 * math.ceil(4 / one)                       # each of the two pads takes the whole current down
+
+
+@needs_rust
+def test_thinner_plating_asks_for_more_vias(tmp_path):
+    thin = engine(tmp_path, heavy((40, 20), {"VP": 4}, TWO, plating=0.01))[2]["VP"]
+    assert thin >= 2 * math.ceil(4 / PW.via_current_a(0.2, 10, 10)) > 2 * math.ceil(4 / PW.via_current_a(0.2, 20, 10))
+
+
+@needs_rust
+def test_outer_copper_counts_by_its_own_weight_and_impossible_widths_are_said(tmp_path):
+    r, w, _ = engine(tmp_path, heavy((40, 20), {"VP": 40}, TWO))
+    need, got, pads, line = w["VP"]
+    rim = 2 * (4 + 3) * PW.ipc2221_width_mm(1, 10, 2, True) / PW.ipc2221_width_mm(1, 10, 1, False)       # 1 oz outside for 2 oz inside
+    assert abs(pads - rim) < 0.15 and pads < need and got <= pads + 0.05
+    assert r["width_short"] == 1 and "SHORT, not possible at these pads" in line
+
+
+@needs_rust
+def test_a_heavy_corridor_keeps_its_width_through_a_field_of_parts(tmp_path):
+    parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field()
+    r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VP=9), parts))
+    assert w["VP"][1] >= w["VP"][0] - 0.05 and r["width_short"] == 0, w["VP"][3]
+    assert r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"] + r["open"] == 0
+
+
+@needs_rust
+def test_large_pads_side_by_side_keep_their_copper_under_a_heavier_supply(tmp_path):
+    parts = [("Q1", 5, 16, 5, 4, "VH"), ("Q2", 59, 16, 5, 4, "VH"), ("M1", 30, 14, 3, 3, "VP"), ("M2", 33.8, 14, 3, 3, "VP"), ("M3", 31.9, 17.8, 3, 3, "VP")]
+    r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VH=14, VP=6), parts + field(lambda x, y: 26 < x < 39 and 9 < y < 24)))
+    assert w["VP"][1] >= w["VP"][0] - 0.05, w["VP"][3]
+    assert r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"] + r["open"] == 0
+
+
+def test_the_plating_goes_to_the_engine(tmp_path):
+    _, rows = lines(crossing(tmp_path), tmp_path, cons(), "RULE")
+    assert len(rows[0]) == 10 and float(rows[0][9]) == PW._plating_um() / 1000

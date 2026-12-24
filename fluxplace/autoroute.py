@@ -10,6 +10,11 @@ Every number comes from the board file and the constraints:
   [power."NET"]                               current, width and pour as power.rail() reads them; a pour gets an area
   not_pairs, [route] controlled, [rf], ...     pairs and hard-locked nets as the rest of the flow reads them
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
+  plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
+
+Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
+(areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
+result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
 """
 import hashlib
 import math
@@ -105,7 +110,7 @@ def export(board, txt, cons):
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
     lines = [f"RULE {cfg.get('grid_mm', 0.1)} {mm(vd):.4f} {mm(vh):.4f} {mm(ds.m_HoleClearance):.4f} {mm(ds.m_HoleToHoleMin):.4f} "
-             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)}"]
+             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g}"]
     for i, n in enumerate(names):
         lines.append(f"LAYER {n} {'P' if n in planes else 'S' if n in signal else 'X'} {oz.get(n, 1)}")
     out = pcbnew.SHAPE_POLY_SET()
@@ -345,6 +350,11 @@ def command(board, out, cons):
         json.dump(rec, f, indent=1, default=str)
     if ok:
         CQ.request(out, stem + ".review-request.md", beside=board)
+    if r.get("width_short"):
+        print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs:")
+        for ln in r.get("notes") or []:
+            if ln.startswith("width ") and "SHORT" in ln:
+                print("  " + ln)
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")

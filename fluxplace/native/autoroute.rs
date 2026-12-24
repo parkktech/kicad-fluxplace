@@ -985,9 +985,12 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], vias: &[(usize,
         for (name, pads) in &parts[1..] {
             g.first = fresh.0.clone(); g.next.truncate(fresh.1); g.to.truncate(fresh.1); g.left = fresh.2.clone();
             for n in at(pads) { g.arc(n, dst, i32::MAX); g.arc(dst, n, 0) }
-            let got = g.run(src, dst, limit) as f32 * c.p / CUT_UNIT;
+            // the rims of the pads at both ends are known exactly: the cells of the grid must not count more than they allow
+            let ends = allow(&parts[0].1).min(allow(pads));
+            let got = (g.run(src, dst, limit) as f32 * c.p / CUT_UNIT).min(ends);
             if got < s.got {
                 s.got = got;
+                s.pads = ends;
                 s.to = name.to_string();
                 // the cut itself: how many vias and how much copper it goes through, and where most of it lies
                 let side = g.reach(src);
