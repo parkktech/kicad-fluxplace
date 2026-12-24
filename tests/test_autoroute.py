@@ -51,13 +51,16 @@ def make(tmp_path, body, size, layers=8):
 FINE = {"track_width": 0.13, "clearance": 0.13, "via_diameter": 0.45, "via_drill": 0.2}
 
 
-def rules(board, **kw):
-    """Write the net class of a dense board into the project file beside it."""
+def rules(board, others=(), **kw):
+    """Write the net class of a dense board into the project file beside it; `others`: further classes, each with the `pattern`
+    of the nets that belong to it."""
     cls = dict(FINE, name="Default", diff_pair_gap=0.25, diff_pair_width=0.2, **kw)
+    more = [dict(cls, **{k: v for k, v in o.items() if k != "pattern"}) for o in others]
+    belong = [{"netclass": o["name"], "pattern": o["pattern"]} for o in others]
     least = {"min_clearance": 0.13, "min_track_width": 0.13, "min_via_diameter": 0.45, "min_through_hole_diameter": 0.2,
              "min_hole_clearance": 0.25, "min_hole_to_hole": 0.25, "min_copper_edge_clearance": 0.5, "min_via_annular_width": 0.125}
     with open(board[:-len("kicad_pcb")] + "kicad_pro", "w") as f:
-        json.dump({"board": {"design_settings": {"rules": least}}, "net_settings": {"classes": [cls]}}, f)
+        json.dump({"board": {"design_settings": {"rules": least}}, "net_settings": {"classes": [cls] + more, "netclass_patterns": belong}}, f)
     return board
 
 
@@ -253,6 +256,27 @@ def test_a_track_fits_where_fixed_copper_leaves_exactly_its_width_and_its_two_cl
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
     way = [t for t in pcbnew.LoadBoard(out).GetTracks() if t.GetNetname() == "M"]
     assert way and all(t.GetStart().y == t.GetEnd().y == pcbnew.FromMM(5.4) for t in way)
+
+
+def test_every_net_gets_the_via_of_its_own_class(tmp_path):
+    """The board had one via: the Default class's, for every net. A net whose class asks for a larger via and drill got the small
+    one. Here three nets must pass under a locked track side by side, one of them of a class with a larger via."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.2, 0.2)])                               # noqa: E731
+    wall = '(segment (start 3 5) (end 13 5) (width 0.2) (locked yes) (layer "F.Cu") (net "L"))\n'
+    parts = one("R1", 3, 5, "L") + one("R2", 13, 5, "L")
+    for i, (net, x) in enumerate((("P", 7.0), ("S", 8.0), ("T", 9.0))):
+        parts += one(f"R{2 * i + 3}", x, 3.5, net) + one(f"R{2 * i + 4}", x, 6.5, net)
+    b = rules(make(tmp_path, parts + wall, (16, 10), layers=2), track_width=0.2, clearance=0.2, via_diameter=0.6, via_drill=0.3,
+              others=[{"name": "Power", "pattern": "P", "via_diameter": 1.0, "via_drill": 0.5}])
+    _, rows = lines(b, tmp_path, cons(), "NET")
+    assert {w[1]: w[9:] for w in rows} == {"L": [], "P": ["1.0000", "0.5000"], "S": [], "T": []}
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    vias = {}
+    for t in pcbnew.LoadBoard(out).GetTracks():
+        if t.Type() == pcbnew.PCB_VIA_T:
+            vias.setdefault(t.GetNetname(), set()).add((pcbnew.ToMM(t.GetWidth(pcbnew.F_Cu)), pcbnew.ToMM(t.GetDrill())))
+    assert vias == {"P": {(1.0, 0.5)}, "S": {(0.6, 0.3)}, "T": {(0.6, 0.3)}}
 
 
 def test_areas_that_would_be_lost_are_refused(tmp_path):

@@ -201,8 +201,11 @@ def export(board, txt, cons):
         gap = 0
         if n in pairs and c.HasDiffPairWidth() and c.HasDiffPairGap():
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
+        # the via of the net's own class, where it is another than the board's: two more words at the end of the row
+        own = max(c.GetViaDiameter(), ds.m_ViasMinSize), max(c.GetViaDrill(), ds.m_MinThroughDrill)
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
-                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}")
+                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}"
+                     + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
     big_min = 2 * vd
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
