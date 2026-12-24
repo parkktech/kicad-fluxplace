@@ -9,6 +9,8 @@ Every number comes from the board file and the constraints:
   [stackup]  layers[].weight_oz               copper weight, for the width a current needs
   [power."NET"]                               current, width and pour as power.rail() reads them; a pour gets an area
   not_pairs, [route] controlled, [rf], ...     pairs and hard-locked nets as the rest of the flow reads them
+  [rf] nets / max_vias / target_z, [nets."NET"] max_vias   an RF net that comes without copper is laid first and stays: on the outer
+                                              layers, at the width of its impedance, with at most that many vias, or it is left open
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
@@ -17,6 +19,7 @@ Supplies from 1.5 A on are measured after the last step: the narrowest cut of th
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
 result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
 """
+import collections
 import hashlib
 import math
 import os
@@ -179,6 +182,24 @@ def unread_rules(board, least):
     return names
 
 
+def rf_rules(board, cons, nets, outer, home):
+    """{net: (width mm or None, most vias, layers)} for the RF nets among `nets`, which the engine lays itself: outer layers only, the
+    width that gives the impedance there (rfroute.widths), the via limit of the constraints. The engine lays a net at one width: a
+    layer whose width differs from that of the layer with most of the net's pads (`home`) is left out."""
+    from . import qualaudit as QA, review as RV, rfroute as RFR
+    listed = set((cons.get("rf") or {}).get("nets") or [])
+    nets = [n for n in nets if n in listed or RV.is_rf(n)]
+    if not nets or not outer:
+        return {}
+    tol = float((cons.get("rf") or {}).get("width_tol_mm", 0.02))
+    out = {}
+    for n, r in RFR.widths(board, cons, nets, outer).items():
+        per = {k: v["w"] for k, v in r["layers"].items()}
+        w = per.get(home.get(n), next(iter(per.values()), None))
+        out[n] = (w, QA.via_limit(cons, n)[0], [k for k in outer if not per or abs(per.get(k, 1e9) - w) <= tol])
+    return out
+
+
 def export(board, txt, cons):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}."""
     import pcbnew
@@ -236,6 +257,12 @@ def export(board, txt, cons):
     nets = sorted(n for n in count if n and n not in fixed)
     least = min([mm(max(b.FindNet(n).GetNetClassSlow().GetClearance(), ds.m_MinClearance)) for n in nets] or [0])
     back = RP.controlled_nets({"net_pads": dict.fromkeys(nets)}, cons)   # these want a ground via beside every change of reference plane
+    outer = [n for n in names if n in signal and n in ("F.Cu", "B.Cu")]
+    on = {n: collections.Counter() for n in nets if n in hard}
+    for _, p in pads:
+        if p.GetNetname() in on:
+            on[p.GetNetname()].update(k for k, i in zip(names, ids) if k in outer and p.IsOnLayer(i))
+    rf = rf_rules(board, cons, sorted(on), outer, {n: c.most_common(1)[0][0] for n, c in on.items() if c})
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
         w, cl = mm(max(c.GetTrackWidth(), ds.m_TrackMinWidth)), mm(max(c.GetClearance(), ds.m_MinClearance))
@@ -249,9 +276,12 @@ def export(board, txt, cons):
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
         # the via of the net's own class, where it is another than the board's: two more words at the end of the row
         own = max(c.GetViaDiameter(), ds.m_ViasMinSize), max(c.GetViaDrill(), ds.m_MinThroughDrill)
+        via = f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""
+        if n in rf and kind == "S":                                  # an RF net without copper: its width, its vias, its layers
+            w = max(rf[n][0] or w, mm(ds.m_TrackMinWidth))
+            via = f"{via or ' 0 0'} {rf[n][1]} {sum(1 << names.index(k) for k in rf[n][2])}"
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
-                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}"
-                     + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
+                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}" + via)
     big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []

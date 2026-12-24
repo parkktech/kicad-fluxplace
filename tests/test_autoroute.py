@@ -385,6 +385,63 @@ def test_hard_locked_nets_keep_their_copper(tmp_path):
     assert sum(w[1] == "@lock" for w in rows) == 1 and all(w[3] != "ANT" for w in rows)
 
 
+def test_an_rf_net_without_copper_carries_its_layers_and_its_via_limit(tmp_path):
+    """Laid by the engine it was a plain net at class width: any layer, any number of vias."""
+    b = make(tmp_path, PG.two("R1", 3, 5, "ANT", "B") + PG.two("R2", 10, 5, "ANT", "B") + PG.two("R3", 6, 8, "B", "C"), (14, 10))
+    r, rows = lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"], "max_vias": 0}), "NET")
+    row = {w[1]: w for w in rows}
+    assert r["hard_laid"] == ["ANT"] and row["ANT"][9:] == ["0", "0", "0", "129"] and len(row["B"]) == 9
+    r, rows = lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"]}, nets={"ANT": {"max_vias": 2}}), "NET")
+    assert {w[1]: w for w in rows}["ANT"][9:] == ["0", "0", "2", "129"]
+
+
+def wall(rule, back=False):
+    """Net A from left to right on the front of a two-layer board with a long pad of another net between: the short way is under
+    it on the back, the way on the front goes around its end. `rule`: the via limit and the layers of A, the last words of its row."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += [f"NET A S 0.2 0.2 0 - 0 0 0 0 {rule}", "NET W S 0.2 0.2 0 - 0", f"PAD R1 1 A 1 0 0 4 10 {rect(4, 10, 0.6, 0.6)}"]
+    t += [f"PAD R2 1 A {2 if back else 1} 0 0 26 10 {rect(26, 10, 0.6, 0.6)}", f"PAD F1 1 W 1 0 0 15 11.5 {rect(15, 11.5, 1, 15)}"]
+    return "\n".join(t) + "\n"
+
+
+def laid(tmp_path, text, net="A"):
+    """-> the result numbers, the layers of the net's tracks, its length, its vias."""
+    r, _, vias = engine(tmp_path, text)
+    segs = [ln.split() for ln in open(str(tmp_path / "h.sol")) if ln.startswith(f"SEG {net} ")]
+    return r, {s[2] for s in segs}, sum(math.dist((float(s[3]), float(s[4])), (float(s[5]), float(s[6]))) for s in segs), vias[net]
+
+
+@needs_rust
+def test_a_net_stays_on_its_layers(tmp_path):
+    r, layers, _, vias = laid(tmp_path, wall("-1 0"))
+    assert layers == {"F.Cu", "B.Cu"} and vias == 2                  # free: under the wall
+    r, layers, length, vias = laid(tmp_path, wall("-1 1"))
+    assert r["open"] == r["conflicts"] == 0 and layers == {"F.Cu"} and vias == 0 and length > 24
+
+
+@needs_rust
+def test_a_net_keeps_its_limit_of_vias_or_stays_open(tmp_path):
+    r, layers, _, vias = laid(tmp_path, wall("0 0"))
+    assert r["open"] == r["conflicts"] == 0 and layers == {"F.Cu"} and vias == 0
+    r, _, _, vias = laid(tmp_path, wall("1 0", back=True))             # one pad on the back: one via is needed and allowed
+    assert r["open"] == 0 and vias == 1
+    r, layers, _, vias = laid(tmp_path, wall("0 0", back=True))        # and not allowed: said, not laid over the limit
+    assert r["open"] == 1 and r["sealed"] == 1 and not layers and vias == 0
+    assert any(n.startswith("sealed A") and "at most 0 vias" in n for n in r["notes"]), r["notes"]
+
+
+@needs_rust
+def test_a_net_with_a_limit_goes_first_and_the_others_go_around_it(tmp_path):
+    """Seven plain nets cross the straight line of a net without vias: laid with the others it went around all of them."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET A S 0.2 0.2 0 - 0 0 0 0 0 0", f"PAD R1 1 A 1 0 0 3 10 {rect(3, 10, 0.6, 0.6)}", f"PAD R2 1 A 1 0 0 27 10 {rect(27, 10, 0.6, 0.6)}"]
+    for i in range(7):
+        x = 6 + 3 * i
+        t += [f"NET B{i} S 0.2 0.2 0 - 0", f"PAD T{i} 1 B{i} 1 0 0 {x} 4 {rect(x, 4, 0.6, 0.6)}", f"PAD U{i} 1 B{i} 1 0 0 {x} 16 {rect(x, 16, 0.6, 0.6)}"]
+    r, layers, length, vias = laid(tmp_path, "\n".join(t) + "\n")
+    assert r["open"] == r["conflicts"] == r["rule_errors"] == 0 and layers == {"F.Cu"} and vias == 0 and length < 24.5
+
+
 @needs_rust
 @needs_cli
 def test_copper_drawings_are_walls(tmp_path):
