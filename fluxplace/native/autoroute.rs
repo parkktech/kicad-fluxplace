@@ -14,7 +14,10 @@ struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole:
 struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, vd: f32, vh: f32, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
-struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, bars: Vec<([f32; 4], Vec<P2>)> }
+/// A window in the solder mask over an outer layer: what lies bare in one window must be one net. `net`: the net of its pad (none:
+/// shut for every net); `sole`: false for a drawn window with nothing fixed under it, which an area may cross.
+struct Open { net: usize, sole: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
+struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)> }
 
 impl Input {
     /// the gap an area keeps from copper of this net: the gap of the planes or the net's own clearance
@@ -41,7 +44,7 @@ fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(pol
 
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).expect("input"); let f = |s: &str| s.parse::<f32>().unwrap();
-    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], bars: vec![] };
+    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
     for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); match w[0] {
@@ -55,7 +58,14 @@ fn load(path: &str) -> Input {
         // copper that has no net for KiCad's hole check (the bar of a net tie): no drill of any net nearer than the hole clearance
         "NOHOLE" => { let p = poly(&w[1..]); q.bars.push((bbox(&p), p)) }
         "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
+        // OPEN net mask poly: a window in the solder mask; net `-` for none, `*` for a drawn one that takes the net it lies on
+        "OPEN" => { let p = poly(&w[3..]); q.opens.push(Open { net: id.get(w[1]).copied().unwrap_or(usize::MAX), sole: w[1] != "*", mask: w[2].parse().unwrap(), bb: bbox(&p), poly: p }) }
         _ => {} } }
+    // a drawn window belongs to the net whose pad or fixed copper lies under it; under two nets it is shut for all, and so it is
+    // for tracks and vias where nothing lies under it: the engine cannot know whom it is meant for
+    for o in &mut q.opens { if o.sole { continue }
+        let mut under: Vec<usize> = q.pads.iter().filter(|d| d.mask & o.mask != 0 && d.bb[0] <= o.bb[2] && d.bb[2] >= o.bb[0] && d.bb[1] <= o.bb[3] && d.bb[3] >= o.bb[1] && (inside(&o.poly, d.c) || d.poly.iter().any(|&p| inside(&o.poly, p)) || o.poly.iter().any(|&p| inside(&d.poly, p)))).map(|d| d.net).collect();
+        under.sort(); under.dedup(); o.sole = !under.is_empty(); if under.len() == 1 { o.net = under[0] } }
     for (i, m) in mates.iter().enumerate() { if let Some(&k) = id.get(m) { q.nets[i].mate = k } }
     let (vd, vh) = (q.vd, q.vh); for t in &mut q.nets { if t.vd <= 0. || t.vh <= 0. { t.vd = vd; t.vh = vh } }      // no via of its own: the board's
     join_pads(&mut q);
@@ -291,12 +301,17 @@ fn main() {
                 let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&d.poly, t) >= r0 - EPS && poly_seg(&d.poly, p, t) < r0 - EPS });
                 each(d.bb, r.max(rh2), &mut |k, p| { let dd = dist(&d.poly, p); let hole = d.hole > 0. && d.mask == 0 && dd + d.hole / 2. < rh2; let near = dd < r0 - EPS || dd < r - EPS && pinch(p);
                     for (l, &g) in slr.iter().enumerate() { if (d.mask >> g & 1 == 1 && near) || hole { Eng::put(&mut m[l * n + k], id) } } }) }
-            for a in &qr.areas { if a.notrack { each(a.bb, h, &mut |k, p| if dist(&a.poly, p) < h { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } } }); }
+            for a in &qr.areas { if a.notrack { each(a.bb, h, &mut |k, p| if dist(&a.poly, p) < h { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } }
+            // a window in the mask: no copper of another net may lie bare in it, so no track of another net reaches into it
+            for o in &qr.opens { let id = if o.net == usize::MAX { WALL } else { (o.net + 1) as u16 }; let r = (h * h + diag).sqrt();
+                let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&o.poly, t) >= h - EPS && poly_seg(&o.poly, p, t) < h - EPS });
+                each(o.bb, r, &mut |k, p| { let dd = dist(&o.poly, p); if dd < h - EPS || dd < r - EPS && pinch(p) { for (l, &g) in slr.iter().enumerate() { if o.mask >> g & 1 == 1 { Eng::put(&mut m[l * n + k], id) } } } }) } }); }
         for (v, sv) in sv.iter_mut().enumerate() { let (rv, rh) = er.vcl[v]; s.spawn(move || { for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
             for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + clv; let own = rv + 0.1; each(d.bb, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p| { let dd = dist(&d.poly, p);
                 if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
                 if dd < own && !d.big && d.hole == 0. { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
             for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } }
+            for o in &qr.opens { let id = if o.net == usize::MAX { WALL } else { (o.net + 1) as u16 }; each(o.bb, rv, &mut |k, p| if dist(&o.poly, p) < rv - EPS { Eng::put(&mut sv[k], id) }) }      // nor a via
             for b in &qr.bars { each(b.0, rh + qr.hc, &mut |k, p| if dist(&b.1, p) < rh + qr.hc - EPS { sv[k] = WALL }) } }); } });
       let mut neck = vec![vec![]; st.len()]; for c in 0..st.len() { if cls[c].0 <= cls[thin].0 + 1e-4 { continue } let (a, b) = if c > thin { let (x, y) = st.split_at_mut(c); (&x[thin], &mut y[0]) } else { let (x, y) = st.split_at_mut(thin); (&y[0], &mut x[c]) }; let mut m = vec![0u8; sl.len() * n]; let nr = 1.2f32.max(cls[c].0 + cls[c].1 + 0.3);
           for d in &q.pads { if d.net == usize::MAX || (role[d.net] == b'S' || role[d.net] == b'O') && ncls[d.net] != c { continue } let id = (d.net + 1) as u16; each(d.bb, nr, &mut |k, p| if dist(&d.poly, p) < nr { for l in 0..slr.len() { if d.mask >> slr[l] & 1 == 0 && d.hole == 0. { continue } let i = l * n + k; if b[i] != FREE && b[i] != id && (a[i] == FREE || a[i] == id) { b[i] = id; m[i] = 1 } } }) } neck[c] = m }
@@ -465,6 +480,10 @@ fn main() {
     let (errs, open) = check(&q, &segs, &vias, &e, &role, &pcs, npc, &pnet, &lay, &bare);
     let mut o = String::new(); for s in &segs { let _ = writeln!(o, "SEG {} {} {:.4} {:.4} {:.4} {:.4} {:.4}", q.nets[s.0].name, q.layers[s.1].name, s.2[0], s.2[1], s.3[0], s.3[1], s.4); } for v in &vias { let _ = writeln!(o, "VIA {} {:.4} {:.4} {:.4} {:.4}", q.nets[v.0].name, v.1[0], v.1[1], 2. * q.rv(v.0), 2. * q.rh(v.0)); }
     for (k, l) in &keep_out { let r = no_pour(&q.pads[*k]); let _ = writeln!(o, "NOFILL {} {} {}", q.layers[*l].name, r.len(), r.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
+    // nor may an area of another net lie bare in the window of a pad: no area is filled there, unless the pad's own net has one there
+    for w in &q.opens { if !w.sole { continue } for l in 0..q.layers.len() {
+        let meets = |z: &(usize, usize, Vec<P2>)| z.0 == l && (w.poly.iter().any(|&p| inside(&z.2, p)) || z.2.iter().any(|&p| inside(&w.poly, p)));
+        if w.mask >> l & 1 == 1 && !zones.iter().any(|z| z.1 == w.net && meets(z)) && zones.iter().any(|z| meets(z)) { let _ = writeln!(o, "NOFILL {} {} {}", q.layers[l].name, w.poly.len(), w.poly.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); } } }
     zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, if inner(z.0) { q.keep(z.1) } else { base.1 }, joint(z.1), z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
     fs::write(&av[2], o).unwrap(); let len: f32 = segs.iter().map(|s| ((s.2[0] - s.3[0]).powi(2) + (s.2[1] - s.3[1]).powi(2)).sqrt()).sum(); let sealed = us.iter().filter(|u| u.sealed > 0).count();
     let cut = CUT.load(Relaxed);
@@ -1493,6 +1512,8 @@ fn check(q: &Input, segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], 
                     if !same && a < ns + nv && b >= ns + nv && q.pads[b - ns - nv].mask != 0 { let d = dist(&q.pads[b - ns - nv].poly, h.0) - h.1; if d < q.hc - 0.0011 { errs += 1; say("hole-pad", b, a, d) } } } } } c.push(i as u32) } } }
     // a drill beside copper without a net for holes: the own net is no excuse
     for i in ns..ns + nv { for b in &q.bars { let d = dist(&b.1, vias[i - ns].1) - q.rh(vias[i - ns].0); if d < q.hc - 0.0011 { errs += 1; say("hole-bar", i, i, d) } } }
+    // nothing of another net bare in a window of the mask
+    for o in &q.opens { for i in 0..ns + nv { if net(i) == o.net || mask(i) & o.mask == 0 { continue } let d = if i < ns { seg_poly(&o.poly, segs[i].2, segs[i].3) - segs[i].4 / 2. } else { dist(&o.poly, vias[i - ns].1) - q.rv(vias[i - ns].0) }; if d < -0.0011 { errs += 1; say("mask", i, i, d) } } }
     for i in 0..ns + nv { for l in &q.loops { for k in 0..l.len() { let (a, b) = (l[k], l[(k + 1) % l.len()]); let g = if i < ns { seg_seg(segs[i].2, segs[i].3, a, b) - segs[i].4 / 2. } else { seg_pt(a, b, vias[i - ns].1) - q.rv(vias[i - ns].0) }; if g < q.edge - 0.0011 { errs += 1; say("edge", i, i, g) } } } }
     let off = |p: P2| !inside(&q.loops[0], p) || q.loops[1..].iter().any(|l| inside(l, p));
     for i in 0..ns + nv { if if i < ns { off(segs[i].2) || off(segs[i].3) } else { off(vias[i - ns].1) } { errs += 1; say("outside", i, i, 0.) } }

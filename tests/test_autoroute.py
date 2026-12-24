@@ -279,6 +279,48 @@ def test_every_net_gets_the_via_of_its_own_class(tmp_path):
     assert vias == {"P": {(1.0, 0.5)}, "S": {(0.6, 0.3)}, "T": {(0.6, 0.3)}}
 
 
+def window(ref, x, y, net, margin=0.6):
+    """A part with one pad on the front whose window in the solder mask reaches far beyond its copper; its name is not printed."""
+    pad = f'(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin {margin})' + (f' (net "{net}"))' if net else ")")
+    return PG.fp(ref, x, y, [pad]).replace(f'"Reference" "{ref}"', f'"Reference" "{ref}" (at 0 0) (layer "F.Fab")')
+
+
+@needs_rust
+@needs_cli
+def test_a_window_in_the_mask_is_shut_for_the_tracks_and_vias_of_other_nets(tmp_path):
+    """The engine knew copper only. A track that kept its clearance to a pad but ran through the pad's wide window in the solder
+    mask lay bare beside it: KiCad calls that a bridge, and so it does two nets under one drawn window. Here the straight way of
+    four nets runs through a window: of a pad of another net, of a pad without a net, and two through a drawn one."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.2, 0.2)])                               # noqa: E731
+    body = window("X1", 8, 5, "A") + one("R1", 8, 2, "A") + window("X2", 8, 10, "")
+    body += '(gr_rect (start 7 14) (end 9 17) (stroke (width 0.1) (type solid)) (fill yes) (layer "F.Mask"))\n'
+    for i, (net, y) in enumerate((("C", 5.9), ("D", 10.9), ("E", 15.0), ("F", 16.0))):
+        body += one(f"R{2 * i + 2}", 4, y, net) + one(f"R{2 * i + 3}", 12, y, net)
+    # a footprint that allows bridges in its mask is left alone
+    body += window("X3", 20, 5, "A").replace('(layer "F.Cu")', '(layer "F.Cu") (attr smd allow_soldermask_bridges)', 1)
+    b = rules(make(tmp_path, body, (24, 20), layers=2), track_width=0.2, clearance=0.2)
+    _, rows = lines(b, tmp_path, cons(), "OPEN")
+    assert sorted(w[1:3] for w in rows) == [["*", "1"], ["-", "1"], ["A", "1"]]
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+
+
+@needs_rust
+@needs_cli
+def test_no_area_is_filled_in_the_mask_window_of_a_pad_of_another_net(tmp_path):
+    """Ground on the front was filled up to the clearance of every pad, also where the pad's window in the mask reaches further:
+    bare ground beside a bare pad, a bridge for KiCad. One pad without a net and one of a net that is laid as tracks."""
+    body = window("X1", 8, 8, "") + window("X2", 8, 4, "A")
+    body += PG.fp("J2", 12, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(4)])
+    b = rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
+    r, out, _ = run(b, tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    bd = pcbnew.LoadBoard(out)
+    assert any(not z.GetIsRuleArea() and z.GetLayerName() == "F.Cu" and z.GetFilledPolysList(pcbnew.F_Cu).OutlineCount() for z in bd.Zones())
+    rings = [z for z in bd.Zones() if z.GetIsRuleArea()]
+    assert len(rings) == 2 and all(z.GetZoneName() == AR.NOFILL and z.GetLayerName() == "F.Cu" for z in rings)
+
+
 def test_areas_that_would_be_lost_are_refused(tmp_path):
     """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'

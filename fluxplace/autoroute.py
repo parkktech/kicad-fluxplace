@@ -94,6 +94,36 @@ def _poly(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
 
+def _windows(pcbnew, b, ids, drawn, name, ring, least):
+    """OPEN rows: the windows in the solder mask. KiCad refuses copper of two nets bare in one window, so a window is shut for
+    every net but the one of its pad; a window without copper of its own (a drawn one, a pad on the mask only) has `*` and takes
+    the net of what lies under it. A pad's window that reaches no further than the smallest clearance needs no row."""
+    rows, more = [], pcbnew.ToMM(b.GetDesignSettings().m_SolderMaskToCopperClearance)
+    sides = [(pcbnew.F_Mask, 0), (pcbnew.B_Mask, len(ids) - 1)]
+    for f in b.GetFootprints():
+        if f.AllowSolderMaskBridges():
+            continue
+        for p in f.Pads():
+            for m, i in sides:
+                copper = p.IsOnLayer(ids[i]) and p.GetAttribute() != pcbnew.PAD_ATTRIB_NPTH
+                grow = pcbnew.ToMM(p.GetSolderMaskExpansion(ids[i])) + more
+                if not p.IsOnLayer(m) or copper and grow <= least:
+                    continue
+                ps = pcbnew.SHAPE_POLY_SET()
+                p.TransformShapeToPolygon(ps, ids[i] if copper else m, pcbnew.FromMM(max(grow, 0)), pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+                if ps.OutlineCount():
+                    rows.append(f"OPEN {name(p.GetNetname()) if copper else '*'} {1 << i} " + _poly(ring(ps.Outline(0))))
+    for d, f, _ in drawn:
+        for m, i in sides:
+            if isinstance(d, pcbnew.ZONE) or not d.IsOnLayer(m) or f is not None and f.AllowSolderMaskBridges():
+                continue
+            ps = pcbnew.SHAPE_POLY_SET()
+            d.TransformShapeToPolygon(ps, m, pcbnew.FromMM(more), pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+            ps.Simplify()                                    # a filled shape and its line are one window
+            rows += [f"OPEN * {1 << i} " + _poly(ring(ps.Outline(k))) for k in range(ps.OutlineCount())]
+    return rows
+
+
 NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew")   # other stages keep these
 LEAST = {"clearance": "m_MinClearance", "track_width": "m_TrackMinWidth", "hole_clearance": "m_HoleClearance", "hole_to_hole": "m_HoleToHoleMin",
          "edge_clearance": "m_CopperEdgeClearance", "via_diameter": "m_ViasMinSize", "annular_width": "m_ViasMinAnnularWidth"}
@@ -189,6 +219,7 @@ def export(board, txt, cons):
     for a in nets_plus(count, fixed, rails, C.not_pairs(cons)):       # X+ / X- as KiCad pairs them
         pairs[a], pairs[a[:-1] + "-"] = a[:-1] + "-", a
     nets = sorted(n for n in count if n and n not in fixed)
+    least = min([mm(max(b.FindNet(n).GetNetClassSlow().GetClearance(), ds.m_MinClearance)) for n in nets] or [0])
     back = RP.controlled_nets({"net_pads": dict.fromkeys(nets)}, cons)   # these want a ground via beside every change of reference plane
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
@@ -262,6 +293,7 @@ def export(board, txt, cons):
                     lines.append(f"PAD @copper _ {name(n or net)} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(o))
                 if any(n for n, _ in parts):                         # for KiCad's hole check the bar has no net: no drill beside it
                     lines.append("NOHOLE " + _poly(ring(ps.Outline(k))))
+    lines += _windows(pcbnew, b, ids, drawn, name, ring, least)
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
