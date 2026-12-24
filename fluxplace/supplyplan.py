@@ -74,7 +74,11 @@ HEAVY_A = 1.5
 
 def binary(cache=None, src=SRC):
     """Path of a compiled program of this module (the planner, or the judge with src=JUDGE), built when its source changed;
-    None without a Rust compiler."""
+    None without a Rust compiler.  Built by the builder all engines share where the tree has one (its key knows the compiler
+    and the processor too), else here."""
+    shared = _shared_build()
+    if shared:
+        return shared(os.path.basename(src)[:-3], src, cache=cache)
     rc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
     if not rc:
         return None
@@ -91,6 +95,15 @@ def binary(cache=None, src=SRC):
             raise RuntimeError(os.path.basename(src) + " does not compile: " + r.stderr[-2000:])
         os.replace(tmp, exe)
     return exe
+
+
+def _shared_build():
+    """nativecore.build, or None in a tree without it."""
+    try:
+        from . import nativecore
+    except ImportError:
+        return None
+    return getattr(nativecore, "build", None)
 
 
 def net_words(names):

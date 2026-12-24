@@ -17,6 +17,9 @@ pytestmark = pytest.mark.skipif(not (shutil.which("rustc") or os.path.exists(os.
 needs_cli = pytest.mark.skipif(not shutil.which("kicad-cli"), reason="no kicad-cli")
 
 
+BUILD = SP.binary                 # the tests below run with programs built once: this is the function itself
+
+
 @pytest.fixture(scope="session")
 def engine(tmp_path_factory):
     """The planner and the measurement, each built once: {source: program}."""
@@ -474,6 +477,24 @@ def test_the_plan_sizes_a_branch_for_the_peak_its_own_loads_declare(tmp_path):
     assert needs("last", (0, 0, 2)) == pytest.approx(whole[:2] + [width(1.5, 2)], abs=0.03)
     assert needs("all", (12, 5, 2)) == pytest.approx([width(10.5, 19), width(4.5, 7), width(1.5, 2)], abs=0.03)
     assert needs("above", (20, 9, 2)) == pytest.approx([width(10.5, 25), width(4.5, 11), width(1.5, 2)], abs=0.03)   # never above the supply's
+
+
+def test_the_engines_are_built_by_the_builder_all_engines_share_where_the_tree_has_one(tmp_path, monkeypatch):
+    """One builder knows the compiler, the processor and two builds at once; the planner kept a copy of its own that knew less."""
+    import sys
+    import types
+    import fluxplace
+    asked = []
+    core = types.ModuleType("fluxplace.nativecore")
+    core.build = lambda name, root, extra=(), cache=None: asked.append((name, root, cache)) or f"{cache}/{name}-shared"
+    monkeypatch.setitem(sys.modules, "fluxplace.nativecore", core)
+    monkeypatch.setattr(fluxplace, "nativecore", core, raising=False)
+    assert [BUILD(cache="c", src=s) for s in (SP.SRC, SP.JUDGE)] == ["c/supplyplan-shared", "c/supplymeasure-shared"]
+    assert asked == [("supplyplan", SP.SRC, "c"), ("supplymeasure", SP.JUDGE, "c")]
+    monkeypatch.setitem(sys.modules, "fluxplace.nativecore", None)                                  # a tree without it: built here
+    monkeypatch.delattr(fluxplace, "nativecore")
+    own = BUILD(cache=str(tmp_path))
+    assert own and os.path.dirname(own) == str(tmp_path) and os.path.basename(own).startswith("supplyplan-") and os.access(own, os.X_OK)
 
 
 @pytest.mark.skipif(not hasattr(AR, "words"), reason="a router without a table of net words")
