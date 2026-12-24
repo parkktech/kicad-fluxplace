@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-23
+
 - `floorplan`, `intent --apply` and `clusters --apply` apply `[lock.at]` first, on a copy, also to parts that stand off the board.
 - `floorplan --jobs N`: many tries side by side, a short round for all and the full effort for the best; the result does not depend on N.
 - `[placement] main_first`: the main parts are placed alone first, with room for their circuits; `[placement.arrangement.NAME]` gives own arrangements.
