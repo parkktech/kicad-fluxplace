@@ -1,5 +1,6 @@
 //! Inner loops of the checks and planners that run before routing, as a library that fluxplace/nativeplan.py loads.
 //! Every function gives the same bits as the numpy code it stands in for (tests/test_nativeplan.py).
+mod cells;
 mod field;
 mod flood;
 mod sexpr;
@@ -74,8 +75,45 @@ pub unsafe extern "C" fn plan_sexpr(text: *const u8, n: usize, out: *mut *mut u8
     })
 }
 
+/// One sweep of the global router: the paths of every net (cells::Sweep::run) as native i64; free them with `plan_free`.
 /// # Safety
-/// `p` and `n` are the result of one `plan_sexpr`.
+/// `grid` holds cap, used and hist of both directions (layers * cells each), then the vias' cap, used and hist and the width
+/// factors (cells each); `sides` the preferred direction and the outer flag per layer; the nets' arrays are as in cells::Nets.
+#[no_mangle]
+pub unsafe extern "C" fn plan_cells(
+    shape: *const cells::Shape, grid: *const *mut f64, sides: *const i64, figures: *const f64, fixed: *const i64, first: *const i64, terms: *const i64, out: *mut *mut u8,
+) -> i64 {
+    guard(|| {
+        let shape = &*shape;
+        let (n, at) = (shape.nx * shape.ny, view(grid, 10));
+        let all = n * shape.layers;
+        let grid = cells::Grid {
+            shape,
+            cap: [view(at[0], all), view(at[1], all)],
+            used: [view_mut(at[2], all), view_mut(at[3], all)],
+            hist: [view(at[4], all), view(at[5], all)],
+            via_cap: view(at[6], n),
+            via_used: view_mut(at[7], n),
+            via_hist: view(at[8], n),
+            mult: view(at[9], n),
+            pref: view(sides, shape.layers),
+            outer: view(sides.add(shape.layers), shape.layers),
+        };
+        let nets = cells::Nets {
+            figures: view(figures, shape.nets * cells::NET),
+            fixed_width: view(fixed, shape.nets),
+            first_term: view(first, shape.nets + 1),
+            terms: view(terms, shape.terms * cells::TERM),
+        };
+        let paths: Vec<u8> = cells::Sweep::new(grid).run(&nets).iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let len = paths.len();
+        *out = Box::into_raw(paths.into_boxed_slice()) as *mut u8;
+        len as i64
+    })
+}
+
+/// # Safety
+/// `p` and `n` are the result of one `plan_sexpr` or `plan_cells`.
 #[no_mangle]
 pub unsafe extern "C" fn plan_free(p: *mut u8, n: usize) {
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)));

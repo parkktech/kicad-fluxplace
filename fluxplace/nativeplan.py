@@ -11,6 +11,8 @@ import math
 import os
 import shutil
 import subprocess
+from array import array
+from itertools import chain
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "plan")
 _LIB = None
@@ -23,6 +25,10 @@ class Window(C.Structure):
 class Items(C.Structure):
     _fields_ = ([(n, C.c_size_t) for n in ("pads", "segs", "vias", "keepouts", "openings", "edges", "points")]
                 + [(n, C.c_void_p) for n in ("pad", "seg", "via", "edge", "point", "first_point", "layers", "skip", "pad_net")])
+
+
+class Cells(C.Structure):
+    _fields_ = [(n, C.c_size_t) for n in ("nx", "ny", "layers", "nets", "terms")] + [(n, C.c_double) for n in ("cell", "wrong", "outer", "via_units", "pres")]
 
 
 def _build():
@@ -46,7 +52,7 @@ def _build():
     L = C.CDLL(so)
     p, n, x = C.c_void_p, C.c_size_t, C.c_double
     for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p]),
-                       ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n])):
+                       ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n]), ("plan_cells", [p] * 8)):
         f = getattr(L, name)
         f.argtypes, f.restype = args, C.c_int64
     return L
@@ -75,6 +81,14 @@ def _done(r):
     return r
 
 
+def _taken(L, p, n):
+    """The n bytes a native function left at p."""
+    try:
+        return C.string_at(p, n)
+    finally:
+        L.plan_free(p, n)
+
+
 def sexpr(L, text):
     """boardfile.parse, or None when the Python parser has to look at the text (unbalanced, several roots, odd characters)."""
     try:
@@ -85,10 +99,7 @@ def sexpr(L, text):
     n = _done(L.plan_sexpr(raw, len(raw), C.byref(p)))
     if not n:
         return None
-    try:
-        got = C.string_at(p, n)
-    finally:
-        L.plan_free(p, n)
+    got = _taken(L, p, n)
     on = gc.isenabled()
     gc.disable()                                     # millions of new lists and nothing to free: each collection would walk them all
     try:
@@ -181,3 +192,33 @@ def net_pads(L, F, net, grow):
     skip = np.zeros(len(F.pack.net), np.uint8)
     _done(L.plan_net_pads(C.byref(F.window), C.byref(F.pack._items(skip)), F.pack.net_id.get(net or None, -1), grow, _ptr(out)))
     return out.view(bool)
+
+
+def cells(L, g, names, pres):
+    """globalroute's search for the nets `names` one after the other on the cells of g (GlobalRoute), each net's demand added before the
+    next: per net [(terminal, path or None)].  g itself is not changed."""
+    nets = [g.nets[n] for n in names]
+    at = lambda a: a.buffer_info()[0]
+    grid = [array("d", chain.from_iterable(a)) for a in (g.capH, g.capV, g.uH, g.uV, g.hH, g.hV)] + [array("d", a) for a in (g.vcap, g.vu, g.hv, g.mult)]
+    sides = array("q", [-1 if p is None else p for p in g.pref] + [l in g.outer_ids for l in range(g.nl)])
+    every = (1 << g.nl) - 1
+    terms = array("q", chain.from_iterable(
+        (t["cell"], every if t["layers"] is None else sum(1 << l for l in set(t["layers"])), sum(1 << d for d in t["free"]), t["fine"]) for nt in nets for t in nt["terms"]))
+    figures = array("d", chain.from_iterable((nt["units"], g.via_cost(nt), g.via_demand(nt)) for nt in nets))
+    fixed, first = array("q", [bool(nt.get("fixedw")) for nt in nets]), array("q", [0])
+    for nt in nets:
+        first.append(first[-1] + len(nt["terms"]))
+    shape = Cells(g.nx, g.ny, g.nl, len(nets), first[-1], g.cell, g.wrong, g.pr["outer_cost"], g.pr["via_units"], pres)
+    p = C.c_void_p()
+    n = _done(L.plan_cells(C.byref(shape), (C.c_void_p * len(grid))(*map(at, grid)), at(sides), at(figures), at(fixed), at(first), at(terms), C.byref(p)))
+    flat = array("q")
+    flat.frombytes(_taken(L, p, n))
+    out, i = [], 0
+    for nt in nets:
+        conns = []
+        for _ in nt["terms"][1:]:
+            k, size = flat[i], flat[i + 1]
+            conns.append((k, flat[i + 2:i + 2 + size].tolist() or None))
+            i += 2 + size
+        out.append(conns)
+    return out

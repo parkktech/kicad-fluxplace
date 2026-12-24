@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np  # noqa: E402
-from fluxplace import boardfile as BF, nativeplan as NP, pocket as PK  # noqa: E402
+from fluxplace import boardfile as BF, globalroute as GR, nativeplan as NP, pocket as PK  # noqa: E402
 
 COPPER = ["F.Cu", "In1.Cu", "B.Cu"]
 NETS = ["", "A", "B", "C", "D"]
@@ -129,3 +129,44 @@ def test_without_a_compiler_the_numpy_versions_run(tmp_path, monkeypatch):
     assert NP.lib() is None
     F = PK.Field(board(random.Random(1)), (0, 0), 1.0)
     assert F.pack is None and F.dist["F.Cu"].shape == (40, 40)
+
+
+def grid(rng):
+    """A GlobalRoute with random cells and nets, without a board."""
+    g = GR.GlobalRoute.__new__(GR.GlobalRoute)
+    g.nx, g.ny, g.nl, g.cell = rng.randint(1, 14), rng.randint(1, 14), rng.randint(1, 5), rng.choice([1.0, 2.0, 1.7])
+    g.N = g.nx * g.ny
+    some = lambda values: [rng.choice(values) for _ in range(g.N)]
+    g.capH, g.capV = ([some([0, 0, 1, 2, 5]) for _ in range(g.nl)] for _ in "HV")
+    g.uH, g.uV = ([some([0.0, 0.0, 1.0, 2.5]) for _ in range(g.nl)] for _ in "HV")
+    g.hH, g.hV = ([some([0.0, 0.0, 0.5, 1.5]) for _ in range(g.nl)] for _ in "HV")
+    g.vcap, g.vu, g.hv, g.mult = some([1, 3, 6]), some([0.0, 1.0, 4.0]), some([0.0, 0.5]), some([1.0, 1.0, 1.35])
+    g.pref, g.wrong = [rng.choice([None, 0, 1]) for _ in range(g.nl)], rng.choice([1.0, 1.5])
+    g.outer_ids = {0, g.nl - 1}
+    g.pr = {"via_cost_mm": rng.choice([0.0, 1.0, 3.3]), "outer_cost": rng.choice([1.0, 1.3]), "via_units": rng.choice([0, 0.35])}
+    g.nets, g.routes = {}, {}
+    for k in range(rng.randint(1, 12)):
+        terms = []
+        for t in range(rng.randint(2, 7)):
+            fine = rng.random() < 0.3
+            terms.append({"pad": f"R{t}.1", "cell": rng.randrange(g.N), "layers": rng.choice([None, [rng.randrange(g.nl)], [rng.randrange(g.nl)], [] if rng.random() < 0.1 else [0]]),
+                          "xy": (0.0, 0.0), "free": (rng.randint(0, 1),) if fine else (0, 1), "fine": fine})
+        g.nets[f"N{k}"] = {"units": rng.choice([1.0, 1.0, 3.0]), "terms": terms, "rf": rng.random() < 0.2, "pair": rng.random() < 0.2, "fixedw": rng.random() < 0.3}
+    return g
+
+
+def test_the_global_router_takes_the_same_paths(both):
+    paths = missed = 0
+    for seed in range(400):
+        def make():
+            g = grid(random.Random(seed))
+            g.route_nets(list(g.nets), 0.8)
+            g.rip("N0")
+            g.route_nets(["N0"], 2.3)
+            return g
+        n, p = both(make)
+        assert n.routes == p.routes, seed
+        assert (n.uH, n.uV, n.vu) == (p.uH, p.uV, p.vu), seed
+        got = [c["path"] for r in n.routes.values() for c in r["conns"]]
+        paths, missed = paths + sum(map(bool, got)), missed + got.count(None)
+    assert paths > 1000 and missed > 5
