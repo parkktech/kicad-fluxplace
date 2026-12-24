@@ -11,7 +11,7 @@ import subprocess
 import pytest
 
 import supplyboards as SB
-from fluxplace import autoroute as AR, supplyplan as SP
+from fluxplace import autoroute as AR, power as PW, supplyplan as SP
 
 pytestmark = pytest.mark.skipif(not (shutil.which("rustc") or os.path.exists(os.path.expanduser("~/.cargo/bin/rustc"))), reason="no Rust compiler")
 needs_cli = pytest.mark.skipif(not shutil.which("kicad-cli"), reason="no kicad-cli")
@@ -443,3 +443,41 @@ def test_no_supply_is_laid_under_a_pair(tmp_path, is_laid):
     SP.lay(board, under, str(tmp_path / "under.kicad_pcb"), cons=c)
     found = [f for f in under["fail"] if f["kind"] == "supply_under_pair"]
     assert len(found) == 2 and all(f["layer"] == "In6.Cu" and f["nets"] == ["VP"] and 24.0 < f["value"] <= 25.6 for f in found)
+
+
+def _rail(c):
+    return c["power"]["VP"]
+
+
+WRONG = {       # what is wrong in the constraints -> (the change, the reason the supply is not met or None, words of the note)
+    "rail above its loads": (lambda c: _rail(c).update(max_current_ma=30000), "current_unassigned", "18.00 A of the 30.00 A"),
+    "peak is no number": (lambda c: _rail(c).update(peak_a=float("nan"), peak_s=1), "peak_unknown", "peak_a = nan is not a current"),
+    "peak below zero": (lambda c: _rail(c).update(peak_a=-5, peak_s=1), "peak_unknown", "peak_a = -5 is not a current"),
+    "peak below what lasts": (lambda c: _rail(c).update(peak_a=8, peak_s=0.1), None, "peak_a of 8 A is not above the 12 A that last"),
+    "peak time is no number": (lambda c: _rail(c).update(peak_a=20, peak_s=float("nan")), None, "peak_s = nan is not a time"),
+    "a weight is empty": (lambda c: c["stackup"]["layers"][1].update(weight_oz=None), "copper_weight_unknown:In1.Cu", "copper weight of In1.Cu is not declared"),
+    "stackup names in capitals": (lambda c: [r.update(name=r["name"].upper()) for r in c["stackup"]["layers"]], "copper_weight_unknown:F.Cu",
+                                  "names no copper layer of the board: B.CU, F.CU"),
+    "source has no pad": (lambda c: _rail(c).update(source="U7"), None, "source U7 has no pad on the net"),
+    "no source at all": (lambda c: (_rail(c).pop("source"), c.update(dcdrop=[])), "no_source", "source not declared"),
+    "no plane": (lambda c: c["preroute"].update(plane_layers=[], signal_layers=list(SB.EIGHT)), "width", "the board has no plane layer: nothing is planned"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(WRONG))
+def test_a_fact_that_is_missing_or_wrong_is_said_and_never_met(tmp_path, case):
+    change, why, words = WRONG[case]
+    board, c = SB.two_parts(tmp_path)
+    change(c)
+    p, m, _ = laid(tmp_path, (board, c))
+    assert any(net == "VP" and words in text for net, text in p["missing"]), p["missing"]
+    assert any(line.startswith("missing VP: ") and words in line for line in SP.report(p))
+    assert (m["met"], p["met"]) == (False, []) and m["why"].startswith(why) if why else m["met"]
+    assert all(e["from"] != e["to"] for e in p["edges"])
+    need = branches(p)[0]["need"] if p["edges"] else None
+    if case == "stackup names in capitals":
+        assert need > 40                                   # planned for the thin copper that may be there, not for 1 oz
+    if case == "peak time is no number":
+        assert need == pytest.approx(PW.ipc2221_width_mm(20.0, 10, 2.0, True), rel=0.02)       # as a current that lasts
+    if case == "no plane":
+        assert p["nets"] == {} and "supply VP: nothing planned" in SP.report(p)

@@ -6,6 +6,7 @@ have to move or the last resorts.  Nothing here asks a person: the router takes 
 
     plan(txt, board, cons, work)   the plan for the router input `txt`            -> dict, or None (no compiler, no heavy supply)
     terminals(board, cons)         SRC / LOAD rows from [power] and [[dcdrop]]
+    weights(cons, names)           the copper weight of every layer, and which of them the constraints do not state
     router_rows(plan)              rows for the router's input: SUPPLY, SRECT, SVIA
     links(plan)                    what the placer keeps together, in current order: (from, to, limit_mm, weight)
     lay(board, plan, out)          the plan as filled areas and vias on a board (proof boards and the router's last step)
@@ -18,6 +19,11 @@ after that many seconds: a trip limit, a start-up or a cranking peak.  The peak 
 lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
 leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
 without a time is sized as a current that lasts, and said so.
+
+Missing facts.  What the constraints do not say, or say wrongly, is a line in plan["missing"] and in report(), never a guess that
+passes: a rail whose declared loads take less than its current, a load without a current, a peak that is no number, a layer
+without a copper weight (planned with the cheapest weight, so with more copper), a source without a pad, a board without a
+plane.  Where the current a supply is sized for is not known, the measurement does not call it met, whatever the copper carries.
 
 Ground.  A plane is ground, or a supply's own, by the areas the board file has on it; a file without areas is read by the
 `planes` of the constraints (the first stays ground, the last may give area).  A ground plane gives area to a supply only when
@@ -64,18 +70,50 @@ def heavy(cons, layers=None):
     return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n)[0]) >= HEAVY_A}
 
 
+def _number(v):
+    """A declared figure as a float; None when it is no finite number."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def peak(cons, net):
-    """(amps, seconds) of the declared peak of a supply; (0, 0) without one, seconds 0 when no time is declared."""
+    """(amps, seconds) of the declared peak of a supply; (0, 0) without one or when `peak_a` is no current, seconds 0 when no
+    usable time is declared (the peak is then sized as a current that lasts)."""
     t = ((cons or {}).get("power") or {}).get(net) or {}
-    return float(t.get("peak_a") or 0.0), float(t.get("peak_s") or 0.0)
+    a, s = _number(t.get("peak_a") or 0.0), _number(t.get("peak_s") or 0.0)
+    return (0.0, 0.0) if a is None or a <= 0 else (a, s if s is not None and s > 0 else 0.0)
+
+
+def _peak_notes(cons, net, lasting):
+    """What is wrong with the declared peak of a supply: [(net, text, reason the supply cannot be met or None)]."""
+    t = ((cons or {}).get("power") or {}).get(net) or {}
+    if t.get("peak_a") is None and t.get("peak_s") is None:
+        return []
+    a, s, out = _number(t.get("peak_a")), _number(t.get("peak_s")), []
+    if a is None or a < 0:
+        return [(net, f"peak_a = {t.get('peak_a')} is not a current: the peak case is not sized", "peak_unknown")]
+    if 0 < a <= lasting:
+        out.append((net, f"peak_a of {a:g} A is not above the {lasting:g} A that last: it changes nothing", None))
+    if t.get("peak_s") is not None and (s is None or s < 0):
+        out.append((net, f"peak_s = {t.get('peak_s')} is not a time: the peak is sized as a current that lasts", None))
+    return out
 
 
 def terminals(board, cons, layers=None):
     """SRC and LOAD rows: the source parts of every heavy supply and what each other part draws (`?` = not declared)."""
+    return _terminals(board, cons, layers)[0]
+
+
+def _terminals(board, cons, layers=None):
+    """-> (the rows of terminals, notes).  A note is (net, text, reason): a fact that is missing or wrong in the constraints;
+    with a reason the supply is not met whatever its copper measures, because the current it was sized for is not known."""
     from . import power as PW
     rails = heavy(cons, layers)
     ctx = PW._board_ctx(board, set(rails)) if rails else None
-    rows = []
+    rows, notes = [], []
     for net, r in sorted(rails.items()):
         pads = (ctx or {}).get("pads", {}).get(net) or []
         name = net.replace(" ", "_")
@@ -84,6 +122,8 @@ def terminals(board, cons, layers=None):
         for p in pads:
             pins[p[0]] = pins.get(p[0], 0) + 1
         rows += [f"SRC {name} {ref.replace(' ', '_')}" for ref in sorted(sources & set(pins))]
+        notes += [(name, f"source {ref} has no pad on the net", None) for ref in sorted(sources - set(pins))]
+        notes += [(name, text, why) for _, text, why in _peak_notes(cons, net, r["current_a"] or 0.0)]
         if peak(cons, net)[0] > 0:
             rows.append("PEAK {} {:.4f} {:.4f}".format(name, *peak(cons, net)))
         draws = {}
@@ -95,7 +135,30 @@ def terminals(board, cons, layers=None):
         for ref, a in sorted(draws.items()):
             if a is None or a > 0:
                 rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}")
-    return rows
+        given, total = sum(a for a in draws.values() if a), r["current_a"] or 0.0
+        if draws and None not in draws.values() and given < total * 0.99 - 0.05:
+            notes.append((name, f"{total - given:.2f} A of the {total:.2f} A of the supply go to no declared load: only {given:.2f} A are planned",
+                          "current_unassigned"))
+    return rows, notes
+
+
+def weights(cons, names):
+    """The copper weight of every layer in `names` -> ({layer: oz}, [text of a note]).  A layer the stackup of the constraints
+    does not state by its exact name is planned with the cheapest weight (power.py's rule) and said: thinner copper asks more
+    width, so the plan errs to more copper, and the measurement calls no supply met on a weight that is not declared."""
+    from . import power as PW
+    rows = [r for r in ((cons or {}).get("stackup") or {}).get("layers") or [] if isinstance(r, dict) and r.get("type", "copper") == "copper"]
+    said = {r.get("name"): _number(r.get("weight_oz")) for r in rows}
+    outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), names)
+    oz = {n: said[n] if said.get(n) and said[n] > 0 else None for n in names}
+    blank = [n for n in names if oz[n] is None]
+    oz.update({n: outer if n in (names[0], names[-1]) else inner for n in blank})
+    notes = [f"copper weight of {', '.join(blank)} is not declared in [[stackup.layers]]: planned as {outer:g} oz outside and "
+             f"{inner:g} oz inside ({how})"] if blank else []
+    strays = sorted(str(n) for n in said if n not in names)
+    if strays:
+        notes.append(f"[[stackup.layers]] names no copper layer of the board: {', '.join(strays)}")
+    return oz, notes
 
 
 def _pairs(b, cons):
@@ -207,11 +270,15 @@ def read(path):
 
 def plan(txt, board, cons, work, log=None, hints=(), **opts):
     """Plan the heavy supplies of the router input `txt` (made from `board`).  `hints`: (net, x, y) places where a check found the
-    copper too hot or too narrow; the branch there gets more.  -> the plan (see read), None when there is nothing to plan."""
+    copper too hot or too narrow; the branch there gets more.  -> the plan (see read); None when there is nothing to plan (no
+    heavy supply, no compiler).  A heavy supply that could not be planned is in the plan's "missing" with the reason."""
     exe = binary()
-    rows = terminals(board, cons) + ground_rows(board, cons) if exe else []
     if not exe or not heavy(cons):
         return None
+    rows, notes = _terminals(board, cons)
+    with open(txt) as f:
+        oz, thin = weights(cons, [line.split()[1] for line in f if line.startswith("LAYER ")])
+    rows += [f"OZ {n} {v}" for n, v in oz.items()] + ground_rows(board, cons)
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
     with open(txt) as f, open(inp, "w") as g:
         g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {n.replace(' ', '_')} {x:.3f} {y:.3f}" for n, x, y in hints]) + "\n")
@@ -222,7 +289,10 @@ def plan(txt, board, cons, work, log=None, hints=(), **opts):
     if r.returncode or not os.path.exists(out):
         raise RuntimeError("supplyplan failed: " + (r.stderr or r.stdout)[-800:])
     p = read(out)
-    return p if p["nets"] else None
+    said = set(p["missing"])
+    p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(n.replace(" ", "_"), text) for n in sorted(heavy(cons)) for text in thin]
+                     if m not in said]
+    return p if p["nets"] or p["missing"] else None
 
 
 def router_rows(p):
@@ -262,9 +332,14 @@ def _sets(plan):
     below = {}
     for e in plan["edges"]:
         below.setdefault((e["net"], e["from"]), []).append(e["to"])
-    def behind(net, part):                                # noqa: E306
-        return [part] + [x for nxt in below.get((net, part), []) for x in behind(net, nxt)]
-    return sorted({f"SET {e['net']} {','.join(sorted(behind(e['net'], e['to'])))}" for e in plan["edges"]})
+    def behind(net, part, seen):                          # noqa: E306
+        if part in seen:
+            return seen
+        seen.add(part)
+        for nxt in below.get((net, part), []):
+            behind(net, nxt, seen)
+        return seen
+    return sorted({f"SET {e['net']} {','.join(sorted(behind(e['net'], e['to'], set())))}" for e in plan["edges"]})
 
 
 def _rings(poly, mm):
@@ -322,20 +397,22 @@ def copper(board, nets):
 
 def judge_rows(board, cons, plan=None):
     """The measurement's input for `board`: the rule, the layers, the heavy supplies with their ends, and their copper.
-    -> (rows, {net: reason} of supplies that cannot be measured)."""
+    -> (rows, {net: reason} of supplies that cannot be measured, {net: reason} of supplies that are not met whatever their
+    copper measures: a fact of the constraints is missing or wrong)."""
     from . import power as PW
     rails = heavy(cons)
     shapes, names, board_rule = copper(board, rails)
     oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
     if blank:
-        return [], {n.replace(" ", "_"): "copper_weight_unknown:" + ",".join(blank) for n in rails}
+        return [], {n.replace(" ", "_"): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}
     flow = ((cons.get("flow") or {}).get("autoroute") or {}).get("rise_c", PW.DEFAULT_RISE_C)
     rise = min([float(flow)] + [r["rise_c"] for r in rails.values()])              # one rise for the run: the strictest declared
     rows = [f"RULE {rise} {PW._plating_um() / 1000.0} {board_rule}"]
     rows += [f"LAYER {n} {oz[n]} {int(n not in ('F.Cu', 'B.Cu'))}" for n in names]
     rows += [f"NET {n.replace(' ', '_')} {r['current_a'] or 0:.4f}" for n, r in sorted(rails.items())]
-    return rows + terminals(board, cons) + (_sets(plan) if plan else []) + shapes, {}
+    ends, notes = _terminals(board, cons)
+    return rows + ends + (_sets(plan) if plan else []) + shapes, {}, {n: why for n, _, why in reversed(notes) if why}
 
 
 def judge(board, cons, work, plan=None):
@@ -346,7 +423,7 @@ def judge(board, cons, work, plan=None):
     exe = binary(src=JUDGE)
     if not exe:
         return None
-    rows, blank = judge_rows(board, cons, plan)
+    rows, blank, wrong = judge_rows(board, cons, plan)
     out = {n: {"met": False, "why": why, "sets": []} for n, why in blank.items()}
     if rows:
         src, dst = os.path.join(work, "supplymeasure.in"), os.path.join(work, "supplymeasure.out")
@@ -354,6 +431,8 @@ def judge(board, cons, work, plan=None):
             f.write("\n".join(rows) + "\n")
         subprocess.run([exe, src, dst], check=True)
         out.update(_measured(dst))
+    for n, why in wrong.items():
+        out[n] = dict(out.get(n) or {"sets": []}, met=False, why=why)
     if plan is not None:
         plan["measured"], plan["met"] = out, sorted(n for n, d in out.items() if d["met"])
     return out
@@ -515,6 +594,8 @@ def report(p):
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
                      f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after, as KiCad fills it")
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
+    for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
+        lines += [f"supply {net}: nothing planned", f"  measured on the copper: {_verdict(p['measured'][net])}"]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
     lines += [f"move {m['ref']} by {m['dx']:.1f}, {m['dy']:.1f} mm ({m['why'].replace('_', ' ')}, {m['net']})" for m in p["moves"]]
     lines += [f"last resort {r['kind']} for {r['net']} {r['from']} -> {r['to']}: {r['text']}" for r in p["last_resort"]]

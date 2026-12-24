@@ -128,7 +128,8 @@ fn load(path: &str) -> Input {
         let w: Vec<&str> = l.split(' ').collect();
         match w[0] {
             "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)) }
-            "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: f(w[3]) }),
+            "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: w[3].parse().unwrap_or(0.) }),
+            "OZ" => if let Some(y) = q.layers.iter_mut().find(|y| y.name == w[1]) { y.oz = f(w[2]) },
             "LOOP" => q.loops.push(poly(&w[1..])),
             "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
             "PAD" => {
@@ -435,6 +436,7 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
             j.notes.push("source not declared: the part with the most pad copper is taken".into());
             srcs.extend(mains.first().cloned());
         }
+        loads.retain(|l| !srcs.contains(&l.0));
         if loads.is_empty() { loads = mains.iter().filter(|m| !srcs.contains(m)).map(|m| (m.clone(), None)).collect() }
     }
     let known: f32 = loads.iter().filter_map(|l| l.1).sum();
@@ -1356,7 +1358,9 @@ fn main() {
     let mut out = String::new();
     let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= HEAVY_A).collect();
     if heavy.is_empty() || q.loops.is_empty() || !q.layers.iter().any(|l| l.kind == b'P') {
-        fs::write(&av[2], "TIME secs=0\n").unwrap();
+        let why = if q.loops.is_empty() { "the board has no outline" } else { "the board has no plane layer" };
+        for &n in &heavy { let _ = writeln!(out, "MISSING net={} text={}:_nothing_is_planned", q.nets[n].name, why.replace(' ', "_")); }
+        fs::write(&av[2], out + "TIME secs=0\n").unwrap();
         return
     }
     let bb = bbox(&q.loops[0]);

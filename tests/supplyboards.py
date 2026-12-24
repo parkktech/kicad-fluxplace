@@ -150,6 +150,11 @@ def big(tmp_path, near=False, fill=True, seed=1, name="big.kicad_pcb", at=None):
 
 
 # ------------------------------------------------------------------ small boards, one decision each
+def two_parts(tmp_path, amps=12.0):
+    """A source and a load 40 mm apart on an open board."""
+    return make(tmp_path, power("U1", 10, 15, "VP") + power("U2", 50, 15, "VP"), (60, 30)), cons({"VP": ("U1", {"U2": amps})})
+
+
 def channel(tmp_path, amps=12.0, wide=5.0, layers=EIGHT, planes=PLANES):
     """A source and a load 40 mm apart with a wall across the board between them that leaves one channel `wide` mm open."""
     y0 = 15 - wide / 2
