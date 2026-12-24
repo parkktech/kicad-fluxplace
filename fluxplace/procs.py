@@ -21,6 +21,7 @@ and a signalled process uses SIGNAL_GRACE_S < GRACE_S so it is done before its p
 A disposition somebody else set is kept (nohup's ignored SIGHUP, tune.Budget's handlers).
 """
 import atexit
+import json
 import os
 import signal
 import subprocess
@@ -398,6 +399,19 @@ def install():
                        (signal.SIGINT, signal.default_int_handler)):
         if signal.getsignal(s) is default:
             signal.signal(s, _on_signal)
+
+
+def write_json(path, obj, **dump):
+    """`obj` as JSON to `path`; a reader, also in another thread or process, sees the old file or the complete new one."""
+    path = os.path.realpath(path)                              # a linked file stays linked
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.part"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(obj, fh, **dump)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def atomic_copy(src, dst):

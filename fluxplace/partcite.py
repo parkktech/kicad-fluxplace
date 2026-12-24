@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from . import partdocs as PD
+from . import partdocs as PD, procs
 
 CITATIONS = "pin-citations.json"
 _SHELL = re.compile(r"^(MP\d*|SH\d*|S\d+|SHIELD|SHLD|MH\d*|TAB\d*|GND_?TAB\d*|EP|PAD)$", re.I)
@@ -87,7 +87,7 @@ def record(ds_dir, ref, mpn, file, page, read, result, by="agent"):
         cur = {}
     cur[ref] = {"mpn": mpn, "file": file, "page": page, "read_by": by, "date": time.strftime("%Y-%m-%d"), "table": read.get("pins"),
                 "count": read.get("count"), "ok": result["ok"], "findings": result["findings"]}
-    json.dump(cur, open(p, "w"), indent=1, sort_keys=True)
+    procs.write_json(p, cur, indent=1, sort_keys=True)
     return p
 
 

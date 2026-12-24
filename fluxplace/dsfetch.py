@@ -16,6 +16,7 @@ Validation (validate_pdf): `%PDF` header, a minimum size, pdftotext text, and th
 packaging suffix removed) in the text -> "part"; only the series prefix -> "series"; neither -> rejected with the reason.
 Results are cached in the datasheet manifest; a valid file on disk is never fetched again. A part nobody has is not asked for again for
 24 h, but only when every source gave a real answer: a block, a throttle or a timeout says nothing about the part (hostlane.passing).
+The answer of a metered source is kept for 24 h in any case, so a maker host that always blocks does not cost a lookup in every run.
 A source is asked only when the ones before it did not serve the part; a source that was not reached is not in `tried`.
 """
 import hashlib
@@ -37,6 +38,7 @@ CLIENT_UA = "fluxplace-parts/1.0 (datasheet fetch for a PCB build; honest client
 MIN_BYTES = 8 * 1024
 NEG_TTL = 24 * 3600
 ATTEMPTS = ".fetch_attempts.json"
+METERED = ("nexar",)                            # sources that count every lookup
 
 # (mpn regex, [url templates]); {mpn} = full MPN, {base} = packaging suffix dropped, {lc} = lower-case MPN without a trailing
 # packaging/grade suffix.  Only hosts that serve plain clients belong here.
@@ -330,10 +332,26 @@ def _candidates(mpn, creds, given, sources, notes, trouble):
             notes.append({"source": name, "url": None, "outcome": redact("no datasheet URL offered" + why)[:160]})
 
 
+def _asked_once_a_day(name, ask, kept, now, trouble):
+    """`ask`, or its answer of the last 24 h. kept: {source: {"at", "offers"}}; an answer goes in unless the lookup itself failed."""
+    def answer(mpn, creds):
+        if name in kept:
+            if not kept[name]["offers"]:
+                raise LookupError("no datasheet URL offered (answer of the last 24 h, not asked again)")
+            return [tuple(o) for o in kept[name]["offers"]]
+        faults = len(trouble)
+        offers = list(ask(mpn, creds))
+        if len(trouble) == faults:
+            kept[name] = {"at": now(), "offers": [[n, redact(u)] for n, u in offers]}
+        return offers
+    return answer
+
+
 def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, extra_urls=(), sources=None, now=time.time):
     """Run the chain for one MPN.  -> {"mpn", "ok", "level" ('part'|'series'|None), "file", "source", "url", "cached", "tried": [...]}.
     `tried` entries: {"source", "url", "outcome"}.  The manifest entry gets `level` and the successful URL; failures are written
-    to ds_dir/.fetch_attempts.json with everything that was tried, and hold for 24 h unless one of them was a passing one."""
+    to ds_dir/.fetch_attempts.json with everything that was tried, and hold for 24 h unless one of them was a passing one; then
+    only the answers of the METERED sources hold."""
     with watch() as trouble:
         return _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now, trouble)
 
@@ -353,6 +371,9 @@ def _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now,
     old = att.get(mpn)
     if old and not refresh and not old.get("passing") and now() - old.get("at", 0) < NEG_TTL:
         return {**old["result"], "cached": True}
+    kept = {n: k for n, k in (old or {}).get("metered", {}).items() if not refresh and now() - k["at"] < NEG_TTL}
+    asks = [(n, _asked_once_a_day(n, ask, kept, now, trouble) if n in METERED else ask)
+            for n, ask in (SOURCES if sources is None else sources)]
     tried, series_hit = [], None
     dest = os.path.join(ds_dir, _safe(mpn) + ".pdf")
     hit = local_match(mpn, ds_dir, man)
@@ -362,7 +383,7 @@ def _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now,
         _record(ds_dir, mpn, {**ent, "via": "local", "level": "part", "fetched": time.strftime("%Y-%m-%d")})
         return {"mpn": mpn, "ok": True, "level": "part", "file": hit, "source": "local", "url": hit, "cached": False, "tried": tried}
     notes, seen = [], set()
-    for name, url in _candidates(mpn, creds, extra_urls, SOURCES if sources is None else sources, notes, trouble):
+    for name, url in _candidates(mpn, creds, extra_urls, asks, notes, trouble):
         if url in seen:
             continue
         seen.add(url)
@@ -398,7 +419,7 @@ def _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now,
         return _finish(mpn, ds_dir, dest, name, url, "series", notes + tried)
     tried = notes + tried
     res = {"mpn": mpn, "ok": False, "level": None, "file": None, "source": None, "url": None, "cached": False, "tried": tried}
-    _record(ds_dir, mpn, attempt={"at": now(), "result": res, **({"passing": True} if trouble else {})})
+    _record(ds_dir, mpn, attempt={"at": now(), "result": res, **({"passing": True} if trouble else {}), **({"metered": kept} if kept else {})})
     if os.path.exists(dest + ".series"):
         os.remove(dest + ".series")
     log(f"    {mpn}: not fetched; tried " + "; ".join(f"{t['source']}: {t['outcome']}" for t in tried))
@@ -424,8 +445,7 @@ def _record(ds_dir, mpn, ent=None, attempt=None):
 
 
 def _write(path, data):
-    with open(path, "w") as fh:
-        json.dump(data, fh, indent=1, sort_keys=True)
+    _procs.write_json(path, data, indent=1, sort_keys=True)         # other parts read these files while this one is recorded
 
 
 def fetch_all(mpns, ds_dir, refresh=False):
@@ -451,7 +471,9 @@ def adopt_file(mpn, ds_dir, path, source="manual", log=lambda m: None):
     if os.path.abspath(path) != os.path.abspath(dest):
         with open(path, "rb") as a, open(dest, "wb") as b:
             b.write(a.read())
-    mpath, man = _manifest(ds_dir)
-    man[mpn] = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": source, "fetched": time.strftime("%Y-%m-%d"), "level": level}
-    json.dump(man, open(mpath, "w"), indent=1, sort_keys=True)
+    ent = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": source, "fetched": time.strftime("%Y-%m-%d"), "level": level}
+    with _RECORDING:
+        mpath, man = _manifest(ds_dir)
+        man[mpn] = ent
+        _write(mpath, man)
     return True, level, why

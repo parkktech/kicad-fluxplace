@@ -10,7 +10,7 @@ import urllib.error
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from fluxplace import dossier as DS, dsfetch as DF, hostlane as HL, partdocs as PD, sourcing as S  # noqa: E402
+from fluxplace import dossier as DS, dsfetch as DF, hostlane as HL, partdocs as PD, procs, sourcing as S  # noqa: E402
 from fluxplace.redact import HostSkipped  # noqa: E402
 
 GAPS = dict(HL.HOST_GAPS)
@@ -302,3 +302,125 @@ def test_a_part_nobody_has_is_remembered(tmp_path):
 def test_a_source_that_is_not_set_up_does_not_keep_a_part_open(tmp_path):
     n, tried = _twice(tmp_path, source=DF.src_element14)
     assert n == 1 and tried[0]["outcome"].startswith("skipped: no ELEMENT14_API_KEY")
+
+
+# ---------------------------------------------------------------- what a metered source answered
+def _metered_runs(tmp_path, monkeypatch, status, offers, hours, source="nexar", error=None, **kw):
+    """-> (lookups of the metered source, `tried` of the last run) when the same part is fetched at each of `hours`; its maker answers `status`."""
+    asked = []
+    monkeypatch.setattr(DF, "get", lambda url, timeout=30, headers=None: (status, "", b""))
+
+    def metered(mpn, creds):
+        asked.append(mpn)
+        with HL.lane("https://metered.example"):
+            if error:
+                raise error
+        return offers
+    sources = [("maker", lambda m, c: [("maker", "https://maker.example/a.pdf")]), (source, metered)]
+    for h in hours:
+        r = DF.fetch_datasheet("ABC12345", str(tmp_path), creds={}, sources=sources, now=lambda: 1e9 + h * 3600, **kw)
+        assert not r["ok"]
+    return len(asked), r["tried"]
+
+
+@pytest.mark.parametrize("offers", [[], [("nexar", "https://mirror.example/a.pdf")]])
+def test_a_metered_source_is_asked_once_a_day_when_the_maker_always_blocks(tmp_path, monkeypatch, offers):
+    n, tried = _metered_runs(tmp_path, monkeypatch, 403, offers, [0, 1, 2, 3, 23])
+    assert n == 1
+    assert {"source": "maker", "url": "https://maker.example/a.pdf", "outcome": "HTTP 403"} in tried            # the others are asked again
+    if offers:
+        assert {"source": "nexar", "url": offers[0][1], "outcome": "HTTP 403"} in tried
+    else:
+        assert "not asked again" in next(t["outcome"] for t in tried if t["source"] == "nexar")
+
+
+def test_a_kept_answer_ends_24_h_after_the_lookup_not_after_the_last_run(tmp_path, monkeypatch):
+    assert _metered_runs(tmp_path, monkeypatch, 403, [], [0, 20, 25, 40])[0] == 2
+
+
+def test_refresh_and_a_failed_lookup_ask_a_metered_source_again(tmp_path, monkeypatch):
+    assert _metered_runs(tmp_path / "a", monkeypatch, 403, [], [0, 1, 2], refresh=True)[0] == 3
+    assert _metered_runs(tmp_path / "b", monkeypatch, 403, [], [0, 1, 2], error=TimeoutError("timed out"))[0] == 3
+    assert _metered_runs(tmp_path / "c", monkeypatch, 403, [], [0, 1, 2], source="free")[0] == 3
+
+
+def test_a_kept_offer_is_used_when_its_host_works_again(tmp_path, monkeypatch):
+    _metered_runs(tmp_path, monkeypatch, 403, [("nexar", "https://mirror.example/a.pdf")], [0])
+    monkeypatch.setattr(DF, "get", lambda url, timeout=30, headers=None: (200, "", b"%PDF") if "mirror" in url else (403, "", b""))
+    monkeypatch.setattr(DF, "validate_pdf", lambda path, mpn: ("part", "ok"))
+    r = DF.fetch_datasheet("ABC12345", str(tmp_path), creds={}, now=lambda: 1e9 + 60,
+                           sources=[("nexar", lambda m, c: pytest.fail("asked again"))])
+    assert r["ok"] and r["url"] == "https://mirror.example/a.pdf"
+    assert json.load(open(tmp_path / DF.ATTEMPTS)) == {}
+
+
+# ---------------------------------------------------------------- files that one part writes and another reads
+@pytest.fixture
+def slow_disk(monkeypatch):
+    """json.dump stops for a moment in the middle of the file."""
+    def dump(obj, fh, **kw):
+        text = json.dumps(obj, **kw)
+        fh.write(text[:len(text) // 2])
+        fh.flush()
+        time.sleep(0.01)
+        fh.write(text[len(text) // 2:])
+    monkeypatch.setattr(json, "dump", dump)
+
+
+def test_a_part_on_disk_is_known_while_other_parts_are_recorded(tmp_path, monkeypatch, slow_disk):
+    here, new = [f"K{i:02d}HERE" for i in range(60)], [f"N{i:02d}NEW" for i in range(20)]
+    man = {}
+    for m in here:
+        (tmp_path / f"{m}.pdf").write_bytes(b"%PDF " + m.encode())
+        man[m] = {"file": f"{m}.pdf", "sha256": DF._sha(tmp_path / f"{m}.pdf"), "level": "part", "source": "x"}
+    (tmp_path / "datasheets.json").write_text(json.dumps(man))
+    asked = []
+
+    def source(mpn, creds):
+        asked.append(mpn)
+        with HL.lane(f"https://{mpn}.example"):
+            time.sleep(0.01)
+        return [("s", f"https://{mpn}.example/a.pdf")]
+    monkeypatch.setattr(DF, "SOURCES", [("s", source)])
+    monkeypatch.setattr(DF, "get", lambda url, timeout=30, headers=None: (200, "", b"%PDF"))
+    monkeypatch.setattr(DF, "validate_pdf", lambda path, mpn: ("part", "ok"))
+    monkeypatch.setattr("fluxplace.models.credentials", dict)
+    mixed = [m for i in range(20) for m in (new[i], *here[3 * i:3 * i + 3])]
+    res = {r["mpn"]: r for r in DF.fetch_all(mixed, str(tmp_path))}
+    assert sorted(asked) == new
+    assert all(res[m]["cached"] for m in here) and all(res[m]["ok"] for m in new)
+    assert sorted(json.load(open(tmp_path / "datasheets.json"))) == here + new
+
+
+@pytest.mark.parametrize("write", [DF._write, S.write_json, procs.write_json])
+def test_a_reader_never_sees_half_a_file(tmp_path, slow_disk, write):
+    """Also with several writers in one process."""
+    path, stop, bad = str(tmp_path / "x.json"), threading.Event(), []
+    write(path, {"n": [0] * 500})
+
+    def read():
+        while not stop.is_set():
+            try:
+                bad.extend([] if len(set(json.load(open(path))["n"])) == 1 else ["mixed"])
+            except ValueError as e:
+                bad.append(str(e))
+    reader = threading.Thread(target=read)
+    reader.start()
+    writers = [threading.Thread(target=lambda k=k: [write(path, {"n": [k] * 500 * k}) for _ in range(10)]) for k in range(1, 5)]
+    for t in writers:
+        t.start()
+    for t in writers:
+        t.join()
+    stop.set()
+    reader.join()
+    assert bad == [] and os.listdir(tmp_path) == ["x.json"]
+
+
+def test_a_failed_write_leaves_the_old_file_and_a_link_stays_a_link(tmp_path):
+    real, link = tmp_path / "real.json", tmp_path / "link.json"
+    link.symlink_to(real)
+    procs.write_json(link, {"a": 1})
+    with pytest.raises(TypeError):
+        procs.write_json(link, {"a": object()})
+    assert link.is_symlink() and json.loads(real.read_text()) == {"a": 1}
+    assert sorted(os.listdir(tmp_path)) == ["link.json", "real.json"]

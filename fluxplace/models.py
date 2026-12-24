@@ -163,7 +163,7 @@ def fetch_step(mpn, dest_dir, creds, tok, log=print, force=False):
         status = _redact(status)            # cached and returned: never carries a key or key-bearing URL
         fails[mpn] = status
         try:
-            json.dump(fails, open(cache_path, "w"), indent=1)
+            _procs.write_json(cache_path, fails, indent=1)
         except Exception:
             pass
         return None, status

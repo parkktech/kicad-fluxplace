@@ -247,8 +247,7 @@ def fetch(mpns, ds_dir, creds=None, refresh=False, log=print, urls=None):
 
     out = _each(sorted(set(m for m in mpns if m)), one, key=_safe_name, log=log)      # same file name: one after the other
     man.update({m: ent for m, ent in out.items() if ent})
-    with open(manifest_path(ds_dir), "w") as fh:
-        json.dump(man, fh, indent=1, sort_keys=True)
+    _procs.write_json(manifest_path(ds_dir), man, indent=1, sort_keys=True)
     return out
 
 
@@ -300,8 +299,7 @@ def adopt(ds_dir, files, log=print):
         man[mpn] = {"file": name, "sha256": _sha(p), "source": "manual",
                     "fetched": time.strftime("%Y-%m-%d")}
         log(f"    {mpn}: registered {name}")
-    with open(manifest_path(ds_dir), "w") as fh:
-        json.dump(man, fh, indent=1, sort_keys=True)
+    _procs.write_json(manifest_path(ds_dir), man, indent=1, sort_keys=True)
     return man
 
 

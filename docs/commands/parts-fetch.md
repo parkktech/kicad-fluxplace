@@ -22,7 +22,8 @@ Validation (`dsfetch.validate_pdf`): `%PDF` header, >= 8 KB, `pdftotext` text, a
 dropped) in the text -> `part`. Only the series prefix -> `series` (kept only when nothing better exists, flagged `level: series` in
 `datasheets.json`). Neither -> rejected with the reason ("wrong or generic document"). A valid file on disk is never fetched again; a
 MPN that nobody has is not asked for again for 24 h (`--refresh` forces). That holds only when every source gave a real answer: after a
-block, a throttle, a server error or a timeout (401, 403, 408, 425, 429, 5xx) the next run asks again. Candidate files for `parts-todo` alternatives go to `<datasheets>/_candidates/`.
+block, a throttle, a server error or a timeout (401, 403, 408, 425, 429, 5xx) the next run asks again, except Nexar: its lookups are metered,
+so its own answer holds for 24 h in any case. Candidate files for `parts-todo` alternatives go to `<datasheets>/_candidates/`.
 
 Conduct: plain HTTP with an honest user agent through `redact.urlopen`; no browser impersonation, cookies or CAPTCHA handling. A 403 /
 bot challenge is recorded as the outcome and the chain moves on; a manufacturer file you fetch by hand is adopted with the same checks.

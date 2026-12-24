@@ -5,6 +5,7 @@
 - `parts-fetch --json` / `--verbose`: `tried` lists the sources that were reached. A source is asked only when the ones before it did not
   serve the part, so a missing element14 key is no longer reported for a part DigiKey or Mouser served.
 - `parts-fetch`: a block, a throttle, a server error or a timeout is no longer remembered for 24 h as "nobody has it"; the outcome names it.
+  Nexar's lookups are metered: its own answer is kept for 24 h in any case.
 - `datasheets`, `parts-fetch`: several parts at once; every host gets one request at a time and at most 2 a second (element14 and
   jlcsearch 1, DigiKey 4, Mouser one per 2.1 s).
 - `route-ready`: an escape check that could not run is a FAIL that no waiver covers (was a WARN, exit 0).

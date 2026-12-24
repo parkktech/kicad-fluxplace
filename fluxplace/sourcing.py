@@ -28,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import procs as _procs
 from .hostlane import lane as _lane
 from .redact import urlopen as _redact_urlopen, redact as _redact, setting as _redact_setting, asks as _asks, HostSkipped
 
@@ -406,12 +407,9 @@ def cache_home(cache_dir=None):
 
 
 def write_json(path, obj, indent=None):
-    """Atomic: a temp file in the same directory, then os.replace; a failure is silent (a cache is never worth a crash)."""
+    """procs.write_json, but a failure is silent (a cache is never worth a crash)."""
     try:
-        tmp = f"{path}.tmp{os.getpid()}"
-        with open(tmp, "w") as fh:
-            json.dump(obj, fh, indent=indent)
-        os.replace(tmp, path)
+        _procs.write_json(path, obj, indent=indent)
     except Exception:                                   # noqa: BLE001
         pass
 
