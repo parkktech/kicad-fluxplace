@@ -709,6 +709,15 @@ def test_a_track_changes_layer_through_the_vias_its_current_needs(tmp_path):
 
 
 @needs_rust
+def test_a_layer_change_that_needs_more_vias_than_a_row_holds_is_counted_as_short(tmp_path):
+    """A row holds twelve vias at most. The need was cut to twelve as well, so a current that asks for more was reported as met."""
+    need = math.ceil(10 / PW.via_current_a(0.2, 20, 10))
+    r, _, vias = engine(tmp_path, two((60, 40), {"W": (0.2, 0.2, 10)}, [("J1", "W", 10, 20, 10, 10), ("J2", "W", 50, 20, 10, 10, "B")]))
+    said = [ln for ln in r["notes"] if ln.startswith("width W ")]
+    assert need > 12 >= vias["W"] > 1 and clean(r) and r["width_short"] == 1 and f"of {need} vias at a layer change" in said[0], (r, vias)
+
+
+@needs_rust
 def test_a_layer_change_without_room_for_its_vias_is_counted_as_short(tmp_path):
     ring = [(f"K{i}_{x}", "A", x, 8.0 + 1.3 * i, 0.8, 0.8, 0.3) for i in range(5) for x in (19, 21)]
     ring += [("K8", "A", 20, 8.0, 0.8, 0.8, 0.3), ("K9", "A", 20, 13.2, 0.8, 0.8, 0.3)]

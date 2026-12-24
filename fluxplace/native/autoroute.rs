@@ -476,7 +476,9 @@ fn main() {
     }
     for u in us.iter().filter(|u| !u.plane && !u.fixed && !u.paths.is_empty() && matches!(role[u.net], b'S' | b'O')) {
         let (w, laid, amps) = (need(u.net), e.cls[u.cls].0 * 2., q.nets[u.net].amps);
-        let few = if u.rows && u.fewest > 0 && u.fewest < via_need(amps, q.per_via(u.net)) { format!(", {} of {} vias at a layer change", u.fewest, via_need(amps, q.per_via(u.net))) } else { String::new() };
+        // the vias the current needs, not the number the rows are laid for; a unit laid again after the last rows has one via per change
+        let (nv, got) = (via_full(amps, q.per_via(u.net)), if u.vias.is_empty() { 0 } else if u.rows { u.fewest } else { 1 });
+        let few = if got > 0 && got < nv { format!(", {got} of {nv} vias at a layer change") } else { String::new() };
         if laid < w - 0.05 || !few.is_empty() { short += 1; println!("width {} {:.1} A: needs {:.2} mm, reaches {:.2} mm as a track{few}: SHORT", q.nets[u.net].name, amps, w, laid) }
     }
     // how pads join an area: 0 spokes (main ground), 1 solid, 2 spokes at drilled pads only, where four of them carry the net's current
@@ -1207,7 +1209,9 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
     let main = (1..=num as usize).filter(|&z| { let r = find(&mut up, z); top[&net[z]].1 == r }).map(|z| z as u32).collect(); (out, num as usize, main, net) }
 // ------------------------------------------------------------------ width of the heavy supplies
 /// Vias a current needs side by side.
-fn via_need(amps: f32, per_via: f32) -> usize { (amps / per_via - 0.01).ceil().clamp(1., 12.) as usize }
+fn via_full(amps: f32, per_via: f32) -> usize { (amps / per_via - 0.01).ceil().max(1.) as usize }
+/// the vias of one row: more than twelve are not laid, and the row then counts as short
+fn via_need(amps: f32, per_via: f32) -> usize { via_full(amps, per_via).min(12) }
 
 /// A track that carries more than one via can: every layer change gets the vias its current needs, in a row a via pitch apart and
 /// joined by the track on both layers. A unit laid again loses its rows and gets them anew; `fewest` is the worst layer change.
