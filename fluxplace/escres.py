@@ -16,6 +16,7 @@ stub + via copper (the fan-out stage), so no later routing can consume it.  The 
     near_mm = 2.0   lane_mm = 1.5   window_mm = 4.0   radius_mm = 2.5   enabled = true   power_pins = true"""
 import math
 import uuid
+from collections import defaultdict
 
 import numpy as np
 
@@ -46,10 +47,17 @@ def _corridors(B, cls):
     return out
 
 
-def _attached(B, p):
-    return any(s["net"] == p["net"] and s["layer"] in p["layers"] and any(
-        CL.RC._in_pad(p, e[0], e[1], 0.02) for e in (s["a"], s["b"])) for s in B["segs"]) or any(
-        v["net"] == p["net"] and CL.RC._in_pad(p, v["x"], v["y"], 0.02) for v in B["vias"])
+def _by_net(items):
+    out = defaultdict(list)
+    for x in items:
+        out[x["net"]].append(x)
+    return out
+
+
+def _attached(segs, vias, p):
+    """`segs`, `vias`: the copper of the pad's net."""
+    return any(s["layer"] in p["layers"] and any(CL.RC._in_pad(p, e[0], e[1], 0.02) for e in (s["a"], s["b"])) for s in segs) or any(
+        CL.RC._in_pad(p, v["x"], v["y"], 0.02) for v in vias)
 
 
 def needy(B, cons, spec, cls=None):
@@ -60,13 +68,14 @@ def needy(B, cons, spec, cls=None):
     pw = set((cons or {}).get("power") or {})
     corr = _corridors(B, cls)
     ep = params(cons)
+    segs, vias = _by_net(B["segs"]), _by_net(B["vias"])
     out = []
     for ref, part in B["parts"].items():
         if EP.is_mech(ref) or part["tht"] or part["n_pads"] == 0:
             continue
         for p in part["pads"]:
             n = p["net"]
-            if not n or p.get("np") or NC.is_ground(n) or _attached(B, p):
+            if not n or p.get("np") or NC.is_ground(n) or _attached(segs[n], vias[n], p):
                 continue
             info = cls.get(n) or {}
             why = None

@@ -1,16 +1,16 @@
 """The inner loops of the checks and planners before routing, in Rust (native/plan), called on numpy arrays.
 
 `lib()` compiles the library once into the cache directory and loads it.  No rustc, no cache directory, or FLUXPLACE_NATIVE=0:
-`lib()` is None and the caller runs its numpy version, which stays the reference (tests/test_nativeplan.py)."""
+`lib()` is None and the caller runs its numpy version, which stays the reference (tests/test_nativeplan.py).  numpy is imported where arrays are used: boardfile.py loads this without it."""
 import ctypes as C
+import gc
 import glob
 import hashlib
+import json
 import math
 import os
 import shutil
 import subprocess
-
-import numpy as np
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "plan")
 _LIB = None
@@ -45,7 +45,8 @@ def _build():
         os.replace(tmp, so)
     L = C.CDLL(so)
     p, n, x = C.c_void_p, C.c_size_t, C.c_double
-    for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p])):
+    for name, args in (("plan_dist", [n, n, p, p, x, x, p]), ("plan_field", [p] * 6), ("plan_net_pads", [p, p, C.c_int64, x, p]),
+                       ("plan_block", [p, p, n, C.c_int32, p, p]), ("plan_sexpr", [C.c_char_p, n, C.POINTER(p)]), ("plan_free", [p, n])):
         f = getattr(L, name)
         f.argtypes, f.restype = args, C.c_int64
     return L
@@ -74,8 +75,32 @@ def _done(r):
     return r
 
 
+def sexpr(L, text):
+    """boardfile.parse, or None when the Python parser has to look at the text (unbalanced, several roots, odd characters)."""
+    try:
+        raw = text.encode()
+    except UnicodeEncodeError:
+        return None
+    p = C.c_void_p()
+    n = _done(L.plan_sexpr(raw, len(raw), C.byref(p)))
+    if not n:
+        return None
+    try:
+        got = C.string_at(p, n)
+    finally:
+        L.plan_free(p, n)
+    on = gc.isenabled()
+    gc.disable()                                     # millions of new lists and nothing to free: each collection would walk them all
+    try:
+        return json.loads(got)
+    finally:
+        if on:
+            gc.enable()
+
+
 def dist(L, mask, seeds, step, limit=math.inf):
     """pocket.dist; with `limit` only the values up to it are final, the rest is some value above it."""
+    import numpy as np
     m, s = np.ascontiguousarray(mask, np.uint8), np.ascontiguousarray(seeds, np.uint8)
     out = np.empty(mask.shape, np.float32)
     _done(L.plan_dist(*mask.shape, _ptr(m), _ptr(s), step, limit, _ptr(out)))
@@ -86,6 +111,7 @@ class Pack:
     """The items of a parsed board (routediag.load) as arrays, for many fields on the same board state."""
 
     def __init__(self, B):
+        import numpy as np
         from . import routeaudit as RA
         bit = {l: 1 << k for k, l in enumerate(B["copper"])}
         every = (1 << len(B["copper"])) - 1
@@ -122,7 +148,11 @@ class Pack:
 
 def field(L, F, pack, edge_clearance, margin):
     """Fill F (pocket.Field) from `pack`: dist, owner, maskd and items as pocket.Field._build leaves them."""
-    skip = np.isin(pack.net, [pack.net_id[n] for n in F.own if n is not None and n in pack.net_id]).astype(np.uint8)
+    import numpy as np
+    skip = np.zeros(len(pack.net), np.uint8)
+    for n in F.own:
+        if n is not None and n in pack.net_id:
+            skip |= pack.net == pack.net_id[n]
     for kind, k in F.ignore:
         if 0 <= k < {"seg": pack.counts[1], "via": pack.counts[2]}.get(kind, 0):
             skip[pack.first[kind] + k] = 1
@@ -135,8 +165,18 @@ def field(L, F, pack, edge_clearance, margin):
     F.items = [pack.label[k] for k in used[:n]]
 
 
+def block(L, F, item, layers, idx):
+    """One more track (ax, ay, bx, by, w) or via (x, y, d) in F, as pocket.Field._put lays it."""
+    v = (C.c_double * len(item))(*item)
+    one = Window(F.x0, F.y0, F.step, 0.0, 0.0, F.nx, F.ny, 1)
+    for l in layers:
+        if l in F.dist:
+            _done(L.plan_block(C.byref(one), v, len(item), idx, _ptr(F.dist[l]), _ptr(F.owner[l])))
+
+
 def net_pads(L, F, net, grow):
     """bool array: the cells of F within `grow` of a pad of `net`."""
+    import numpy as np
     out = np.zeros((F.ny, F.nx), np.uint8)
     skip = np.zeros(len(F.pack.net), np.uint8)
     _done(L.plan_net_pads(C.byref(F.window), C.byref(F.pack._items(skip)), F.pack.net_id.get(net or None, -1), grow, _ptr(out)))

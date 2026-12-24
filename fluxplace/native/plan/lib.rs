@@ -2,6 +2,7 @@
 //! Every function gives the same bits as the numpy code it stands in for (tests/test_nativeplan.py).
 mod field;
 mod flood;
+mod sexpr;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
@@ -43,6 +44,41 @@ pub unsafe extern "C" fn plan_field(win: *const field::Window, items: *const fie
         f.build(&pack.items(), view_mut(mask_dist, n));
         f.count as i64
     })
+}
+
+/// One more track (ax, ay, bx, by, w; `count` 5) or via (x, y, d; `count` 3) in a field of one layer, owned by `id`.
+/// # Safety
+/// `item` holds `count` numbers, `dist` and `owner` ny * nx cells; the window says one layer.
+#[no_mangle]
+pub unsafe extern "C" fn plan_block(win: *const field::Window, item: *const f64, count: usize, id: i32, dist: *mut f32, owner: *mut i32) -> i64 {
+    guard(|| {
+        let win = &*win;
+        let n = win.ny * win.nx;
+        field::Field { win, dist: view_mut(dist, n), owner: view_mut(owner, n), used: &mut [], count: 0 }.block(view(item, count), id);
+        0
+    })
+}
+
+/// The JSON of an S-expression text; its length, or 0 when the Python parser has to look at the text.  Free it with `plan_free`.
+/// # Safety
+/// `text` holds `n` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn plan_sexpr(text: *const u8, n: usize, out: *mut *mut u8) -> i64 {
+    guard(|| match sexpr::to_json(view(text, n)) {
+        Some(json) => {
+            let len = json.len();
+            *out = Box::into_raw(json.into_boxed_slice()) as *mut u8;
+            len as i64
+        }
+        None => 0,
+    })
+}
+
+/// # Safety
+/// `p` and `n` are the result of one `plan_sexpr`.
+#[no_mangle]
+pub unsafe extern "C" fn plan_free(p: *mut u8, n: usize) {
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)));
 }
 
 /// Cells within `grow` of any pad whose net is `net`.

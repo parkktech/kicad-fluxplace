@@ -235,10 +235,30 @@ impl Field<'_> {
         }
         if let Some(area) = self.win.area(s[0].min(s[2]), s[1].min(s[3]), s[0].max(s[2]), s[1].max(s[3]), CAP) {
             let id = self.claim(k);
-            self.put(&area, it.layers[k], id, |x, y, limit| {
-                let (a, b) = line_offset(s, x, y);
-                length_below(a, b, limit + half + grow).map(|v| v - half - grow)
-            });
+            self.put_line(&area, it.layers[k], id, s, half, grow);
+        }
+    }
+
+    fn put_line(&mut self, area: &Area, layers: u32, id: i32, s: &[f64], half: f64, grow: f64) {
+        self.put(area, layers, id, |x, y, limit| {
+            let (a, b) = line_offset(s, x, y);
+            length_below(a, b, limit + half + grow).map(|v| v - half - grow)
+        });
+    }
+
+    fn put_via(&mut self, area: &Area, layers: u32, id: i32, v: &[f64]) {
+        self.put(area, layers, id, |x, y, limit| length_below(x - v[0], y - v[1], limit + v[2] / 2.0).map(|d| d - v[2] / 2.0));
+    }
+
+    /// A track or a via that is not in the pack.
+    pub fn block(&mut self, s: &[f64], id: i32) {
+        let track = s.len() == SEG;
+        let (x, y) = if track { (s[2], s[3]) } else { (s[0], s[1]) };
+        let Some(area) = self.win.area(s[0].min(x), s[1].min(y), s[0].max(x), s[1].max(y), CAP) else { return };
+        if track {
+            self.put_line(&area, 1, id, s, s[4] / 2.0, 0.0);
+        } else {
+            self.put_via(&area, 1, id, s);
         }
     }
 
@@ -248,7 +268,7 @@ impl Field<'_> {
         }
         if let Some(area) = self.win.area(v[0], v[1], v[0], v[1], CAP) {
             let id = self.claim(k);
-            self.put(&area, it.layers[k], id, |x, y, limit| length_below(x - v[0], y - v[1], limit + v[2] / 2.0).map(|d| d - v[2] / 2.0));
+            self.put_via(&area, it.layers[k], id, v);
         }
     }
 

@@ -177,15 +177,25 @@ class Field:
         if net in self.own:
             return
         sl = self._sl(x, y, x, y)
-        if sl:
-            self._put(self.copper, sl, np.hypot(self.X[sl] - x, self.Y[sl] - y) - d / 2, self._add("via", None, net, "reserved"))
+        if not sl:
+            return
+        i = self._add("via", None, net, "reserved")
+        if self.pack:
+            NP.block(NP.lib(), self, (x, y, d), self.copper, i)
+        else:
+            self._put(self.copper, sl, np.hypot(self.X[sl] - x, self.Y[sl] - y) - d / 2, i)
 
     def block_seg(self, a, b, w, layer, net=""):
         if net in self.own:
             return
         sl = self._sl(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
-        if sl:
-            self._put([layer], sl, seg_sdf(a, b, w, self.X[sl], self.Y[sl]), self._add("seg", None, net, "reserved"))
+        if not sl:
+            return
+        i = self._add("seg", None, net, "reserved")
+        if self.pack:
+            NP.block(NP.lib(), self, (a[0], a[1], b[0], b[1], w), [layer], i)
+        else:
+            self._put([layer], sl, seg_sdf(a, b, w, self.X[sl], self.Y[sl]), i)
 
     # -- queries
     def cell(self, x, y):

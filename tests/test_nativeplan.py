@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import numpy as np  # noqa: E402
-from fluxplace import nativeplan as NP, pocket as PK  # noqa: E402
+from fluxplace import boardfile as BF, nativeplan as NP, pocket as PK  # noqa: E402
 
 COPPER = ["F.Cu", "In1.Cu", "B.Cu"]
 NETS = ["", "A", "B", "C", "D"]
@@ -58,7 +58,14 @@ def test_the_field_is_identical(both):
         B = board(rng)
         own = rng.choice([set(), {"A"}, {"A", "B", ""}, {"not on the board"}])
         ignore = {("seg", 0), ("via", 1), ("seg", 999)} if case % 3 == 0 else set()
-        make = lambda: PK.Field(B, (0.0, 0.013), 3.0, 0.05, own=own, ignore=ignore, clearance=0.13, edge_clearance=0.4)
+        late = board(rng)["segs"]
+
+        def make():
+            F = PK.Field(B, (0.0, 0.013), 3.0, 0.05, own=own, ignore=ignore, clearance=0.13, edge_clearance=0.4)
+            for t in late:
+                F.block_seg(t["a"], t["b"], t["w"], t["layer"], t["net"])
+                F.block_via(*t["b"], 0.6, t["net"])
+            return F
         n, p = both(make)
         assert n.pack is not None and p.pack is None
         assert n.items == p.items, case
@@ -88,6 +95,30 @@ def test_the_path_length_is_identical(both):
         n, p = both(lambda: PK.dist(mask, seeds, 0.05, limit=1.0))
         near = p <= np.float32(1.0)
         assert np.array_equal(n[near], p[near]) and (n[~near] > 1.0).all(), case
+
+
+def test_the_board_text_reads_the_same(both, monkeypatch):
+    rng = random.Random(11)
+    atoms = ["at", "1.5", "-0", '""', '"R1"', '"a b"', '"x\\"y"', '"C:\\\\n\\t\\q"', '"tab\there\nline"', '"\u03a9 \u2028 \U0001f600 \ufffd"', 'mid"quote', "\x7f", '"\x01\x1f"', "back\\slash"]
+
+    def node(depth):
+        kids = [node(depth - 1) if depth and rng.random() < 0.5 else rng.choice(atoms) for _ in range(rng.randint(0, 6))]
+        return "(" + rng.choice([" ", "\n\t", "\x1c", "\r\n"]).join(kids) + rng.choice(["", " "]) + ")"
+
+    monkeypatch.setattr(BF, "NATIVE_FROM", 0)
+    for case in range(400):
+        text = rng.choice(["", "\n", " "]) + node(5) + rng.choice(["", "\n"])
+        assert NP.sexpr(NP._LIB, text) is not None, case
+        n, p = both(lambda: BF.parse(text))
+        assert n == p, case
+    for odd in ("", "(a", "(a (b)", "(a) (b c)", '(a "x', "(a\xa0b)", "(\u03a9)", '(a "\\'):    # the Python parser keeps its answer for these
+        assert NP.sexpr(NP._LIB, odd) is None, odd
+        n, p = both(lambda: BF.parse(odd))
+        assert n == p, odd
+    for broken in ("a", ")", "(a))", "(a) b"):
+        assert NP.sexpr(NP._LIB, broken) is None
+        with pytest.raises(IndexError):
+            BF.parse(broken)
 
 
 def test_without_a_compiler_the_numpy_versions_run(tmp_path, monkeypatch):
