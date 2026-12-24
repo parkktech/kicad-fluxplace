@@ -116,6 +116,15 @@ fn width(a: f64, oz: f64, inner: bool, rise: f64) -> f64 {
     (a / (factor(inner) * rise.powf(0.44))).powf(1. / 0.725) / (1.378 * oz) * 0.0254
 }
 fn rise_of(a: f64, w: f64, oz: f64, inner: bool) -> f64 { (a / (factor(inner) * (w / 0.0254 * 1.378 * oz).powf(0.725))).powf(1. / 0.44) }
+/// The rise a width takes in a case: what the lasting current warms it, and on top what the peak adds in its time with no heat
+/// leaving; never more than the peak would warm it if it lasted.
+fn heat(c: &Case, w: f64, oz: f64, inner: bool) -> f64 {
+    if w <= 0. { return 999.9 }
+    let last = rise_of(c.a, w, oz, inner);
+    let top = if c.p <= c.a { last } else if c.s <= 0. { rise_of(c.p, w, oz, inner) }
+              else { rise_of(c.p, w, oz, inner).min(last + HOT * RHO * (c.p * c.p - c.a * c.a) * c.s / HEAT / (w * oz * MM_OZ).powi(2)) };
+    top.min(999.9)
+}
 /// The smallest of `lo..hi` that fits, where everything above the smallest does.
 fn least(mut lo: f64, mut hi: f64, fits: impl Fn(f64) -> bool) -> f64 {
     for _ in 0..60 {
@@ -480,7 +489,7 @@ fn flow(g: &mut Graph, s: usize, t: usize) -> (f64, Vec<u32>) {
     (excess[t], label)
 }
 
-struct Found { loads: Vec<usize>, amps: f64, need: f64, reached: f64, carried: f64, more: bool, at: P, layer: String, vias: usize }
+struct Found { loads: Vec<usize>, amps: f64, need: f64, reached: f64, rise: f64, carried: f64, more: bool, at: P, layer: String, vias: usize }
 
 fn case_of(n: &Net, set: &[usize]) -> Case {
     let sum: f64 = set.iter().map(|&k| n.loads[k].1.unwrap_or(0.)).sum();
@@ -552,13 +561,13 @@ fn cut(q: &Input, m: &Model, grid: &Grid, c: &Cells, steps: &[u32], j: &[f64], f
 }
 fn ask(q: &Input, n: &Net, m: &mut Model, grid: &Grid, c: &Cells, set: &[usize]) -> Found {
     let case = case_of(n, set);
-    if case.unit <= 0. { return Found { loads: set.to_vec(), amps: 0., need: 0., reached: 0., carried: 0., more: false, at: [0.; 2], layer: "-".into(), vias: 0 } }
+    if case.unit <= 0. { return Found { loads: set.to_vec(), amps: 0., need: 0., reached: 0., rise: 0., carried: 0., more: false, at: [0.; 2], layer: "-".into(), vias: 0 } }
     let j = charge(q, m, grid.h, &case, set);
     let (got, steps) = flow(&mut m.g, m.s as usize, m.t as usize);
     let l = told(q);
     let more = got >= OVER * case.unit * 0.999;
     let mut f = Found { loads: set.to_vec(), amps: case.unit, need: if j[l] > 0. { case.unit / j[l] } else { 0. }, reached: if j[l] > 0. { got / j[l] } else { 0. },
-                        carried: got.min(case.unit), more, at: [0.; 2], layer: "-".into(), vias: 0 };
+                        rise: if j[l] > 0. { heat(&case, got / j[l], q.layers[l].oz, q.layers[l].inner) } else { 0. }, carried: got.min(case.unit), more, at: [0.; 2], layer: "-".into(), vias: 0 };
     if !more { cut(q, m, grid, c, &steps, &j, &mut f) }
     f
 }
@@ -696,8 +705,8 @@ fn measure(q: &Input, n: &Net, out: &mut String) {
         if f.amps > 0. { worst = worst.min(f.carried / f.amps) }
         short += !met as usize;
         let names: Vec<&str> = f.loads.iter().map(|&k| n.loads[k].0.as_str()).collect();
-        let _ = writeln!(out, "MSET net={} loads={} amps={:.3} need_mm={:.2} reached_mm={:.2} carried={:.3} met={} more={} at={:.2},{:.2} layer={} cut_vias={}",
-                         n.name, names.join(","), f.amps, f.need, f.reached, f.carried, met as u8, f.more as u8, f.at[0], f.at[1], f.layer, f.vias);
+        let _ = writeln!(out, "MSET net={} loads={} amps={:.3} need_mm={:.2} reached_mm={:.2} rise_c={:.1} carried={:.3} met={} more={} at={:.2},{:.2} layer={} cut_vias={}",
+                         n.name, names.join(","), f.amps, f.need, f.reached, f.rise, f.carried, met as u8, f.more as u8, f.at[0], f.at[1], f.layer, f.vias);
     }
     let whole = case_of(n, &m.known);
     let t1 = Instant::now();
@@ -705,8 +714,8 @@ fn measure(q: &Input, n: &Net, out: &mut String) {
     if trace() { eprintln!("{} sharing: {:.2} s", n.name, t1.elapsed().as_secs_f64()) }
     let unknown = n.loads.iter().any(|l| l.1.is_none());
     let why = if short > 0 { "width" } else if s.over > 0 { "vias" } else if unknown { "unknown_load" } else { "ok" };
-    let _ = writeln!(out, "MNET net={} amps={:.3} carried={:.3} met={} why={why} cell={:.3} cells={} via_max={:.3} via_limit={:.3} via_over={} via_at={:.2},{:.2}",
-                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, grid.h, cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1]);
+    let _ = writeln!(out, "MNET net={} amps={:.3} carried={:.3} met={} why={why} rule_c={:.1} cell={:.3} cells={} via_max={:.3} via_limit={:.3} via_over={} via_at={:.2},{:.2}",
+                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, q.rise, grid.h, cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1]);
     let _ = writeln!(out, "TIME net={} secs={:.2}", n.name, t0.elapsed().as_secs_f64());
 }
 

@@ -263,11 +263,11 @@ def read(path):
             elif w[0] == "SVIA":
                 p["vias"].append((w[1], float(w[2]), float(w[3])))
             elif w[0] == "EDGE":
-                e = num(_fields(w[1:]), ("amps", "need", "got", "asked"))
+                e = num(_fields(w[1:]), ("amps", "need", "got", "asked", "rise"))
                 p["edges"].append(dict(e, short=e["short"] == "1", vias=int(e["vias"])))
             elif w[0] == "SUPPLYNET":
                 d = _fields(w[1:])
-                p["nets"][d["net"]] = dict(num(d, ("amps", "carried", "drop_mv", "dense", "dense_mm2", "via_max", "via_limit", "mm2", "peak_a", "peak_s")),
+                p["nets"][d["net"]] = dict(num(d, ("amps", "carried", "drop_mv", "dense", "dense_mm2", "via_max", "via_limit", "mm2", "peak_a", "peak_s", "rise_c")),
                                            vias=int(d["vias"]), via_over=int(d.get("via_over", 0)))
                 p["nets"][d["net"]]["short"] = d["short"] == "1"
             elif w[0] == "MOVE":
@@ -660,8 +660,8 @@ def _verdict(m):
     if m is None:
         return "NOT MEASURED (planned only)"
     t, why = tightest(m), m["why"].replace("_", " ")
-    cut = (f": {'+'.join(t['loads'])} {t['amps']:.1f} A needs {t['need_mm']:.1f} mm, {'at least ' if t.get('more') else ''}{t['reached_mm']:.1f} mm "
-           f"measured at {t['at']} on {t['layer']}" + (f" with {t['cut_vias']:.0f} vias in the cut" if t["cut_vias"] else "")) if t else ""
+    cut = (f": {'+'.join(t['loads'])} {t['amps']:.1f} A needs {t['need_mm']:.1f} mm for {m.get('rule_c', 0):g} K, {'at least ' if t.get('more') else ''}"
+           f"{t['reached_mm']:.1f} mm measured ({'at most ' if t.get('more') else ''}{t['rise_c']:.1f} K) at {t['at']} on {t['layer']}" + (f" with {t['cut_vias']:.0f} vias in the cut" if t["cut_vias"] else "")) if t else ""
     vias = f", via {m['via_max']:.2f} of {m['via_limit']:.2f} A" + (f", {m['via_over']:.0f} above the limit" if m["via_over"] else "") if m.get("via_limit") else ""
     return ("met" if m["met"] else f"NOT MET ({why})") + cut + vias
 
@@ -682,7 +682,7 @@ def report(p):
                      + (f", {d['via_over']} vias above their limit" if d["via_over"] else ""))
         lines.append(f"  measured on the copper: {_verdict((p.get('measured') or {}).get(net))}")
         for e in (e for e in p["edges"] if e["net"] == net):
-            lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm, plan reaches {e['got']:.1f} mm on {e['layers']}"
+            lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm for {d['rise_c']:g} K, plan reaches {e['got']:.1f} mm ({e['rise']:.1f} K) on {e['layers']}"
                          + (f" of the {e['asked']:.1f} mm the measurement asks" if e.get("asked", 0) > e["need"] + 0.01 else "") + (" SHORT" if e["short"] else ""))
     for g in p.get("ground_measured") or []:
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "

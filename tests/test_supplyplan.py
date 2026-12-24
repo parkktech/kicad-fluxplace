@@ -413,6 +413,27 @@ def test_the_whole_peak_is_counted_on_the_way_to_one_load_unless_it_declares_its
     assert next(d for d in own["sets"] if sorted(d["loads"]) == ["B", "C"])["need_mm"] == next(d for d in m["sets"] if sorted(d["loads"]) == ["B", "C"])["need_mm"]
 
 
+def test_every_width_is_told_with_the_rise_it_takes(tmp_path, engine):
+    """A width alone says little: beside the need stands the rise it is sized for, beside the width reached the rise that width
+    takes, in the plan and in the measurement.  Reckoned here from the two laws, lasting and peak."""
+    oz = 2.0
+    warm = lambda amps, mm: (amps / (0.024 * (mm * oz * 0.035 / 0.0254 ** 2) ** 0.725)) ** (1 / 0.44)                # noqa: E731
+    jump = lambda top, last, mm: 1.41 * 1.72e-5 * (top ** 2 - last ** 2) * 0.1 / (3.45e-3 * (mm * oz * 0.035) ** 2)   # noqa: E731
+    for width in (6.0, 13.0):
+        m, t = measure(tmp_path, engine, strip(width, 0), 12.0)
+        assert m["rule_c"] == 10.0 and t["rise_c"] == pytest.approx(warm(12.0, t["reached_mm"]), abs=0.1 + 0.02 * t["rise_c"])
+        assert (t["rise_c"] <= 10.0) == m["met"]
+    m, _ = measure(tmp_path, engine, "PEAK V 30 0.1\n" + fork(5.5), 12.0, loads="LOAD V B 6\nLOAD V C 6")
+    b = next(d for d in m["sets"] if d["loads"] == ["B"])
+    assert b["rise_c"] == pytest.approx(warm(6.0, b["reached_mm"]) + jump(30.0, 6.0, b["reached_mm"]), abs=0.15) and b["rise_c"] > 10.0
+    p, m, _ = laid(tmp_path, SB.two_parts(tmp_path))
+    e = branches(p)[0]
+    assert p["nets"]["VP"]["rise_c"] == 10.0 and e["rise"] == pytest.approx(warm(e["amps"], e["got"]), abs=0.1) and e["rise"] <= 10.0
+    said = SP.report(p)
+    assert any(f"needs {e['need']:.1f} mm for 10 K, plan reaches {e['got']:.1f} mm ({e['rise']:.1f} K) on" in line for line in said), said
+    assert " mm for 10 K, " in SP.verdicts(p)["VP"] and " K) at " in SP.verdicts(p)["VP"]
+
+
 def test_a_load_names_its_own_peak_in_its_row_of_the_constraints(tmp_path):
     board, c = SB.tree(tmp_path)
     c["power"]["VP"].update(peak_a=25, peak_s=0.1)
@@ -503,7 +524,7 @@ def test_the_opening_of_a_wall_is_measured_as_wide_as_it_is(tmp_path):
     x, y = (float(v) for v in t["at"].split(","))
     assert p["met"] == [] and t["need_mm"] == pytest.approx(12.03, abs=0.01) and 2.4 <= t["reached_mm"] <= 3.0
     assert 28.5 <= x <= 31.5 and 13.0 <= y <= 17.0
-    assert "NOT MET (width): U2 12.0 A needs 12.0 mm, " in "\n".join(SP.report(p))
+    assert "NOT MET (width): U2 12.0 A needs 12.0 mm for 10 K, " in "\n".join(SP.report(p))
 
 
 def test_thermal_spokes_are_measured_as_the_copper_they_are(tmp_path):
