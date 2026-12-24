@@ -359,10 +359,10 @@ def pour(b, net, box, clearance=0.25, layer="F.Cu"):
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
 
 
-def starved(tmp_path):
+def starved(tmp_path, more=()):
     """A ground pad with pads of other nets on three sides: one spoke into the area, room for a second one only at a slant."""
     pads = [PG.pad("1", 0, 0, "GND"), PG.pad("2", 0, -0.95, "A", 0.2, 0.5), PG.pad("3", 0, 0.95, "B", 0.2, 0.5), PG.pad("4", 0.95, 0, "C", 0.5, 0.2)]
-    b = TA.make(tmp_path, PG.fp("U1", 8, 6, pads) + PG.two("R1", 13, 9, "GND", "S"), (16, 12), layers=2)
+    b = TA.make(tmp_path, PG.fp("U1", 8, 6, pads + list(more)) + PG.two("R1", 13, 9, "GND", "S"), (16, 12), layers=2)
     return edit(b, lambda bd: pour(bd, "GND", (1, 1, 15, 11)))
 
 
@@ -405,6 +405,17 @@ def test_a_pad_with_its_own_track_whose_only_spoke_goes_into_a_pocket_is_taken_o
     assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and kept == ["adjust:thermal"]
     assert len(tracks) == 2 and pad.GetLocalZoneConnection() == pcbnew.ZONE_CONNECTION_NONE
     assert TA.violations(rec["board"]) == ({}, 0)                                    # the pad still reaches its net: by its track
+
+
+def test_a_supply_pad_shut_off_from_its_area_on_four_sides_gets_an_own_track_between_its_neighbours(tmp_path):
+    side = [PG.pad("5", -0.95, 0, "D", 0.5, 0.2)]
+    b = starved(tmp_path, more=side)
+    assert TA.violations(b)[1] == 1 and "starved_thermal" not in faults(b)           # no spoke fits: the pad is open
+    rec, kept, pad, tracks = thermal(tmp_path, b)
+    assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and TA.violations(rec["board"]) == ({}, 0)
+    assert kept == ["net:to-area"] and len(tracks) == 1 and pad.HitTest(tracks[0].GetStart())
+    s, e = tracks[0].GetStart(), tracks[0].GetEnd()
+    assert e.x != s.x and e.y != s.y                                                 # it leaves at a slant between two neighbours
 
 
 def test_an_engine_that_does_not_end_is_ended_at_the_loops_time(tmp_path, monkeypatch):

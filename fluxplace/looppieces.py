@@ -573,6 +573,48 @@ def join_thermal(files, report):
     return L.Repair("adjust", "thermal", run, kinds=("making",))
 
 
+def _to_area(b, f, pours):
+    """The straight ways from the open pads of a supply into the fill of an area of their net on their own layer, shortest first:
+    [(mm, pad, area, layer, end)]."""
+    import pcbnew
+    pads = [p for fp in b.GetFootprints() for p in fp.Pads() if p.m_Uuid.AsString() in f["items"] and p.GetNetname() in pours]
+    ways = []
+    for n, pad in enumerate(pads):
+        c = (pcbnew.ToMM(pad.GetPosition().x), pcbnew.ToMM(pad.GetPosition().y))
+        for k, z in enumerate(b.Zones()):
+            if z.GetIsRuleArea() or z.GetNetname() != pad.GetNetname():
+                continue
+            for layer in z.GetLayerSet().Seq():
+                if pad.IsOnLayer(layer) and z.HasFilledPolysForLayer(layer):
+                    ways += [(round(math.hypot(e[0] - c[0], e[1] - c[1]), 6), n, k, layer, pad, z, e) for e in _spokes(b, pad, z, layer)]
+    return [(d, pad, z, layer, e) for d, _, _, layer, pad, z, e in sorted(ways, key=lambda w: w[:4])]
+
+
+def join_area(files):
+    """An open pad of a supply that has a filled area of its net beside it on its own layer gets an own short track into that
+    area, the shortest free way first.  (A scoped lay never lays a net that owns an area.)"""
+    def run(board, f, v, room):
+        import pcbnew
+        from . import gaps as GP
+        pours = files.pours(board)
+        if f["kind"] != "open" or v >= VARIATIONS or not set(f["nets"]) & pours:
+            return None
+        b = pcbnew.LoadBoard(board)
+        ways = _to_area(b, f, pours)
+        if v >= len(ways):
+            return None
+        d, pad, zone, layer, end = ways[v]
+        _spoke(b, pad, zone, layer, end)
+        out = files.new()
+        GP._sidecars(board, out)
+        b.Save(out)
+        bb, m = pad.GetBoundingBox(), pcbnew.FromMM(SPOKE_REACH_MM)
+        box = [pcbnew.ToMM(x) for x in (bb.GetLeft() - m, bb.GetTop() - m, bb.GetRight() + m, bb.GetBottom() + m)]
+        name = f"{pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}"
+        return {"board": out, "changed": {"nets": [pad.GetNetname()], "box": box}, "note": f"{name}: own track of {d:.2f} mm into its area"}
+    return L.Repair("net", "to-area", run, kinds=("open",))
+
+
 def _bare(board, out):
     """`board` without its unlocked tracks and its copper areas -> `out`."""
     import pcbnew
@@ -765,7 +807,7 @@ def today(cons, files, origin, budget):
     report = kicad_reports(files)
     own = native_check(cons) or kicad_check(report, "drc", final=False)
     checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), kicad_check(report)]
-    repairs = [fit_silk(files, cons), join_thermal(files, report), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
+    repairs = [fit_silk(files, cons), join_thermal(files, report), join_area(files), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
                push_parts(files, cons, seed, budget), make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
     return L.Pieces(files, checks, repairs)
