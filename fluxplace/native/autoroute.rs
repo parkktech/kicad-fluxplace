@@ -45,27 +45,35 @@ fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(pol
 /// An input the engine cannot work on ends the run with a sentence and exit code 2, never with a crash.
 fn refuse(why: &str) -> ! { eprintln!("autoroute: {why}"); std::process::exit(2) }
 
+/// A whole number of the input, or the sentence that it is none.
+fn whole<T: std::str::FromStr>(s: &str) -> T { s.parse().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a whole number"))) }
+/// The fewest words a row of this kind has: a shorter one is a broken input.
+fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "LAYER" | "OPEN" => 4, "LOOP" | "NOHOLE" => 2, _ => 0 } }
+
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
     let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
-    let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
-    for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); match w[0] {
+    let poly = |w: &[&str]| -> Vec<P2> {
+        let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
+        (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
+    let kind = |s: &str| s.bytes().next().unwrap_or_else(|| refuse("a row of the input has an empty word where its kind belongs"));
+    for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); if w.len() < fewest(w[0]) { refuse(&format!("this row of the input is cut short: {l}")) } match w[0] {
         "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)) }
-        "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: f(w[3]) }),
+        "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: kind(w[2]), oz: f(w[3]) }),
         "LOOP" => q.loops.push(poly(&w[1..])),
         // NET name kind width clearance amps mate pair-gap [return-via limit [via drill [most-vias layers]]]: via and drill where the net's class has
         // a via of its own (0 0: the board's); most-vias (-1: any number) and layers (a mask, 0: all) for a net that has to keep them.
         // Kind F is a net that is not laid and never counts as open: its pads and fixed copper only stand in the way, with its clearance
-        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), vd: w.get(9).map_or(0., |v| f(v)), vh: w.get(10).map_or(0., |v| f(v)), cap: w.get(11).and_then(|v| v.parse().ok()), lay: w.get(12).and_then(|v| v.parse().ok()).unwrap_or(0), pads: vec![] }) }
+        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: kind(w[2]), w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), vd: w.get(9).map_or(0., |v| f(v)), vh: w.get(10).map_or(0., |v| f(v)), cap: w.get(11).and_then(|v| v.parse().ok()), lay: w.get(12).and_then(|v| v.parse().ok()).unwrap_or(0), pads: vec![] }) }
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
-            q.pads.push(Pad { grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: w[4].parse().unwrap(), hole: f(w[5]), big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), spoke: if w[1].starts_with('@') { -1. } else { w.get(10 + 2 * p.len()).map_or_else(|| axis(&p, [f(w[7]), f(w[8])]), |s| f(s)) }, poly: p }) }
+            q.pads.push(Pad { grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: whole(w[4]), hole: f(w[5]), big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), spoke: if w[1].starts_with('@') { -1. } else { w.get(10 + 2 * p.len()).map_or_else(|| axis(&p, [f(w[7]), f(w[8])]), |s| f(s)) }, poly: p }) }
         // copper that has no net for KiCad's hole check (the bar of a net tie): no drill of any net nearer than the hole clearance
         "NOHOLE" => { let p = poly(&w[1..]); q.bars.push((bbox(&p), p)) }
-        "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: w[3].parse().unwrap(), bb: bbox(&p), poly: p }) }
+        "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: whole(w[3]), bb: bbox(&p), poly: p }) }
         // OPEN net mask poly: a window in the solder mask; net `-` for none, `*` for a drawn one that takes the net it lies on
-        "OPEN" => { let p = poly(&w[3..]); q.opens.push(Open { net: id.get(w[1]).copied().unwrap_or(usize::MAX), sole: w[1] != "*", mask: w[2].parse().unwrap(), bb: bbox(&p), poly: p }) }
+        "OPEN" => { let p = poly(&w[3..]); q.opens.push(Open { net: id.get(w[1]).copied().unwrap_or(usize::MAX), sole: w[1] != "*", mask: whole(w[2]), bb: bbox(&p), poly: p }) }
         _ => {} } }
     // a drawn window belongs to the net whose pad or fixed copper lies under it; under two nets it is shut for all, and so it is
     // for tracks and vias where nothing lies under it: the engine cannot know whom it is meant for
@@ -327,6 +335,7 @@ fn main() {
     if av.len() < 3 { refuse("use: autoroute INPUT OUTPUT [threads=N] [secs=N] [seed=N]") }
     let t0 = Instant::now(); let q = load(&av[1]);
     if q.loops.is_empty() { refuse("the input has no outline") }
+    if q.loops[0].len() < 3 { refuse("the outline of the input has fewer than three corners") }
     if !q.layers.iter().any(|l| l.kind == b'S') { refuse("the input has no layer for tracks") }
     let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4); let threads = opt("threads", (cores * 5 / 8) as f64).max(1.) as usize; let secs = opt("secs", 300.); let until = t0 + std::time::Duration::from_secs_f64(secs); let iters = opt("iters", 400.) as usize;
     // nothing to lay: with no net at all (a scope whose nets are all left out) the narrowest track would be endlessly wide

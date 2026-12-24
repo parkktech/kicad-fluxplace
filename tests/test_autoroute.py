@@ -661,6 +661,24 @@ def test_an_input_without_an_outline_is_refused_with_a_sentence(tmp_path, capfd)
         assert word in capfd.readouterr().err
 
 
+def test_a_row_that_is_cut_short_is_refused_with_a_sentence(tmp_path, capfd):
+    """The engine ended with an abort and no word on a row with fewer words or points than its kind has, or with a word where a
+    whole number belongs: it names the row and ends with code 2. The same input with whole rows is laid."""
+    rows = ["RULE 0.1 0.6 0.3 0.2 0.25 0.3 0.2 10", "LAYER F.Cu S 1", "LOOP 4 0 0 9 0 9 9 0 9", "NET A S 0.2 0.2 0 - 0 0",
+            "PAD R1 1 A 1 0 0 2 2 4 1.5 1.5 2.5 1.5 2.5 2.5 1.5 2.5", "PAD R2 1 A 1 0 0 7 7 4 6.5 6.5 7.5 6.5 7.5 7.5 6.5 7.5"]
+    assert clean(engine(tmp_path, "\n".join(rows) + "\n")[0])
+    for at, row, word in ((0, "RULE 0.1 0.6 0.3", "cut short: RULE 0.1 0.6 0.3"), (1, "LAYER F.Cu", "cut short: LAYER F.Cu"),
+                          (3, "NET A S 0.2", "cut short: NET A S 0.2"), (3, "NET A  0.2 0.2 0 - 0 0", "empty word"),
+                          (4, "PAD R1 1 A 1 0 0 2 2 4 1.5 1.5 2.5 1.5", "says 4 points and has fewer"),
+                          (4, rows[4].replace(" A 1 0 0 ", " A x 0 0 "), '"x" in the input is not a whole number'),
+                          (2, "LOOP 2 0 0 9 0", "fewer than three corners"), (6, "AREA 1 1", "cut short: AREA 1 1"),
+                          (6, "OPEN - 1", "cut short: OPEN - 1")):
+        text = "\n".join(rows[:at] + [row] + rows[at + 1:]) + "\n"
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, text)
+        assert word in capfd.readouterr().err, row
+
+
 def segs(tmp_path, net):
     return [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"SEG {net} ")]
 
