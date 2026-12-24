@@ -35,7 +35,8 @@ and pin escape room, `tight` = less) x beginnings (the board as it is, or every 
 candidate too. Dropped early, cheapest test first: the engine's own count of broken rules, then the cheap part of the gate (legality, collision gate,
 intent, separations), then all but the best `finalists` by wire length and crossings. The finalists get a short run of the router on its input made
 in memory (no board file), one thread each so that the numbers repeat, several at a time. The whole gate (the slow part; a rule worse than before =
-refused) judges only the candidate that would win, until one passes. Rank: hard faults (the router's conflicts, sealed pins, open
+refused) judges the candidates that were routed without a fault, side by side; when none passes, a further round with other seeds and a longer
+search follows (`rounds`, 3). Rank: hard faults (the router's conflicts, sealed pins, open
 connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. The winner is
 written and checked as a file: the gate, the router's export of the file against what was judged, a full route, and KiCad's design rule check on that
 routed copy (the board keeps no tracks). PLAN_SCORE is reported but does not decide.
@@ -46,7 +47,7 @@ areas) are tried by halving. A size counts only when a placement in it passes ev
 written; the smallest such size is written (Edge.Cuts becomes that rectangle). A size that was not routed is never reported, and without a clean route
 in the outline as it is no smaller one is tried.
 
-Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `seeds` (1), `finalists` (as many as `threads`), `seconds` (search per outline: 0.08 s
+Keys of `[flow.fastplace.tournament]` (all optional): `variants` (the four above), `seeds` (1), `finalists` (as many as `threads`), `rounds` (3), `seconds` (search per outline: 0.08 s
 per movable part, 1 s at least, `seconds` of the step at most), `route_seconds` (20, the judge's budget for one placement), `sizes` (5 smaller outlines
 at most), `kicad` (true), `check_seconds` (3 x `route_seconds`). At most `threads` threads run at any time. The record gains `tournament`: the winner
 with its measured numbers (outline, rule misses, the router's counts, vias, length, KiCad's findings), every loser with the reason, and each outline

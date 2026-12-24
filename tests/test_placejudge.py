@@ -9,7 +9,7 @@ from fluxplace import autoroute as AR, fastplace as F, routediag as RD, placejud
 
 pytestmark = pytest.mark.skipif(F.binary() is None or AR.binary() is None, reason="no Rust compiler (rustc)")
 
-FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 2}}
+FAST = {"seconds": 0.4, "threads": 4, "tournament": {"route_seconds": 5, "sizes": 2, "rounds": 1}}
 
 
 @pytest.fixture(scope="module")
@@ -177,24 +177,27 @@ def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatc
     assert any("1 starved_thermal" in x["reason"] and x["outline_mm"] != tn["winner"]["outline_mm"] for x in tn["losers"])
 
 
-def test_the_whole_gate_judges_what_can_win_and_has_the_last_word(small, tmp_path, monkeypatch):
-    """The slow checks run for the candidate that would win, not for every finalist; what they refuse does not win."""
+def test_the_whole_gate_judges_what_was_routed_clean_and_has_the_last_word(small, tmp_path, monkeypatch):
+    """The slow checks run for the candidates the router laid without a fault, not for every finalist; what they refuse does not win,
+    and a further round with other seeds is tried before the board is kept as it is."""
     board, cons = fresh(small, tmp_path)
-    txt, real, calls = open(board).read(), F.grade, []
+    cons = G.cons(fast=dict(FAST, tournament=dict(FAST["tournament"], rounds=2)))
+    txt, real, first = open(board).read(), F.grade, []
 
     def grade(B, c, s=None, quick=False):
         g = real(B, c, s, quick)
         if not quick:
-            calls.append(1)
-            if len(calls) > 1:                                         # every placement but the one on the board breaks a rule of the slow part
+            if first:                                                  # every placement but the one on the board breaks a rule of the slow part
                 g["rules"]["PIN_ESCAPE_BLOCKED"] = 3
+            first.append(1)
         return g
     monkeypatch.setattr(F, "grade", grade)
     rec = F.stage_step(board, cons)
     tn = rec["tournament"]
     assert rec["status"] == "kept the old placement" and open(board).read() == txt and tn["winner"]["name"] == "the board as it is"
-    gate = [x for x in tn["losers"] if x["reason"].startswith("refused by the gate: PIN_ESCAPE_BLOCKED")]
-    assert gate and len(calls) == 1 + len(gate) <= tn["routed"]
+    gate = [x for x in tn["losers"] if "refused by the gate: PIN_ESCAPE_BLOCKED" in x["reason"]]
+    assert gate and all(x["routed"]["faults"] == 0 for x in gate)
+    assert tn["sizes"][0]["rounds"] == 2 and {x["name"].rsplit("/", 1)[1] for x in gate} == {"1", "2"}
 
 
 def test_core_box_keeps_what_may_not_move(small):

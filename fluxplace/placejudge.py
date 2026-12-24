@@ -25,6 +25,7 @@ in it passed every rule AND was routed with zero hard faults; a size that was no
   [flow.fastplace.tournament]
   variants = ["plain", "uncrossed", "open", "tight"]
   seeds = 1                  # per variant and beginning
+  rounds = 3                 # further rounds (other seeds, longer search) while no placement is routed clean and passes the whole gate
   finalists = 8              # how many placements per outline are routed at most (default: `threads`, one thread each)
   seconds = 8                # the engine's search per outline (default: 0.08 s per movable part, 1 s at least, `seconds` above at most)
   route_seconds = 20         # the router's budget for one of them
@@ -383,12 +384,31 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                 c["grade"] = F.grade(with_outline(M, c["box"]) if c["box"] != full else M, cons, spec)
             return F.worse(c["grade"], old)
 
-        def contest(box, small):
-            """One outline: engine, cheap checks, whole gate, router. -> the candidates that were routed."""
+        def gate(cands, box):
+            """The whole gate for the candidates of one outline that were routed clean, side by side.  What it refuses is a loser.
+            -> the ones that stay clean."""
+            ask = [c for c in cands if c["routed"]["faults"] + misses(c["grade"]) == 0]
+            todo = [c for c in ask if c["grade"]["score"] is None]
             shape = (lambda M: with_outline(M, box)) if box != full else None
-            entries = starts_of(tc, small)
+            for c, g in zip(todo, F.grades(B, cons, spec, [c["mv"] for c in todo], n, outline=shape)):
+                c["grade"] = g
+            keep = []
+            for c in ask:
+                bad = F.worse(c["grade"], old)
+                if bad:
+                    c["refused"] = True
+                    lost(c, "routed clean, refused by the gate: " + "; ".join(bad[:3]))
+                elif misses(c["grade"]) == 0:
+                    keep.append(c)
+            return keep
+
+        def contest(box, small, again=0):
+            """One outline: engine, cheap checks, router. -> the candidates that were routed.  `again`: a further round, other seeds, more search."""
+            shape = (lambda M: with_outline(M, box)) if box != full else None
+            entries = [(f"{e[0].rsplit('/', 1)[0]}/{int(e[0].rsplit('/', 1)[1]) + again * max(1, int(tc.get('seeds', 1)))}", *e[1:]) for e in starts_of(tc, small)]
             text, refs = F.export(B, cons, spec, fixed, box=None if box == full else box, starts=[e[1:] for e in entries])
-            fast = dict(cfg, seconds=max(0.2, search / 2 if small else search))
+            fast = dict(cfg, seconds=max(0.2, search / 2 if small else min(search * (1 + again), max(search, float(cfg.get("seconds", 20))))),
+                        seed=int(cfg.get("seed", 1)) + again)
             if small and sum((p["court"][2] - p["court"][0]) * (p["court"][3] - p["court"][1]) for p in B["parts"].values() if not p["tht"]) > 2 * area(box):
                 return []                                              # more courtyard than both sides of the box hold: no search
             sols, _res = F.solve(text, refs, fast, wd, tag=f"t{len(sizes)}")
@@ -427,11 +447,19 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         routed([here])
         judged.append(here)
         sizes.append({"outline_mm": numbers(here)["outline_mm"], "routed_clean": here["routed"]["faults"] == 0})
-        got = contest(full, False)
-        judged += got
-        sizes[-1]["routed_clean"] = any(c["routed"]["faults"] + misses(c["grade"]) == 0 for c in [here] + got)
-        log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {len(got)} routed, best "
-            f"{min(c['routed']['faults'] for c in [here] + got)} fault(s), {time.time() - t0:.0f} s")
+        got, rounds = [], 0
+        while rounds < max(1, int(tc.get("rounds", 3))):               # until a placement is routed clean and passes the whole gate
+            more = contest(full, False, rounds)
+            rounds += 1
+            got += more
+            clean = gate(more, full)
+            judged += [c for c in more if not c.get("refused")]
+            log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm, round {rounds}: {len(more)} routed, "
+                f"{len(clean)} clean and through the gate, {time.time() - t0:.0f} s")
+            if clean:
+                break
+        sizes[-1]["routed_clean"] = any(c["routed"]["faults"] + misses(c["grade"]) == 0 for c in judged)
+        sizes[-1]["rounds"] = rounds
 
         # --- smaller outlines: halving between the box that must stay and the last size that was routed clean
         why_not = None
@@ -456,17 +484,10 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                         sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": False, "why": str(e)[:200]})
                         log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: not judged ({str(e)[:120]}), {time.time() - t0:.0f} s")
                         break
-                    clean = []
-                    for c in got:                                      # a smaller outline is only claimed with a clean route and the whole gate
-                        if c["routed"]["faults"] + misses(c["grade"]) == 0 and not clean:
-                            bad = exact(c)
-                            if bad:
-                                lost(c, "refused by the gate: " + "; ".join(bad[:3]))
-                                continue
-                        if c["routed"]["faults"] + misses(c["grade"]) == 0:
-                            clean.append(c)
-                        else:
-                            lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s), {misses(c['grade'])} rule miss(es)")
+                    clean = gate(got, box)                             # a smaller outline is only claimed with a clean route and the whole gate
+                    for c in got:
+                        if c not in clean and not c.get("refused"):
+                            lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s) within {secs:g} s, {misses(c['grade'])} rule miss(es)")
                     judged += clean
                     sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": bool(clean)})
                     log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {'routed clean' if clean else 'no clean route'}, {time.time() - t0:.0f} s")
