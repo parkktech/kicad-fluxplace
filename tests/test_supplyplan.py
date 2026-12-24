@@ -791,3 +791,51 @@ def test_a_board_of_129_parts_is_routed_to_the_end_round_the_planned_supplies(tm
     assert parts == 129 and r["status"] == "ran" and r["open"] == 0 and r["supply_fail"] == [], r
     assert sorted(r["supplies"]) == ["VA", "VBAT", "VSW"] and all(v.startswith("met: ") for v in r["supplies"].values()), r["supplies"]
     assert kicad(out) == ({}, [])
+
+
+def chain(tmp_path, out=22.0, volts=None, fuse=None):
+    """A part that takes 6 A from the first supply and is the source of the second, which is declared with `out` A."""
+    body = SB.power("U1", 10, 12, "VP") + SB.power("U2", 30, 12, "VP", "VQ") + SB.power("U3", 50, 12, "VQ")
+    c = SB.cons({"VP": ("U1", {"U2": 6.0}), "VQ": ("U2", {"U3": out})})
+    for net, v in zip(("VP", "VQ"), volts or ()):
+        c["power"][net]["max_v"] = v
+    if fuse:
+        c["power"]["VP"]["fuse_a"] = fuse
+    return SB.make(tmp_path, body, (60, 24)), c
+
+
+def told(board, c):
+    t = SP._terminals(board, c)[2]
+    return ["current {}: {}".format(*r) for r in t["currents"]], [" ".join(r) for r in t["doubts"]]
+
+
+def test_every_current_names_the_place_it_was_declared(tmp_path, engine):
+    board, c = SB.tree(tmp_path)
+    c["power"]["VP"].update(peak_a=25, peak_s=0.1)
+    c["dcdrop"][0]["peak_a"] = 9.0
+    lines, doubts = told(board, c)
+    assert lines == ["current VP: 10.5 A that last from [power.VP] max_current_ma, peak 25 A for 0.1 s from peak_a, peak_s",
+                     "current VP: U2 6 A (budget (dcdrop)), its own peak 9 A from peak_a of its [[dcdrop]] row",
+                     "current VP: U3 3 A (budget (dcdrop))", "current VP: U4 1.5 A (budget (dcdrop))"] and not doubts
+    board, c = SB.tree(tmp_path, unknown=True)
+    assert "current VP: U9 no current declared" in told(board, c)[0]
+    p = laid(tmp_path, SB.two_parts(tmp_path))[0]
+    assert "current VP: U2 12 A (budget (dcdrop))" in SP.report(p) and not p["doubts"]
+
+
+def test_a_current_above_what_feeds_or_fuses_it_is_told(tmp_path):
+    assert told(*chain(tmp_path, 5.0))[1] == []                       # less than the 6 A that go in
+    assert told(*chain(tmp_path, 22.0))[1] == ["VQ 22 A declared, above what its source takes (6 A from VP): one of the figures is wrong, unless "
+                                               "the source turns a higher voltage into this current (declare max_v on both supplies and it "
+                                               "is reckoned in watts)"]
+    assert told(*chain(tmp_path, 14.0, volts=(12.0, 5.0)))[1] == []   # 70 W out of 72 W in: a converter may do that
+    assert told(*chain(tmp_path, 22.0, volts=(12.0, 5.0)))[1] == ["VQ 22 A at 5 V are 110 W, above the 72 W its source takes (6 A from VP): one of "
+                                                                  "the declared currents is wrong"]
+    assert told(*chain(tmp_path, 5.0, fuse=5.0))[1] == ["VP 6 A that last are above the 5 A its fuse lets through (fuse_a): one of the two "
+                                                        "figures is wrong"]
+    board, c = chain(tmp_path, 5.0)
+    c["power"]["VQ"]["max_current_ma"] = 3000
+    assert told(board, c)[1] == ["VQ the declared loads take 5.00 A together, above the 3.00 A of the supply: one of the figures is wrong"]
+    rows = SP.terminals(board, c)
+    c["power"]["VP"]["fuse_a"] = 1.0
+    assert SP.terminals(board, c) == rows                              # a doubt changes no row the plan is sized by

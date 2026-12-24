@@ -34,6 +34,13 @@ passes: a rail whose declared loads take less than its current, a load without a
 without a copper weight (planned with the cheapest weight, so with more copper), a source without a pad, a board without a
 plane.  Where the current a supply is sized for is not known, the measurement does not call it met, whatever the copper carries.
 
+Where a current comes from.  report() has a `current` line for every figure the plan is given: the key of `[power.NET]` behind
+the lasting current and the peak, and for each load the `[[dcdrop]]` row or the rule that gave its draw.  A figure above what
+feeds it is a `WARN` line (plan["doubts"]): a supply above `fuse_a` of its `[power.NET]`, loads that take more together than
+their supply, and a supply that gives more than its source part takes from the supply before it, in watts where both declare
+`max_v` (a converter trades voltage for current), in amperes otherwise.  A doubt changes no width: the plan sizes what is
+declared.
+
 Ground.  A plane is ground, or a supply's own, by the areas the board file has on it; a file without areas is read by the
 `planes` of the constraints (the first stays ground, the last may give area).  A ground plane gives area to a supply only when
 `[flow.autoroute] ground_gives = ["In6.Cu"]` names it, and then only where its ground stays one piece.  lay() counts the ground
@@ -117,12 +124,14 @@ def terminals(board, cons, layers=None):
 
 
 def _terminals(board, cons, layers=None):
-    """-> (the rows of terminals, notes).  A note is (net, text, reason): a fact that is missing or wrong in the constraints;
-    with a reason the supply is not met whatever its copper measures, because the current it was sized for is not known."""
+    """-> (the rows of terminals, notes, what is told about the currents).  A note is (net, text, reason): a fact that is missing
+    or wrong in the constraints; with a reason the supply is not met whatever its copper measures, because the current it was
+    sized for is not known.  The third is {"currents": [(net, text)], "doubts": [(net, text)]}: each current the plan is given
+    with the place of the constraints it stands in, and each one that is above what feeds or fuses it."""
     from . import power as PW
     rails = heavy(cons, layers)
     ctx = PW._board_ctx(board, set(rails)) if rails else None
-    rows, notes = [], []
+    rows, notes, named, doubts, drawn, feeds = [], [], [], [], {}, {}
     for net, r in sorted(rails.items()):
         pads = (ctx or {}).get("pads", {}).get(net) or []
         name = net.replace(" ", "_")
@@ -130,28 +139,76 @@ def _terminals(board, cons, layers=None):
         pins = {}
         for p in pads:
             pins[p[0]] = pins.get(p[0], 0) + 1
-        rows += [f"SRC {name} {ref.replace(' ', '_')}" for ref in sorted(sources & set(pins))]
+        feeds[net] = sorted(sources & set(pins))
+        rows += [f"SRC {name} {ref.replace(' ', '_')}" for ref in feeds[net]]
         notes += [(name, f"source {ref} has no pad on the net", None) for ref in sorted(sources - set(pins))]
         notes += [(name, text, why) for _, text, why in _peak_notes(cons, net, r["current_a"] or 0.0)]
         if peak(cons, net)[0] > 0:
             rows.append("PEAK {} {:.4f} {:.4f}".format(name, *peak(cons, net)))
-        draws = {}
+        draws, how = {}, {}
         for p in pads:
             if p[0] in sources:
                 continue
-            a, _how = PW._pad_amps(p, pins, drows, main, r["current_a"], r.get("max_v") or 0.0)
+            a, said = PW._pad_amps(p, pins, drows, main, r["current_a"], r.get("max_v") or 0.0)
             draws[p[0]] = None if a is None or draws.get(p[0], 0) is None else draws.get(p[0], 0) + a
+            if a:
+                how.setdefault(p[0], said)
+        named.append((name, _stated(cons, net, r)))
         for ref, a in sorted(draws.items()):
             if a is None or a > 0:
                 own = _load_peak(drows, ref)
                 rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}" + (f" {own:.4f}" if own else ""))
+                named.append((name, f"{ref} no current declared" if a is None else f"{ref} {a:g} A ({how.get(ref, '?')})"
+                              + (f", its own peak {own:g} A from peak_a of its [[dcdrop]] row" if own else "")))
                 if own and peak(cons, net)[1] <= 0:
                     notes.append((name, f"peak_a of {own:g} A at load {ref} without a peak_s of the supply: sized as a current that lasts", None))
         given, total = sum(a for a in draws.values() if a), r["current_a"] or 0.0
         if draws and None not in draws.values() and given < total * 0.99 - 0.05:
             notes.append((name, f"{total - given:.2f} A of the {total:.2f} A of the supply go to no declared load: only {given:.2f} A are planned",
                           "current_unassigned"))
-    return rows, notes
+        if total and given > total * 1.01 + 0.05:
+            doubts.append((name, f"the declared loads take {given:.2f} A together, above the {total:.2f} A of the supply: one of the figures is wrong"))
+        drawn[net] = draws
+    return rows, notes, {"currents": named, "doubts": doubts + _overfed(cons, rails, feeds, drawn)}
+
+
+def _stated(cons, net, r):
+    """Where the current of a supply is written: the key of `[power.NET]` that gave it, and its peak."""
+    t = ((cons or {}).get("power") or {}).get(net) or {}
+    amps = {k: _number(t.get(k)) for k in ("current_a", "load_a") if _number(t.get(k)) is not None}
+    if _number(t.get("max_current_ma")) is not None:
+        amps["max_current_ma"] = _number(t["max_current_ma"]) / 1000.0
+    key = max(amps, key=amps.get) if amps else None
+    a, s = peak(cons, net)
+    return ((f"{r['current_a']:g} A that last from [power.{net}] {key}" if key else f"no lasting current in [power.{net}]")
+            + (f", peak {a:g} A" + (f" for {s:g} s" if s else "") + " from peak_a" + (", peak_s" if s else "") if a else ""))
+
+
+def _overfed(cons, rails, feeds, drawn):
+    """[(net, text)] for a supply that is declared to give more than reaches it: more than its fuse or breaker lets through for good
+    (`fuse_a` of `[power.NET]`), or more than its source parts take from the supplies that feed them (in watts where both
+    voltages are declared, since a converter trades voltage for current; in amperes otherwise)."""
+    out = []
+    for net, r in sorted(rails.items()):
+        name, amps = net.replace(" ", "_"), r["current_a"] or 0.0
+        fuse = _number((((cons or {}).get("power") or {}).get(net) or {}).get("fuse_a"))
+        if fuse and amps > fuse * 1.001:
+            out.append((name, f"{amps:g} A that last are above the {fuse:g} A its fuse lets through (fuse_a): one of the two figures is wrong"))
+        into = [[(up, a) for up, draws in sorted(drawn.items()) if up != net and (a := draws.get(ref))] for ref in feeds.get(net) or []]
+        if not amps or not into or not all(into):
+            continue
+        taken = [(up, a) for ways in into for up, a in ways]
+        volts = [rails[up].get("max_v") for up, _ in taken] + [r.get("max_v")]
+        frm = " + ".join(f"{a:g} A from {up}" for up, a in taken)
+        if all(volts):
+            watts, has = amps * r["max_v"], sum(a * rails[up]["max_v"] for up, a in taken)
+            if watts > has * 1.001:
+                out.append((name, f"{amps:g} A at {r['max_v']:g} V are {watts:.0f} W, above the {has:.0f} W its source takes ({frm}): one of the "
+                                  "declared currents is wrong"))
+        elif amps > sum(a for _, a in taken) * 1.001:
+            out.append((name, f"{amps:g} A declared, above what its source takes ({frm}): one of the figures is wrong, unless the source turns a "
+                              "higher voltage into this current (declare max_v on both supplies and it is reckoned in watts)"))
+    return out
 
 
 def _load_peak(drows, ref):
@@ -299,7 +356,7 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     exe = binary()
     if not exe or not heavy(cons):
         return None
-    rows, notes = _terminals(board, cons)
+    rows, notes, told = _terminals(board, cons)
     with open(txt) as f:
         oz, thin = weights(cons, [line.split()[1] for line in f if line.startswith("LAYER ")])
     rows += [f"OZ {n} {v}" for n, v in oz.items()] + ground_rows(board, cons)
@@ -314,6 +371,7 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
         raise RuntimeError("supplyplan failed: " + (r.stderr or r.stdout)[-800:])
     p = read(out)
     p["asks"] = asks or {"wider": {}, "tight": {}}
+    p.update(told)
     said = set(p["missing"])
     p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(n.replace(" ", "_"), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
@@ -442,7 +500,7 @@ def judge_rows(board, cons, plan=None, nets=None):
     rows = [f"RULE {rise} {PW._plating_um() / 1000.0} {board_rule}"]
     rows += [f"LAYER {n} {oz[n]} {int(n not in ('F.Cu', 'B.Cu'))}" for n in names]
     rows += [f"NET {n.replace(' ', '_')} {r['current_a'] or 0:.4f}" for n, r in sorted(rails.items())]
-    ends, notes = _terminals(board, cons)
+    ends, notes, _ = _terminals(board, cons)
     mine = {n.replace(" ", "_") for n in rails}
     ends = [r for r in ends + (_sets(plan) if plan else []) if r.split()[1] in mine]
     return rows + ends + shapes, {}, {n: why for n, _, why in reversed(notes) if why and n in mine}
@@ -692,6 +750,8 @@ def report(p):
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
     for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
         lines += [f"supply {net}: nothing planned", f"  measured on the copper: {_verdict(p['measured'][net])}"]
+    lines += [f"current {net}: {text}" for net, text in p.get("currents") or []]
+    lines += [f"WARN {net}: {text}" for net, text in p.get("doubts") or []]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
     lines += [f"move {m['ref']} by {m['dx']:.1f}, {m['dy']:.1f} mm ({m['why'].replace('_', ' ')}, {m['net']})" for m in p["moves"]]
     lines += [f"last resort {r['kind']} for {r['net']} {r['from']} -> {r['to']}: {r['text']}" for r in p["last_resort"]]
