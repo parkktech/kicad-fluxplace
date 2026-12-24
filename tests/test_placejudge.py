@@ -139,6 +139,25 @@ def test_no_smaller_outline_without_a_clean_route(small, tmp_path, monkeypatch):
     assert any("not routed clean in" in x["reason"] for x in tn["losers"])
 
 
+def test_a_search_that_fails_in_a_smaller_outline_keeps_what_was_routed(small, tmp_path, monkeypatch):
+    """The engine is stopped on an overloaded machine: that size is not judged, and the winner of the outline as it is stays."""
+    board, cons = fresh(small, tmp_path)
+    cons = G.cons(fast=dict(FAST, smallest=True))
+    before, real, calls = RD.load(board)["bbox"], F.solve, []
+
+    def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
+        calls.append(tag)
+        if len(calls) > 1:
+            raise RuntimeError("the engine stopped (exit -9)")
+        return real(text, refs, cfg, workdir, log, tag)
+    monkeypatch.setattr(F, "solve", solve)
+    rec = F.stage_step(board, cons)
+    tn = rec["tournament"]
+    assert rec["status"] == "placed" and len(calls) == 2 and RD.load(board)["bbox"] == before
+    assert tn["winner"]["routed"]["faults"] == 0 and tn["shrink"] == "no smaller outline was routed clean and passed as written"
+    assert tn["sizes"][-1]["routed_clean"] is False and "the engine stopped" in tn["sizes"][-1]["why"]
+
+
 def test_no_smaller_outline_that_kicad_does_not_pass(small, tmp_path, monkeypatch):
     """The router lays the smaller board, KiCad's check finds an error in it: that size is not taken."""
     board, cons = fresh(small, tmp_path)

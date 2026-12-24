@@ -450,7 +450,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                     box = at(mid)
                     if box == at(hi) or box[2] - box[0] < 1.0 or box[3] - box[1] < 1.0:
                         break
-                    got = sorted(contest(box, True), key=lambda c: (key(c), c["name"]))
+                    try:
+                        got = sorted(contest(box, True), key=lambda c: (key(c), c["name"]))
+                    except RuntimeError as e:                          # the search or the router gave up here: what was routed so far stands
+                        sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": False, "why": str(e)[:200]})
+                        log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: not judged ({str(e)[:120]}), {time.time() - t0:.0f} s")
+                        break
                     clean = []
                     for c in got:                                      # a smaller outline is only claimed with a clean route and the whole gate
                         if c["routed"]["faults"] + misses(c["grade"]) == 0 and not clean:
