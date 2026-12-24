@@ -121,6 +121,14 @@ static CUT: AtomicBool = AtomicBool::new(false);
 const STUCK: u16 = 40;        // rounds in a row a wide track may stay in conflict before it gets narrower (a tight fit can take 30)
 fn foreign(v: u32, id: u32) -> u32 { let c = v >> 24; if c == 0 || (v & 0xffffff) == c * id { 0 } else { c } }
 fn disc(r: f32, p: f32) -> Vec<(i32, i32)> { let k = (r / p).ceil() as i32; let mut v = vec![]; for y in -k..=k { for x in -k..=k { if ((x * x + y * y) as f32).sqrt() * p < r - EPS { v.push((x, y)) } } } if v.is_empty() { v.push((0, 0)) } v }
+/// The nodes within `r` of a node for copper that runs on as a track: a slanted piece between two nodes that are both far enough
+/// passes its middle nearer than either end, so a node from which such a piece would come too near counts as within `r` as well.
+fn reach(r: f32, p: f32) -> Vec<(i32, i32)> {
+    let mut v = disc(r, p); let k = (r / p).ceil() as i32 + 1;
+    for y in -k..=k { for x in -k..=k { let m = x.abs().min(y.abs()) as f32 + 0.5;
+        if (x.abs() - y.abs()).abs() == 1 && m * p * 2f32.sqrt() < r - EPS && !v.contains(&(x, y)) { v.push((x, y)) } } }
+    v
+}
 // a start of its own per seed: 0 for seed 1, else a fixed value in 0..1 per unit
 fn jitter(seed: u32, i: usize) -> f32 { if seed < 2 { return 0. } let mut h = (i as u32 + 1).wrapping_mul(0x9E3779B1) ^ seed.wrapping_mul(0x85EBCA6B); h ^= h >> 15; h = h.wrapping_mul(0xC2B2AE35); h ^= h >> 13; (h % 1000) as f32 / 1000. }
 struct Eng { seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU32>>, ov: Vec<Vec<AtomicU32>>, oh: Vec<Vec<AtomicU32>>, own: Vec<AtomicU32>,
@@ -137,8 +145,8 @@ impl Eng {
     fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, vcl: Vec<(f32, f32)>, hh: f32, via: f32) -> Eng {
         let o = [(bb[0] / p).floor() * p, (bb[1] / p).floor() * p]; let (nx, ny) = (((bb[2] - o[0]) / p).ceil() as usize + 1, ((bb[3] - o[1]) / p).ceil() as usize + 1); let n = nx * ny;
         let clmax = |a: (f32, f32), b: (f32, f32)| a.0 + b.0 + a.1.max(b.1);
-        let dt = cls.iter().map(|a| cls.iter().map(|b| disc(clmax(*a, *b), p)).collect()).collect(); let c0 = cls.iter().fold(0f32, |m, c| m.max(c.1));
-        let dtv = vcl.iter().map(|v| cls.iter().map(|a| disc(a.0 + v.0 + a.1, p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32), (f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
+        let dt = cls.iter().map(|a| cls.iter().map(|b| reach(clmax(*a, *b), p)).collect()).collect(); let c0 = cls.iter().fold(0f32, |m, c| m.max(c.1));
+        let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1, p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32), (f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
         let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + c0).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
         Eng { seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
             soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, land: vec![], neck: vec![], land0: vec![], lower: vec![], thin: 0, gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }

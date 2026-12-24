@@ -354,6 +354,19 @@ def test_the_same_board_gives_the_same_input_whatever_the_order_in_its_file(tmp_
     assert len(rows) == 18 and texts[0] == texts[1]
 
 
+def test_a_slanted_track_keeps_its_distance_from_a_via_in_its_middle_too(tmp_path):
+    """Via 0.5, track 0.2, clearance 0.15: the centres must be 0.5 mm apart. Two nodes one slanted step apart can both be 0.5 mm
+    from the via while the middle of the piece between them is at 0.495: KiCad measured 0.145 mm at nearly every via. Twelve nets
+    that cross each other on two layers, so each one changes layer."""
+    n = 12
+    top = PG.fp("U1", 15, 7, [PG.pad(str(i), 0.65 * i - 11, -3, f"N{i}", 0.3, 1.2) for i in range(n)])
+    side = PG.fp("U2", 22, 12, [PG.pad(str(i), 4, 0.65 * ((7 * i + 3) % n) - 4, f"N{i}", 1.2, 0.3) for i in range(n)])
+    b = rules(make(tmp_path, top + side, (30, 30), layers=2), track_width=0.2, clearance=0.15, via_diameter=0.5, via_drill=0.25)
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0 and r["vias"] >= n, r
+    assert violations(out) == ({}, 0)
+
+
 def test_areas_that_would_be_lost_are_refused(tmp_path):
     """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
