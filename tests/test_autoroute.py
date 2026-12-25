@@ -847,6 +847,24 @@ def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearanc
 
 
 @needs_rust
+def test_one_net_with_a_wide_clearance_leaves_the_small_pads_of_the_area_nets_their_grid_points(tmp_path):
+    """Pads 0.28 mm wide at 0.5 mm, two of them on the ground and two on a supply that are laid as areas. One net elsewhere on the
+    board asks for 0.5 mm: the thin track of every area net took that clearance, found no grid point on such a pad and the pad
+    stayed open ("no grid point")."""
+    def board(gap):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK] + [f"LOOP {rect(15, 8, 30, 16)}"]
+        t += ["NET GND G 0.15 0.15 0 - 0", "NET VP P 0.15 0.15 0.5 - 0", "NET A S 0.15 0.15 0 - 0", "NET B S 0.15 0.15 0 - 0", f"NET Z S 0.15 {gap} 0 - 0"]
+        t += [f"PAD U1 {i + 1} {net} 1 0 0 {10 + 0.5 * i} 10 {rect(10 + 0.5 * i, 10, 0.28, 1.0)}" for i, net in enumerate(("A", "GND", "VP", "B", "GND", "VP"))]
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, 0.8, 0.8)}"
+              for ref, net, x, y in (("R1", "A", 5, 4), ("R2", "B", 16, 4), ("R3", "Z", 22, 4), ("R4", "Z", 27, 4), ("C1", "GND", 5, 12), ("C2", "VP", 25, 12))]
+        return "\n".join(t) + "\n"
+    for gap in (0.15, 0.5):
+        said = []
+        r, _, _ = engine(tmp_path, board(gap), log=said.append)
+        assert clean(r) and r["tracks"] >= 9 and not [ln for ln in said if "no grid point" in ln], (gap, r, said)
+
+
+@needs_rust
 def test_a_via_keeps_the_clearance_of_a_net_of_kind_f(tmp_path):
     """The via of another net beside copper of a net of kind F: the clearance that net asks for holds for the via as for the
     track. A front wall and a back wall of kind F with a slot between them, where the layer must change: 1.2 mm wide on the short
