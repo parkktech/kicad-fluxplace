@@ -213,6 +213,14 @@ def rf_rules(board, cons, nets, outer, home):
     return out
 
 
+def declared_pairs(names, cons):
+    """[(P net, N net)] of the nets under a `[pairs.PREFIX]` table whose names differ in the last P / N only."""
+    from . import constraints as C
+    pre, no = tuple(k for k, v in (cons.get("pairs") or {}).items() if isinstance(v, dict)), C.not_pairs(cons)
+    return [(n, n[:-1] + "N") for n in sorted(names) if n and pre and n.startswith(pre) and n[-1] == "P" and n[:-1] + "N" in names
+            and not {n, n[:-1] + "N"} & set(no)]
+
+
 def export(board, txt, cons, traces=None):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}.  `traces`: planned ways to start from,
     [(net, width mm, [(layer, x mm, y mm), ...]), ...] in the board's own coordinates."""
@@ -267,6 +275,9 @@ def export(board, txt, cons, traces=None):
     pairs = {}
     for a, c in G.diff_pairs(sorted(n for n in count if n and size(n) > 1 and n not in fixed), exclude=C.not_pairs(cons)).items():
         pairs[a], pairs[c] = c, a
+    for a, c in declared_pairs(count, cons):                          # "RXP" / "RXN": no name rule finds them, the constraints say it
+        if not {a, c} & (set(pairs) | fixed) and min(size(a), size(c)) > 1:
+            pairs[a], pairs[c] = c, a
     for a in nets_plus(count, fixed, rails, C.not_pairs(cons)):       # X+ / X- as KiCad pairs them
         pairs[a], pairs[a[:-1] + "-"] = a[:-1] + "-", a
     nets = sorted(n for n in count if n and n not in fixed)

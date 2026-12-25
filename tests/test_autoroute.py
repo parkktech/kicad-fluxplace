@@ -1785,3 +1785,11 @@ def test_twins_with_the_same_ends_do_not_take_the_same_way_for_ever(tmp_path):
     b = make(tmp_path, body + one("W1", 30, 1.1, "W") + one("W2", 40, 1.1, "W") + wall, (60, 76), layers=2)
     r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 40}}))
     assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 30
+
+
+def test_a_declared_pair_without_an_underscore_is_laid_as_a_pair(tmp_path):
+    """LINK_RXP / LINK_RXN under [pairs.LINK_] went to the engine as two nets of their own and came back with uneven legs."""
+    b = make(tmp_path, PG.two("R1", 3, 3, "LINK_RXP", "LINK_RXN") + PG.two("R2", 12, 3, "LINK_RXP", "LINK_RXN"), (16, 8), layers=2)
+    for c, mate in ((cons(), "-"), (dict(cons(), pairs={"LINK_": {"gap_mm": 0.25}}), "LINK_RXN")):
+        _, rows = lines(b, tmp_path, c, "NET")
+        assert next(w[6] for w in rows if w[1] == "LINK_RXP") == mate
