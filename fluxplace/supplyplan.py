@@ -369,13 +369,20 @@ def _load_peak(drows, ref):
     return sum(own) if own and all(a and a > 0 for a in own) else None
 
 
+def _copper_rows(cons):
+    """The copper layers the constraints state: [[stackup.layers]], else those of the named [stackup] profile."""
+    from . import stackup as ST
+    sc = (cons or {}).get("stackup") or {}
+    rows = sc.get("layers") or (ST.PROFILES.get(sc.get("profile")) or {}).get("layers") or []
+    return [r for r in rows if isinstance(r, dict) and r.get("type", "copper") == "copper"]
+
+
 def weights(cons, names):
     """The copper weight of every layer in `names` -> ({layer: oz}, [text of a note]).  A layer the stackup of the constraints
     does not state by its exact name is planned with the cheapest weight (power.py's rule) and said: thinner copper asks more
     width, so the plan errs to more copper, and the measurement calls no supply met on a weight that is not declared."""
     from . import power as PW
-    rows = [r for r in ((cons or {}).get("stackup") or {}).get("layers") or [] if isinstance(r, dict) and r.get("type", "copper") == "copper"]
-    said = {r.get("name"): _number(r.get("weight_oz")) for r in rows}
+    said = {r.get("name"): _number(r.get("weight_oz")) for r in _copper_rows(cons)}
     outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), len(names))
     oz = {n: said[n] if said.get(n) and said[n] > 0 else None for n in names}
     blank = [n for n in names if oz[n] is None]
@@ -705,7 +712,7 @@ def judge_rows(board, cons, plan=None, nets=None):
     grounds = {r["net"] for rs in back.values() for r in rs}
     shapes, names, board_rule = copper(board, list(rails) + [n for n, w in word.items() if w in grounds])
     shapes, earth = [r for r in shapes if r.split()[1] not in grounds], [r for r in shapes if r.split()[1] in grounds]
-    oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
+    oz = {r.get("name"): r.get("weight_oz") for r in _copper_rows(cons)}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
     if blank:
         return [], {word.get(n, n): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}

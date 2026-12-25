@@ -1338,3 +1338,11 @@ def test_a_branch_that_got_no_width_is_asked_again_by_its_need():
     p = {"asks": {"wider": {}, "tight": {}}, "edges": [{"net": "VP", "from": "U1", "to": "U2", "need": 2.0, "got": 0.0}],
          "measured": {"VP": {"met": False, "why": "width", "sets": [{"loads": ["U2"], "need_mm": 2.0, "reached_mm": 0.0}]}}}
     assert SP.asks(p) == {"wider": {("VP", "U2"): SP.WIDEST}, "tight": {}}
+
+
+def test_the_copper_weight_of_a_named_stackup_profile_is_declared():
+    from fluxplace import stackup as ST
+    name, rows = next((n, [r for r in p["layers"] if r["type"] == "copper"]) for n, p in ST.PROFILES.items()
+                      if all(r.get("weight_oz") for r in p["layers"] if r["type"] == "copper"))
+    oz, notes = SP.weights({"stackup": {"profile": name}}, [r["name"] for r in rows])
+    assert oz == {r["name"]: r["weight_oz"] for r in rows} and not notes
