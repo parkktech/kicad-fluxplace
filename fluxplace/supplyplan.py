@@ -1229,7 +1229,7 @@ def asks(p):
         for s in (s for s in m["sets"] if s["reached_mm"] < s["need_mm"]):
             e, had = ends.get((net,) + tuple(sorted(s["loads"]))), None
             if e:
-                had = e["got"]
+                had = e["got"] or s["need_mm"]              # a branch that got no width at all is judged by its need
             elif len(s["loads"]) == 1:
                 e, had = into.get((net, s["loads"][0])), s["need_mm"]
             if e:

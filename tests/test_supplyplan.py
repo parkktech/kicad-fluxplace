@@ -1331,3 +1331,10 @@ def test_the_copper_weight_is_read_with_a_fab_profile():
     for profile in ("jlcpcb-standard", ["pcbway-standard", "jlcpcb-standard"]):
         oz, notes = SP.weights({"fab": {"profile": profile}}, names)
         assert set(oz) == set(names) and all(v > 0 for v in oz.values()) and notes
+
+
+def test_a_branch_that_got_no_width_is_asked_again_by_its_need():
+    """the plan reached 0 mm for a branch: the next ask divided by it and the whole run ended there."""
+    p = {"asks": {"wider": {}, "tight": {}}, "edges": [{"net": "VP", "from": "U1", "to": "U2", "need": 2.0, "got": 0.0}],
+         "measured": {"VP": {"met": False, "why": "width", "sets": [{"loads": ["U2"], "need_mm": 2.0, "reached_mm": 0.0}]}}}
+    assert SP.asks(p) == {"wider": {("VP", "U2"): SP.WIDEST}, "tight": {}}
