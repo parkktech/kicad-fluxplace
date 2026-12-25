@@ -454,3 +454,11 @@ def test_the_same_fault_reported_in_another_order_and_a_hair_beside_keeps_its_ke
     assert L.key(a) == L.key(b) and L._ident(a) == L._ident(b)
     view = lambda fs: {"k": {"findings": fs, "not_checked": [], "cost": 0}}                         # noqa: E731
     assert L.refusal(view([a]), view([b])) == "not better" and L.made(view([a]), view([b])) == []
+
+
+def test_the_board_handed_out_is_the_best_as_the_final_judge_ranks_it():
+    """The own checks are blind to three faults of the final judge; two are cured, one has no cure.  The best board is the one
+    with one fault, not the start that looked clean before the final judge had spoken."""
+    fs = [T.fault("kicad", "drc", f"r{i}", "net" if i < 2 else "nobody", nets=[f"N{i}"], at=[10 * i, 5]) for i in range(3)]
+    rec = L.Loop(T.pieces(), seconds=1e9).run(T.board(fs))
+    assert rec["state"] == L.EXHAUSTED and sorted(rec["board"]["faults"]) == ["r2"] and [f["rule"] for f in rec["left"]] == ["r2"]

@@ -467,7 +467,7 @@ def cmd_place(a):
         from fluxplace import fastplace as FP                   # opt-in [flow.fastplace]: the whole placement annealed, kept only when better
         FP.stage_step(out, getattr(a, "_intent_cons", None) or _text_ctx(a)[0], _text_ctx(a)[1], project=os.path.splitext(a.board)[0] + ".kicad_pro")
         from fluxplace import looppieces as LP                  # opt-in [flow.loop]: parts too close are repaired until KiCad finds none
-        lp = LP.stage_step(out, getattr(a, "_intent_cons", None) or _text_ctx(a)[0], project=os.path.splitext(a.board)[0] + ".kicad_pro")
+        lp = LP.stage_step(out, getattr(a, "_intent_cons", None) or _text_ctx(a)[0], project=os.path.splitext(a.board)[0] + ".kicad_pro", spec=_text_ctx(a)[1])
         if getattr(a, "_intent_cons", None):        # --- INTENT gate: unmet hard intent fails the placement
             from fluxplace import intent as IT
             if IT.gate(out, a._intent_cons, _text_ctx(a)[1]):
@@ -709,7 +709,7 @@ def cmd_route(a):
     if a.out and not a.guides and AR.config(_text_ctx(a)[0]).get("enable"):      # opt-in: the whole board laid, not only judged
         from fluxplace import loop as LO, looppieces as LP
         cmd = LP.command if LO.config(_text_ctx(a)[0]).get("enable") else AR.command      # [flow.loop]: and repaired until every check passes
-        raise SystemExit(cmd(a.board, a.out, _text_ctx(a)[0]))
+        raise SystemExit(cmd(a.board, a.out, _text_ctx(a)[0], **({"spec": _text_ctx(a)[1]} if cmd is LP.command else {})))
     board, parts, nets, IO = _load(a.board)
     cg = G.build(parts, nets, a.big_fanout)
     pos = {r: (parts[r]["x"], parts[r]["y"]) for r in parts}

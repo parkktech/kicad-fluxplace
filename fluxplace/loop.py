@@ -47,11 +47,11 @@ import time
 SHORTS = ("shorting_items", "tracks_crossing")
 RUNGS = ("adjust", "net", "area", "supplies", "parts", "region", "placement", "board")
 LOCAL, STARTS, OPTIMIZE = RUNGS[:6], RUNGS[6:], "optimize"
-KINDS = ("open", "drc", "electrical", "heat", "making", "silk", "look")
+KINDS = ("open", "drc", "electrical", "heat", "making", "place", "silk", "look")
 PASSED, BUDGET, IMPOSSIBLE, NOT_CHECKED, EXHAUSTED = "PASSED", "BUDGET", "IMPOSSIBLE", "NOT_CHECKED", "EXHAUSTED"
 FAILS = (RuntimeError, OSError, subprocess.SubprocessError)      # how a piece says that it could not run at all
 MADE_MAX = 4                # so many faults of refused tries are handed on with one finding
-STATE = 6                   # layout of the stored state: a state of another layout is not continued
+STATE = 7                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
@@ -307,7 +307,22 @@ class Loop:
             s["escapes"].append({"round": s["round"], "rule": f["rule"], "kind": f["kind"], "at": f["at"], "items": f["items"],
                                  "nets": f["nets"], "refs": f["refs"]})
         s["final_ok"] = None if fresh else s["digest"]
+        self._rerank()
         self.log(f"loop: final judge: {len(fresh)} fault(s) the other checks did not report" if fresh else "loop: final judge: clean")
+
+    def _rerank(self):
+        """The best board ranked by every check, the final judge among them: a rank from before the final judge has spoken says
+        too little, and a board it stands for would be handed out in place of a better one that was kept later."""
+        s = self.s
+        mine, was = list(rank(s["view"])), s["best"]
+        if was["digest"] != s["digest"]:
+            theirs = list(rank(self._judge(was["board"], None, None, final=True)))
+            if theirs <= mine:
+                was["rank"] = theirs
+                return
+        s["best"] = {"board": s["board"], "digest": s["digest"], "rank": mine}
+        if was["board"] != s["board"]:
+            self._release(was["board"])
 
     # ------------------------------------------------------------------------------------------------------------ learning
 

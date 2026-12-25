@@ -240,11 +240,16 @@ its own the loop starts from it all the same if it leaves less to repair than th
 `O.loop/escapes.json`. After a pass the rest of the time lays the board again with other seeds and keeps a result only when it is shorter
 with fewer vias and still passes.
 
+A part that is locked or held by the constraints (`[lock.at]`, `[placement] fixed`, mounting hardware) is never moved by a repair; a
+fault that stays because of it names the held parts. With an `[intent]` table its rules are one more check: a part move that breaks a
+hard rule is undone. Copper areas on the input board stay; nets with areas keep their copper when a part of theirs is moved.
+
+The result, record and review request of an earlier run are removed when the command starts: what lies there afterwards is this run's.
 End states (last line and `O.route.json`): `PASSED` (exit 0) = every check ran and passed and KiCad is clean. Exit 1 with the best board
 written, what is left and the repair it would try next: `BUDGET` (time over), `NOT_CHECKED` (a check could not run; the line names the
 input it needs, for example `[flow.signoff] enable`), `IMPOSSIBLE` (every fault left carries a proof), `EXHAUSTED` (no piece has anything
-further to offer). `O.loop/` holds the state (`state.json`: the same command continues there; another board, other constraints or another
-seed start anew), what the run learned (`learned.json`: which rung cured which rule, places that kept failing) and the candidate boards.
+further to offer). `O.loop/` holds the state (`state.json`: the same command continues there; another board, other constraints, other project
+or rules files beside the board or another seed start anew), what the run learned (`learned.json`: which rung cured which rule, places that kept failing) and the candidate boards.
 The same input and seed give the same steps as long as no time limit cuts an engine short.
 A piece that cannot run does not end the run: a repair that falls over is listed under `failed` in the record and the next step is tried;
 a check that falls over has not checked, which is `NOT_CHECKED` and never a pass.

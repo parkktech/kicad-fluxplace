@@ -22,7 +22,8 @@ A board is a file in <out>.loop/ (a candidate is a new file, undo is removing it
 Checks: KiCad's own check is the final judge and, until the native check is in the tree, also the check inside the loop (one run
 per board, the second is answered from memory).  The texts are checked by silk.py.  Electrical checks (signoff.py, switched on by
 `[flow.signoff]`) and the look (quality.py, never hard) are taken when they can be imported; a check that is missing says so as
-"not checked", which is never a pass.
+"not checked", which is never a pass.  With an `[intent]` table the placement rules are judged by intent.py on every board
+whose parts a repair has moved: a rule broken by a move is a new hard fault like any other.
 """
 import contextlib
 import copy
@@ -52,6 +53,7 @@ SPOKE_TURNS = 16            # directions tried for it
 FIRST_SHARE = 0.25           # the first whole-board lay may take this part of the loop's time, when that is more than its own
 LOOK_POOR = 0.5             # a number of the look nearer to a poor board than to a good one is a finding
 VIA_MM = 2.0                # one hole counts like this much track when two passing boards are compared
+SIDECARS = (".kicad_pro", ".kicad_dru")     # the rules of a board lie beside it
 COPPER = ("open", "drc", "electrical", "heat", "making", "look")     # what laying copper again can cure; a text is not among them
 
 _NET = re.compile(r"\[([^\]]+)\]")
@@ -74,8 +76,8 @@ ACTION = {"unconnected_items": "net", "clearance": "net", "shorting_items": "net
 class Files:
     """Boards as files of one folder."""
 
-    def __init__(self, work):
-        self.work, self.n, self._sha, self.reports, self._pours = work, 0, {}, {}, {}
+    def __init__(self, work, spec=None):
+        self.work, self.n, self._sha, self.reports, self._pours, self._fixed, self.spec = work, 0, {}, {}, {}, {}, spec
         self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place; stored with the loop's state
         os.makedirs(work, exist_ok=True)
 
@@ -109,11 +111,32 @@ class Files:
             self._pours[board] = {z.GetNetname() for z in zones if not z.GetIsRuleArea() and z.GetNetname()}
         return self._pours[board]
 
+    def fixed(self, board, cons):
+        """The parts of `board` that may not move: locked on the board or held by the constraints (asked once per board)."""
+        if board not in self._fixed:
+            from . import preroute as PR, routediag as RD
+            self._fixed[board] = set(PR.fixed_parts(RD.load(board), cons))
+        return self._fixed[board]
+
     def save(self, path, out):
-        from . import gaps as GP
-        if os.path.abspath(path) != os.path.abspath(out):
-            shutil.copyfile(path, out)
-            GP._sidecars(path, out)
+        put(path, out)
+
+
+def put(src, dst, sidecars=None):
+    """The board `src` and the project and rules files beside it (or beside `sidecars`) -> `dst`, each written beside its place
+    and moved in whole: a run ended in the middle never leaves half a board."""
+    s, d = os.path.splitext(sidecars or src)[0], os.path.splitext(dst)[0]
+    pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS if os.path.exists(s + ext)]
+    for a, b in pairs:
+        if os.path.abspath(a) == os.path.abspath(b):
+            continue
+        tmp = f"{b}.{os.getpid()}.part"
+        try:
+            shutil.copyfile(a, tmp)
+            os.replace(tmp, b)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
 
 def _children():
@@ -296,6 +319,31 @@ def look_check(files):
             return {"findings": [], "scope": None, "not_checked": [{"check": "look", "missing_input": "a Rust compiler (rustc)"}]}
         return {"findings": look_findings(m, QL.score(m, placement=False)[1]), "scope": None, "not_checked": []}
     return L.Check("look", run)
+
+
+def _intent_finding(r, parts):
+    """A row of the intent gate that is not met ({kind, name, hard, value, limit, refs}) as a finding at its first part."""
+    at = next((list(parts[x]["pos"][:2]) for x in r["refs"] if x in parts), None)
+    num = all(isinstance(r[k], (int, float)) and not isinstance(r[k], bool) for k in ("value", "limit")) and r["limit"]
+    return L.finding("place", f"intent_{r['kind']}:{r['name']}", hard=r["hard"], at=at, refs=r["refs"], limit=r["limit"], value=r["value"],
+                     missing=min(1.0, abs(r["value"] - r["limit"]) / abs(r["limit"])) if num else 1.0, action="parts")
+
+
+def intent_check(cons, files):
+    """The placement rules of `[intent]` (near, away, edge, region, group, support) as the gate of intent.py judges them: a hard
+    row not met is a hard fault.  Judged again only when parts have moved; a row the gate cannot judge it does not fail, and so
+    neither does this.  None without an `[intent]` table: there is no rule to break."""
+    from . import intent as IT, routediag as RD
+    if not IT.enabled(cons):
+        return None
+
+    def run(board, scope):
+        if scope is not None and not scope.get("refs"):
+            return {"findings": [], "scope": {}, "not_checked": []}                     # copper only: the parts stand where they stood
+        B = RD.load(board)
+        return {"findings": [_intent_finding(r, B["parts"]) for r in IT.check(B, cons, files.spec) if r["met"] is False],
+                "scope": None, "not_checked": []}
+    return L.Check("intent", run)
 
 
 def copper_cost(board):
@@ -539,7 +587,8 @@ def _spoke(b, pad, zone, layer, end):
 def join_thermal(files, report):
     """A pad with too few spokes into its filled area gets an own spoke: a short track from its middle into the area where there
     is room, the shortest first.  A pad that reaches its net by an own track is, as the last way, taken off the area; at once when
-    the copper it touches there hangs on this pad alone (a pocket, which goes with the next fill)."""
+    the copper it touches there hangs on this pad alone (a pocket, which goes with the next fill).  Never a pad with copper on more
+    than one layer: the switch is the pad's on all of them, and its good spokes on the other layers would go with it."""
     def run(board, f, v, room):
         import pcbnew
         from . import gaps as GP
@@ -554,7 +603,7 @@ def join_thermal(files, report):
         name = f"{pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}"
         pocket = "isolated island" in row["description"]
         ways = [] if pocket else _spokes(b, pad, zone, layer)[:VARIATIONS - 1]
-        ways += [None] * _own_track(b, pad, layer)
+        ways += [None] * (_own_track(b, pad, layer) and len(list(pad.GetLayerSet().CuStack())) == 1)
         if v >= len(ways):
             return None
         if ways[v] is None:
@@ -616,14 +665,15 @@ def join_area(files):
 
 
 def _bare(board, out):
-    """`board` without its unlocked tracks and its copper areas -> `out`."""
+    """`board` without its unlocked tracks -> `out`.  Its copper areas stay: on the input board they are the user's, and whether
+    they can be laid again is for the engine to say (it refuses a board whose areas it would lose)."""
     import pcbnew
     from . import gaps as GP
     b = pcbnew.LoadBoard(board)
     for t in [t for t in b.GetTracks() if not t.IsLocked()]:
         b.Delete(t)
-    for z in [z for z in b.Zones() if not z.GetIsRuleArea()]:
-        b.Delete(z)
+    if len(b.Zones()):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     GP._sidecars(board, out)
     b.Save(out)
 
@@ -661,12 +711,10 @@ def other_placement(files, cons, origin):
     return L.Repair("placement", "fastplace-seed", run)
 
 
-def _push(b, mover, other, turn):
-    """Move footprint `mover` away from `other` until their courtyard boxes are GAP_MM apart, along the line of their centres
-    (`turn`: across it). -> False when it may not move."""
+def _push(mover, other, turn):
+    """The step that takes footprint `mover` away from `other` until their courtyard boxes are GAP_MM apart, along the line of
+    their centres (`turn`: across it)."""
     import pcbnew
-    if mover.IsLocked():
-        return False
     a, c = mover.GetBoundingBox(False, False), other.GetBoundingBox(False, False)
     dx, dy = a.Centre().x - c.Centre().x, a.Centre().y - c.Centre().y
     if turn:
@@ -677,29 +725,36 @@ def _push(b, mover, other, turn):
     need_y = (a.GetHeight() + c.GetHeight()) / 2 + pcbnew.FromMM(GAP_MM) - abs(a.Centre().y - c.Centre().y)
     along_x = abs(dx) >= abs(dy)
     step = max(need_x if along_x else need_y, pcbnew.FromMM(GAP_MM))
-    mover.Move(pcbnew.VECTOR2I(int(math.copysign(step, dx)) if along_x else 0, 0 if along_x else int(math.copysign(step, dy))))
-    return True
+    return pcbnew.VECTOR2I(int(math.copysign(step, dx)) if along_x else 0, 0 if along_x else int(math.copysign(step, dy)))
 
 
 def push_parts(files, cons, seed, budget, lay=True):
     """Two parts of a finding pushed apart: variation 0 and 1 move one of them along the line of their centres, 2 and 3 across it.
-    The copper of the moved part's nets is taken out and laid again (`lay`: the place flow has no copper)."""
+    The copper of the moved part's nets is taken out and laid again (`lay`: the place flow has no copper); a net with a filled
+    area keeps its copper, and the part's feeds to such an area move with it.  A part that is locked or held by the constraints
+    is never moved."""
     def run(board, f, v, room):
         import pcbnew
         from . import gaps as GP
         if len(f["refs"]) != 2 or v >= 4:
             return None
-        b = pcbnew.LoadBoard(board)
+        b, pours, held = pcbnew.LoadBoard(board), files.pours(board), files.fixed(board, cons)
         fps = [b.FindFootprintByReference(r) for r in f["refs"]]
         if None in fps:
             return None
         fps.sort(key=lambda p: (p.GetBoundingBox(False, False).GetArea(), p.GetReference()))       # the smaller one moves first
         mover, other = (fps[0], fps[1]) if v % 2 == 0 else (fps[1], fps[0])
-        if not _push(b, mover, other, turn=v >= 2):
+        files.held[L.key(f)] = sorted(p.GetReference() for p in fps if p.IsLocked() or p.GetReference() in held)
+        if mover.GetReference() in files.held[L.key(f)]:
             return None
-        nets = sorted({p.GetNetname() for p in mover.Pads() if p.GetNetname()})
+        step = _push(mover, other, turn=v >= 2)
+        for item in [mover] + _feeds(b, mover, pours):
+            item.Move(step)
+        nets = sorted({p.GetNetname() for p in mover.Pads() if p.GetNetname()} - pours)
         for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]:
             b.Delete(t)
+        if len(b.Zones()):                                              # also before a lay: one that ends without a board leaves this one
+            pcbnew.ZONE_FILLER(b).Fill(b.Zones())
         moved = files.new()
         GP._sidecars(board, moved)
         b.Save(moved)
@@ -708,18 +763,14 @@ def push_parts(files, cons, seed, budget, lay=True):
         if out:
             files.discard(moved)
         return {"board": out or moved, "changed": changed, "note": f"{mover.GetReference()} moved, its nets: {r['status']}"}
-    return L.Repair("parts", "push-apart", run)
-
-
-def _held(board, cons):
-    """The parts that may not move: locked on the board or held by the constraints."""
-    from . import preroute as PR, routediag as RD
-    return set(PR.fixed_parts(RD.load(board), cons))
+    return L.Repair("parts", "push-apart", run, kinds=tuple(k for k in L.KINDS if k != "place"))
 
 
 def _beside(b, f, held, kept=None):
     """The small parts at a finding that may move: its own first, then the nearest.  Those a lock keeps in place go to `kept`."""
     import pcbnew
+    if not f["box"]:
+        return []                                                      # a fault of a whole net has no place to make room at
     x0, y0, x1, y1 = f["box"]
 
     def far(fp):
@@ -778,7 +829,7 @@ def make_room(files, cons, seed, budget):
         from . import gaps as GP
         b, pours = pcbnew.LoadBoard(board), files.pours(board)
         fast = []
-        near = _beside(b, f, _held(board, cons), fast)
+        near = _beside(b, f, files.fixed(board, cons), fast)
         files.held[L.key(f)] = fast
         if v >= 2 * len(near):
             return None
@@ -788,7 +839,7 @@ def make_room(files, cons, seed, budget):
         nets = sorted((own | set(f["nets"])) - pours)
         for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]:
             b.Delete(t)
-        if not nets and len(b.Zones()):
+        if len(b.Zones()):                                              # also before a lay: one that ends without a board leaves this one
             pcbnew.ZONE_FILLER(b).Fill(b.Zones())
         moved = files.new()
         GP._sidecars(board, moved)
@@ -806,7 +857,8 @@ def today(cons, files, origin, budget):
     seed = int(L.config(cons).get("seed", 1))
     report = kicad_reports(files)
     own = native_check(cons) or kicad_check(report, "drc", final=False)
-    checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), kicad_check(report)]
+    checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), intent_check(cons, files), kicad_check(report)]
+    checks = [c for c in checks if c is not None]
     repairs = [fit_silk(files, cons), join_thermal(files, report), join_area(files), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
                push_parts(files, cons, seed, budget), make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
@@ -824,23 +876,30 @@ def parts_check(report):
 def placing(cons, files, origin, budget):
     """The pieces of the place flow."""
     seed = int(L.config(cons).get("seed", 1))
-    return L.Pieces(files, [parts_check(kicad_reports(files))], [push_parts(files, cons, seed, budget, lay=False), other_placement(files, cons, origin)])
+    checks = [c for c in (intent_check(cons, files), parts_check(kicad_reports(files))) if c is not None]
+    return L.Pieces(files, checks, [push_parts(files, cons, seed, budget, lay=False), other_placement(files, cons, origin)])
 
 
 # ----------------------------------------------------------------------------------------------------------------- command
 
-def _input(board, cons):
-    """What a run is started from: the board and the constraints but the time and the threads, which never change a result."""
+def _input(board, cons, project=None):
+    """What a run is started from: the board, the project and rules files beside it (or beside `project`) and the constraints but
+    the time and the threads, which never change a result.  A stored state of other rules is not continued."""
     c = copy.deepcopy(cons)
     for k in ("seconds", "threads"):
         c.get("flow", {}).get("loop", {}).pop(k, None)
-    with open(board, "rb") as f:
-        return hashlib.sha1(f.read() + json.dumps(c, sort_keys=True, default=str).encode()).hexdigest()
+    h = hashlib.sha1(json.dumps(c, sort_keys=True, default=str).encode())
+    for p in [board] + [os.path.splitext(project or board)[0] + ext for ext in SIDECARS]:
+        h.update(p[-10:].encode())
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                h.update(hashlib.sha1(f.read()).digest())
+    return h.hexdigest()
 
 
 def _rough(files, board, r):
-    """The engine's last lay with its rule errors still in it, when that leaves less to repair than the bare board: the errors are
-    findings like any other."""
+    """The engine's last lay with its rule errors still in it, when the loop ranks that better than the bare board: the errors
+    are findings like any other."""
     from . import autoroute as AR, gaps as GP
     sol = os.path.join(files.work, "autoroute.sol")
     if r.get("status") != "not clean" or not os.path.exists(sol):
@@ -848,8 +907,8 @@ def _rough(files, board, r):
     out, report = files.new(), kicad_reports(files)
     GP._sidecars(board, out)
     AR.apply(board, sol, out, r.get("kept", ()))
-    hard = lambda b: sum(f["hard"] for f in report_findings(report(b)))                         # noqa: E731
-    if hard(out) < hard(board):
+    hard = lambda b: L.rank({"kicad": {"findings": [f for f in report_findings(report(b)) if f["hard"]], "not_checked": [], "cost": 0.0}})   # noqa: E731
+    if hard(out) < hard(board):                          # as the loop ranks: a short or an open less outweighs narrow gaps
         return out
     files.discard(out)
     return None
@@ -884,7 +943,7 @@ def _name_locks(files, rec):
             f["held"] = files.held[f["key"]]
 
 
-def command(board, out, cons, pieces=today, log=None):
+def command(board, out, cons, pieces=today, log=None, spec=None):
     """`route --board B --out O` with `[flow.loop] enable`: lay, then repair until every check passes.  -> exit code, 0 only for
     PASSED.  The record goes to <out>.route.json; state, what was learned and the escapes lie in <out>.loop/.
     `pieces(cons, files, origin, budget)` -> the pieces to run with."""
@@ -893,7 +952,10 @@ def command(board, out, cons, pieces=today, log=None):
     if os.path.abspath(out) == os.path.abspath(board):
         print("route: --out must be another file than --board")
         return 1
-    files, budget = Files(stem + ".loop"), Budget(cfg.get("seconds", 600))
+    for old in (out, stem + ".route.json", stem + ".review-request.md"):      # what an earlier run left is not this run's result
+        if os.path.exists(old):
+            os.remove(old)
+    files, budget = Files(stem + ".loop", spec), Budget(cfg.get("seconds", 600))
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)
     rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons))
@@ -917,26 +979,26 @@ def command(board, out, cons, pieces=today, log=None):
     return rec["exit"]
 
 
-def stage_step(board, cons, project=None, log=None):
+def stage_step(board, cons, project=None, log=None, spec=None):
     """The hook of the placement stages: nothing without `[flow.loop] enable`.  The placement in `board` is repaired in its place until
-    KiCad finds no part too close.  -> the record (also <board>.loop/record.json) or None; `record["exit"]` is 0 only for PASSED."""
-    from . import gaps as GP
+    KiCad finds no part too close and no hard rule of `[intent]` is broken.  -> the record (also <board>.loop/record.json) or None;
+    `record["exit"]` is 0 only for PASSED."""
     if not L.config(cons).get("enable"):
         return None
     log = log or (lambda m: print("  " + m.rstrip(), flush=True))
     stem, cfg = os.path.splitext(board)[0], L.config(cons)
-    files, budget = Files(stem + ".loop"), Budget(cfg.get("seconds", 600))
+    files, budget = Files(stem + ".loop", spec), Budget(cfg.get("seconds", 600))
 
     def start():
         p = files.new()
-        shutil.copyfile(board, p)
-        GP._sidecars(project or board, p)
+        put(board, p, sidecars=project or board)
         return p
     lp = L.Loop(placing(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
-                store=L.FileStore(os.path.join(files.work, "place-state.json")), log=log)
-    rec = lp.run(start, input=_input(board, cons))
+                store=L.FileStore(os.path.join(files.work, "place-state.json")), log=log, notes=files.held)
+    rec = lp.run(start, input=_input(board, cons, project))
+    _name_locks(files, rec)
     if files.digest(rec["board"]) != files.digest(board):
-        shutil.copyfile(rec["board"], board)
+        put(rec["board"], board, sidecars=board)                     # the board alone: its project file is the user's
     with open(os.path.join(files.work, "record.json"), "w") as f:
         json.dump(rec, f, indent=1, default=str)
     print(f"place: loop {rec['state']} after {rec['rounds']} round(s), {rec['seconds']:.0f} s"

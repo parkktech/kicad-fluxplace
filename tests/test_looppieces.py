@@ -248,6 +248,12 @@ def test_without_a_clean_first_lay_the_start_is_the_rough_lay_only_when_it_is_ne
     monkeypatch.setattr(AR, "apply", lambda board, sol, out, keep=(): shutil.copyfile(worse, out))
     assert LP._first(files, c, bare, LP.Budget(100), log.append)() == bare                   # five faults against four: the input stays
     assert [n for n in os.listdir(files.work) if n.endswith(".kicad_pcb")] == [os.path.basename(start)]
+    gaps = str(tmp_path / "gaps.kicad_pcb")
+    shutil.copyfile(rough, gaps)
+    edit(gaps, lambda bd: [track(bd, "A", (2.8 - 0.12 * i, 8.45), (2.68 - 0.12 * i, 8.45)) for i in range(5)])
+    assert len(faults(gaps)) > len(faults(bare)) and set(faults(gaps)) == {"clearance"}
+    monkeypatch.setattr(AR, "apply", lambda board, sol, out, keep=(): shutil.copyfile(gaps, out))
+    assert LP._first(files, c, bare, LP.Budget(100), log.append)() != bare                   # more faults, but narrow gaps against open nets
 
 
 def test_a_net_that_owns_a_filled_area_is_never_taken_out_whole(tmp_path, monkeypatch):
@@ -473,10 +479,182 @@ def test_a_part_the_constraints_hold_is_not_shifted_to_make_room(tmp_path):
     c, files = cons(), LP.Files(str(tmp_path / "w"))
     f = [f for f in LP.report_findings(LP.kicad_reports(files)(b)) if f["hard"]][0]
     bd = pcbnew.LoadBoard(b)
-    assert {p.GetReference() for p in LP._beside(bd, f, LP._held(b, c))} == {"C1", "C2"}
+    held = lambda: LP.Files(str(tmp_path / "h")).fixed(b, c)                         # noqa: E731
+    assert {p.GetReference() for p in LP._beside(bd, f, held())} == {"C1", "C2"}
     c["lock"] = {"at": {"C1": [6.7, 5.58], "C2": [6.7, 6.45]}}
-    assert LP._beside(bd, f, LP._held(b, c)) == []
+    assert LP._beside(bd, f, held()) == []
     p = without_signoff(c, files, b, LP.Budget(30))
     rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=30).run(b)
     LP._name_locks(files, rec)                                                       # the fault that is left names the lock
     assert rec["state"] != L.PASSED and rec["left"][0]["hard"] and rec["left"][0].get("held") == ["C1", "C2"]
+
+
+def at(path, ref):
+    p = pcbnew.LoadBoard(path).FindFootprintByReference(ref).GetPosition()
+    return round(pcbnew.ToMM(p.x), 3), round(pcbnew.ToMM(p.y), 3)
+
+
+def drilled(num, dx, dy, net, size=1.6, drill=0.8):
+    return f'(pad "{num}" thru_hole rect (at {dx} {dy}) (size {size} {size}) (drill {drill}) (layers "*.Cu") (net "{net}"))'
+
+
+@pytest.mark.parametrize("hold", [{"placement": {"fixed": ["R1"]}}, {"lock": {"at": {"R1": [4, 3]}}}], ids=["fixed", "lock-at"])
+def test_a_part_the_constraints_hold_is_never_pushed_the_other_one_gives_way(tmp_path, hold):
+    place, route, c = tmp_path / "p", tmp_path / "r", dict(cons(), **hold)
+    place.mkdir(), route.mkdir()
+    b = close_parts(place)
+    rec = LP.stage_step(b, c, log=lambda m: None)
+    assert rec["state"] == L.PASSED and at(b, "R1") == (4.0, 3.0) and at(b, "R2") != (6.5, 3.0)
+    code, rec, out, _ = loop(route, close_parts(route), c)
+    assert code == 0 and rec["state"] == L.PASSED and faults(out) == [] and at(out, "R1") == (4.0, 3.0) and at(out, "R2") != (6.5, 3.0)
+
+
+def test_two_held_parts_too_close_stay_and_the_fault_names_them(tmp_path):
+    b = close_parts(tmp_path)
+    rec = LP.stage_step(b, dict(cons(), placement={"fixed": ["R1", "R2"]}), log=lambda m: None)
+    assert rec["state"] == L.EXHAUSTED and rec["exit"] == 1 and (at(b, "R1"), at(b, "R2")) == ((4.0, 3.0), (6.5, 3.0))
+    assert [(f["rule"], f.get("held")) for f in rec["left"]] == [("courtyards_overlap", ["R1", "R2"])]
+
+
+def test_a_pushed_part_on_a_net_with_areas_leaves_the_holes_of_that_net_where_they_are(tmp_path):
+    body = PG.two("C1", 5, 5, "GND", "A", court=COURT) + PG.two("R2", 7.5, 5, "A", "B", court=COURT)
+    b = TA.make(tmp_path, body + PG.fp("J1", 16, 8, [drilled("1", 0, 0, "GND"), drilled("2", 0, 2.54, "B")]), (30, 20), layers=2)
+
+    def lay(bd):
+        for x in (3, 9, 14, 20, 26):
+            for y in (3, 16):
+                via(bd, "GND", (x, y))
+        pour(bd, "GND", (1, 1, 29, 19))
+        pour(bd, "GND", (1, 1, 29, 19), layer="B.Cu")
+    edit(b, lay)
+    holes = lambda p: sorted((t.GetPosition().x, t.GetPosition().y) for t in pcbnew.LoadBoard(p).GetTracks() if t.GetClass() == "PCB_VIA" and t.GetNetname() == "GND")   # noqa: E731
+    was, work = holes(b), tmp_path / "w"
+    work.mkdir()
+    rec = L.Loop(without_signoff(cons(90), LP.Files(str(work)), b, LP.Budget(90)), seconds=90).run(b)
+    assert rec["state"] == L.PASSED and any(h["kept"] and h["step"].startswith("parts:push-apart") for h in rec["history"])
+    assert len(was) == 10 and holes(rec["board"]) == was and TA.violations(rec["board"]) == ({}, 0)
+
+
+def test_a_shift_that_breaks_a_hard_rule_of_the_placement_is_undone(tmp_path):
+    from fluxplace import intent as IT, routediag as RD
+    b, c = boxed(tmp_path), cons(60)
+    c["flow"]["autoroute"]["seconds"] = 3
+    bare = dict(c)
+    c["intent"] = {"near": [{"name": "decap", "refs": ["C1"], "to": "C2", "max_mm": 9.0, "hard": True}]}
+    c["intent"]["near"][0]["max_mm"] = [r for r in IT.check(RD.load(b), c) if r["kind"] == "near"][0]["value"] + 0.02
+    work = tmp_path / "w"
+    work.mkdir()
+    files = LP.Files(str(work))
+    p = without_signoff(c, files, b, LP.Budget(60))
+    rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=60).run(b)
+    tried = [h for h in rec["history"] if h["step"].startswith("parts:make-room")]
+    assert tried and not any(h["kept"] for h in tried) and any(h["why"].startswith("new hard fault: place|intent_near:decap") for h in tried)
+    assert rec["state"] != L.PASSED and (at(rec["board"], "C1"), at(rec["board"], "C2")) == ((6.7, 5.58), (6.7, 6.45))
+    assert IT.gate(rec["board"], c, None, out=lambda m: None) == 0
+    assert LP.intent_check(bare, files) is None                                      # no [intent] table: no rule to break
+    assert [k.name for k in p.checks if k.name == "intent"] == ["intent"] and LP.intent_check(c, files).run(b, None)["findings"] == []
+    moved = {"refs": ["C1"]}
+    assert LP.intent_check(c, files).run(b, {"nets": ["S"]}) == {"findings": [], "scope": {}, "not_checked": []}       # copper only
+    assert LP.intent_check(c, files).run(b, moved)["scope"] is None                                                     # parts moved: all of it
+
+
+def test_a_drilled_pad_starved_on_one_side_keeps_its_spokes_on_the_other(tmp_path):
+    pads = [drilled("1", 0, 0, "GND", 0.5, 0.3), PG.pad("2", 1.125, -0.72, "A", 2.95, 0.3), PG.pad("3", 1.125, 0.72, "B", 2.95, 0.3),
+            PG.pad("4", 2.97, 0, "C", 0.3, 1.2), PG.pad("5", -1.0, -0.47, "D", 0.8, 0.3), PG.pad("6", -1.0, 0.47, "E", 0.8, 0.3)]
+    b = TA.make(tmp_path, PG.fp("U1", 8, 6, pads) + PG.two("R1", 13, 9, "GND", "S"), (16, 12), layers=2)
+
+    def lay(bd):
+        track(bd, "GND", (8, 6), (7, 6))
+        track(bd, "GND", (7, 6), (5.5, 6))
+        via(bd, "GND", (3, 3))
+        pour(bd, "GND", (1, 1, 15, 11))
+        pour(bd, "GND", (1, 1, 15, 11), layer="B.Cu")
+    edit(b, lay)
+
+    def spokes(path):
+        bd = pcbnew.LoadBoard(path)
+        fill = [z for z in bd.Zones() if z.GetLayer() == pcbnew.B_Cu][0].GetFilledPolysList(pcbnew.B_Cu)
+        c, r = bd.FindFootprintByReference("U1").FindPadByNumber("1").GetPosition(), pcbnew.FromMM(0.38)
+        return sum(fill.Contains(pcbnew.VECTOR2I(c.x + x * r, c.y + y * r)) for x, y in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+    assert "starved_thermal" in faults(b) and spokes(b) == 4
+    work = tmp_path / "w"
+    work.mkdir()
+    p = without_signoff(cons(), LP.Files(str(work)), b, LP.Budget(60))
+    rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "thermal"]), seconds=60).run(b)
+    pad = pcbnew.LoadBoard(rec["board"]).FindFootprintByReference("U1").FindPadByNumber("1")
+    assert spokes(rec["board"]) == 4 and pad.GetLocalZoneConnection() != pcbnew.ZONE_CONNECTION_NONE
+    assert rec["state"] != L.PASSED and "starved_thermal" in [f["rule"] for f in rec["left"] if f["hard"]]    # left and said, not hidden
+
+
+def test_other_rules_beside_the_board_start_the_run_again_and_go_out_with_the_result(tmp_path):
+    """A run that did not pass is continued only on the same input, and the rules beside the board are part of it."""
+    b, c = TA.crossing(tmp_path), cons(60)
+    stays = L.finding("electrical", "RESISTANCE", hard=True, nets=["A"], limit=1.0, value=2.0)
+
+    def pieces(*a):
+        p = without_signoff(*a)
+        return p._replace(checks=p.checks + [L.Check("signoff", lambda board, scope: {"findings": [stays], "scope": None, "not_checked": []})], repairs=[])
+    code, rec, out, _ = loop(tmp_path, b, c, pieces=pieces)
+    assert code == 1 and rec["state"] == L.EXHAUSTED
+    code, rec, out, log = loop(tmp_path, b, dict(c, flow=dict(c["flow"], loop=dict(c["flow"]["loop"], seconds=61))), pieces=pieces)
+    assert any("continuing" in ln for ln in log)                                     # the time allowed is not part of the input
+    pro = b[:-len("kicad_pcb")] + "kicad_pro"
+    old = json.load(open(pro)) if os.path.exists(pro) else {}
+    old.setdefault("board", {}).setdefault("design_settings", {}).setdefault("rules", {})["min_track_width"] = 0.9
+    json.dump(old, open(pro, "w"))
+    code, rec, out, log = loop(tmp_path, b, c, pieces=pieces)
+    assert any("first lay" in ln for ln in log) and not any("continuing" in ln for ln in log)
+    assert json.load(open(out[:-len("kicad_pcb")] + "kicad_pro"))["board"]["design_settings"]["rules"]["min_track_width"] == 0.9
+    assert code == 1 and set(faults(out)) <= {f["rule"] for f in rec["left"] if f["hard"]}
+
+
+def test_a_fault_of_a_whole_net_without_a_place_ends_the_run_with_a_record_and_no_older_result_stays(tmp_path):
+    b, out = TA.crossing(tmp_path), tmp_path / "out.kicad_pcb"
+    out.write_text("OLDER RESULT")
+    f = LP._signoff_finding({"rule": "RESISTANCE", "limit": 1.0, "actual": 2.0, "net": "A", "items": [], "action": "widen"}, True)
+    assert f["box"] is None and LP._beside(pcbnew.LoadBoard(b), f, set()) == []
+
+    def pieces(*a):
+        p = without_signoff(*a)
+        whole = L.Check("signoff", lambda board, scope: {"findings": [f], "scope": None, "not_checked": []})
+        return p._replace(checks=p.checks + [whole], repairs=[r for r in p.repairs if r.name in ("make-room", "scoperoute-nets")])
+    code, rec, path, _ = loop(tmp_path, b, cons(60), pieces=pieces)
+    assert code == 1 and rec["state"] in (L.EXHAUSTED, L.BUDGET) and [g["rule"] for g in rec["left"] if g["hard"]] == ["RESISTANCE"]
+    assert out.read_text().startswith("(kicad_pcb") and rec["failed"] == []
+
+    def falls(*a):
+        raise TypeError("a piece with a mistake in it")
+    out.write_text("OLDER RESULT")
+    with pytest.raises(TypeError):
+        LP.command(b, str(out), cons(60), pieces=falls, log=lambda m: None)
+    assert not out.exists() and not (tmp_path / "out.route.json").exists()           # no result is better than another run's
+
+
+def test_a_new_start_keeps_the_copper_areas_the_user_drew(tmp_path):
+    b = TA.crossing(tmp_path)
+    edit(b, lambda bd: pour(bd, "A", (1, 1, 13, 9), layer="B.Cu"))
+    def areas(p):
+        bd = pcbnew.LoadBoard(p)
+        return [(z.GetNetname(), bd.GetLayerName(z.GetFirstLayer())) for z in bd.Zones()]
+    bare = str(tmp_path / "bare.kicad_pcb")
+    LP._bare(b, bare)
+    assert areas(bare) == areas(b) == [("A", "B.Cu")]
+    work = tmp_path / "w"
+    work.mkdir()
+    r = LP.other_start(LP.Files(str(work)), cons(60), 1, LP.Budget(60), b).run(b, None, 0, [])
+    assert r is None or areas(r["board"]) == [("A", "B.Cu")]                         # the engine refuses a board whose areas it would lose
+
+
+def test_a_copy_that_ends_in_the_middle_leaves_the_board_that_was_there(tmp_path, monkeypatch):
+    src, dst = tmp_path / "a.kicad_pcb", tmp_path / "b.kicad_pcb"
+    src.write_text("NEW BOARD")
+    dst.write_text("OLD BOARD")
+
+    def half(a, b):
+        with open(b, "w") as f:
+            f.write("NEW")
+        raise OSError("ended")
+    monkeypatch.setattr(LP.shutil, "copyfile", half)
+    with pytest.raises(OSError):
+        LP.Files(str(tmp_path / "w")).save(str(src), str(dst))
+    assert dst.read_text() == "OLD BOARD" and sorted(os.listdir(tmp_path)) == ["a.kicad_pcb", "b.kicad_pcb", "w"]
