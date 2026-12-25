@@ -21,8 +21,16 @@ struct Trace { net: usize, w: f32, pts: Vec<(usize, P2)> }
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
 
 impl Input {
-    /// the gap an area keeps from copper of this net: the gap of the planes or the net's own clearance
+    /// the gap an area keeps from copper of this net on a layer inside the board: the gap of the planes or the net's own clearance
     fn keep(&self, net: usize) -> f32 { self.nets.get(net).map_or(self.gap, |t| t.cl.max(self.gap)) }
+    /// the same on a given layer. The gap of the planes is for the layers inside: on an outer layer an area keeps the net's own
+    /// clearance and no more, or the ground there loses copper and spokes round every pad for nothing. Copper without a net keeps
+    /// the widest clearance of the board there: its class is not known here.
+    fn keep_on(&self, net: usize, layer: usize) -> f32 {
+        if layer != 0 && layer + 1 != self.layers.len() { return self.keep(net) }
+        self.nets.get(net).map_or_else(|| self.nets.iter().fold(0f32, |g, t| g.max(t.cl)), |t| t.cl)
+    }
+    fn pair_on(&self, a: usize, b: usize, layer: usize) -> f32 { self.keep_on(a, layer).max(self.keep_on(b, layer)) }
     /// the gap between an area of one net and copper of another: the wider of the two, as KiCad's fill keeps it. Never one gap for
     /// the whole board: a single net with a wide clearance would take that width from every area.
     fn pair(&self, a: usize, b: usize) -> f32 { self.keep(a).max(self.keep(b)) }
@@ -682,7 +690,7 @@ fn main() {
     for w in &q.opens { if !w.sole { continue } for l in 0..q.layers.len() {
         let meets = |z: &(usize, usize, Vec<P2>)| z.0 == l && (w.poly.iter().any(|&p| inside(&z.2, p)) || z.2.iter().any(|&p| inside(&w.poly, p)));
         if w.mask >> l & 1 == 1 && !zones.iter().any(|z| z.1 == w.net && meets(z)) && zones.iter().any(|z| meets(z)) { let _ = writeln!(o, "NOFILL {} {} {}", q.layers[l].name, w.poly.len(), w.poly.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); } } }
-    zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, q.keep(z.1), joint(z.1), z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
+    zones.sort_by(|a, b| parea(&b.2).partial_cmp(&parea(&a.2)).unwrap()); for (i, z) in zones.iter().enumerate() { let _ = writeln!(o, "ZONE {} {} {} {} {} {} {}", q.nets[z.1].name, q.layers[z.0].name, i + 1, q.keep_on(z.1, z.0), joint(z.1), z.2.len(), z.2.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" ")); }
     fs::write(&av[2], o).unwrap(); let len: f32 = segs.iter().map(|s| ((s.2[0] - s.3[0]).powi(2) + (s.2[1] - s.3[1]).powi(2)).sqrt()).sum(); let sealed = us.iter().filter(|u| u.sealed > 0).count();
     let cut = CUT.load(Relaxed);
     if cut { println!("stopped on the time limit of {secs:.0} s before the search had settled: this is what stood then, not what the engine reaches with more time") }
@@ -1161,14 +1169,16 @@ fn pads_ties(e: &mut Eng, d: &Pad, want: usize, net: usize, c: &Eng, outer: &[(u
     let id = (net + 1) as u16; let (x0, y0, x1, y1) = e.window(d.bb, if d.big { 0. } else { 3. }); let mut v = vec![]; for y in y0..=y1 { for x in x0..=x1 { let k = y * e.nx + x; let p = e.xy(k); let a = dist(&d.poly, p); if d.big != (a == 0. && rim(&d.poly, p) > 0.2) { continue } if !d.big { let j = ((p[1] - c.o[1]) / cp).round() as usize * c.nx + ((p[0] - c.o[0]) / cp).round() as usize; if j >= c.n || !outer.iter().any(|(l, m)| d.mask >> l & 1 == 1 && m[j] == id) { continue } }
         if (e.sv[e.vk(net)][k] == FREE || e.sv[e.vk(net)][k] == id) && e.land.iter().enumerate().any(|(j, m)| m[k] == id || (loose >> j & 1 == 1 && m[k] == e.gnd)) { v.push(((if d.big { ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt() } else { a } * 1000.) as i32, k)) } } }
     v.sort(); let sp = (0.7 / e.p).round() as i32; let mut got = 0; let mut t = TIES.lock().unwrap(); for (_, m) in v { if got >= want { break } if t.iter().any(|&(o, k)| { let k = k as usize; let (a, b) = ((k % e.nx) as i32 - (m % e.nx) as i32, (k / e.nx) as i32 - (m / e.nx) as i32); let s = if o == net { sp } else { sp + 3 }; a * a + b * b < s * s }) { continue } got += 1; t.push((net, m as u32)) } got }
-/// A hole of net `o` (usize::MAX: none) in the area copper of every other net: `r0` and the gap of the two nets that meet there.
-fn hole_in(q: &Input, e: &Eng, m: &mut [u16], b: [f32; 4], r0: f32, o: usize, bare: bool, far: f32, f: &dyn Fn(P2) -> f32) {
-    let (x0, y0, x1, y1) = e.window(b, r0 + far.max(q.keep(o)).max(if bare { q.hc } else { 0. }));
+/// A hole of net `o` (usize::MAX: none) in the area copper of every other net on a layer: `r0` and the gap of the two nets that
+/// meet there.
+fn hole_in(q: &Input, e: &Eng, m: &mut [u16], layer: usize, b: [f32; 4], r0: f32, o: usize, bare: bool, far: f32, f: &dyn Fn(P2) -> f32) {
+    let own = q.keep_on(o, layer);
+    let (x0, y0, x1, y1) = e.window(b, r0 + far.max(own).max(if bare { q.hc } else { 0. }));
     let id = if o == usize::MAX { 0 } else { (o + 1) as u16 };
     for y in y0..=y1 { for x in x0..=x1 {
         let k = y * e.nx + x;
         if m[k] == 0 || m[k] == id { continue }
-        let g = q.pair(m[k] as usize - 1, o);
+        let g = own.max(q.keep_on(m[k] as usize - 1, layer));
         if f(e.xy(k)) < r0 + if bare { q.hc.max(g) } else { g } - EPS { m[k] = 0 }
     } }
 }
@@ -1178,7 +1188,7 @@ fn hole_in(q: &Input, e: &Eng, m: &mut [u16], b: [f32; 4], r0: f32, o: usize, ba
 /// per node, 0 for none.
 fn outer_fill(q: &Input, e: &Eng, c: &Eng, layer: usize, own: &[u16], g0: usize, segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)]) -> Vec<u16> {
     let (half, far, plain) = (0.1f32, q.widest(), upright(q));
-    let mut gaps: Vec<f32> = own.iter().filter(|&&v| v != 0).map(|&v| q.keep(v as usize - 1)).chain([q.keep(g0)]).collect();
+    let mut gaps: Vec<f32> = own.iter().filter(|&&v| v != 0).map(|&v| q.keep_on(v as usize - 1, layer)).chain([q.keep_on(g0, layer)]).collect();
     gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
     gaps.dedup();
     let at = |p: P2| -> u16 {
@@ -1192,13 +1202,13 @@ fn outer_fill(q: &Input, e: &Eng, c: &Eng, layer: usize, own: &[u16], g0: usize,
         let p = e.xy(k);
         let z = at(p);
         // two areas that meet: both step back here, which is never more copper than KiCad leaves
-        if z == 0 || (mixed && dirs.iter().any(|d| gaps.iter().any(|&g| { let b = at([p[0] + d[0] * (g + half), p[1] + d[1] * (g + half)]); b != z && b != 0 && q.pair(z as usize - 1, b as usize - 1) > g - EPS }))) { return 0 }
+        if z == 0 || (mixed && dirs.iter().any(|d| gaps.iter().any(|&g| { let b = at([p[0] + d[0] * (g + half), p[1] + d[1] * (g + half)]); b != z && b != 0 && q.pair_on(z as usize - 1, b as usize - 1, layer) > g - EPS }))) { return 0 }
         if plain && p[0] > lo[0] + 3. && p[1] > lo[1] + 3. && p[0] < hi[0] - 3. && p[1] < hi[1] - 3. { return z }
         if q.loops.iter().any(|l| rim(l, p) < q.edge + half) || !inside(&q.loops[0], p) { 0 } else { z }
     }).collect();
-    for v in vias { let p = v.1; hole_in(q, e, &mut m, [p[0], p[1], p[0], p[1]], q.rv(v.0) + half, v.0, false, far, &|s| (s[0] - p[0]).hypot(s[1] - p[1])) }
-    for d in &q.pads { if d.mask >> layer & 1 == 1 || (d.hole > 0. && d.mask == 0) { hole_in(q, e, &mut m, d.bb, half, d.net, d.mask == 0, far, &|s| dist(&d.poly, s)) } }
-    for s in segs.iter().filter(|s| s.1 == layer) { hole_in(q, e, &mut m, bbox(&[s.2, s.3]), s.4 / 2. + half, s.0, false, far, &|p| seg_pt(s.2, s.3, p)) }
+    for v in vias { let p = v.1; hole_in(q, e, &mut m, layer, [p[0], p[1], p[0], p[1]], q.rv(v.0) + half, v.0, false, far, &|s| (s[0] - p[0]).hypot(s[1] - p[1])) }
+    for d in &q.pads { if d.mask >> layer & 1 == 1 || (d.hole > 0. && d.mask == 0) { hole_in(q, e, &mut m, layer, d.bb, half, d.net, d.mask == 0, far, &|s| dist(&d.poly, s)) } }
+    for s in segs.iter().filter(|s| s.1 == layer) { hole_in(q, e, &mut m, layer, bbox(&[s.2, s.3]), s.4 / 2. + half, s.0, false, far, &|p| seg_pt(s.2, s.3, p)) }
     m
 }
 
@@ -1227,7 +1237,9 @@ fn spare_lanes(q: &Input, d: &Pad) -> Vec<(P2, P2)> {
         for f in &q.pads {
             let bare = f.hole > 0. && f.mask == 0;
             if std::ptr::eq(f, d) || (f.mask & d.mask == 0 && !bare) || f.bb[0] - 3. > t[0] || f.bb[2] + 3. < t[0] || f.bb[1] - 3. > t[1] || f.bb[3] + 3. < t[1] { continue }
-            r = r.min(dist(&f.poly, t) - if f.net == d.net { RELIEF } else if bare { q.hc.max(q.pair(d.net, f.net)) } else { q.pair(d.net, f.net) });
+            // a neighbour on the outer layers only keeps the gap of those layers, any other the gap of the layers inside
+            let g = q.pair_on(d.net, f.net, if bare || f.mask & d.mask & !(1 | 1 << (q.layers.len() - 1)) != 0 { 1 } else { 0 });
+            r = r.min(dist(&f.poly, t) - if f.net == d.net { RELIEF } else if bare { q.hc.max(g) } else { g });
         }
         r - THIN / 2.
     };
@@ -1272,7 +1284,7 @@ fn around(p: &[P2], g: f32) -> Vec<P2> {
 /// `how` per net: 0 spokes at every pad, 2 at drilled pads only, 1 none. The flag says that area copper of the net is near the pad.
 fn starved(q: &Input, e: &Eng, layer: usize, fill: &mut [u16], segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], how: &[u8]) -> Vec<(usize, bool)> {
     let (n, nx) = (e.n, e.nx);
-    let pair = |a: usize, b: usize| q.pair(a, b);
+    let pair = |a: usize, b: usize| q.pair_on(a, b, layer);
     let here = |d: &Pad| d.mask >> layer & 1 == 1;
     let relief = |d: &Pad| d.net != usize::MAX && d.spoke >= 0. && here(d) && (how[d.net] == 0 || (how[d.net] == 2 && d.hole > 0.));
     let pads: Vec<usize> = (0..q.pads.len()).filter(|&k| relief(&q.pads[k])).collect();
@@ -1373,7 +1385,7 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
     let mut gaps: Vec<f32> = (1..has.len()).filter(|&v| has[v]).map(|v| q.keep(v - 1)).collect();
     gaps.push(q.gap); gaps.sort_by(|a, b| a.partial_cmp(b).unwrap()); gaps.dedup();
     let far = gaps[gaps.len() - 1];
-    let cut = |m: &mut Vec<u16>, b: [f32; 4], r0: f32, o: usize, bare: bool, f: &dyn Fn(P2) -> f32| hole_in(q, e, m, b, r0, o, bare, far, f);
+    let cut = |m: &mut Vec<u16>, l: usize, b: [f32; 4], r0: f32, o: usize, bare: bool, f: &dyn Fn(P2) -> f32| hole_in(q, e, m, l, b, r0, o, bare, far, f);
 
     for (l, reg) in regions { let mut m = vec![0u16; n]; let at = |p: P2| -> u16 { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { 0 } else { reg[y as usize * c.nx + x as usize] } };
 // the smaller of two areas that meet keeps its outline, the larger one steps back by the gap (that is the priority they are written with)
@@ -1386,8 +1398,8 @@ fn pieces(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit
         let cell = |p: P2| -> usize { let (x, y) = (((p[0] - c.o[0]) / c.p).round(), ((p[1] - c.o[1]) / c.p).round()); if x < 0. || y < 0. || x >= c.nx as f32 || y >= c.ny as f32 { usize::MAX } else { y as usize * c.nx + x as usize } };
         for k in 0..n { let p = e.xy(k); let ck = cell(p); if ck == usize::MAX { continue } if deep[ck] { m[k] = reg[ck]; continue } let z = comp[ck] as usize; if z == 0 { continue } if dirs.iter().enumerate().all(|(i, d)| { let a = zone([p[0] + d[0] * half * 0.9, p[1] + d[1] * half * 0.9]); (i > 3 || a == z || a == 0) && gaps.iter().all(|&g| { let b = zone([p[0] + d[0] * (g + half), p[1] + d[1] * (g + half)]); b == z || b == 0 || big[b] >= big[z] || q.pair(of[z], of[b]) < g - EPS }) }) { m[k] = at(p) } }
         for k in 0..n { let p = e.xy(k); if plain && p[0] > e.xy(0)[0] + 3. && p[1] > e.xy(0)[1] + 3. && p[0] < e.xy(n - 1)[0] - 3. && p[1] < e.xy(n - 1)[1] - 3. { continue } if q.loops.iter().any(|l| rim(l, p) < q.edge + half) || !inside(&q.loops[0], p) { m[k] = 0 } }
-        for u in us { for &v in &u.vias { let p = e.xy(v as usize); cut(&mut m, [p[0], p[1], p[0], p[1]], q.rv(u.net) + half, u.net, false, &|s| ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2)).sqrt()) } }
-        for d in &q.pads { if d.hole > 0. || d.mask >> *l & 1 == 1 { cut(&mut m, d.bb, half, d.net, d.hole > 0. && d.mask == 0, &|s| dist(&d.poly, s)) } }
+        for u in us { for &v in &u.vias { let p = e.xy(v as usize); cut(&mut m, *l, [p[0], p[1], p[0], p[1]], q.rv(u.net) + half, u.net, false, &|s| ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2)).sqrt()) } }
+        for d in &q.pads { if d.hole > 0. || d.mask >> *l & 1 == 1 { cut(&mut m, *l, d.bb, half, d.net, d.hole > 0. && d.mask == 0, &|s| dist(&d.poly, s)) } }
         let mut z = vec![0u32; n]; let mut st = vec![]; for k in 0..n { if m[k] == 0 || z[k] > 0 { continue } num += 1; z[k] = num; st.push(k); let mut c = 0; while let Some(a) = st.pop() { c += 1; for j in [a + 1, a.wrapping_sub(1), a + nx, a.wrapping_sub(nx)] { if j < n && m[j] == m[k] && z[j] == 0 { z[j] = num; st.push(j) } } } size.push(c); net.push(m[k]) } out.push(z) }
     // pieces joined through vias of the net and through-hole pads
     let mut up: Vec<usize> = (0..=num as usize).collect(); fn find(u: &mut Vec<usize>, mut a: usize) -> usize { while u[a] != a { u[a] = u[u[a]]; a = u[a] } a }

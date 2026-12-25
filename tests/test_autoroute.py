@@ -989,11 +989,11 @@ def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path, 
 PIN = '(pad "{}" thru_hole circle (at {} {}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
 
 
-def shut_pin(tmp_path, shut=3):
+def shut_pin(tmp_path, shut=3, at=((1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15))):
     """A drilled ground pin whose spokes on the front are shut but one: a pad of another net sits in three of the four ways, on the
-    front only (`shut`: in fewer of them).  Three more ground pins stand free, and two nets have to be laid."""
-    near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))'
-            for i, (x, y) in enumerate([(1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15)][:shut])]
+    front only (`shut`: in fewer of them; `at`: where those pads sit).  Three more ground pins stand free, and two nets have to be
+    laid."""
+    near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))' for i, (x, y) in enumerate(at[:shut])]
     body = PG.fp("J1", 8, 8, [PIN.format(1, 0, 0, "GND")] + near) + PG.fp("J2", 14, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(3)])
     return rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
 
@@ -1041,6 +1041,23 @@ def test_an_area_keeps_as_many_spokes_on_a_pad_as_the_board_asks_for(tmp_path):
         kept = [ln for ln in log if "spokes:" in ln]
         assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), (shut, spokes, r)
         assert kept == [f"autoroute: spokes: 1 pads kept out of the area of their net on one layer, fewer than {spokes} spokes fit there"][:out_of], kept
+
+
+@needs_rust
+@needs_cli
+def test_an_area_on_an_outer_layer_keeps_the_clearance_of_its_net_not_the_gap_of_the_planes(tmp_path):
+    """The gap of the planes (0.2 mm) is for the layers inside. On a board with a smaller clearance the areas of the outer layers
+    were written with that gap too and the engine counted their spokes with it: the ground lost copper round every pad, and a pin
+    with a pad of another net 0.27 mm beside the end of three of its spokes was kept out of its area, though KiCad fills those
+    spokes at the clearance of the board."""
+    assert FINE["clearance"] < 0.2
+    beside = [(1.35, 0.78), (-0.78, 1.35), (-1.35, -0.78)]
+    r, out, log = run(shut_pin(tmp_path, at=beside), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    assert not [ln for ln in log if "spokes:" in ln], log
+    with open(tmp_path / "autoroute.sol") as f:
+        gaps = {(w[2] in ("F.Cu", "B.Cu"), float(w[4])) for w in map(str.split, f) if w[0] == "ZONE"}
+    assert gaps == {(True, FINE["clearance"]), (False, 0.2)}
 
 
 @needs_rust
@@ -1304,8 +1321,10 @@ def test_a_plan_that_fails_or_measures_short_is_no_passed_route(tmp_path, monkey
 def test_a_ground_the_plan_gave_barrels_stays_the_ground_of_the_planes(tmp_path, monkeypatch):
     """A plan may hold an area and barrels of the ground (what returns through a pad).  Only a supply the plan laid becomes a net
     of tracks; the ground stays the net the engine lays on its planes, with the plan's copper as fixed copper of it."""
+    import fluxplace
     plan, txt = Planned(), str(tmp_path / "in.txt")
     monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
+    monkeypatch.setattr(fluxplace, "supplyplan", plan, raising=False)            # the real planner may have been imported before
     with open(txt, "w") as f:
         f.write("RULE 0.2 0.6 0.3\nLAYER F.Cu S 1\nLAYER In3.Cu P 2\nLAYER In4.Cu P 2\nNET GND G 0.15 0.15 0.000 - 0 0\nNET VP P 0.15 0.15 9.000 - 0 0\n")
     p = plan.fit(txt, None, None, None, None, None)
@@ -1345,7 +1364,10 @@ def test_a_ground_in_the_plan_keeps_its_planes_on_the_routed_board(tmp_path, mon
 def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
     def never(*a):
         raise AssertionError("planned without being asked")
-    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", type("M", (), {"fit": never})())
+    import fluxplace
+    stub = type("M", (), {"fit": never})()
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
+    monkeypatch.setattr(fluxplace, "supplyplan", stub, raising=False)
     assert AR._supplies("b", "t", cons(), str(tmp_path), None) is None
     assert AR._supplies("b", "t", cons(supplies=False), str(tmp_path), None) is None
 
@@ -1565,6 +1587,23 @@ def test_an_rf_net_leaves_out_the_outer_layer_whose_width_is_another(tmp_path, m
             n: {"w": None, "layers": {"F.Cu": {"w": 0.3}, "B.Cu": {"w": back}}} for n in nets})
         row = {w[1]: w for w in lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"], "max_vias": 0}), "NET")[1]}["ANT"]
         assert float(row[3]) == 0.3 and row[11:] == ["0", layers], (back, row)
+
+
+@needs_rust
+def test_a_wide_track_leaves_a_tight_pad_thin_at_its_own_clearance_not_the_widest_of_the_board(tmp_path):
+    """A net of 0.5 mm and 0.2 mm clearance ends on a small pad between two pads of other nets, 0.6 mm apart: only a thin track at
+    that clearance reaches it. Another net of the board asks for 0.5 mm clearance. The thin piece at the pad was once laid at the
+    widest clearance of the board, and the pad stayed open."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET A S 0.5 0.2 0 - 0", "NET H S 0.2 0.5 0 - 0", "NET X S 0.2 0.2 0 - 0", "NET Y S 0.2 0.2 0 - 0"]
+    t += [f"PAD R1 1 A 1 0 0 10 10 {rect(10, 10, 0.2, 0.2)}", f"PAD R2 1 A 1 0 0 22 10 {rect(22, 10, 0.6, 0.6)}"]
+    t += [f"PAD R3 1 H 1 0 0 4 3 {rect(4, 3, 0.6, 0.6)}", f"PAD R4 1 H 1 0 0 8 3 {rect(8, 3, 0.6, 0.6)}"]
+    t += [f"PAD F1 1 X 3 0 0 10 10.8 {rect(10, 10.8, 1.2, 1.0)}", f"PAD F2 1 Y 3 0 0 10 9.2 {rect(10, 9.2, 1.2, 1.0)}"]
+    r = engine(tmp_path, "\n".join(t) + "\n")[0]
+    assert clean(r) and r["width_short"] == 0, r
+    laid = segs(tmp_path, "A")
+    thin = sum(math.hypot(s[2] - s[0], s[3] - s[1]) for s in laid if s[4] < 0.5)
+    assert {s[4] for s in laid} == {0.2, 0.5} and thin <= 1.2 + 1e-6, laid
 
 
 @needs_rust
