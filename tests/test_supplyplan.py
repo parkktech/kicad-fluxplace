@@ -988,3 +988,114 @@ def test_a_part_the_placer_may_not_move_is_not_told_to_move(tmp_path):
     assert "held U2: may not move (nearer its source, VP), %.1f mm too far from U1" % math.hypot(m["dx"], m["dy"]) in SP.report(none)
     cut = {"ref": "C7", "dx": 1.0, "dy": 0.0, "toward": "-", "limit": 2.5, "net": "VP", "why": "stands_in_the_cut"}
     assert SP.free_moves([cut], {"C7"}) == ([], [cut])
+
+
+# ---- what comes back through the pads of a part on the ground ----
+
+BARREL_A = 0.024 * 10 ** 0.44 * (math.pi / 4 * ((0.3 + 2 * 0.02) ** 2 - 0.3 ** 2) / 0.0254 ** 2) ** 0.725       # one barrel at 10 K, by the rule itself
+ROUND_U2 = (44.0, 9.0, 59.0, 21.0)                        # the ground pad of SB.returning and the room round it
+
+
+def ground_vias(path, box):
+    """The ground vias inside a box (x0, y0, x1, y1), counted on the board file."""
+    import pcbnew
+    b = pcbnew.LoadBoard(path)
+    at = [t.GetPosition() for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetname() == "GND"]
+    return [p for p in at if box[0] <= pcbnew.ToMM(p.x) <= box[2] and box[1] <= pcbnew.ToMM(p.y) <= box[3]]
+
+
+@needs_cli
+def test_a_declared_return_gets_its_barrels_to_the_planes_and_measures_met(tmp_path):
+    p, _ = fitted(tmp_path, SB.returning(tmp_path))
+    r, out = p["returns"][0], str(tmp_path / "fit.kicad_pcb")
+    assert (r["part"], r["net"], r["layer"], r["why"]) == ("U2", "GND", "F.Cu", "-")
+    assert r["by_current"] == math.ceil(12.0 / BARREL_A) and r["vias"] >= r["need"] >= r["by_current"] and not r["short"]
+    stand = ground_vias(out, ROUND_U2)
+    assert len(stand) == r["vias"] and len(stand) * BARREL_A >= 12.0                 # the same by counting them on the file
+    m = p["measured"]["GND@return"]
+    assert m["met"] and "GND@return" in p["met"] and not p["fail"]
+    assert m["via_max"] <= BARREL_A * 1.001 and SP.tightest(m)["reached_mm"] >= SP.tightest(m)["need_mm"]
+    assert not kicad(out)[0]
+    assert any(line.startswith("return U2: 12 A to GND, 15 barrels") for line in SP.report(p))
+    assert "current GND: U2 returns 12 A through its pads ([[dcdrop]] row on GND)" in SP.report(p)
+
+
+def test_a_return_that_is_not_declared_is_named_and_gets_no_barrel(tmp_path):
+    board, c = SB.returning(tmp_path, declared=False)
+    p = solve(tmp_path, (board, c))[0]
+    assert p["returns"] == [] and not [v for v in p["vias"] if v[0] == "GND"]
+    assert [net for net, _ in p["open_returns"]] == ["GND"] and "U2 (takes 12 A, gives 0 A)" in p["open_returns"][0][1]
+    assert any(line.startswith("open return GND: ") for line in SP.report(p))
+    c["dcdrop"].append({"net": "GND", "from": "U2", "current_a": 0})             # declared: it leaves through other pins
+    q = solve(tmp_path, (board, c))[0]
+    assert q["returns"] == [] and "U2" not in q["open_returns"][0][1]
+
+
+def test_a_peak_on_a_return_asks_more_barrels_the_longer_it_lasts(tmp_path):
+    asked = lambda **kw: solve(tmp_path, SB.returning(tmp_path, **kw))[0]["returns"][0]["by_current"]            # noqa: E731
+    plain, short, long_ = asked(), asked(peak=(30.0, 0.1)), asked(peak=(30.0, 10.0))
+    assert plain == math.ceil(12.0 / BARREL_A) < short < long_ <= math.ceil(30.0 / BARREL_A)
+
+
+def test_a_return_whose_barrels_find_no_room_fails_with_the_numbers(tmp_path):
+    p, _ = fitted(tmp_path, SB.returning(tmp_path, walled=True))
+    r, found = p["returns"][0], [f for f in p["fail"] if f["kind"] == "return_short"]
+    assert r["short"] and 0 < r["vias"] < r["by_current"] == math.ceil(12.0 / BARREL_A)
+    assert len(found) == 1 and (found[0]["value"], found[0]["nets"], found[0]["limit"]) == (r["vias"], ["GND"], r["need"])
+    assert len(ground_vias(str(tmp_path / "fit.kicad_pcb"), ROUND_U2)) * BARREL_A < 12.0                         # the same by counting
+    assert "GND@return" not in p["met"] and p["measured"]["GND@return"]["via_max"] > BARREL_A
+    assert any(line.startswith("FAIL return short: 12 A return through the pads of U2 on GND: 15 barrels by its current") and
+               line.endswith(f"{r['vias']} find room") for line in SP.report(p))
+
+
+def test_a_pin_through_the_board_asks_no_barrel_and_a_part_without_a_pad_there_is_missing(tmp_path):
+    board, c = SB.returning(tmp_path, hole=1.0)
+    c["dcdrop"].append({"net": "GND", "from": "U7", "current_a": 3.0})
+    p = solve(tmp_path, (board, c))[0]
+    assert {r["part"]: (r["why"], r["need"]) for r in p["returns"]} == {"U2": ("hole", 0), "U7": ("no_pad", 0)}
+    assert not [v for v in p["vias"] if v[0] == "GND"] and not SP._return_groups(p)
+    assert ("GND", "a return of 3 A is declared for U7, which has no pad on GND") in p["missing"]
+
+
+def test_lifting_a_plan_leaves_the_ground_areas_of_the_file(tmp_path):
+    p, board, _ = solve(tmp_path, SB.returning(tmp_path, more=SB.ground_area("In1.Cu", size=(30, 30))))
+    out = str(tmp_path / "laid.kicad_pcb")
+    SP.lay(board, p, out)
+    assert [a for a in p["areas"] if a[0] == "GND" and a[1] == "F.Cu"]              # the plan has ground of its own
+    was, now = SP.ground(board, ["In1.Cu"])["In1.Cu"]["mm2"], SP.ground(out, ["In1.Cu"], without=p)["In1.Cu"]["mm2"]
+    assert was < 1000 and abs(now - was) < 0.02 * was
+
+
+def test_a_barrel_counts_only_on_a_plane_whose_ground_holds_it():
+    r = {"part": "U2", "net": "GND", "amps": 3.0, "peak_a": 0.0, "peak_s": 0.0}
+    earth = ["POLY GND In1.Cu 4 0 0 10 0 10 10 0 10 4 4 4 6 4 6 6 4 6",              # ground with a hole in it
+             "VIA GND 2 2 0.6 0.3 F.Cu B.Cu", "VIA GND 5 5 0.6 0.3 F.Cu B.Cu", "VIA GND 20 5 0.6 0.3 F.Cu B.Cu", "VIA GND 8 8 0.6 0.3 In2.Cu B.Cu"]
+    head, rows = SP._return_rows("GND@return", [r], earth, SB.EIGHT, ["In1.Cu", "In6.Cu"])
+    at = lambda layer: sorted((float(w[6]), float(w[7])) for w in (row.split() for row in rows) if w[0] == "PAD" and w[2] == "PLANE" and w[4] == layer)   # noqa: E731
+    assert head == ["NET GND@return 3.0000"] and rows[:2] == ["SRC GND@return PLANE", "LOAD GND@return U2 3.0000"]
+    assert at("In1.Cu") == [(2.0, 2.0)]                   # not the one in the hole, the one outside, or the one that starts below
+    assert at("In6.Cu") == [(2.0, 2.0), (5.0, 5.0), (8.0, 8.0), (20.0, 5.0)]         # no ground area in the file: the whole plane
+    assert not [row for row in rows if row.startswith("POLY")]
+    routed = SP._return_rows("GND@return", [r], earth, SB.EIGHT, ["In1.Cu", "In6.Cu"], whole=False)[1]
+    assert [w.split()[4] for w in routed if w.startswith("PAD GND@return PLANE")] == ["In1.Cu"]    # a routed board: no ground there, no plane
+
+
+def test_a_return_is_sized_and_measured_where_no_supply_is_heavy(tmp_path):
+    board, c = SB.returning(tmp_path, amps=1.0)
+    c["dcdrop"][-1]["current_a"] = 6.0                    # what several small supplies bring comes back through one pad
+    p, _ = fitted(tmp_path, (board, c))
+    r = p["returns"][0]
+    assert not p["nets"] and r["by_current"] == math.ceil(6.0 / BARREL_A) and not r["short"]
+    assert r["vias"] > r["by_current"] and p["plans"] == 2             # eight shared it unevenly, one above its limit: one more is asked
+    assert p["met"] == ["GND@return"] and p["measured"]["GND@return"]["via_max"] <= BARREL_A
+    assert len(ground_vias(str(tmp_path / "fit.kicad_pcb"), ROUND_U2)) == r["vias"]
+
+
+@pytest.mark.parametrize("planes", [True, False])
+def test_on_the_routed_board_a_return_is_met_only_where_ground_is_on_the_planes(tmp_path, planes):
+    made = SB.returning(tmp_path, more="".join(SB.ground_area(n) for n in SB.PLANES) if planes else "")
+    p, _ = fitted(tmp_path, made)
+    assert "GND@return" in p["met"]                       # before the route a plane without ground in the file is the router's to lay
+    SP.final(str(tmp_path / "fit.kicad_pcb"), made[1], str(tmp_path), p)
+    assert ("GND@return" in p["met"]) == planes and "VP" in p["met"]
+    assert planes or not SP.tightest(p["measured"]["GND@return"])["reached_mm"]

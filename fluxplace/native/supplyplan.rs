@@ -38,6 +38,7 @@ const ROUGH: usize = 10_000;   // and before that roughly, on blocks for a graph
 const FINE: usize = 4;          // blocks of more cells than this let through more than the cells in them: no final answer from them
 const MESH: usize = 80_000;    // a supply's finished copper is checked on blocks for a graph of this size
 const REACH_MM: f32 = 8.;       // the most room a pad keeps for its own supply
+const BACK_NET: &str = "@return";  // in the name the returns to a ground are measured under
 const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the input has no layer heights
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
-    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>,
+    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>, back: Vec<(usize, String, f32, f32, f32)>, back_tight: f32,
     planes: Vec<(usize, u8)>, plane_net: Vec<(usize, usize)>, ground: Option<usize>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
@@ -134,7 +135,7 @@ fn bar_mm2(a: f32, rise: f32) -> f32 { (a / (0.048 * rise.powf(0.44))).powf(1. /
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).expect("input");
     let f = |s: &str| s.parse::<f32>().unwrap();
-    let mut q = Input { grid: 0.1, gap: 0.2, rise: 10., plate: 0.02, ..Default::default() };
+    let mut q = Input { grid: 0.1, gap: 0.2, rise: 10., plate: 0.02, back_tight: 1., ..Default::default() };
     let mut id: HashMap<String, usize> = HashMap::new();
     let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
@@ -158,7 +159,9 @@ fn load(path: &str) -> Input {
             "PEAK" => if let Some(&n) = id.get(w[1]) { q.peaks.push((n, f(w[2]), f(w[3]))) },
             "HINT" => if let Some(&n) = id.get(w[1]) { q.hints.push((n, [f(w[2]), f(w[3])])) },
             "WIDER" => if let Some(&n) = id.get(w[1]) { q.wider.push((n, w[2].into(), f(w[3]).max(1.))) },
+            "TIGHT" if w[1].contains(BACK_NET) => q.back_tight = q.back_tight.max(f(w[2])),
             "TIGHT" => if let Some(&n) = id.get(w[1]) { q.tight.push((n, f(w[2]).max(1.))) },
+            "BACK" => if let Some(&n) = id.get(w[1]) { q.back.push((n, w[2].into(), f(w[3]), w.get(4).map_or(0., |x| f(x)), w.get(5).map_or(0., |x| f(x)))) },
             "PLANE" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) {
                 q.planes.push((l, w[2].as_bytes()[0]));
                 if let Some(&n) = w.get(3).and_then(|n| id.get(*n)) { q.plane_net.push((l, n)); if w[2] == "G" { q.nets[n].kind = b'G' } }
@@ -546,21 +549,77 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
 /// How far from a pad its current needs the board to itself: the room of the vias that take it to the other layers.
 fn fan_reach(amps: f32, per_via: f32) -> f32 { ((amps / per_via).sqrt() * 0.56 + 1.).clamp(2., REACH_MM) }
 
-/// The room beside the pads of every heavy supply stays its own on all layers, whichever supply is laid first.
-fn reserve(q: &Input, b: &mut Board, jobs: &[Job]) {
+/// The room beside the pads of every heavy supply stays its own on all layers, whichever supply is laid first; so does the
+/// room beside the ground pads that return a heavy current, for their barrels to the planes.
+fn reserve(q: &Input, b: &mut Board, jobs: &[Job], backs: &[Back]) {
+    let supplies = jobs.iter().flat_map(|j| j.terms.iter().map(move |t| (j.net, t.reach, &t.pads)));
     let mut near = vec![f32::MAX; b.g.n];
-    for j in jobs { for t in &j.terms {
-        let reach = t.reach;
-        for &p in &t.pads {
+    for (net, reach, pads) in supplies.chain(backs.iter().map(|k| (k.net, k.reach, &k.pads))) {
+        for &p in pads {
             let d = &q.pads[p];
             let (x0, y0, x1, y1) = b.g.window(d.bb, REACH_MM);
             for y in y0..=y1 { for x in x0..=x1 {       // beyond its reach a pad still keeps the others' rooms away from its side
                 let k = y * b.g.nx + x;
                 let far = dist(&d.poly, b.g.xy(k));
-                if far < near[k] { (near[k], b.keep[k], b.home[k]) = (far, if far < reach { (j.net + 1) as u16 } else { 0 }, p as u32) }
+                if far < near[k] { (near[k], b.keep[k], b.home[k]) = (far, if far < reach { (net + 1) as u16 } else { 0 }, p as u32) }
             } }
         }
-    } }
+    }
+}
+
+/// A current that leaves a part through its pads on a ground (BACK row) and the barrels that take it to the planes.  `why`:
+/// `-`, or why no barrel is asked: `hole` (a pin through the board reaches every plane itself), `no_pad`.
+#[derive(Clone)]
+struct Back { part: String, net: usize, layer: usize, pads: Vec<usize>, amps: f32, peak: (f32, f32), reach: f32, need: usize, vias: usize, why: &'static str }
+
+/// The pads of a part on a ground that need barrels: those on the outer layer of the first of them.
+fn ground_pads(q: &Input, part: &str, net: usize) -> Result<(usize, Vec<usize>), &'static str> {
+    let all: Vec<usize> = (0..q.pads.len()).filter(|&p| q.pads[p].part == part && q.pads[p].net == net).collect();
+    if all.is_empty() { return Err("no_pad") }
+    if all.iter().any(|&p| q.pads[p].hole > 0.) { return Err("hole") }
+    let layer = q.pads[all[0]].mask.trailing_zeros() as usize;
+    Ok((layer, all.into_iter().filter(|&p| q.pads[p].mask >> layer & 1 == 1).collect()))
+}
+
+/// The returns the input declares, heaviest first, each with the barrels its current and its peak ask.
+fn backs(q: &Input) -> Vec<Back> {
+    let per_via = via_amps(q.vh, q.plate, q.rise);
+    let mut all: Vec<Back> = q.back.iter().filter(|k| k.2 > 0.).map(|(net, part, amps, peak, secs)| {
+        let plain = (via_load(q, *amps, (*peak, *secs)) / per_via - 1e-3).ceil();     // by the current; a measurement asks a share more of whole barrels
+        let load = plain * per_via * q.back_tight;
+        let k = Back { part: part.clone(), net: *net, layer: 0, pads: vec![], amps: *amps, peak: (*peak, *secs), reach: fan_reach(load, per_via), need: 0, vias: 0, why: "-" };
+        match ground_pads(q, part, *net) {
+            Ok((layer, pads)) => Back { layer, pads, need: (load / per_via - 1e-3).ceil() as usize, ..k },
+            Err(why) => Back { why, ..k },
+        }
+    }).collect();
+    all.sort_by(|a, c| c.amps.total_cmp(&a.amps).then(a.part.cmp(&c.part)));
+    all
+}
+
+/// Step 4b, before any supply is laid: the barrels of every return stand in the room kept beside its ground pads, nearest
+/// the pads first, with ground on the pads' layer from the pads to the farthest of them.  The supplies go round both.
+fn returns(q: &Input, b: &mut Board, backs: &mut [Back]) {
+    for k in backs.iter_mut().filter(|k| k.need > 0) {
+        let (id, g) = ((k.net + 1) as u16, b.g.clone());
+        let bb = k.pads.iter().map(|&p| q.pads[p].bb).reduce(|a, c| [a[0].min(c[0]), a[1].min(c[1]), a[2].max(c[2]), a[3].max(c[3])]).unwrap();
+        let (x0, y0, x1, y1) = g.window(bb, REACH_MM);
+        let off = |at: P2| k.pads.iter().map(|&p| dist(&q.pads[p].poly, at)).fold(f32::MAX, f32::min);
+        let mine = |b: &Board, c: usize| b.keep[c] == id && k.pads.contains(&(b.home[c] as usize));
+        let mut sites: Vec<(f32, P2, usize)> = sites_in(b, (x0, y0, x1 - x0 + 1, y1 - y0 + 1)).into_iter().filter(|&(_, c)| mine(b, c)).map(|(p, c)| (off(p), p, c)).collect();
+        sites.sort_by(|a, c| a.0.total_cmp(&c.0).then(a.2.cmp(&c.2)));
+        let mut last = 0f32;
+        for (d, p, c) in sites {
+            if k.vias >= k.need { break }
+            if !via_legal(q, b, id, p) { continue }
+            stand_via(q, b, k.net, p, c);
+            (k.vias, last) = (k.vias + 1, d);
+        }
+        if k.vias == 0 { continue }
+        for c in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y * g.nx + x)) {
+            if mine(b, c) && free_for(b, id, k.layer, c) && off(g.xy(c)) <= last + q.vd { b.own[k.layer][c] = id }
+        }
+    }
 }
 
 /// Whether the net may have copper in cell `k` of layer `l`.
@@ -1614,7 +1673,7 @@ fn remedy(q: &Input, b: &Board, cell: f32, j: &Job, e: &Edge, out: &mut String) 
     let name = &q.nets[j.net].name;
     let (ta, tb) = (&j.terms[e.a], &j.terms[e.b]);
     let mut empty = statics(q, cell, Some(j.net));
-    reserve(q, &mut empty, std::slice::from_ref(j));
+    reserve(q, &mut empty, std::slice::from_ref(j), &[]);
     let e = &Edge { need: e.asked(), more: 1., ..e.clone() };      // every figure below is of the width the plan has to reach
     let mut best = e.clone();
     (best.got, best.margin) = (0., 1.);
@@ -1669,9 +1728,10 @@ fn main() {
     let q = load(&av[1]);
     let mut out = String::new();
     let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= HEAVY_A).collect();
-    if heavy.is_empty() || q.loops.is_empty() || !q.layers.iter().any(|l| l.kind == b'P') {
+    let asked: std::collections::BTreeSet<usize> = heavy.iter().copied().chain(q.back.iter().filter(|k| k.2 > 0.).map(|k| k.0)).collect();
+    if asked.is_empty() || q.loops.is_empty() || !q.layers.iter().any(|l| l.kind == b'P') {
         let why = if q.loops.is_empty() { "the board has no outline" } else { "the board has no plane layer" };
-        for &n in &heavy { let _ = writeln!(out, "MISSING net={} text={}:_nothing_is_planned", q.nets[n].name, why.replace(' ', "_")); }
+        for &n in &asked { let _ = writeln!(out, "MISSING net={} text={}:_nothing_is_planned", q.nets[n].name, why.replace(' ', "_")); }
         fs::write(&av[2], out + "TIME secs=0\n").unwrap();
         return
     }
@@ -1687,10 +1747,13 @@ fn main() {
         j.terms[ti].thru = !j.terms[ti].src && j.edges.iter().any(|e| e.a == ti);
     } }
     let mut base = statics(&q, cell, None);
+    let mut backs = backs(&q);
     let mut skip = vec![false; q.pads.len()];
     for j in &jobs { for t in &j.terms { for &p in &t.pads { skip[p] = true } } }
+    for k in &backs { for &p in &k.pads { skip[p] = true } }
     let kept = escapes(&q, &mut base, &skip);
-    reserve(&q, &mut base, &jobs);
+    reserve(&q, &mut base, &jobs, &backs);
+    returns(&q, &mut base, &mut backs);
     println!("supplyplan: {} supplies, grid {}x{} at {cell} mm, {kept} via places kept for small pads, {:.2} s", jobs.len(), base.g.nx, base.g.ny, t0.elapsed().as_secs_f32());
     // step 5: heaviest first; while a supply is short, the short ones go first and the best board stays
     let net_check = opt("network", 1.) > 0.;
@@ -1718,9 +1781,44 @@ fn main() {
     if stray > 0 { println!("supplyplan: {stray} cells of copper without a pad or via of their supply given back") }
     if net_check { check(&q, &mut board, &mut jobs) }
     report(&q, &board, cell, &jobs, &mut out);
+    report_returns(&q, &board, &backs, &mut out);
     let _ = writeln!(out, "TIME secs={:.2}", t0.elapsed().as_secs_f32());
     fs::write(&av[2], out).unwrap();
     println!("supplyplan: {} of {} supplies carry their current, {:.2} s", jobs.iter().filter(|j| !j.terms.is_empty() && !j.short()).count(), jobs.len(), t0.elapsed().as_secs_f32());
+}
+
+/// The cells and the outlines of a net's copper on one layer.
+fn copper_rows(q: &Input, b: &Board, net: usize, l: usize, out: &mut String) {
+    let (g, id, name) = (&b.g, (net + 1) as u16, &q.nets[net].name);
+    if !b.own[l].iter().any(|&o| o == id) { return }
+    for y in 0..g.ny {
+        let mut x = 0;
+        while x < g.nx {
+            if b.own[l][y * g.nx + x] != id { x += 1; continue }
+            let x0 = x;
+            while x < g.nx && b.own[l][y * g.nx + x] == id { x += 1 }
+            let _ = writeln!(out, "SROW {name} {} {y} {x0} {}", q.layers[l].name, x - 1);
+        }
+    }
+    for r in rings(g, &|x, y| b.own[l][y * g.nx + x] == id) {
+        let _ = writeln!(out, "SUPPLY {name} {} {} {}", q.layers[l].name, r.len(), r.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" "));
+    }
+}
+
+/// The returns as rows: the ground laid for them on the outer layers, and for each what it asks and what stands.
+fn report_returns(q: &Input, b: &Board, backs: &[Back], out: &mut String) {
+    let mut laid: Vec<(usize, usize)> = backs.iter().filter(|k| k.vias > 0).map(|k| (k.net, k.layer)).collect();
+    laid.sort();
+    laid.dedup();
+    for (net, l) in laid { copper_rows(q, b, net, l, out) }
+    let per_via = via_amps(q.vh, q.plate, q.rise);
+    for k in backs {
+        let limit = per_via * k.amps / (via_load(q, k.amps, k.peak) * q.back_tight).max(1e-6);
+        let at = k.pads.first().map_or([0.; 2], |&p| q.pads[p].c);
+        let plain = if k.need > 0 { (via_load(q, k.amps, k.peak) / per_via - 1e-3).ceil() as usize } else { 0 };      // before any measurement asked for more
+        let _ = writeln!(out, "RETURN part={} net={} layer={} at={:.2},{:.2} amps={:.3} peak_a={:.3} peak_s={:.3} need={} by_current={} vias={} via_limit={:.3} short={} why={}",
+                         k.part, q.nets[k.net].name, q.layers[k.layer].name, at[0], at[1], k.amps, k.peak.0, k.peak.1, k.need, plain, k.vias, limit, (k.vias < k.need) as u8, k.why);
+    }
 }
 
 /// The plan as rows: cells and outlines of the copper, vias, numbers of every branch and supply, and what to do where one is short.
@@ -1730,24 +1828,10 @@ fn report(q: &Input, b: &Board, cell: f32, jobs: &[Job], out: &mut String) {
     let g = &b.g;
     let _ = writeln!(out, "SGRID {} {:.4} {:.4} {} {}", g.h, g.o[0], g.o[1], g.nx, g.ny);
     for j in jobs {
-        let (name, id) = (&q.nets[j.net].name, (j.net + 1) as u16);
+        let name = &q.nets[j.net].name;
         for n in &j.notes { let _ = writeln!(out, "MISSING net={name} text={}", n.replace(' ', "_")); }
         if j.terms.is_empty() { continue }
-        for l in 0..q.layers.len() {
-            if !b.own[l].iter().any(|&o| o == id) { continue }
-            for y in 0..g.ny {
-                let mut x = 0;
-                while x < g.nx {
-                    if b.own[l][y * g.nx + x] != id { x += 1; continue }
-                    let x0 = x;
-                    while x < g.nx && b.own[l][y * g.nx + x] == id { x += 1 }
-                    let _ = writeln!(out, "SROW {name} {} {y} {x0} {}", q.layers[l].name, x - 1);
-                }
-            }
-            for r in rings(g, &|x, y| b.own[l][y * g.nx + x] == id) {
-                let _ = writeln!(out, "SUPPLY {name} {} {} {}", q.layers[l].name, r.len(), r.iter().map(|p| format!("{:.3} {:.3}", p[0], p[1])).collect::<Vec<_>>().join(" "));
-            }
-        }
+        for l in 0..q.layers.len() { copper_rows(q, b, j.net, l, out) }
         for v in b.vias.iter().filter(|v| v.0 == j.net) { let _ = writeln!(out, "SVIA {name} {:.4} {:.4}", v.1[0], v.1[1]); }
         for e in &j.edges {
             let layers: Vec<&str> = (0..q.layers.len()).filter(|&l| e.layers >> l & 1 == 1).map(|l| q.layers[l].name.as_str()).collect();

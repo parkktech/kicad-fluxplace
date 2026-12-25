@@ -222,6 +222,20 @@ def two_supplies(tmp_path):
     return make(tmp_path, body, (60, 41)), cons({"VP": ("U1", {"U2": 14.0}), "VQ": ("U3", {"U4": 9.0})})
 
 
+def returning(tmp_path, amps=12.0, pad=(6.0, 2.4), peak=None, walled=False, declared=True, hole=0.0, more=""):
+    """What U2 takes comes back through its one pad on the ground, of the size `pad`; a row on GND declares it (`peak`: amps
+    and seconds of its short case).  `walled`: vias may stand nowhere round that pad but in the gap to the supply's pad.
+    `hole`: the drill of that pad when it is a pin through the board.  `more`: what else is on the board."""
+    back = thru("3", 1.0 + pad[0] / 2, 0, "GND", pad[1], hole) if hole else PG.pad("3", 1.0 + pad[0] / 2, 0, "GND", *pad)
+    load = PG.fp("U2", 46, 15, [PG.pad("1", -3.6, 0, "VP", 6.0, 7.0), back])
+    x1, y = 47 + pad[0], pad[1] / 2 + 0.6
+    walls = keepout(46.6, 0.2, 59.8, 15 - y) + keepout(46.6, 15 + y, 59.8, 29.8) + keepout(x1 + 0.6, 15 - y, 59.8, 15 + y) if walled else ""
+    c = cons({"VP": ("U1", {"U2": amps})})
+    if declared:
+        c["dcdrop"].append(dict({"net": "GND", "from": "U2", "current_a": amps}, **({"peak_a": peak[0], "peak_s": peak[1]} if peak else {})))
+    return make(tmp_path, power("U1", 10, 15, "VP") + load + walls + more, (60, 30)), c
+
+
 # ---- boards on which a plan can look good and the filled copper is not (the measurement has to say so) ----
 
 def _pair(body, loads=None, amps=12.0):

@@ -60,6 +60,16 @@ Ground.  A plane is ground, or a supply's own, by the areas the board file has o
 `[flow.autoroute] ground_gives = ["In6.Cu"]` names it, and then only where its ground stays one piece.  lay() counts the ground
 on every such plane before and after, on KiCad's own fill: a piece more (`ground_cut`), area gone from a plane that is not named
 (`ground_taken`) or a supply under a pair (`supply_under_pair`) is a row in plan["fail"] and a FAIL line of report().
+
+Returns.  What comes back through the pads of a part on a ground is declared like a load: a `[[dcdrop]]` row with `net` = that
+ground, `from` = the part (and `to`, where it is one part, the part the current leaves the board through), `current_a`, and
+for a short case `peak_a` with `peak_s` in the same row.  Before any supply is laid the engine stands the barrels this current
+asks beside those pads, down to the planes, with ground on the pads' layer between them (plan["returns"]: asked and standing);
+a pin through the board asks none.  The measurement then judges each return like a supply, from the planes through the barrels
+to the pads, under the name `GROUND@return` (with the seconds of its peak behind it): width and the current of every barrel.
+Barrels that do not all find room are a row in plan["fail"].  A return is never guessed: a part that takes more from the heavy
+supplies than it gives on, with pads on a ground and no such row, is named in plan["open_returns"] and in report(), and no
+barrel is sized for it; `current_a = 0` in its row says that its current leaves through other pins.
 """
 import hashlib
 import math
@@ -222,7 +232,69 @@ def _terminals(board, cons, layers=None):
         if total and given > total * 1.01 + 0.05:
             doubts.append((name, f"the declared loads take {given:.2f} A together, above the {total:.2f} A of the supply: one of the figures is wrong"))
         drawn[net] = draws
-    return rows, notes, {"currents": named, "doubts": doubts + _overfed(cons, rails, feeds, drawn, word)}
+    back, said = _returns(cons, word)
+    return rows + back, notes, {"currents": named + said, "doubts": doubts + _overfed(cons, rails, feeds, drawn, word),
+                                "open_returns": _open_returns(cons, (ctx or {}).get("b"), rails, feeds, drawn)}
+
+
+RETURN = "@return"                                        # in the name a ground's returns are measured under
+
+
+def _declared_returns(cons):
+    """{(ground, part): [amps, peak, seconds]} of the [[dcdrop]] rows on a ground: what returns through the pads of the part
+    a row comes `from`, and of the one part it goes `to`."""
+    from .autoroute import is_ground
+    back = {}
+    for d in (cons or {}).get("dcdrop") or []:
+        amps = _number(d.get("current_a")) if isinstance(d, dict) else None
+        if amps is None or amps < 0 or not is_ground(str(d.get("net") or "")):
+            continue
+        to = d["to"] if isinstance(d.get("to"), list) else [d.get("to")]
+        for ref in sorted({str(t).split(".")[0] for t in [d.get("from")] + (to if len(to) == 1 else []) if t}):
+            k = back.setdefault((d["net"], ref), [0.0, 0.0, 0.0])
+            k[0], k[1], k[2] = k[0] + amps, k[1] + max(amps, _number(d.get("peak_a")) or 0.0), max(k[2], _number(d.get("peak_s")) or 0.0)
+    return back
+
+
+def _returns(cons, word):
+    """-> (BACK rows: ground, part, the current that lasts, its peak and the seconds of it; a `current` line for each)."""
+    rows, said = [], []
+    for (net, ref), (amps, top, secs) in sorted(_declared_returns(cons).items()):
+        short = top > amps * 1.001
+        if amps > 0:
+            rows.append(f"BACK {word.get(net, net)} {ref.replace(' ', '_')} {amps:.4f} {top if short else 0:.4f} {secs if short else 0:.4f}")
+        said.append((word.get(net, net), f"{ref} returns {amps:g} A through its pads ([[dcdrop]] row on {net})"
+                     + (f", {top:g} A for {secs:g} s" if short and secs > 0 else ", its peak without peak_s: sized as a current that lasts" if short else "")))
+    return rows, said
+
+
+def _open_returns(cons, b, rails, feeds, drawn):
+    """[(ground, text)]: the parts that take HEAVY_A or more from the heavy supplies beyond what they give on (or give more than
+    they take), have pads on a ground, none of them through the board, and no declared return."""
+    from .autoroute import is_ground
+    if b is None:
+        return []
+    flow = {}
+    for net, draws in drawn.items():
+        for ref, a in draws.items():
+            flow.setdefault(ref, [0.0, 0.0])[0] += a or 0.0
+        for ref in feeds.get(net) or []:
+            flow.setdefault(ref, [0.0, 0.0])[1] += (rails[net]["current_a"] or 0.0) / len(feeds[net])
+    told = {ref for _, ref in _declared_returns(cons)}
+    odd = {ref: io for ref, io in flow.items() if abs(io[0] - io[1]) >= HEAVY_A and ref not in told}
+    on, holed = {}, set()
+    for p in b.GetPads():
+        ref = p.GetParentFootprint().GetReference()
+        if ref in odd and is_ground(p.GetNetname()):
+            on.setdefault(ref, p.GetNetname())
+            holed |= {ref} if p.HasHole() else set()
+    words, out = net_words(b.GetNetsByName().keys()), []
+    for ground in sorted(set(on.values())):
+        parts = [f"{ref} (takes {odd[ref][0]:g} A, gives {odd[ref][1]:g} A)" for ref in sorted(on) if on[ref] == ground and ref not in holed]
+        if parts:
+            out.append((words[ground], f"what returns through the pads of {', '.join(parts)} is not declared: no barrel is sized for it; "
+                        f"a [[dcdrop]] row on {ground} with from = the part and current_a says it (0: it leaves through other pins)"))
+    return out
 
 
 def _stated(cons, net, r):
@@ -356,7 +428,7 @@ def _fields(words):
 def read(path):
     """The engine's answer as a dict."""
     p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "ground": [], "secs": 0.0,
-         "roles": {}, "ground_measured": [], "fail": []}
+         "roles": {}, "ground_measured": [], "fail": [], "returns": []}
     num = lambda d, keys: {k: (float(v) if k in keys else v) for k, v in d.items()}      # noqa: E731
     with open(path) as f:
         for line in f:
@@ -394,6 +466,10 @@ def read(path):
             elif w[0] == "GROUND":
                 d = _fields(w[1:])
                 p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"]), "loose": int(d.get("loose", 0))})
+            elif w[0] == "RETURN":
+                d = num(_fields(w[1:]), ("amps", "peak_a", "peak_s", "via_limit"))
+                p["returns"].append(dict(d, need=int(d["need"]), by_current=int(d["by_current"]), vias=int(d["vias"]), short=d["short"] == "1",
+                                         at=tuple(float(v) for v in d["at"].split(","))))
             elif w[0] == "TIME":
                 p["secs"] = float(_fields(w[1:])["secs"])
     p["short"] = sorted(n for n, d in p["nets"].items() if d["short"])
@@ -405,9 +481,9 @@ def read(path):
 def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     """Plan the heavy supplies of the router input `txt` (made from `board`).  `hints`: (net, x, y) places where a check found the
     copper too hot or too narrow; the branch there gets more.  `asks`: what a measurement found short (see asks()).  -> the plan (see read); None when there is nothing to plan (no
-    heavy supply, no compiler).  A heavy supply that could not be planned is in the plan's "missing" with the reason."""
+    heavy supply and no declared return, no compiler).  A heavy supply that could not be planned is in the plan's "missing" with the reason."""
     exe = binary()
-    if not exe or not heavy(cons):
+    if not exe or not (heavy(cons) or any(k[0] > 0 for k in _declared_returns(cons).values())):
         return None
     rows, notes, told = _terminals(board, cons)
     word = board_words(board)
@@ -429,9 +505,11 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     said = set(p["missing"])
     p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(word.get(n, n), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
+    p["missing"] += [(r["net"], f"a return of {r['amps']:g} A is declared for {r['part']}, which has no pad on {r['net']}")
+                     for r in p["returns"] if r["why"] == "no_pad"]
     p["moves"], p["held"] = free_moves(p["moves"], held_parts(board, cons) if p["moves"] else ())
     write_moves(p, os.path.join(work, "supplymoves.txt"))
-    return p if p["nets"] or p["missing"] else None
+    return p if p["nets"] or p["missing"] or p["returns"] else None
 
 
 def router_rows(p):
@@ -595,7 +673,10 @@ def judge_rows(board, cons, plan=None, nets=None):
     from . import power as PW
     word = board_words(board)
     rails = {n: r for n, r in heavy(cons).items() if nets is None or word.get(n, n) in nets}
-    shapes, names, board_rule = copper(board, rails)
+    back = _return_groups(plan, nets)
+    grounds = {r["net"] for rs in back.values() for r in rs}
+    shapes, names, board_rule = copper(board, list(rails) + [n for n, w in word.items() if w in grounds])
+    shapes, earth = [r for r in shapes if r.split()[1] not in grounds], [r for r in shapes if r.split()[1] in grounds]
     oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
     if blank:
@@ -608,7 +689,64 @@ def judge_rows(board, cons, plan=None, nets=None):
     ends, notes, _ = _terminals(board, cons)
     mine = {word.get(n, n) for n in rails}
     ends = [r for r in ends + (_sets(plan) if plan else []) if r.split()[1] in mine]
+    planes = [n for n in names if plan and plan["roles"].get(n) in ("G", "R")]
+    for name, rs in sorted(back.items()):
+        head, body = _return_rows(name, rs, [r for r in earth if r.split()[1] == rs[0]["net"]], names, planes, not plan.get("routed"))
+        rows, ends = rows + head, ends + body
     return rows + ends + shapes, {}, {n: why for n, _, why in reversed(notes) if why and n in mine}
+
+
+def _return_name(r):
+    """The name the return `r` of a plan is measured under: one for each ground and each length of a peak."""
+    return r["net"] + RETURN + (f"{r['peak_s']:g}s" if r["peak_a"] > r["amps"] and r["peak_s"] > 0 else "")
+
+
+def _return_groups(plan, nets=None):
+    """{name: the returns of the plan measured under it}; only the names in `nets` when given."""
+    groups = {}
+    for r in (plan or {}).get("returns") or []:
+        if r["need"] and (nets is None or _return_name(r) in nets):
+            groups.setdefault(_return_name(r), []).append(r)
+    return groups
+
+
+def _return_rows(name, rs, earth, names, planes, whole=True):
+    """The measurement's rows for the returns `rs` of one ground, as a supply turned round: the ground planes are its source
+    (one part PLANE with a pad at every barrel on every ground plane it meets: the planes carry what the barrels bring), the
+    parts are its loads, its copper is the ground outside the planes, every barrel of the ground and the parts' pads on it.
+    A barrel meets a plane where the ground filled there holds its centre.  `whole`: a plane without a ground area in the file
+    is the one the router lays whole; on a routed board it is no plane.  `earth`: the rows of that ground's copper.
+    -> (the NET row, the others)."""
+    parts, tops = {r["part"] for r in rs}, [max(r["peak_a"], r["amps"]) for r in rs]
+    ends = [f"SRC {name} PLANE"] + [f"LOAD {name} {r['part']} {r['amps']:.4f}" + (f" {top:.4f}" if top > r["amps"] else "") for r, top in zip(rs, tops)]
+    if sum(tops) > sum(r["amps"] for r in rs):
+        ends.append(f"PEAK {name} {sum(tops):.4f} {rs[0]['peak_s']:.4f}")
+    body, filled = [], {}
+    for w in (r.split() for r in earth):
+        if w[0] == "POLY" and w[2] in planes:
+            filled.setdefault(w[2], []).append(_unflat(w[3:]))
+    meets = lambda n, x, y: whole and n not in filled or any(_within(f[0], x, y) and not any(_within(h, x, y) for h in f[1:]) for f in filled.get(n, ()))    # noqa: E731
+    for i, w in enumerate(r.split() for r in earth):
+        if w[0] in ("POLY", "SEG") and w[2] not in planes or w[0] == "PAD" and w[2] in parts:
+            body.append(" ".join([w[0], name] + w[2:]))
+        elif w[0] == "VIA":
+            body.append(" ".join([w[0], name] + w[2:]))
+            x, y, h = float(w[2]), float(w[3]), float(w[4]) / 2
+            ring = _flat([[(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)]])
+            body += [f"PAD {name} PLANE v{i}.{i} {n} 0.0000 {x:.4f} {y:.4f} {ring}"
+                     for n in names[names.index(w[6]):names.index(w[7]) + 1] if n in planes and meets(n, x, y)]
+    return [f"NET {name} {sum(r['amps'] for r in rs):.4f}"], ends + body
+
+
+def _unflat(words):
+    """The rings of a POLY row (see _flat): the outline, then its holes."""
+    rings, i = [], 0
+    while i < len(words):
+        n = int(words[i])
+        v = [float(t) for t in words[i + 1:i + 1 + 2 * n]]
+        rings.append(list(zip(v[0::2], v[1::2])))
+        i += 1 + 2 * n
+    return rings
 
 
 def judge(board, cons, work, plan=None, nets=None):
@@ -693,11 +831,15 @@ def _pieces(fill, barrels):
 def _lift(b, p):
     """Take the areas and vias of the plan `p` off the loaded board `b`."""
     import pcbnew
-    nets = {net for net, _, _ in p["areas"]}
+    nets = {net for net, _, _ in p["areas"]} & set(p["nets"])
+    laid = {(net, layer, len(pts)) + tuple(round(v, 2) for v in pts[0]) for net, layer, pts in p["areas"]}     # a ground has areas of its own
     at = {(net, round(x, 3), round(y, 3)) for net, x, y in p["vias"]}
     words = net_words(b.GetNetsByName().keys())
     word = lambda item: words.get(item.GetNetname())                                              # noqa: E731
-    gone = [z for z in b.Zones() if not z.GetIsRuleArea() and word(z) in nets]
+    def first(z):                                         # noqa: E306
+        o = z.Outline().Outline(0)
+        return (word(z), z.GetLayerName(), o.PointCount(), round(pcbnew.ToMM(o.CPoint(0).x), 2), round(pcbnew.ToMM(o.CPoint(0).y), 2))
+    gone = [z for z in b.Zones() if not z.GetIsRuleArea() and (word(z) in nets or z.Outline().OutlineCount() and first(z) in laid)]
     gone += [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and
              (word(t), round(pcbnew.ToMM(t.GetPosition().x), 3), round(pcbnew.ToMM(t.GetPosition().y), 3)) in at]
     for item in gone:
@@ -770,7 +912,21 @@ def _ground_verdict(p, before, after):
             fail.append({"kind": "ground_taken", "layer": layer, "nets": took, "limit": was["mm2"], "value": now["mm2"],
                          "text": f"{', '.join(took)} took {was['mm2'] - now['mm2']:.0f} of {was['mm2']:.0f} mm2 of the ground on {layer}, "
                                  "which [flow.autoroute] ground_gives does not name"})
-    return rows, fail
+    return rows, fail + _return_fails(p)
+
+
+def _asked(r):
+    """The barrels a return asks, in words: by its current, and where the measurement found them sharing it unevenly, by that."""
+    return f"{r['by_current']} barrels" + (f" by its current, {r['need']} as they measured to share it," if r["need"] > r["by_current"] else "")
+
+
+def _return_fails(p):
+    """A FAIL finding for every return whose barrels did not all find room beside its pads."""
+    return [{"kind": "return_short", "layer": r["layer"], "nets": [r["net"]], "limit": r["need"], "value": r["vias"], "at": r["at"],
+             "text": f"{r['amps']:g} A return through the pads of {r['part']} on {r['net']}"
+                     + (f" ({r['peak_a']:g} A for {r['peak_s']:g} s)" if r["peak_a"] > r["amps"] else "")
+                     + f": {_asked(r)} to the planes are asked beside them on {r['layer']}, {r['vias']} find room"}
+            for r in p.get("returns") or [] if r["short"]]
 
 
 STEP_MM = 0.25                                            # a pair's way is looked at every so far
@@ -854,8 +1010,15 @@ def report(p):
                      + (f" ({g['pieces_after'] - 1 - g['loose_after']} cut off and held by a via or a pad, {g['loose_after']} hanging on nothing)"
                         if g["pieces_after"] > 1 else "") + ", as KiCad fills it")
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
+    for r in p.get("returns") or []:
+        lines.append(f"return {r['part']}: {r['amps']:g} A to {r['net']}" + (f", peak {r['peak_a']:g} A for {r['peak_s']:g} s" if r["peak_a"] > r["amps"] else "")
+                     + (f", {_asked(r)} asked beside its pads on {r['layer']}, {r['vias']} stand" + (" SHORT" if r["short"] else "")
+                        if r["why"] == "-" else ", its pins go through the board to every plane: no barrel asked" if r["why"] == "hole" else ", no pad there"))
     for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
-        lines += [f"supply {net}: nothing planned", f"  measured on the copper: {_verdict(p['measured'][net])}"]
+        ground, turned, secs = net.partition(RETURN)
+        lines += [f"returns to {ground}{' with a peak of ' + secs[:-1] + ' s' if secs else ''}:" if turned else f"supply {net}: nothing planned",
+                  f"  measured on the copper: {_verdict(p['measured'][net])}"]
+    lines += [f"open return {net}: {text}" for net, text in p.get("open_returns") or []]
     lines += [f"current {net}: {text}" for net, text in p.get("currents") or []]
     lines += [f"WARN {net}: {text}" for net, text in p.get("doubts") or []]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
@@ -910,6 +1073,7 @@ def final(board, cons, work, p, clearance=0.2):
     is now, the ground counted with and without the plan's copper, every pair looked under.  -> p, with "measured", "met",
     "ground_measured" and "fail" of this board."""
     judged = sorted(n for n, r in p["roles"].items() if r in ("G", "R"))
+    p["routed"] = True                                    # a return reaches a plane only where this board has ground
     judge(board, cons, work, p)
     p["ground_measured"], p["fail"] = _ground_verdict(p, ground(board, judged, clearance, without=p), ground(board, judged, clearance))
     p["fail"] += under_pairs(board, cons, p["roles"])
@@ -973,7 +1137,7 @@ def asks(p):
     into = {(e["net"], e["to"]): e for e, _ in _behind(p)}
     for net, m in (p.get("measured") or {}).items():
         if m.get("via_over") and m.get("via_limit"):
-            tight[net] = round(tight.get(net, 1.0) * m["via_max"] / m["via_limit"] * LOST, 4)
+            tight[net] = round(max(tight.get(net, 1.0), _standing(p, net)) * m["via_max"] / m["via_limit"] * LOST, 4)
         for s in (s for s in m["sets"] if s["reached_mm"] < s["need_mm"]):
             e, had = ends.get((net,) + tuple(sorted(s["loads"]))), None
             if e:
@@ -984,6 +1148,13 @@ def asks(p):
                 lost = had / max(s["reached_mm"], had / WIDEST)
                 wider[(net, e["to"])] = round(min(WIDEST, max(wider.get((net, e["to"]), 1.0), lost * LOST)), 4)
     return {"wider": wider, "tight": tight}
+
+
+def _standing(p, name):
+    """How many times the barrels its current asks stand for the returns measured as `name` (1 for a supply): a return is asked
+    in whole barrels, so the next ask counts from those that stand and is always at least one more."""
+    rs = _return_groups(p).get(name) or []
+    return max([r["vias"] / r["by_current"] for r in rs if r["by_current"]] or [1.0])
 
 
 def lack(p):
@@ -1000,7 +1171,9 @@ def _changed(p, q):
     """The supplies whose areas or vias differ between two plans."""
     def shape(x, net):                                    # noqa: E306
         return sorted(a for a in x["areas"] if a[0] == net), sorted(v for v in x["vias"] if v[0] == net)
-    return sorted(n for n in set(p["nets"]) | set(q["nets"]) if shape(p, n) != shape(q, n))
+    back = {n: rs[0]["net"] for x in (p, q) for n, rs in _return_groups(x).items()}
+    return sorted([n for n in set(p["nets"]) | set(q["nets"]) if shape(p, n) != shape(q, n)]
+                  + [n for n, ground in back.items() if shape(p, ground) != shape(q, ground)])
 
 
 def _again(p, n, txt, board, cons, work, out, log, clearance, opts):
