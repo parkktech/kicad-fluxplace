@@ -376,7 +376,7 @@ def weights(cons, names):
     from . import power as PW
     rows = [r for r in ((cons or {}).get("stackup") or {}).get("layers") or [] if isinstance(r, dict) and r.get("type", "copper") == "copper"]
     said = {r.get("name"): _number(r.get("weight_oz")) for r in rows}
-    outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), names)
+    outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), len(names))
     oz = {n: said[n] if said.get(n) and said[n] > 0 else None for n in names}
     blank = [n for n in names if oz[n] is None]
     oz.update({n: outer if n in (names[0], names[-1]) else inner for n in blank})

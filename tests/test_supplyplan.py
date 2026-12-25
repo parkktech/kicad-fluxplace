@@ -1322,3 +1322,12 @@ def test_a_return_whose_ground_has_no_plane_says_so(tmp_path):
     SP.final(str(tmp_path / "fit.kicad_pcb"), made[1], str(tmp_path), p)                         # a routed board: no ground on the planes of this file
     assert "GND@return" not in p["met"]
     assert "  no barrel of these returns ends on a plane of GND: no plane layer holds this ground where they stand" in SP.report(p)
+
+
+def test_the_copper_weight_is_read_with_a_fab_profile():
+    """the profile is looked up by the number of layers; handing it their names stopped every board that names a profile."""
+    from fluxplace import supplyplan as SP
+    names = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    for profile in ("jlcpcb-standard", ["pcbway-standard", "jlcpcb-standard"]):
+        oz, notes = SP.weights({"fab": {"profile": profile}}, names)
+        assert set(oz) == set(names) and all(v > 0 for v in oz.values()) and notes
