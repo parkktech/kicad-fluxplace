@@ -2034,6 +2034,7 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     iss = LGL.Legal(Bn, cons, MD.fixed_set(Bn, cons)).issues()
     res["legality"] = {k: len(v) for k, v in iss.items()}
     res["legality_new"] = LG.new_issues(iss, base_in)
+    res["legality_new"]["off the board"] = LG.off_board(Bn)      # also when the input had them there
     res["construct_failed"] = sorted(P.noseat)
     try:                                         # crossings and wire length of the board that is written (and of the input), not of the search's model
         res["source"], res["annealed"] = measured(path_g, cons, spec), measured(out_path, cons, spec)
