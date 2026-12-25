@@ -1343,3 +1343,28 @@ def test_planned_traces_of_a_board_are_the_start_of_its_laying(tmp_path):
     ys = [float(ln.split()[4]) for ln in open(tmp_path / "autoroute.sol") if ln.startswith("SEG ")]
     assert r["status"] == "ran" and clean(r) and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
     assert min(ys) == pytest.approx(4, abs=0.06) and violations(out) == ({}, 0)
+
+
+def crossed():
+    """Two nets without vias whose pads stand crosswise at the board edges, where nothing passes behind a pad, and a plain net."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10, 10, 20, 20)}"]
+    for net, ends in (("A", ((1, 10), (19, 10))), ("B", ((10, 1), (10, 19)))):
+        t += [f"NET {net} S 0.2 0.2 0 - 0 0 0 0 0 0"] + [f"PAD {net}{i} 1 {net} 1 0 0 {x} {y} {rect(x, y, 0.8, 0.8)}" for i, (x, y) in enumerate(ends)]
+    t += ["NET C S 0.2 0.2 0 - 0", f"PAD C0 1 C 1 0 0 4 4 {rect(4, 4, 0.6, 0.6)}", f"PAD C1 1 C 1 0 0 16 16 {rect(16, 16, 0.6, 0.6)}"]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_two_nets_laid_first_that_must_cross_leave_one_open_and_a_board(tmp_path):
+    """Neither passes the other without a via and neither may have one. Both stayed laid across each other to the end: a rule
+    error, "not clean", no board. One is taken up, left open, counted and named; the other and the plain net are laid. The same
+    through the method, for two RF nets of a board: a board with one connection left, not none at all."""
+    r, _, vias = engine(tmp_path, crossed())
+    kept = {n for n in "AB" if segs(tmp_path, n)}
+    assert r["conflicts"] == r["rule_errors"] == 0 and r["sealed"] == r["open"] == 1 and len(kept) == 1 and segs(tmp_path, "C"), r
+    lost = ({"A", "B"} - kept).pop()
+    assert [n for n in r["notes"] if n.startswith(f"sealed {lost} ") and "at most 0 vias" in n] and not vias["A"] + vias["B"], r["notes"]
+    body = "".join(PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w=0.8, h=0.8)]) for ref, net, x, y in
+                   (("R1", "ANT", 1, 10), ("R2", "ANT", 19, 10), ("R3", "LO", 10, 1), ("R4", "LO", 10, 19)))
+    r, out, _ = run(rules(make(tmp_path, body, (20, 20), layers=2)), tmp_path, dict(cons(), rf={"nets": ["ANT", "LO"], "max_vias": 0}))
+    assert r["status"] == "partial" and r["sealed"] == r["open"] == 1 and r["conflicts"] == 0 and os.path.exists(out), r

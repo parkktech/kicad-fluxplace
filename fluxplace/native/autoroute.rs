@@ -333,11 +333,18 @@ fn perimeter(p: &[P2]) -> f32 { (0..p.len()).map(|a| { let (u, v) = (p[a], p[(a 
 fn parea(p: &[P2]) -> f32 { (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1) % p.len()]); a[0] * b[1] - b[0] * a[1] }).sum::<f32>().abs() / 2. }
 
 /// Nets with layers of their own or a limit of vias (RF) are laid first, among themselves, and stay: the others go around them.
+/// One that cannot be laid beside the others of its kind is left open.
 fn ruled_first(e: &mut Eng, us: &mut [Unit], threads: usize, iters: usize, until: Instant) {
     let ruled = |u: &Unit| !u.plane && !u.fixed && u.mate == usize::MAX && (u.cap.is_some() || u.lay != 0);
     let at: Vec<usize> = (0..us.len()).filter(|&i| ruled(&us[i])).collect(); if at.is_empty() { return }
     let pres = e.pres; let mut first: Vec<Unit> = at.iter().map(|&i| us[i].clone()).collect();
     e.negotiate(&mut first, threads, iters, u64::MAX, until, "ruled", None); e.pres = pres;
+    // two of them that cannot both be laid within their rules: the one with the most places in conflict is taken up and stays open,
+    // counted and named with the nets without a way, until the rest lies free. A conflict left here would stand to the end.
+    while let Some((_, i)) = (0..first.len()).map(|i| (e.clash(&first[i], false), i)).max().filter(|w| w.0 > 0) {
+        let u = &mut first[i]; e.count(u, false);
+        u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); u.sealed = 3;
+    }
     for h in e.hist.iter().chain(e.hv.iter()) { h.store(0, Relaxed) }
     for (i, u) in at.into_iter().zip(first) { us[i] = Unit { stay: true, ..u } }
 }
