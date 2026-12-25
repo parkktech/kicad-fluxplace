@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;
   its heat is graded against the rating, and the parts behind it at the clamp's hot upper voltage. Without the facts it fails as before.
