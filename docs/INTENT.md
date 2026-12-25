@@ -24,6 +24,7 @@ Names below are examples.
 edge_gap_mm = 1.0        # how far from the outline still counts as "on the edge"
 plug_mm = 5.0            # default depth kept clear in front of a part that faces out
 lead_protrusion_mm = 1.5 # how far through-hole leads reach into a height-limited region on the OTHER side
+contradictions = "refuse" # rules that no placement can meet together stop the placer before it starts ("warn": reported only)
 near_gap_mm = 1.5        # pad-to-pad room left when an IC is seated next to its hard `near` partner (escape room)
 
 [[intent.edge]]          # part(s) on an outline edge
@@ -109,6 +110,12 @@ crystals, test points and mounting hardware are not connectors):
 
 ## How it is honoured
 
+0. **Rules that exclude each other are refused before anything is placed** (`contradict.find`; `fluxplace intent` lists them too): a
+   part with an explicit coordinate that stands in a hard room which excludes it, or outside the hard room it must be in; a part
+   whose hard keep-in room has no free place left for it between the rooms that exclude it; hard `near` distances that cannot
+   reach between two parts with explicit coordinates; a hard `near` below a hard `away` of the same pair. Each is proven from the
+   geometry alone, so there is no false alarm: change one of the rules that are named. A height nobody gave is not counted here
+   (the gate asks for it).
 1. **Hard intent is seated first, then held** (`intent.prepare`, run by `floorplan` and `place --strategy routable` before the
    search): rigid groups, hard `near` chains that start at a held part, edge parts (largest first, each with its support
    parts), the remaining hard `near` (no held member: the parts become one rigid body the floorplan moves as a block).

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
+  written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
+  distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.
+- `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
 - Changed: a `[[dcdrop]]` row whose `net` is a ground (`from` = a part, `current_a` above 0) now also declares the current that returns
   through the pads of that part. The supply plan (`fluxplace/supplyplan.py`) stands the barrels this current asks beside those pads, down to
   the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
