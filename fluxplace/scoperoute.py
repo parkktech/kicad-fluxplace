@@ -204,10 +204,10 @@ def items(sol, names):
     return out
 
 
-def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None):
+def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None, keep=False):
     """The scope of `board` (read only) laid by the engine.
     -> {"status": "ran" (every connection of the scope made) | "partial" | "not clean" (the engine's own check found a rule error:
-        no items) | "off" | "not applicable" | "no Rust compiler", the engine's numbers, items, ripped, free, skipped}."""
+        no items; with `keep` they are given all the same, for a caller that uses a part of them and checks it itself) | "off" | "not applicable" | "no Rust compiler", the engine's numbers, items, ripped, free, skipped}."""
     import tempfile
     cfg = AR.config(cons)
     if not cfg.get("enable"):
@@ -223,7 +223,7 @@ def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, bu
         return {"status": "not applicable", "why": s["refuse"]}
     s.update(free=sorted(sc["free"]), skipped=sc["skipped"], ripped=sc["ripped"])
     if s["conflicts"] or s["rule_errors"]:
-        return dict(s, items=[], status="not clean")
+        return dict(s, items=s["items"] if keep else [], status="not clean")
     return dict(s, status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
 
 

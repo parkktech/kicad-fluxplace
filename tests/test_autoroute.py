@@ -1736,3 +1736,60 @@ def test_a_pad_on_an_outer_layer_only_shuts_a_spoke_at_the_clearance_of_that_lay
     assert clean(r) and no_fill(tmp_path, "F.Cu") == [] and vias["GND"] == 2, (r, vias)
     r, _, vias = engine(tmp_path, beside(0.15))
     assert clean(r) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)] and vias["GND"] == 3, (r, vias)
+
+
+@needs_rust
+def test_a_pin_the_fixed_copper_shuts_in_is_said_and_a_movable_one_is_not(tmp_path):
+    """walled() asks what no router can make: a pin inside a ring of locked copper, not one inside a ring that is laid again."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    ring = [(4.2, 4.2), (5.8, 4.2), (5.8, 5.8), (4.2, 5.8), (4.2, 4.2)]
+    body = one("R1", 5, 5, "SIG") + one("R2", 12, 5, "SIG") + one("R3", 5, 4.2, "W") + one("R4", 12, 8, "W")
+    for lock in ("(locked yes) ", ""):
+        wall = "".join(f'(segment (start {a} {b}) (end {c} {d}) (width 0.2) {lock}(layer "{la}") (net "W"))\n'
+                       for (a, b), (c, d) in zip(ring, ring[1:]) for la in ("F.Cu", "B.Cu"))
+        b = make(tmp_path, body + wall, (16, 10), layers=2)
+        assert AR.walled(b, cons()) == ({"SIG"} if lock else set())
+        assert AR.walled(b, cons(), out=["SIG"]) == set()
+
+
+@needs_rust
+def test_an_rf_net_is_laid_at_its_very_width(tmp_path):
+    """0.178 mm for 50 ohm was laid as 0.2 mm, the next step of the width ladder, and no longer fitted between its neighbours."""
+    c = cons()
+    b = crossing(tmp_path)
+    txt, sol = str(tmp_path / "in.txt"), str(tmp_path / "out.sol")
+    AR.export(b, txt, c)
+    with open(txt) as f:
+        rows = [ln.split() for ln in f]
+    for w in rows:
+        if w[:2] == ["NET", "A"]:
+            w[3:] = ["0.2780", *w[4:9], "0", "0", "2", "3"]                              # at most 2 vias, on both layers
+    with open(txt, "w") as f:
+        f.write("\n".join(" ".join(w) for w in rows) + "\n")
+    AR.solve(txt, sol, AR.config(c))
+    with open(sol) as f:
+        assert {w[7] for w in map(str.split, f) if w[:2] == ["SEG", "A"]} == {"0.2780"}
+
+
+@needs_rust
+def test_twins_with_the_same_ends_do_not_take_the_same_way_for_ever(tmp_path):
+    """Twins at one corner settle within a few rounds. A guard only: the older engine passes it too. The fault (two nets on one way
+    for 70 mm, laid at the same moment round after round) was seen and measured on a crowded real board, see the ledger."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    body, wall = "", ""
+    for i in range(24):                                  # 24 lanes, in each two nets that both want the inner corner of one gap
+        y = 2 + 3.0 * i
+        body += "".join(one(f"{s}{i}{k}", x, y + 0.6 * k, f"N{i}{k}") for s, x in (("L", 3), ("R", 57)) for k in (0, 1))
+        wall += "".join(f'(segment (start 30 {y - 0.9:.2f}) (end 30 {y + 0.75:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n'
+                        f'(segment (start 3 {y - 0.9:.2f}) (end 57 {y - 0.9:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n' for la in ("F.Cu", "B.Cu"))
+    b = make(tmp_path, body + one("W1", 30, 1.1, "W") + one("W2", 40, 1.1, "W") + wall, (60, 76), layers=2)
+    r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 40}}))
+    assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 30
+
+
+def test_a_declared_pair_without_an_underscore_is_laid_as_a_pair(tmp_path):
+    """LINK_RXP / LINK_RXN under [pairs.LINK_] went to the engine as two nets of their own and came back with uneven legs."""
+    b = make(tmp_path, PG.two("R1", 3, 3, "LINK_RXP", "LINK_RXN") + PG.two("R2", 12, 3, "LINK_RXP", "LINK_RXN"), (16, 8), layers=2)
+    for c, mate in ((cons(), "-"), (dict(cons(), pairs={"LINK_": {"gap_mm": 0.25}}), "LINK_RXN")):
+        _, rows = lines(b, tmp_path, c, "NET")
+        assert next(w[6] for w in rows if w[1] == "LINK_RXP") == mate
