@@ -173,7 +173,7 @@ struct Eng { seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2
     hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU32>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, land: Vec<Vec<u16>>, neck: Vec<Vec<u8>>, land0: Vec<Vec<u16>>, lower: Vec<usize>, slim: Vec<usize>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>,
     /// the via sizes on the board (half via, half drill), the size each net takes, and per size the maps `sv`, `ov`, `oh` and the
     /// discs: `dtv[v][b]` a via of size v against a track of class b, `dvv[a][b]` and `dvh[a][b]` via against via and hole against hole
-    vcl: Vec<(f32, f32)>, nvk: Vec<usize>, dtv: Vec<Vec<Vec<(i32, i32)>>>, dvv: Vec<Vec<Vec<(i32, i32)>>>, dvh: Vec<Vec<Vec<(i32, i32)>>> }
+    vcl: Vec<(f32, f32, f32)>, nvk: Vec<usize>, dtv: Vec<Vec<Vec<(i32, i32)>>>, dvv: Vec<Vec<Vec<(i32, i32)>>>, dvh: Vec<Vec<Vec<(i32, i32)>>> }
 #[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8 }
@@ -182,12 +182,12 @@ impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; 
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]; const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
 fn atoms(n: usize) -> Vec<AtomicU32> { (0..n).map(|_| AtomicU32::new(0)).collect() }
 impl Eng {
-    fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, vcl: Vec<(f32, f32)>, hh: f32, via: f32) -> Eng {
+    fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, vcl: Vec<(f32, f32, f32)>, hh: f32, via: f32) -> Eng {
         let o = [(bb[0] / p).floor() * p, (bb[1] / p).floor() * p]; let (nx, ny) = (((bb[2] - o[0]) / p).ceil() as usize + 1, ((bb[3] - o[1]) / p).ceil() as usize + 1); let n = nx * ny;
         let clmax = |a: (f32, f32), b: (f32, f32)| a.0 + b.0 + a.1.max(b.1);
-        let dt = cls.iter().map(|a| cls.iter().map(|b| reach(clmax(*a, *b), p)).collect()).collect(); let c0 = cls.iter().fold(0f32, |m, c| m.max(c.1));
-        let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1, p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32), (f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
-        let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + c0).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
+        let dt = cls.iter().map(|a| cls.iter().map(|b| reach(clmax(*a, *b), p)).collect()).collect();
+        let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1.max(v.2), p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32, f32), (f32, f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
+        let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + a.2.max(b.2)).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
         Eng { seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
             soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, land: vec![], neck: vec![], land0: vec![], lower: vec![], slim: vec![], gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
     }
@@ -441,13 +441,14 @@ fn main() {
         .max_by(|&a, &b| ws[a].0.total_cmp(&ws[b].0).then(ws[b].1.total_cmp(&ws[a].1))).unwrap_or(c)).collect();
     // the thin class of each class's clearance: what a wide track is at a neck
     let slim: Vec<usize> = ws.iter().map(|c| ws.iter().position(|k| (k.0 - base.0 / 2.).abs() < 1e-4 && (k.1 - c.1).abs() < 1e-4).unwrap_or(thin)).collect();
-    // every via size is one more via map: the board's own first, then each other size a net asks for
-    let mut vs = vec![(q.vd / 2., q.vh / 2.)]; let nvk: Vec<usize> = (0..nn).map(|i| { let v = (q.rv(i), q.rh(i)); vs.iter().position(|c| (c.0 - v.0).abs() < 1e-4 && (c.1 - v.1).abs() < 1e-4).unwrap_or_else(|| { vs.push(v); vs.len() - 1 }) }).collect();
+    // every via size and clearance is one more via map: the board's own with the widest clearance first, then each other a net asks
+    // for. A via keeps its own net's clearance, or the wider one of the net it stands beside: never the widest of the board
+    let mut vs = vec![(q.vd / 2., q.vh / 2., base.1)]; let nvk: Vec<usize> = (0..nn).map(|i| { let v = (q.rv(i), q.rh(i), if role[i] == b'F' { base.1 } else { q.nets[i].cl }); vs.iter().position(|c| (c.0 - v.0).abs() < 1e-4 && (c.1 - v.1).abs() < 1e-4 && (c.2 - v.2).abs() < 1e-4).unwrap_or_else(|| { vs.push(v); vs.len() - 1 }) }).collect();
     let mut e = Eng::new(bb, q.grid, sl.len(), ws, vs, q.hh, opt("via", 14.) as f32); e.nvk = nvk; e.seed = opt("seed", 1.) as u32; e.lower = lower; e.slim = slim;
     let diag = q.grid * q.grid / 2.; let (n, nx) = (e.n, e.nx);
     // 1 static maps
     let seen = AtomicU64::new(0);
-    { let cls = e.cls.clone(); let clv = base.1; let seen = &seen;
+    { let cls = e.cls.clone(); let seen = &seen;
       let mut st = std::mem::take(&mut e.st); let mut sv = std::mem::take(&mut e.sv); let er: &Eng = &e; let (qr, slr) = (&q, &sl);
       let each = |b: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2)| { let (x0, y0, x1, y1) = er.window(b, r); for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; f(k, er.xy(k)) } } };
       // a drilled pad keeps the whole box: its hole counts from its middle, whatever the outline
@@ -469,7 +470,7 @@ fn main() {
             for o in &qr.opens { let id = if o.net == usize::MAX { WALL } else { (o.net + 1) as u16 }; let r = (h * h + diag).sqrt();
                 let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&o.poly, t) >= h - EPS && poly_seg(&o.poly, p, t) < h - EPS });
                 each(o.bb, r, &mut |k, p| { let dd = dist(&o.poly, p); if dd < h - EPS || dd < r - EPS && pinch(p) { for (l, &g) in slr.iter().enumerate() { if o.mask >> g & 1 == 1 { Eng::put(&mut m[l * n + k], id) } } } }) } }); }
-        for (v, sv) in sv.iter_mut().enumerate() { let (rv, rh) = er.vcl[v]; s.spawn(move || { for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
+        for (v, sv) in sv.iter_mut().enumerate() { let (rv, rh, clv) = er.vcl[v]; s.spawn(move || { for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
             for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + qr.nets.get(d.net).map_or(clv, |t| t.cl.max(clv)); let own = rv + 0.1; over(d, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p, dd| {
                 if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
                 if dd < own && !d.big && d.hole == 0. { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
@@ -689,7 +690,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
     let mut spine: Vec<(usize, P2, f32)> = vec![];
     let (mut change, mut grid, mut heavy) = (vec![], None, vec![]);
     for (gi, (ls, ids)) in groups.into_iter().enumerate() {
-        let mut c = Eng::new(bb, CELL, ls.len(), HALF.iter().map(|&h| (h, q.gap)).collect(), vec![(0.4, 0.)], 0.4, 24.);
+        let mut c = Eng::new(bb, CELL, ls.len(), HALF.iter().map(|&h| (h, q.gap)).collect(), vec![(0.4, 0., q.gap)], 0.4, 24.);
         c.soft = atoms(c.nl * c.n);
         let (cn, nl) = (c.n, c.nl);
         // walls: board edge, holes, vias of other nets
@@ -927,7 +928,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
         for (j, &l) in ls.iter().enumerate() { regions.iter_mut().find(|r| r.0 == l).unwrap().1 = own[j * cn..(j + 1) * cn].to_vec() }
         grid = Some(c);
     }
-    let c = grid.unwrap_or_else(|| Eng::new(bb, CELL, 1, vec![(0.3, q.gap)], vec![(0.4, 0.)], 0.4, 24.));
+    let c = grid.unwrap_or_else(|| Eng::new(bb, CELL, 1, vec![(0.3, q.gap)], vec![(0.4, 0., q.gap)], 0.4, 24.));
     Plan { c, regions, spine, change, heavy }
 }
 

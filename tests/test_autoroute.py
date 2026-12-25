@@ -879,6 +879,34 @@ def test_a_via_keeps_the_clearance_of_a_net_of_kind_f(tmp_path):
 
 
 @needs_rust
+def test_a_via_keeps_its_own_clearance_not_the_widest_of_the_board(tmp_path):
+    """A front wall and a back wall with a slot of 1.2 mm between them, where the layer must change; the net and the walls ask
+    for 0.15 mm. A third net far away asks for 0.6 mm: every via took that, none fitted into the slot and the net stayed open."""
+    walls = [("K1", "H", 10.8, 5, 0.4, 10), ("K3", "H", 9.2, 5, 0.4, 10, "B")]
+    pads = [("J1", "A", 4, 2, 1, 1), ("J2", "A", 16, 2, 1, 1, "B"), ("J3", "Z", 3, 8, 1, 1), ("J4", "Z", 6, 8, 1, 1)]
+    r, _, vias = engine(tmp_path, two((20, 10), {"A": (0.15, 0.15, 0), "H": (0.3, 0.15, 0), "Z": (0.15, 0.6, 0)}, pads + walls).replace("NET H S ", "NET H F "))
+    at = [[float(v) for v in ln.split()[2:5]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA A ")]
+    assert clean(r) and vias["A"] == len(at) == 1 and min(at[0][0] - 9.4, 10.6 - at[0][0]) - at[0][2] / 2 > 0.15 - 1e-4, (r, at)
+
+
+@needs_rust
+def test_a_track_keeps_the_clearance_of_the_net_whose_via_it_passes(tmp_path):
+    """Net Z asks for 0.6 mm and changes layer in a slot between a front and a back wall; net A, with 0.15 mm, runs along the slot
+    and has to pass that via. The track kept from the via what it keeps from the thin track of Z in its middle, 0.15 mm less than
+    Z asks for: the engine counted rule errors of its own making. Above its middle the slot is wide enough for both."""
+    walls = [("K1", "H", 11.2, 2.5, 0.4, 5), ("K2", "H", 11.8, 7.5, 0.4, 5), ("K3", "H", 8.8, 2.5, 0.4, 5, "B"), ("K4", "H", 8.2, 7.5, 0.4, 5, "B")]
+    pads = [("J1", "Z", 4, 3, 1, 1), ("J2", "Z", 16, 3, 1, 1, "B"), ("J3", "A", 10, 1, 0.6, 0.6), ("J4", "A", 10, 9, 0.6, 0.6)]
+    r, _, vias = engine(tmp_path, two((20, 10), {"A": (0.15, 0.15, 0), "H": (0.3, 0.15, 0), "Z": (0.15, 0.6, 0)}, pads + walls).replace("NET H S ", "NET H F "))
+
+    def away(x, y, s):
+        t = max(0, min(1, ((x - s[0]) * (s[2] - s[0]) + (y - s[1]) * (s[3] - s[1])) / max((s[2] - s[0]) ** 2 + (s[3] - s[1]) ** 2, 1e-9)))
+        return math.hypot(x - s[0] - t * (s[2] - s[0]), y - s[1] - t * (s[3] - s[1]))
+    at = [[float(v) for v in ln.split()[2:5]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA Z ")]
+    gap = [away(x, y, s) - d / 2 - s[4] / 2 for x, y, d in at for s in segs(tmp_path, "A")]
+    assert clean(r) and vias["Z"] == len(at) >= 1 and min(gap) > 0.6 - 1e-4, (r, at, min(gap))
+
+
+@needs_rust
 def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
     pads = [("J1", "A", 6, 6, 1, 1), ("J2", "A", 34, 6, 1, 1), ("J3", "B", 8, 9, 1, 1), ("J4", "B", 32, 9, 1, 1)]
     r, _, _ = engine(tmp_path, two((40, 30), {"A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads, outline="4 0 0 20 10 40 0 20 30"))
