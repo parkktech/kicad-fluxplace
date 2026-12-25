@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
+  written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
+  distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.
+- `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
+- Fixed (supply plan, returns): each declared return has its own barrel count. A measured overload raises the ask of the part it was
+  measured at, at most to three times what its current asks; a part whose own count stands and measures met no longer fails because a
+  neighbour was raised. A plated hole in a ground pad is counted and measured as one barrel of its drill, and the rest of the current
+  gets barrels beside the pad: before, any hole switched the return off, unmeasured. A return that was not measured is reported as
+  `NOT CHECKED`; a `[[dcdrop]]` row on a ground that is not read as a return is a `WARN` line.
+- Changed: a `[[dcdrop]]` row whose `net` is a ground (`from` = a part, `current_a` above 0) now also declares the current that returns
+  through the pads of that part. The supply plan (`fluxplace/supplyplan.py`) stands the barrels this current asks beside those pads, down to
+  the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
+  report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
+  ground planes, less what the plated holes of its own pads carry`.
+
+## 0.31.0 - 2026-12-24
+
+- `route --board B --out O` and `[flow.autoroute] enable = true`: a native engine (needs `rustc`) lays all nets and supply areas of a board in
+  one run: supply widths from the current, ground vias, +/- pairs, net ties and each net's own class, clearance and via. KiCad judges the file;
+  exit 0 only when every connection is made and KiCad reports no error. Off unless it is asked for.
+- Supply widths are measured as the narrowest cut of the real copper and reported as needed / reached per supply; what is short is named.
+- `route-ready` grades support parts, power tabs and congestion by the rule that fits them.
+- `silk` measures texts and outlines as KiCad draws them.
+- Searches of `plan-route`, `floorplan`, `suggest` and `route-ready` run in Rust with the same answers; without a compiler Python does the work.
+- `negotiate`: a net that no route can reach is given up at once, also on a slow machine.
+- A check that did not run is never a pass.
 - `parts-fetch --json` / `--verbose`: `tried` lists the sources that were reached. A source is asked only when the ones before it did not
   serve the part, so a missing element14 key is no longer reported for a part DigiKey or Mouser served.
 - `parts-fetch`: a block, a throttle, a server error or a timeout is no longer remembered for 24 h as "nobody has it"; the outcome names it.

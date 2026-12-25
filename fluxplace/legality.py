@@ -117,6 +117,7 @@ class Legal:
         self.hole_sev = {k: str(sev.get(k, "error")).lower() for k in ("pth_inside_courtyard", "npth_inside_courtyard", "hole_clearance")}
         self.hh = GM.Hash(5.0)
         self._hrefs = {}
+        self._keys = {"pad": {}, "hole": {}}          # what each part has in the pad and the hole hash
         for r, p in B["parts"].items():
             self.hash.add(r, p["court"], "x")
             self._add_pads(r, p["pads"])
@@ -126,21 +127,21 @@ class Legal:
     def _rect(q):
         return (q["x"] - q["ex"], q["y"] - q["ey"], q["x"] + q["ex"], q["y"] + q["ey"])
 
+    def _put(self, kind, table, ref, rects):
+        """`ref`'s entries in `table` are `rects` {index: rect} from now on."""
+        for k in self._keys[kind].get(ref, ()):
+            table.remove(k)
+        self._keys[kind][ref] = [(ref, i) for i in rects]
+        for i, r in rects.items():
+            table.add((ref, i), r, "x")
+
     def _add_pads(self, ref, pads):
-        for k in [k for k in self.phash.r if k[0] == ref]:
-            self.phash.remove(k)
-        for i, q in enumerate(pads):
-            if not q.get("np"):
-                self.phash.add((ref, i), self._rect(q), "x")
+        self._put("pad", self.phash, ref, {i: self._rect(q) for i, q in enumerate(pads) if not q.get("np")})
 
     def _add_holes(self, ref):
-        for k in [k for k in self.hh.r if k[0] == ref]:
-            self.hh.remove(k)
-        hs = GM.holes_of(self.B["parts"][ref])
-        self._hrefs[ref] = hs
-        for i, q in enumerate(hs):
-            r = q["drill"] / 2
-            self.hh.add((ref, i), (q["x"] - r, q["y"] - r, q["x"] + r, q["y"] + r), "x")
+        self._hrefs[ref] = hs = GM.holes_of(self.B["parts"][ref])
+        half = [q["drill"] / 2 for q in hs]
+        self._put("hole", self.hh, ref, {i: (q["x"] - r, q["y"] - r, q["x"] + r, q["y"] + r) for i, (q, r) in enumerate(zip(hs, half))})
 
     def refresh(self, ref):
         self.hash.add(ref, self.B["parts"][ref]["court"], "x")
