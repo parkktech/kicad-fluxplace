@@ -40,7 +40,7 @@ hard = true              # default true
 
 [[intent.near]]          # keep parts together, with a budget
 name = "rf-in"
-chain = ["J1", "C7", "U3"]   # pad to pad along the chain, link by link (closest pads on the shared net), summed
+chain = ["J1", "C7", "U3"]   # pad to pad along the chain, link by link (closest pads on a shared signal; if they share none, on a shared supply; never on ground), summed
 max_mm = 12.0
 hard = true              # default false = a weighted cost
 weight = 3.0             # soft weight (hard: 20)

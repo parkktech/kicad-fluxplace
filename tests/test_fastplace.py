@@ -121,6 +121,15 @@ def test_nothing_in_a_keepout_or_a_cut_out(tmp_path):
             assert not GM.overlap(q["court"], (20, 15, 30, 25), -0.001), r
 
 
+def test_the_engine_measures_near_on_the_same_pads_as_the_gate(tmp_path):
+    """A capacitor on a rail of many pads: the engine gets the supply pads only, as the gate measures them."""
+    many = "".join(chip(f"C{k + 10}", 4 + 3 * k, 36, "VDD", "GND") for k in range(14))
+    B = RD.load(g.board(tmp_path, quad("U1", 20, 20, ["VDD", "A", "GND", "B"]) + chip("C1", 30, 20, "GND", "VDD") + many, outline=(0, 0, 50, 40)))
+    cons = cons_of(intent={"near": [{"name": "n", "refs": ["C1"], "to": "U1", "max_mm": 2.0, "hard": True}]})
+    nets = IT.common_nets(B["parts"]["C1"]["pads"], B["parts"]["U1"]["pads"], IT._signal_nets(B))
+    assert nets == {"VDD"} and IT.link(B, "C1", "U1")[1]["net"] == "VDD"
+
+
 @needs_rust
 def test_near_away_and_region_are_honoured(tmp_path):
     B = RD.load(g.board(tmp_path, circuit(24), outline=(0, 0, 50, 40)))

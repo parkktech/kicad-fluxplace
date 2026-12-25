@@ -235,7 +235,7 @@ _IN_TYPES = {"input"}
 _WEAK_TYPES = {"bidirectional", "tri_state"}
 _STRONG_TYPES = {"output", "power_out"}
 _OD_TYPES = {"open_collector", "open_emitter"}
-_RVAL = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([rRkKmM]?)(\d*)\s*(?:ohm|Ω)?", re.I)
+_RVAL = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([rRkKmM])(\d*))?\s*(?:ohm|Ω)?", re.I)
 
 
 def _ohms(v):
@@ -243,8 +243,8 @@ def _ohms(v):
     if not m:
         return None
     a, u, b = m.groups()
-    mult = {"": 1, "r": 1, "k": 1e3, "m": 1e6}[u.lower()]
-    return float(a + ("." + b if b else "")) * mult
+    mult = {"": 1, "r": 1, "k": 1e3, "m": 1e6}[(u or "").lower()]
+    return float(a + ("." + b if b and "." not in a else "")) * mult
 
 
 def _is_resistor(c, n_pins):

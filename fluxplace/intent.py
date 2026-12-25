@@ -367,11 +367,19 @@ def _signal_nets(B):
     return {n: ps for n, ps in NC.net_pads(B).items() if not NC.is_ground(n) and len(ps) <= 12}
 
 
+def common_nets(pa, pb, nets):
+    """the nets a distance between two parts is measured on: the signals they share, else the supplies they share (a capacitor
+    stands at the supply pin however many pads that rail has on the board). Ground never counts. Empty: any two pads."""
+    from . import netclass as NC
+    both = {q["net"] for q in pa if q.get("net")} & {q["net"] for q in pb if q.get("net")}
+    return {n for n in both if n in nets} or {n for n in both if not NC.is_ground(n)}
+
+
 def link(B, a, b, nets=None):
-    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on a net they share, else the closest pads."""
+    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on the nets of `common_nets`, else the closest pads."""
     pa, pb = B["parts"][a]["pads"], B["parts"][b]["pads"]
     nets = _signal_nets(B) if nets is None else nets
-    shared = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+    shared = common_nets(pa, pb, nets)
     best = None
     for p in pa:
         for q in pb:
