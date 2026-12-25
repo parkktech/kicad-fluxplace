@@ -10,6 +10,7 @@ Measures every footprint with pcbnew's shape API (`SHAPE.Collide` bisected to th
 | `FP_PAD_HOLE_CLEARANCE` | FAIL | copper of a pad to the hole of another pad (NPTH or drill), below the board's hole clearance (else 0.25 mm). Same pad number exempt. |
 | `FP_KEEPOUT_SELF` | FAIL | a rule area that forbids pads contains the footprint's own pad, or its own NPTH/drill. |
 | `FP_PAD_OUTSIDE_COURTYARD` | WARN | a pad's outline is not inside the footprint's courtyard. |
+| `FP_PINS_CLOCKWISE` | FAIL | a chip package (QFN, SO, QFP, ...) whose pins run clockwise seen from the top: drawn mirrored, from the bottom view. WARN for a `U`/`IC` part of an unknown family. A real reversed package says `clockwise` or `reverse` in its footprint name or description. |
 | `FP_UNCHECKED` | WARN (FAIL in the CLI) | the board or footprint could not be loaded: geometry NOT CHECKED. |
 | `FP_WAIVER_REFUSED` | INFO | a waiver names an FP_* or LANDPATTERN_* code; see below. |
 

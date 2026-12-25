@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
 ## 0.31.0 - 2026-12-24
 
 - `route --board B --out O` and `[flow.autoroute] enable = true`: a native engine (needs `rustc`) lays all nets and supply areas of a board in
