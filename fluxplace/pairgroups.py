@@ -88,7 +88,8 @@ def _starts(board, g, k, cfg, cons, cons_path, wd, log):
                                                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
         for job, stem, p in run:
             p.wait()
-            rec = {"status": "failed"}
+            with open(stem + ".log") as f:
+                rec = {"status": "failed", "why": (f.read().strip().splitlines() or [f"exit {p.returncode}"])[-1][:200]}
             if os.path.exists(job["rec"]):
                 with open(job["rec"]) as f:
                     rec = json.load(f)
@@ -104,12 +105,13 @@ def run(board, cons, out, cons_path=None, only=None, log=lambda m: None):
     """`board` with its pairs laid and locked -> `out`; the report has the form of pairs.run."""
     import shutil
     from . import gaps as GP, netclass as NC, pairaudit as PA, preroute as PRE, routediag as RD
+    board, out, cons_path = (p and os.path.abspath(p) for p in (board, out, cons_path))      # the starts run in another folder
     t0, cfg, B = time.time(), config(cons), RD.load(board)
     cls = NC.classify(B, cons=cons)
     pairs = [p for p in PA.pair_list(cls) if not only or set(p) & set(only)]
     parts = {p: {q["ref"] for q in B["pads"] if q["net"] in p} for p in pairs}
     todo, cur, rows, state = groups(pairs, parts, cfg.get("groups")), board, [], {}
-    with tempfile.TemporaryDirectory(prefix="pairgroups-", dir=os.path.dirname(os.path.abspath(out))) as wd:
+    with tempfile.TemporaryDirectory(prefix="pairgroups-", dir=os.path.dirname(out)) as wd:
         for k, g in enumerate(todo, 1):
             best = _starts(cur, g, k, cfg, cons, cons_path, wd, log)
             rows.append({"group": ["/".join(p) for p in g], "start": best and best[1], "score": best and list(best[0])})

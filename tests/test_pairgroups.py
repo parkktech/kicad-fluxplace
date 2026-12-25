@@ -40,11 +40,13 @@ def board(tmp_path):
 
 @needs_rust
 @needs_cli
-def test_the_pairs_are_laid_locked_and_reported(tmp_path):
+def test_the_pairs_are_laid_locked_and_reported(tmp_path, monkeypatch):
     pcbnew = pytest.importorskip("pcbnew")
     c, out = cons(), str(tmp_path / "out.kicad_pcb")
     c["flow"]["pairs"] = {"engine": "native", "starts": 2, "at_once": 2, "seconds": 20, "threads": 1}
-    rep = PR.run(board(tmp_path), c, None, out)
+    src = os.path.basename(board(tmp_path))
+    monkeypatch.chdir(tmp_path)                                    # the starts run in another folder: relative names must hold
+    rep = PR.run(src, c, None, "out.kicad_pcb")
     assert rep["engine"] == "native" and rep["total"] == 2 and rep["complete"] == 2, rep
     b = pcbnew.LoadBoard(out)
     assert {t.GetNetname() for t in b.GetTracks()} == {"D1_P", "D1_N", "D2_P", "D2_N"} and all(t.IsLocked() for t in b.GetTracks())
