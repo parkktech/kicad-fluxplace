@@ -85,6 +85,7 @@ def seg_rect(a, b, r):
 
 DIRS = [(math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(0, 360, 15)]
 NDIR = len(DIRS)
+JOGS = [s * d for d in (0.05, 0.075, 0.1, 0.15, 0.2, 0.25, 0.3) for s in (1, -1)]    # sideways steps of free_run, mm
 
 
 # ---------------------------------------------------------------- the board model
@@ -609,27 +610,30 @@ class Fan:
                 rhos.append(rho)
                 rho += pitch
             if not pin.tht:
-                for ia, (dx, dy) in enumerate(DIRS):
-                    for rho in rhos:
-                        v = (cx + dx * rho, cy + dy * rho)
-                        if not M.inside(v):
-                            continue
-                        h = M.hit_via(pin.net, v, M.VD, own_ok=())
-                        if TRACE == pin.key:
-                            print("via", ia, rho, v, h, file=sys.stderr)
-                        if h:
-                            blame[h[0]] = blame.get(h[0], 0) + 1
-                            continue
-                        h = M.hit_seg(pin.net, layer0, (cx, cy), v, w, ignore=pin.pad_obs)
-                        if h:
-                            blame[h[0]] = blame.get(h[0], 0) + 1
-                            continue
-                        pen = 0.0
-                        cap = self.job.get("away", {}).get(pin.key)
-                        if cap:
-                            pen = 0.6 * max(0.0, dx * cap[0] + dy * cap[1])
-                        c = Cand("via", layer0, ((cx, cy), v), v, w, rho + P["via_cost"] + pen, ia, rho)
-                        cands.append(c)
+                def site(ia, rho):
+                    dx, dy = DIRS[ia]
+                    v = (cx + dx * rho, cy + dy * rho)
+                    if not M.inside(v):
+                        return False
+                    h = M.hit_via(pin.net, v, M.VD, own_ok=())
+                    if TRACE == pin.key:
+                        print("via", ia, rho, v, h, file=sys.stderr)
+                    h = h or M.hit_seg(pin.net, layer0, (cx, cy), v, w, ignore=pin.pad_obs)
+                    if h:
+                        blame[h[0]] = blame.get(h[0], 0) + 1
+                        return False
+                    pen = 0.0
+                    cap = self.job.get("away", {}).get(pin.key)
+                    if cap:
+                        pen = 0.6 * max(0.0, dx * cap[0] + dy * cap[1])
+                    cands.append(Cand("via", layer0, ((cx, cy), v), v, w, rho + P["via_cost"] + pen, ia, rho))
+                    return True
+                for ia in range(NDIR):
+                    legal = [site(ia, rho) for rho in rhos]
+                    # a window narrower than the step (a via between two pads of an inner row) lies between two illegal samples
+                    for i, rho in enumerate(rhos[:-1]):
+                        if rho < 1.0 and not legal[i] and not legal[i + 1]:
+                            site(ia, rho + pitch / 2)
         if pin.need == "plane" and not pin.tht and P.get("share_reach", 0) > 0:
             # reuse a via of the net that is already there (claimed escape, earlier stage): a short stub, no drill of our own
             sr = P["share_reach"]
@@ -946,39 +950,77 @@ class Fan:
                     return False
         return True
 
-    def free_run(self, pin, layer, chosen, step=0.05, limit=5.0):
-        """longest free same-layer run (mm) from each piece of `pin` outward in 8 directions, against static copper and the
-        copper chosen in this run. -> (mm, direction index) of the best one."""
+    def chosen_caps(self, chosen):
+        """[(net, layer or None, clearance of the net, shape, bounding box)] of the copper chosen in this run, built once for many probes."""
+        out = []
+        for n2, cd2 in chosen:
+            for ly, a, b, r in self.caps(None, cd2):
+                out.append((n2, ly, self.M.net_rules(n2)[1], pcbnew.SHAPE_SEGMENT(V2(nm(a[0]), nm(a[1])), V2(nm(b[0]), nm(b[1])), nm(r * 2)),
+                            (min(a[0], b[0]) - r, min(a[1], b[1]) - r, max(a[0], b[0]) + r, max(a[1], b[1]) + r)))
+        return out
+
+    def free_run(self, pin, layer, caps, step=0.05, limit=5.0, enough=None):
+        """longest free same-layer run (mm) from each piece of `pin` outward, against static copper and the copper chosen in this run
+        (`caps`, from chosen_caps). A straight ray first; when none reaches `enough`, a ray that starts after one short step
+        sideways (JOGS): a pad between two pads of an outer row leaves that way, though no straight ray from its centre does.
+        -> (mm, direction index) of the best one."""
         M = self.M
-        w, _cl = M.net_rules(pin.net)
+        w, cl = M.net_rules(pin.net)
         best = (0.0, None)
+
+        def free(a, b, near):
+            if not M.inside(b) or M.hit_seg(pin.net, layer, a, b, w, ignore=pin.pad_obs):
+                return False
+            x0, y0, x1, y1 = min(a[0], b[0]) - w / 2, min(a[1], b[1]) - w / 2, max(a[0], b[0]) + w / 2, max(a[1], b[1]) + w / 2
+            sh = None
+            for _n, _ly, c2, s2, bb in near:
+                c = max(cl, c2)
+                if bb[0] - c > x1 or bb[2] + c < x0 or bb[1] - c > y1 or bb[3] + c < y0:
+                    continue
+                sh = sh or pcbnew.SHAPE_SEGMENT(V2(nm(a[0]), nm(a[1])), V2(nm(b[0]), nm(b[1])), nm(w))
+                if sh.Collide(s2, nm(c)):
+                    return False
+            return True
+
+        def ray(o, dx, dy, near):
+            run = 0.0
+            while run < limit and free(o, (o[0] + dx * (run + step), o[1] + dy * (run + step)), near):
+                run += step
+            return run
+
         for (cx, cy) in (pin.piece_c or [pin.c]):
+            far = limit + w + 1.0
+            near = [c for c in caps if c[0] != pin.net and c[1] in (None, layer)
+                    and c[4][0] < cx + far and c[4][2] > cx - far and c[4][1] < cy + far and c[4][3] > cy - far]
             for ia, (dx, dy) in enumerate(DIRS):
-                run = 0.0
-                while run < limit:
-                    nxt = run + step
-                    b = (cx + dx * nxt, cy + dy * nxt)
-                    if not M.inside(b):
-                        break
-                    if M.hit_seg(pin.net, layer, (cx, cy), b, w, ignore=pin.pad_obs):
-                        break
-                    if not self.clear_of_chosen(pin.net, layer, (cx, cy), b, w, chosen):
-                        break
-                    run = nxt
+                run = ray((cx, cy), dx, dy, near)
                 if run > best[0]:
                     best = (run, ia)
+            if enough is None or best[0] >= enough:
+                continue
+            for ia in range(0, NDIR, NDIR // 8):                 # the eight router directions
+                dx, dy = DIRS[ia]
+                for j in JOGS:
+                    o = (cx - dy * j, cy + dx * j)
+                    if not free((cx, cy), o, near):
+                        continue
+                    run = ray(o, dx, dy, near)
+                    if run > best[0]:
+                        best = (run, ia)
+                if best[0] >= enough:
+                    break
         return round(best[0], 2), best[1]
 
     def classify_blocked(self, sol, exit_mm):
         """every blocked component: SURFACE_ONLY when a free same-layer run of >= exit_mm leaves its pad (the router can still
         reach it on the surface), else SEALED (no via site and no free outward path). -> {pin index: (class, free mm)}."""
-        chosen = [(self.pins[i].net, self.pins[i].cands[k]) for i, k in sol.items()]
+        caps = self.chosen_caps([(self.pins[i].net, self.pins[i].cands[k]) for i, k in sol.items()])
         out = {}
         for i, p in enumerate(self.pins):
             if i in sol or p.tht:
                 continue
             layer0 = self.M.cu[0] if p.side == "F" else self.M.cu[-1]
-            mm, _ia = self.free_run(p, layer0, chosen)
+            mm, _ia = self.free_run(p, layer0, caps, enough=exit_mm)
             out[i] = ("SURFACE_ONLY" if mm >= exit_mm else "SEALED", mm)
         return out
 

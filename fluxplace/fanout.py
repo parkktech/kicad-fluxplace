@@ -231,6 +231,8 @@ def run(board, cons, spec, out, a, refs=None, log=print, _drop=frozenset(), _dep
     from . import forbid as FB
     job["forbid"] = FB.windows(cons)                          # B7: mask windows stripped above stay via/track-forbidden for foreign nets
     job["params"]["share_reach"] = float(((cons or {}).get("escape") or {}).get("share_reach_mm", 1.5))
+    if ((cons or {}).get("escape") or {}).get("via_pad_gap_mm") is not None:      # a multi-row part may leave less than the default 0.2 mm
+        job["params"]["via_pad_gap"] = float(cons["escape"]["via_pad_gap_mm"])
     job["params"]["surface_exit"] = float(((cons or {}).get("escape") or {}).get("surface_exit_mm", 1.0))
     job["params"]["same_net_via"] = getattr(a, "same_net_via_spacing", None) or RR.same_net_via_spacing(cons)
     if getattr(a, "nets", None):
