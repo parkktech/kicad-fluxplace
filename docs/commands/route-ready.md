@@ -35,6 +35,8 @@ Footprint geometry (`FP_*`, see [fp-check.md](fp-check.md)) is checked here too,
 * `ANCHOR_SPACING` (WARN): a budget that cannot be met because every part on the net is
   locked / `[lock.at]` / `[placement] fixed`; names the anchors and the minimum achievable length.
   Support-part distance is measured from the edge of the 0.6 mm escape halo of fine-pitch ICs.
+* `SUPPORT_MAP` (FAIL): a `[power."NET"] support` row whose part or pad does not exist or is not on NET. `SUPPLY_NO_CAP` (FAIL, WARN for
+  a part of 16 pads or fewer): a chip with four or more pads on a planned rail that owns no capacitor there.
 * `CONNECTOR_BLOCKED`: edge connectors (`[placement.connectors] J12 = {opening = "-y"}` in
   footprint coordinates, else inferred from courtyard-vs-pad asymmetry, WARN only when inferred)
   must open outward across the nearest edge and a `plug_mm` (15) box projected outward must

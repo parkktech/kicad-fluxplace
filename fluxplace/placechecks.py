@@ -258,6 +258,43 @@ def connector_blocked(B, cons=None):
     return out
 
 
+# ------------------------------------------------------------------ supply capacitors
+def supply_caps(B, cons=None, spec=None, clusters=None):
+    """SUPPORT_MAP: a `[power."NET"] support = {REF = "IC.PAD"}` row that cannot hold (unknown part, or that pad is not on NET):
+    it used to be dropped without a word and the part went to whatever chip stood nearest. SUPPLY_NO_CAP: a chip with four or
+    more pads on a planned rail that owns no capacitor there, while capacitors of that rail serve a chip whose pads only read it."""
+    parts, out = B["parts"], []
+    power = {n: v for n, v in ((cons or {}).get("power") or {}).items() if isinstance(v, dict)}
+    for net, pw in sorted(power.items()):
+        for ref, tgt in sorted((pw.get("support") or {}).items()):
+            ic, _, pad = str(tgt).partition(".")
+            if ref not in parts or ic not in parts:
+                why = f"{ref if ref not in parts else ic} is not on the board"
+            elif not any(q["net"] == net for q in parts[ref]["pads"]):
+                why = f"{ref} has no pad on {net}"
+            else:
+                nets = {q["net"] for q in parts[ic]["pads"] if str(q["num"]) == pad}
+                if net in nets:
+                    continue
+                right = [str(q["num"]) for q in parts[ic]["pads"] if q["net"] == net]
+                why = f"{tgt} is on {', '.join(sorted(nets)) or 'no pad'}; pads on {net}: {', '.join(right[:6]) or 'none'}"
+            out.append(_f("FAIL", "SUPPORT_MAP", f'[power."{net}"] support {ref} = "{tgt}": {why}', refs=[r for r in (ref, ic) if r in parts]))
+    if clusters is None:
+        from . import clusters as CL
+        clusters, _ = CL.build(B, cons, spec)
+    owned = {(c["ic"], x["net"]) for c in clusters for x in c["supports"] if x["ref"].startswith("C")}
+    for ref, p in sorted(parts.items()):
+        if not re.match(r"^U\d", ref):
+            continue
+        n = Counter(q["net"] for q in p["pads"] if q["net"] in power and not NC.is_ground(q["net"]))
+        for net, k in sorted(n.items()):
+            if k >= 4 and (ref, net) not in owned:
+                out.append(_f("FAIL" if len(p["pads"]) > 16 else "WARN", "SUPPLY_NO_CAP",
+                              f'{ref}: {k} pads on {net} and no capacitor of that rail belongs to it; name them in [power."{net}"] support',
+                              refs=[ref], value=k))
+    return out
+
+
 # ------------------------------------------------------------------ height regions
 def height_regions(B, cons=None):
     """[[placement.height_region]] name, rect=[x0,y0,x1,y1], side="B", max_height_mm; part
