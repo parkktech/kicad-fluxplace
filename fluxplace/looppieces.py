@@ -130,32 +130,55 @@ def _unlink(paths):
             os.remove(p)
 
 
-def aside(src, dst, say, ours=None):
+def aside(src, dst, say):
     """A project or rules file beside `dst` that is not the one `src` brings would judge a board it was not written for, and it
     may be the user's own work: it is moved to the next free `<name>.old`, never removed and never written over.  `say` gets
-    one line for each that names both places.  `ours`: what `beside` found there when the last run ended; a file nobody touched
-    since is replaced by the one of `src` without a word."""
+    one line for each that names both places."""
     s, d = os.path.splitext(src)[0], os.path.splitext(dst)[0]
     for ext in SIDECARS:
         have = d + ext
-        if not os.path.exists(have):
-            continue
-        if os.path.exists(s + ext) and (filecmp.cmp(s + ext, have, shallow=False) or (ours or {}).get(ext) == _sha(have)):
+        if not os.path.exists(have) or (os.path.exists(s + ext) and same_rules(s + ext, have)):
             continue
         old = _free(have + ".old")
         os.rename(have, old)
         say(f"route: {have} is not the one of the input: moved to {old}, the result is judged by the input's")
 
 
-def _sha(path):
-    with open(path, "rb") as f:
-        return hashlib.sha1(f.read()).hexdigest()
+RULES = (("board", "design_settings", "rules"), ("board", "design_settings", "rule_severities"),
+         ("board", "design_settings", "drc_exclusions"), ("net_settings",))               # what of a project file judges a board
 
 
-def beside(dst):
-    """The project and rules files beside `dst` as they lie there now: {ending: hash}."""
-    d = os.path.splitext(dst)[0]
-    return {ext: _sha(d + ext) for ext in SIDECARS if os.path.exists(d + ext)}
+def same_rules(src, have):
+    """Does the file `have` judge a board as `src` does?  A rules file: the same text.  A project file: the same in RULES, each
+    way.  KiCad writes the project out again whenever the board is opened (its own name, the views, the texts): that is the same
+    project.  One with another value for a rule, a rule more or less, or a fault set aside is not."""
+    if filecmp.cmp(src, have, shallow=False):
+        return True
+    if not src.endswith(".kicad_pro"):
+        return False
+    try:
+        with open(src) as f, open(have) as g:
+            a, b = json.load(f), json.load(g)
+    except (OSError, ValueError):
+        return False
+    return all(_same(_at(a, path), _at(b, path)) for path in RULES)
+
+
+def _at(doc, path):
+    for k in path:
+        doc = doc.get(k) if isinstance(doc, dict) else None
+    return doc
+
+
+def _same(a, b):
+    """Equal as KiCad reads them: tables key for key, lists one for one, numbers as numbers."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_same(v, b[k]) for k, v in a.items())
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
+        return abs(a - b) <= 1e-9
+    return type(a) is type(b) and a == b
 
 
 def _free(path):
@@ -169,9 +192,11 @@ def _free(path):
 
 def put(src, dst, sidecars=None):
     """The board `src` and the project and rules files beside it (or beside `sidecars`) -> `dst`, each written beside its place
-    and moved in whole: a run ended in the middle never leaves half a board."""
+    and moved in whole: a run ended in the middle never leaves half a board.  A project at the target that carries the same
+    rules stays as it is: what else it holds is not ours to replace."""
     s, d = os.path.splitext(sidecars or src)[0], os.path.splitext(dst)[0]
-    pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS if os.path.exists(s + ext)]
+    pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS
+                            if os.path.exists(s + ext) and not (os.path.exists(d + ext) and same_rules(s + ext, d + ext))]
     for a, b in pairs:
         if os.path.abspath(a) == os.path.abspath(b):
             continue
@@ -1022,7 +1047,7 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)
     rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons, spec=spec))
-    aside(rec["board"], out, print, _read(os.path.join(files.work, "beside.json")))
+    aside(rec["board"], out, print)
     files.save(rec["board"], out)
     for name in ("learned", "escapes"):
         with open(os.path.join(files.work, name + ".json"), "w") as f:
@@ -1040,17 +1065,7 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
               + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else ""))
     print(f"route: loop {rec['state']} after {rec['rounds']} round(s), {rec['seconds']:.0f} s -> {out}"
           + ("; review request written" if rec["state"] == L.PASSED else f"; next: {rec['next']}"))
-    with open(os.path.join(files.work, "beside.json"), "w") as f:             # KiCad writes the project out again when it opens the result
-        json.dump(beside(out), f)
     return rec["exit"]
-
-
-def _read(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
 
 
 def stage_step(board, cons, project=None, log=None, spec=None):

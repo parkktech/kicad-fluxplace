@@ -861,9 +861,50 @@ def test_the_users_own_rules_and_project_beside_the_result_are_moved_aside_and_n
     pro = json.load(open(tmp_path / "out.kicad_pro"))                                # the input's, as KiCad wrote it out again
     assert "mine" not in pro and pro["board"]["design_settings"]["rules"]["min_track_width"] == 0.13
     assert len(said) == 2 and all(str(tmp_path / n) in ln for n, ln in zip(("out.kicad_pro", "out.kicad_dru.old.1"), said))
-    code, rec, out, _ = loop(tmp_path, b, cons(60))                                  # the same again: what lies there is the input's
-    assert code == 0 and "moved to" not in capsys.readouterr().out
+    pro["meta"], pro["board"]["3dviewports"], pro["text_variables"] = {"version": 3}, [], {"REV": "B"}      # as KiCad writes it out
+    pro["board"]["design_settings"].setdefault("defaults", {})["silk_text_size_h"] = 1.5                    # again when the result is
+    kept = json.dumps(pro, indent=2, sort_keys=True)                                                        # opened, and what a user
+    (tmp_path / "out.kicad_pro").write_text(kept)                                                           # sets there for the views
+    code, rec, out, _ = loop(tmp_path, b, cons(60))                                  # the same rules: it stays as it is
+    assert code == 0 and "moved to" not in capsys.readouterr().out and (tmp_path / "out.kicad_pro").read_text() == kept
     assert sorted(p.name for p in tmp_path.iterdir() if ".old" in p.name) == ["out.kicad_dru.old", "out.kicad_dru.old.1", "out.kicad_pro.old"]
-    (tmp_path / "out.kicad_pro").write_text('{"mine": 2}')                           # edited by hand after that run
+    pro["board"]["design_settings"]["rules"]["min_track_width"] = 0.5                # another value for a rule: not the input's
+    (tmp_path / "out.kicad_pro").write_text(json.dumps(pro))
     code, rec, out, _ = loop(tmp_path, b, cons(60))
-    assert code == 0 and "moved to" in capsys.readouterr().out and (tmp_path / "out.kicad_pro.old.1").read_text() == '{"mine": 2}'
+    assert code == 0 and "moved to" in capsys.readouterr().out and json.load(open(tmp_path / "out.kicad_pro.old.1")) == pro
+    assert json.load(open(tmp_path / "out.kicad_pro"))["board"]["design_settings"]["rules"]["min_track_width"] == 0.13
+
+
+def test_a_project_beside_the_result_is_the_inputs_when_it_judges_a_board_the_same(tmp_path):
+    def pro(name, doc):
+        (tmp_path / name).write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        return str(tmp_path / name)
+
+    def other(doc, path, value):
+        doc = json.loads(json.dumps(doc))
+        at = doc
+        for k in path[:-1]:
+            at = at[k]
+        if value is None:
+            del at[path[-1]]
+        else:
+            at[path[-1]] = value
+        return doc
+    cls = {"name": "Default", "clearance": 0.2, "track_width": 0.25}
+    ds = {"rules": {"min_clearance": 0.13}, "rule_severities": {"clearance": "error"}, "drc_exclusions": [], "defaults": {"text": 1.0}}
+    doc = {"board": {"design_settings": ds, "3dviewports": []}, "net_settings": {"classes": [cls]}, "meta": {"filename": "a.kicad_pro"}}
+    a = pro("a.kicad_pro", doc)
+    opened = other(other(other(doc, ("meta",), {"filename": "b.kicad_pro"}), ("board", "design_settings", "defaults"), {"text": 2.0}),
+                   ("net_settings", "classes"), [dict(cls, clearance=0.2000000000001)])
+    opened["text_variables"] = {"A": "1"}
+    b = pro("b.kicad_pro", opened)
+    assert LP.same_rules(a, b) and LP.same_rules(b, a)
+    for path, value in ((("board", "design_settings", "rules", "min_clearance"), 0.2), (("board", "design_settings", "rules", "min_hole"), 0.3),
+                        (("board", "design_settings", "rules"), None), (("board", "design_settings", "rule_severities", "clearance"), "ignore"),
+                        (("board", "design_settings", "drc_exclusions"), ["clearance|1|2"]), (("net_settings", "classes"), [cls, cls]),
+                        (("net_settings", "classes"), [dict(cls, track_width=0.3)]), (("net_settings",), None), (("board",), {})):
+        c = pro("c.kicad_pro", other(opened, path, value))
+        assert not LP.same_rules(a, c) and not LP.same_rules(c, a), path
+    assert not LP.same_rules(a, pro("d.kicad_pro", "no project")) and not LP.same_rules(a, pro("e.kicad_pro", "[1]"))
+    r1, r2 = pro("a.kicad_dru", "(version 1)\n"), pro("b.kicad_dru", "(version 1)\n(rule x)\n")
+    assert LP.same_rules(r1, r1) and not LP.same_rules(r1, r2)
