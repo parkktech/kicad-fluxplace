@@ -540,13 +540,14 @@ def _supplies(base, txt, cons, work, log):
 
 def _supply_input(txt, plan):
     """Put the plan into the engine's input `txt` as rows it knows.  The plan's copper is fixed copper of its net, as a locked track
-    is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A net the plan laid
-    is a net of tracks without a current from here on: the plan's copper carries the current, the pads it left get a track."""
+    is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A supply the plan
+    laid is a net of tracks without a current from here on: the plan's copper carries the current, the pads it left get a
+    track.  A ground the plan gave barrels stays the ground the engine lays on its planes."""
     from . import supplyplan as SP
     with open(txt) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     rule = next(w for w in rows if w[0] == "RULE")
-    laid = {net for net, _, _ in plan["areas"]}
+    laid = {net for net, _, _ in plan["areas"]} & set(plan["nets"])
     for w in rows:
         if w[0] == "NET" and w[1] in laid:
             w[2], w[5] = "S", "0"

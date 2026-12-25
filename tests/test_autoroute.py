@@ -1191,7 +1191,7 @@ class Planned:
     def fit(self, txt, base, cons, work, out, log):
         (x0, y0, x1, y1), ring = self.BOX, lambda x0, y0, x1, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
         return {"areas": [("VP", n, ring(*self.BOX)) for n in ("In3.Cu", "In4.Cu")], "vias": [("VP", 6.0, 15.0), ("VP", 34.0, 15.0)],
-                "fail": self.fail, "measured": {"VP": {"met": True}}}
+                "fail": self.fail, "measured": {"VP": {"met": True}}, "nets": {"VP": {}}}
 
     def rects(self, plan):
         (x0, y0, x1, y1), (a, b, c, d) = self.BOX, self.GAP
@@ -1249,6 +1249,47 @@ def test_a_plan_that_fails_or_measures_short_is_no_passed_route(tmp_path, monkey
     assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 12.0,9.0"] and not os.path.exists(out)
     r, out, _ = planned(tmp_path, monkeypatch, Planned(short=True))
     assert r["status"] == "supplies short" and r["supplies"]["VP"].startswith("SHORT: 9.0 A needs 8.3 mm"), r
+
+
+def test_a_ground_the_plan_gave_barrels_stays_the_ground_of_the_planes(tmp_path, monkeypatch):
+    """A plan may hold an area and barrels of the ground (what returns through a pad).  Only a supply the plan laid becomes a net
+    of tracks; the ground stays the net the engine lays on its planes, with the plan's copper as fixed copper of it."""
+    plan, txt = Planned(), str(tmp_path / "in.txt")
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
+    with open(txt, "w") as f:
+        f.write("RULE 0.2 0.6 0.3\nLAYER F.Cu S 1\nLAYER In3.Cu P 2\nLAYER In4.Cu P 2\nNET GND G 0.15 0.15 0.000 - 0 0\nNET VP P 0.15 0.15 9.000 - 0 0\n")
+    p = plan.fit(txt, None, None, None, None, None)
+    p["areas"].append(("GND", "F.Cu", [(1, 1), (3, 1), (3, 3), (1, 3)]))
+    p["vias"].append(("GND", 2.0, 2.0))
+    AR._supply_input(txt, p)
+    with open(txt) as f:
+        rows = [ln.split() for ln in f]
+    assert {w[1]: w[2] for w in rows if w[0] == "NET"} == {"GND": "G", "VP": "S"}
+    assert [w[3] for w in rows if w[:2] == ["PAD", "@supply"] and w[4] == "7"] == ["VP", "VP", "GND"]     # every barrel is fixed copper
+
+
+@needs_rust
+@needs_cli
+def test_a_ground_in_the_plan_keeps_its_planes_on_the_routed_board(tmp_path, monkeypatch):
+    """The same through the whole route: the plan holds a small area of the ground on the front and one barrel in it. Taken for a
+    net the plan laid, the ground lost every plane: the barrel hung on one layer and each ground pad was left to a track."""
+    class Grounded(Planned):
+        AT = (2.5, 26.0, 4.5, 28.0)
+
+        def fit(self, *a):
+            p, (x0, y0, x1, y1) = super().fit(*a), self.AT
+            p["areas"].append(("GND", "F.Cu", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))
+            p["vias"].append(("GND", 3.5, 27.0))
+            return p
+
+        def rects(self, plan):
+            return super().rects(plan) + [("GND", "F.Cu", *self.AT)]
+    r, out, _ = planned(tmp_path, monkeypatch, Grounded())
+    assert r["status"] == "ran" and r["open"] == 0 and r["supply_fail"] == [], r
+    b = pcbnew.LoadBoard(out)
+    on = {b.GetLayerName(z.GetFirstLayer()) for z in b.Zones() if z.GetNetname() == "GND" and not z.GetIsRuleArea()}
+    assert on & {"In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"}, on
+    assert violations(out) == ({}, 0)
 
 
 def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
