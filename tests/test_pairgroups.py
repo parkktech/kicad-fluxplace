@@ -61,3 +61,17 @@ def test_a_group_without_a_clean_lay_is_reported_open(tmp_path, monkeypatch):
     monkeypatch.setattr(GR, "_starts", lambda *a: None)
     rep = PR.run(board(tmp_path), c, None, out)
     assert rep["verdict"] == "PAIRS_INCOMPLETE" and rep["complete"] == 0 and "PAIR_NOT_LAID D1_N/D1_P" in PR.format_text(rep)
+
+
+@needs_rust
+def test_the_engine_steps_back_as_far_as_asked(tmp_path, monkeypatch):
+    from fluxplace import autoroute as AR, scoperoute as SR
+    asked = []
+    popen = AR.subprocess.Popen
+    monkeypatch.setattr(AR.os, "nice", asked.append)
+    monkeypatch.setattr(AR.subprocess, "Popen", lambda *a, preexec_fn=None, **k: (preexec_fn(), popen(*a, **k))[1])
+    c = cons()
+    SR.lay(board(tmp_path), c, nets={"D1_P"})
+    c["flow"]["autoroute"]["nice"] = 5
+    SR.lay(board(tmp_path), c, nets={"D1_P"})
+    assert asked[0] == 19 and asked[-1] == 5

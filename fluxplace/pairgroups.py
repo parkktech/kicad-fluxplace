@@ -60,7 +60,7 @@ def one(job):
     flow["autoroute"] = dict(flow.get("autoroute") or {}, seed=job["seed"], grid_mm=job["grid"], threads=job["threads"], seconds=job["seconds"], supplies=False)
     pairs = [tuple(p) for p in job["pairs"]]
     r = SR.run(job["board"], job["out"], dict(cons, flow=flow), lock=True, nets=sorted({n for p in pairs for n in p}), budget_s=job["seconds"])
-    rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why"), "time": r.get("time")}
+    rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why") or (f"{r['conflicts']:.0f} places in conflict after {r['time']:.0f} s" if r.get("conflicts") else None), "time": r.get("time")}
     if r["status"] == "ran":
         rec["score"] = score(PA.audit(RD.load(job["out"]), pairs, cons, {}))
     with open(job["rec"], "w") as f:

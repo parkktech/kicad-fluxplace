@@ -15,6 +15,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
+  [flow.autoroute] nice = 19                  how far the engine steps back for other work (0 = not at all): on a busy machine a start
+                                              at 19 gets no time and ends unfinished
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
@@ -430,7 +432,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
 
 def _run(exe, txt, sol, cfg, budget_s, log):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
-    p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(19))
+    p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(int(cfg.get("nice", 19))))
     stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
