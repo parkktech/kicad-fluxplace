@@ -55,7 +55,7 @@ def _planners(tmp_path_factory):
 def _shared_cache_isolated(monkeypatch, tmp_path, _planners):
     """The shared per-user lookup cache (~/.cache/fluxplace) is a tmp dir in tests; no test calls the model (dossier.online).
     A fixture that imports fluxplace asks for this one, so that no import writes to the real cache."""
-    cache = tmp_path / "_shared_cache"
+    cache = tmp_path.parent / (tmp_path.name + ".shared_cache")      # beside the test's own dir: a test may list that one
     monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(cache))
     monkeypatch.setenv("FLUXPLACE_AI", "0")
     if _planners:                                       # a cli.py started by a test does not compile them again
