@@ -105,3 +105,38 @@ def test_reserved_vias_of_one_net_keep_hole_to_hole(tmp_path):
         sites = [c["site"] for c in r if c["net"] == "VX"]
         gap[h2h] = min((math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(sites) for b in sites[i + 1:]), default=9.0)
     assert gap[0.0] < 1.2 < 9.0 and gap[0.0] < gap[1.0] and gap[1.0] >= 0.2 + 1.0 - 1e-6
+
+
+def test_reserved_via_uses_the_configured_gap_to_its_own_pad(tmp_path):
+    """the check and the fan-out solver read the same `[escape] via_pad_gap_mm`: a multi-row part with a narrow window is not called sealed."""
+    from fluxplace import escres as ER
+    B = load(tmp_path, G.two("C1", 50, 40, "VX", "VX"))
+    mm = {g: ER.plan(B, {"power": {"VX": {}}, "escape": {} if g is None else {"via_pad_gap_mm": g}}, None)["reserved"][0]["mm"]
+          for g in (None, 0.1, 0.4)}
+    assert mm[0.1] < mm[None] < mm[0.4]
+
+
+def test_two_pins_of_one_net_may_leave_by_one_via(tmp_path):
+    """a row whose only via windows are too few for every pin: same-net neighbours share a site, and the shared via is written once."""
+    from fluxplace import escres as ER
+    r = {"net": "VX", "layer": "F.Cu", "pad_xy": [0, 0], "lane": [[0.5, 0]], "site": [0.5, 0], "width": 0.15, "via": 0.46}
+    txt, n = ER.claim_text("(kicad_pcb\n)\n", [r, dict(r, pad_xy=[1.0, 0], shared="1")])
+    assert n == 2 and txt.count("(via") == 1 and txt.count("(segment") == 2
+    pads = [G.pad("1", 0, 0, "VX", 0.25, 0.25), G.pad("2", 1.0, 0, "VX", 0.25, 0.25), G.pad("3", 0.5, 0.6, "S1", 1.6, 0.25), G.pad("4", 0.5, -0.6, "S2", 1.6, 0.25),
+            G.pad("5", -0.6, 0, "S3", 0.25, 1.4), G.pad("6", 1.6, 0, "S4", 0.25, 1.4)]
+    B = load(tmp_path, G.fp("U1", 50, 50, pads, court=(-1, -1, 2, 1)))
+    p = ER.plan(B, {"power": {"VX": {}}, "escape": {"via_pad_gap_mm": 0.127}}, None)
+    assert not p["unreserved"] and len({tuple(x["site"]) for x in p["reserved"]}) == 1
+
+
+def test_a_stuck_pin_is_placed_before_the_neighbour_that_took_its_site(tmp_path, monkeypatch):
+    """pin 1 has two via windows, pin 2 one of the same two: pin 1 is reserved first, and gives way."""
+    from fluxplace import escres as ER
+    pads = [G.pad("1", 1.1, 0, "VY", 0.25, 0.25), G.pad("2", 0, 0, "VX", 0.25, 0.25), G.pad("3", 0.55, 0.6, "S1", 1.7, 0.25), G.pad("4", 0.55, -0.6, "S2", 1.7, 0.25),
+            G.pad("5", -0.6, 0, "S3", 0.25, 1.4), G.pad("6", 2.2, 0, "S4", 0.5, 0.25)]
+    B = load(tmp_path, G.fp("U1", 50, 50, pads, court=(-1, -1, 2, 1)))
+    cons = {"power": {"VX": {}, "VY": {}}, "escape": {"via_pad_gap_mm": 0.127}}
+    r = ER.plan(B, cons, None)
+    assert not r["unreserved"] and {x["pin"] for x in r["reserved"]} == {"1", "2"}
+    monkeypatch.setattr(ER, "RIP_MM", 0.0)                 # without the second chance pin 2 stays stuck
+    assert [x["pin"] for x in ER.plan(B, cons, None)["unreserved"]] == ["2"]
