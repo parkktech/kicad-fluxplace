@@ -17,6 +17,7 @@ CLEAN = {"conflicts": 0, "sealed": 0, "blind": 0, "rule_errors": 0, "open": 0, "
 WIDE = ["width VBUS: needs 2 mm, reaches 3 mm", "width VSYS: needs 1 mm, reaches 1.5 mm"]
 STOP = "stopped on the time limit after 5 s: 3 conflicts stood"
 SHORT = {"VDD": "NOT MET (0.4 mm of 1 mm at the neck)", "VIO": "met (1.2 mm of 1 mm)"}
+NECK = "NOT MET (width): U2 3.0 A needs 4.0 mm for 10 K, {:.1f} mm measured (14.0 K) at 10.0,5.0 on In1.Cu"
 
 
 def judge(tmp_path, **route):
@@ -132,3 +133,88 @@ def test_short_supplies_rank_a_placement_and_stay_short_to_the_route_stage(tmp_p
     r = T.route_stage(AR, board, out, cons, str(tmp_path))
     assert r["status"] == "supplies short" and r["supplies"] == SHORT and r["width_short"] == 1 and r["taken"] == tn["routed_board"]
     assert F.same_placement(RD.load(out), RD.load(board))
+
+
+def whole_step(tmp_path, monkeypatch, smaller):
+    """A judged step that may make the outline smaller, on a small board, with a stand-in for the router: every board in the
+    outline as it came is laid clean, one in a smaller outline as `smaller(result)` says.  -> the record of the step."""
+    board = G.board(tmp_path, ics=3)
+    cons = G.cons(fast={"seconds": 0.4, "threads": 4, "smallest": True, "tournament": {"route_seconds": 5, "rounds": 1, "sizes": 2}}, route={"supplies": True})
+    full = RD.load(board)["bbox"]
+
+    def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
+        box = RD.load(base)["bbox"]
+        r = dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(3.0)}, supply_fail=[], notes=[])
+        if box[2] - box[0] < full[2] - full[0] - 0.5:
+            r = smaller(r)
+        if not r["conflicts"]:
+            shutil.copyfile(base, out)
+        return r
+    monkeypatch.setattr(AR, "repair", repair)
+    monkeypatch.setattr(DG, "drc_json", lambda path, **k: {"violations": [], "unconnected_items": []})
+    return F.stage_step(board, cons)
+
+
+@needs_rust
+@needs_pcbnew
+def test_a_router_the_time_limit_ended_in_a_smaller_outline_is_a_result_that_need_not_repeat(tmp_path, monkeypatch):
+    """The router is cut short only in the smaller outlines, and they lose for it.  With more time the outline could have come
+    out smaller: the result is not one that repeats, and the step says which runs were cut."""
+    rec = whole_step(tmp_path, monkeypatch, lambda r: dict(r, conflicts=3, stopped=1, notes=[STOP], status="not clean"))
+    tn = rec["tournament"]
+    cut = [x for x in tn["losers"] if (x.get("routed") or {}).get("stopped")]
+    assert rec["status"] == "placed" and cut and "stopped" not in tn["winner"]["routed"], rec
+    assert all(x["outline_mm"] != tn["sizes"][0]["outline_mm"] and STOP in x["reason"] for x in cut)
+    assert rec["repeatable"] is False and f"the router on {len(cut)} candidate(s)" in rec["cut_short"] and "cannot be repeated" in rec["line"]
+
+
+@needs_rust
+@needs_pcbnew
+def test_an_outline_that_makes_a_short_supply_shorter_is_no_smaller_board(tmp_path, monkeypatch):
+    """One supply is short on every board, by a quarter of its width; in a smaller outline by half.  The count is the same, one
+    short supply: the measure decides, the outline stays, and each smaller board says what it lost by."""
+    rec = whole_step(tmp_path, monkeypatch, lambda r: dict(r, supplies={"VDD": NECK.format(2.0)}))
+    tn = rec["tournament"]
+    w = tn["winner"]
+    assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"] and (w["routed"]["widths"], w["routed"]["lack"]) == (1, 0.25), rec
+    small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
+    assert small and all((x["routed"]["widths"], x["routed"]["lack"]) == (1, 0.5) for x in small)
+    assert any("its supplies are shorter there: 1 short, lacking 0.5 of their width, against 1 and 0.25" in x["reason"] for x in small), [x["reason"] for x in small]
+    assert len(tn["sizes"]) > 1 and not any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"].startswith("no smaller outline")
+
+
+def test_how_much_a_supply_is_short_is_read_from_the_routers_own_words():
+    """`lack` is the share of its width a short supply lacks, in both forms the router says it; words without the two numbers, or
+    with the width there (short for another reason), are the whole.  A run sums it over its short supplies, and it ranks before
+    the area: of two boards with one short supply each, the smaller board with the narrower supply is behind."""
+    assert T.lack("width VBUS 3.0 A: needs 2.00 mm, reaches 1.50 mm as a track: SHORT") == 0.25
+    assert T.lack(NECK.format(1.0)) == 0.75 and T.lack("NOT MET (width): U2 3.0 A needs 4.0 mm for 10 K, at least 3.0 mm measured (at most 12 K)") == 0.25
+    assert T.lack(SHORT["VDD"]) == 1.0 and T.lack("NOT MEASURED (planned only)") == 1.0 and T.lack(NECK.format(4.0)) == 1.0
+    m = T.measured(dict(CLEAN, width_short=2, notes=["width A 1.0 A: needs 1.0 mm, reaches 2.0 mm from U1 to U2, pads allow 2.0 mm",
+                                                     "width B 3.0 A: needs 2.0 mm, reaches 1.0 mm from U1 to U3, pads allow 1.0 mm: SHORT, not possible at these pads"]))
+    assert (m["widths"], m["lack"]) == (2, 1.5)                        # one line says how much; the other short one is not described: the whole
+    grade = {"rules": {}, "score": 1.0}
+    wide = {"name": "a", "box": (0, 0, 30, 20), "grade": grade, "routed": T.measured(dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(3.0)}))}
+    tight = {"name": "b", "box": (0, 0, 20, 20), "grade": grade, "routed": T.measured(dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(2.0)}))}
+    assert T.key(wide) < T.key(tight) and T.key(dict(tight, routed=wide["routed"])) < T.key(wide)
+
+
+def test_the_router_is_the_engines_that_plan_and_measure_the_supplies_too(tmp_path, monkeypatch):
+    """A routed board that was judged is taken again for the same router only.  With the supplies laid first, the copper of that
+    board is the planner's and its verdict the judge's: a change in either engine is another router."""
+    from fluxplace import supplyplan as SP
+    code = T.router_code()
+    assert {os.path.abspath(p) for p in (SP.SRC, SP.JUDGE)} <= set(code) and code[0] == os.path.abspath(AR.SRC)
+    assert len(code) == len(set(code)) and all(os.path.exists(p) for p in code)
+    board = tmp_path / "b.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    before = T.inputs(str(board), {})
+    copies = [shutil.copy(p, tmp_path / os.path.basename(p)) for p in code]
+    monkeypatch.setattr(T, "router_code", lambda: copies)
+    assert T.inputs(str(board), {}) == before
+    for src in (SP.SRC, SP.JUDGE):
+        with open(tmp_path / os.path.basename(src), "a") as f:
+            f.write("\n// a rule changed\n")
+        now = T.inputs(str(board), {})
+        assert now["router"] != before["router"] and {k for k in now if now[k] != before[k]} == {"router"}, src
+        before = now

@@ -20,6 +20,7 @@ Everything else is read from the board and the constraints: [placement] / [lock.
 Parts change side only with `[placement.side] flip_cost` (the switch of the other placers) and never against `[placement.side] override`.
 Held where they stand: fixed and locked parts, edge connectors, rigid groups, and parts that carry a rule area.
 """
+import contextlib
 import copy
 import fnmatch
 import hashlib
@@ -620,11 +621,40 @@ def lacking(B, cons, recs):
 WAY = "supply: parts stand in the way of its width"
 
 
+_ENDS = None                                                            # (constraints, board file, rows): terminals read once, for the checks that follow
+_COPY = False                                                           # True in a forked copy of grades(): it reads no board
+
+
+@contextlib.contextmanager
+def ends_read(B, cons):
+    """The terminals of the heavy supplies of this board file, read once for every check inside the block: they are what the file and the
+    constraints declare, the same for every placement of its parts.  grades() reads them before it forks: the supply planner reads the
+    board with KiCad's library, and a forked copy of a process that has used that library hangs in it."""
+    global _ENDS
+    was = _ENDS
+    if not (was is not None and was[0] is cons and was[1] == B.get("file")):
+        _ENDS = (cons, B.get("file"), _read_terminals(B, cons))
+    try:
+        yield _ENDS[2]
+    finally:
+        _ENDS = was
+
+
 def _terminals(B, cons):
+    """[(net, source part, load part, amps)] of the supplies that are laid as areas: the ones `ends_read` holds for this board file and
+    these constraints, else read now."""
+    if _ENDS is not None and _ENDS[0] is cons and _ENDS[1] == B.get("file"):
+        return _ENDS[2]
+    return _read_terminals(B, cons)
+
+
+def _read_terminals(B, cons):
     """[(net, source part, load part, amps)] of the supplies that are laid as areas: what is declared, nothing guessed.  The supply
     planner's own list when that module is there, else the `[[dcdrop]]` rows with a current, each from its own `from` part (the `source`
     of `[power.NET]` when the row names none) to each part it feeds."""
     from . import power as PW
+    if _COPY:
+        raise RuntimeError("a forked copy of grades() must not read the board: the terminals of the supplies are read before the fork")
     rails = {n: r for n in (cons or {}).get("power") or {} if (r := PW.rail(cons, n, layers=len(B["copper"]))) and r["pour"] and r.get("current_a")}
     out = []
     try:
@@ -896,6 +926,11 @@ def grade(B, cons, spec=None, quick=False):
     """What the flow's own checks say about a placement: {"rules": {name: count, 0 = fine}, "score": PLAN_SCORE}.
     `quick` = only the checks that cost little (legality, collision gate, intent, separations) and no score: a placement these refuse is
     refused by the whole gate too, so many candidates can be thinned out before the slow checks run on the few that are left."""
+    with ends_read(B, cons):                                           # the board file is read once, not by every check that asks
+        return _grade(B, cons, spec, quick)
+
+
+def _grade(B, cons, spec, quick):
     from . import budget as BG, intent as IT, legality as LGL, planplace as PP, preroute as PR, wlrefine as WL
     rules = {}
 
@@ -934,6 +969,11 @@ def grade(B, cons, spec=None, quick=False):
 
 _JOBS = None
 GRADE_WAIT = (120.0, 60.0)                                             # seconds the copies of grades() may take: at least, and more per candidate
+GRADED = {"copies": 0, "here": 0}                                      # of the last grades(): answers the copies gave, and the ones done here
+
+
+def _no_board(*_a, **_k):
+    raise RuntimeError("a forked copy of grades() must not load a board: what the checks need of the file is read before the fork")
 
 
 def _job(k):
@@ -945,17 +985,21 @@ def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
     """grade() of the board after each of `moves`, several at a time in forked copies of this process (the checks are plain Python and
     take one core each).  `outline(model)` -> the model to judge, for a candidate with another outline.  Same answers as one after the
     other.  A copy writes its answers to a pipe and leaves at once; one that hangs or dies is killed (not asked: a loaded board library
-    catches the polite signal) and its share is done here."""
+    catches the polite signal) and its share is done here.  What the checks need of the board file (the terminals of the heavy supplies)
+    is read here, before the fork: a copy never loads a board, KiCad's library hangs in the copy of a process that has used it.  A copy
+    that tries is ended by the error, and `GRADED` says how many answers the copies gave."""
     import pickle
     import select
     import signal
     import warnings
     from . import budget, intent, legality, planplace, preroute, wlrefine  # noqa: F401  (loaded here: the copies must not import)
-    global _JOBS
+    global _JOBS, _COPY
     moves = list(moves)
     _JOBS = (B, cons, spec, moves, quick, outline)
     out, kids = {}, {}
+    held = contextlib.ExitStack()
     try:
+        held.enter_context(ends_read(B, cons))                         # before any copy is made
         k = min(workers, len(moves))
         if k > 1 and hasattr(os, "fork"):
             sys.stdout.flush(), sys.stderr.flush()
@@ -967,6 +1011,9 @@ def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
                 if pid == 0:                                           # the copy: its share, the answers, gone (no cleanup of the parent's things)
                     code = 1
                     try:
+                        _COPY = True
+                        if "pcbnew" in sys.modules:
+                            sys.modules["pcbnew"].LoadBoard = _no_board
                         os.close(r)
                         data = pickle.dumps({j: _job(j) for j in range(w, len(moves), k)})
                         with os.fdopen(s, "wb") as f:
@@ -994,8 +1041,10 @@ def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
                 except Exception:                                      # a copy that died half way: its share is done below
                     pass
             kids = {}
+        GRADED.update(copies=len(out), here=len(moves) - len(out))
         return [out[j] if j in out else _job(j) for j in range(len(moves))]
     finally:
+        held.close()
         _JOBS = None
         for r, (pid, _d) in kids.items():                              # only after an error above: no copy is left behind
             try:

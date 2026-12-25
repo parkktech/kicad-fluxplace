@@ -44,6 +44,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -242,16 +243,32 @@ class Judge:
         return measured(r)
 
 
+NEEDS = re.compile(r"needs (\d+(?:\.\d+)?) mm\b.*?(?:reaches|,)(?: at least)? (\d+(?:\.\d+)?) mm\b")
+
+
+def lack(said):
+    """The share of its width a short supply lacks, 0 to 1, from the router's own words of it (`needs X mm, reaches Y mm`,
+    `needs X mm for T K, Y mm measured`).  Words without both numbers, or with a width that is there (short for another
+    reason: its vias, a current that is not known), count as the whole: nothing is read into them."""
+    m = NEEDS.search(str(said))
+    need, got = (float(m.group(1)), float(m.group(2))) if m else (0.0, 0.0)
+    return round(1.0 - got / need, 3) if 0.0 < got < need else 1.0
+
+
 def measured(r):
     """The numbers of one run of the router (the result of its `solve` or of its `repair`) as the ranking reads them: `faults`
     (hard: its own count, and every reason a plan of the supplies fails), `widths` (supplies narrower than their current needs:
-    the router's own count `width_short`, and each supply a plan laid that does not measure as met), `stopped` (its own words
-    when the time limit ended it: the numbers are then what stood, not what it reaches), and with a plan of the supplies the
-    router's `status` and what it says of each supply."""
+    the router's own count `width_short`, and each supply a plan laid that does not measure as met), `lack` (how much they are
+    short: the share of its width each lacks, added up, by the router's own words; with the count alone a supply that got
+    narrower would look the same), `stopped` (its own words when the time limit ended it: the numbers are then what stood, not
+    what it reaches), and with a plan of the supplies the router's `status` and what it says of each supply."""
     said, fail = dict(r.get("supplies") or {}), list(r.get("supply_fail") or [])
     unmet = sorted(n for n, v in said.items() if not str(v).startswith("met"))
+    lines = [n for n in r.get("notes") or [] if n.startswith("width ") and "SHORT" in n]
+    own = int(r.get("width_short") or 0)
+    gone = sum(sorted((lack(n) for n in lines), reverse=True)[:own]) + max(0, own - len(lines)) + sum(lack(said[n]) for n in unmet)
     out = dict({k: int(r.get(k) or 0) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length") or 0.0, seconds=r.get("time") or 0.0,
-               faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=int(r.get("width_short") or 0) + len(unmet))
+               faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=own + len(unmet), lack=round(gone, 3))
     if r.get("stopped"):
         out["stopped"] = next((n for n in r.get("notes") or [] if n.startswith("stopped ")), "stopped on the time limit")
     if said or fail:
@@ -272,11 +289,13 @@ PARTS = {"board": "the board file", "rules": "the rules of its project", "constr
 
 
 def router_code():
-    """The files a routed board depends on as code: the router's engine, its module, and every module of this package that
-    module loads, itself or through another one (the widths, the layers, the locks and the rules it routes by are theirs)."""
+    """The files a routed board depends on as code: the router's engine, its module, every module of this package that module
+    loads, itself or through another one (the widths, the layers, the locks and the rules it routes by are theirs), and every
+    engine source such a module names (the planner and the judge of the supplies lay and measure copper of that board too)."""
     import ast
     from . import autoroute as AR
-    here, seen, todo = os.path.dirname(os.path.abspath(AR.__file__)), {}, ["autoroute"]
+    here, seen, todo, first = os.path.dirname(os.path.abspath(AR.__file__)), {}, ["autoroute"], os.path.abspath(AR.SRC)
+    engines = {first}
     while todo:
         name = todo.pop()
         path = os.path.join(here, name + ".py")
@@ -288,7 +307,9 @@ def router_code():
         for n in ast.walk(tree):
             if isinstance(n, ast.ImportFrom) and n.level == 1:
                 todo += [n.module.split(".")[0]] if n.module else [a.name for a in n.names]
-    return [AR.SRC] + [seen[k] for k in sorted(seen)]
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith(".rs") and os.sep not in n.value:
+                engines.update({os.path.join(here, "native", n.value)} if os.path.exists(os.path.join(here, "native", n.value)) else ())
+    return [first] + sorted(engines - {first}) + [seen[k] for k in sorted(seen)]
 
 
 def inputs(board, cons, project=None):
@@ -457,10 +478,14 @@ def area(box):
     return round((box[2] - box[0]) * (box[3] - box[1]), 2)
 
 
+RANKED = ("hard faults (router and placement rules)", "supply widths missed", "share of their width the short supplies lack", "area", "vias", "length")
+
+
 def key(c):
-    """Smaller is better: hard faults, supply widths, area, vias, length."""
+    """Smaller is better, in the order of RANKED: hard faults, supplies that are short, how much they are short, area, vias,
+    length.  The measure stands before the area: an outline that makes a short supply shorter is no smaller board."""
     r = c["routed"]
-    return (r["faults"] + misses(c["grade"]), r["widths"], area(c["box"]), r["vias"], r["length_mm"])
+    return (r["faults"] + misses(c["grade"]), r["widths"], r.get("lack", 0.0), area(c["box"]), r["vias"], r["length_mm"])
 
 
 def numbers(c):
@@ -676,6 +701,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                         if c not in clean and not c.get("refused"):
                             lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s) within {secs:g} s, {misses(c['grade'])} rule miss(es)"
                                     + ("; the router " + said_of(c["routed"]) if said_of(c["routed"]) else ""))
+                    held_w = min(key(c)[1:3] for c in judged if key(c)[0] == 0)   # the supplies of the best clean one so far: no outline for less
+                    for c in [c for c in clean if key(c)[1:3] > held_w]:
+                        clean.remove(c)
+                        lost(c, f"routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm, but its supplies are shorter there: {c['routed']['widths']} short, "
+                                f"lacking {c['routed'].get('lack', 0.0):g} of their width, against {held_w[0]} and {held_w[1]:g}"
+                                + ("; the router " + said_of(c["routed"]) if said_of(c["routed"]) else ""))
                     judged += clean
                     sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": bool(clean)})
                     log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {'routed clean' if clean else 'no clean route'}, {time.time() - t0:.0f} s")
@@ -754,7 +785,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             winner["grade"] = as_written
         for c in ranked:
             if c is not winner and not any(x["name"] == c["name"] and x["area_mm2"] == area(c["box"]) for x in losers):
-                more = [f"{a} {u} > {v}" for a, u, v in zip(("hard faults (router and placement rules)", "supply widths missed", "area", "vias", "length"), key(c), key(winner)) if u != v][:1]
+                more = [f"{a} {u} > {v}" for a, u, v in zip(RANKED, key(c), key(winner)) if u != v][:1]
                 if c.get("kicad", {}).get("bad"):
                     lost(c, c["kicad"]["why"])
                 else:
@@ -771,8 +802,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                                       + ("; " + winner["kicad"]["why"] if winner.get("kicad") else ""))}
         if step.get("repeatable") is False:
             cuts.append("the plain step: " + (step.get("cut_short") or "the search"))
-        late = sum(1 for c in ranked if c["routed"].get("stopped")) + sum(1 for c in ranked if (c.get("kicad") or {}).get("stopped"))
-        cuts.extend([f"the router on {late} candidate(s)"] if late else [])
+        late = len({(x["name"], x["area_mm2"]) for x in [w] + losers if (x.get("routed") or {}).get("stopped") or (x.get("kicad") or {}).get("stopped")})
+        cuts.extend([f"the router on {late} candidate(s)"] if late else [])   # the ones it lost with too: a router cut short there decided the outline
         rec["repeatable"] = not cuts                                   # what a time limit ended need not come out the same again
         rec.update({"cut_short": "; ".join(dict.fromkeys(cuts))} if cuts else {})
         beside = os.path.splitext(board)[0] + ".tournament.kicad_pcb"    # the routed board KiCad passed: what was judged can be what is delivered
@@ -788,6 +819,6 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             with open(os.path.splitext(beside)[0] + ".json", "w") as f:
                 json.dump({"inputs": inputs(board, cons, pro), "routed_board": os.path.basename(beside), "sha256": mark, "winner": w["name"], "kicad": winner["kicad"]}, f, indent=1, default=str)
         if winner is here:
-            return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "area", "vias", "length"), key(here))))
+            return dict(rec, why="the board as it is ranks first: " + ", ".join(f"{k} {v}" for k, v in zip(("faults", "widths", "lack", "area", "vias", "length"), key(here))))
         mv = winner["mv"]
         return dict(rec, status="placed", after=winner["grade"], start=winner["name"], moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]))

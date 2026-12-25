@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `place-routable` with a declared heavy supply no longer waits minutes per round: the copies that judge candidates hung in KiCad's library
+  (the supply planner read the board in each) until their wait ran out, then every candidate was judged one after the other. The terminals of
+  the supplies are read once, before the copies are made; a copy that would load a board ends with an error and its share is done in the
+  main process. Same answers, much sooner.
+- Judged step (`tournament`): the rank has one more place, between the supply widths missed and the area: how much the short supplies lack
+  (`lack` of a candidate, the share of its width each lacks, from the router's own words). A smaller outline that leaves a short supply shorter
+  is refused and says so. Boards with a supply that is short everywhere can keep a larger outline than before.
+- Judged step: `repeatable` is false also when the router was cut short only on candidates that lost (the smaller outlines). A routed board
+  that was judged is taken again only when the engines that plan and measure the supplies (and every other engine a module of the router
+  names) are unchanged as well: boards judged before this change are routed once more.
 - Supply planner: a supply branch that cannot be laid at all is reported as not met; it ended the run with a division by zero.
 - `SUPPLY_NO_SOURCE`: with `[flow.autoroute] supplies = true` the ready gate fails a heavy supply without a source part on the board and names the
   parts that could be it. Before, the planner refused after minutes. `SUPPLY_SOURCE_SMALL` warns when the named source is a small part beside a
