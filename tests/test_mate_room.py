@@ -202,3 +202,43 @@ def test_the_default_room_of_a_lopsided_courtyard_turns_with_the_part(tmp_path, 
     p = B["parts"]["J1"]
     r = [x for x in CN.mate_rooms(B, cons(J1={"above_mm": 0}))[0] if x["name"] == "plug room of J1"][0]
     assert CN.world_box(p, r["box"]) == pytest.approx(tuple(p["court"]), abs=1e-6)
+
+
+def _drafted(B):
+    from fluxplace import intentdraft as ID
+    import tomllib
+    return tomllib.loads("\n".join(l[3:] if l.startswith("#? ") else l for l in ID.draft(B, {})[0].splitlines()))["intent"]["edge"]
+
+
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+@pytest.mark.parametrize("court", [(-2, -2, 2, 7), (-2, -7, 2, 2), (-2, -2, 7, 2), (-7, -2, 2, 2)])
+def test_a_drafted_front_reads_back_to_the_same_side(tmp_path, court, angle, back):
+    """what `intent-draft` writes, `front_vec` reads: a connector by its courtyard, an antenna module by its own keep-out area."""
+    side = "B" if back else "F"
+    B = load(tmp_path, conn("J1", 50, 40, "Plug_Horizontal", court=court, angle=angle, side=side))
+    want = CN.classify(B, "J1", {})["opening"]
+    e = [x for x in _drafted(B) if x["refs"] == ["J1"]][0]
+    assert want and IT.front_vec(B, {}, "J1", e) == pytest.approx(want)
+    B = load(tmp_path, conn("U1", 50, 40, "RF_Module", angle=angle, side=side), name="u.kicad_pcb")
+    cx, cy = (court[0] + court[2]) * 1.0, (court[1] + court[3]) * 1.0
+    B["zones"].append({"owner": "U1", "keepout": True, "pts": [(50 + cx + a, 40 + cy + b) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]})
+    want = IT.front_vec(B, {}, "U1")
+    from fluxplace import intentdraft as ID, clusters as CL, netclass as NC
+    e = [x for x in _drafted(B) if x["refs"] == ["U1"]][0]
+    assert want and IT.front_vec(B, {}, "U1", e) == pytest.approx(want)
+
+
+def test_a_connector_rows_own_front_is_not_turned_twice(tmp_path):
+    B = load(tmp_path, conn("J1", 50, 40, "Plug_Horizontal", court=(-2, -2, 2, 7), side="B"))
+    row = [e for e in IT.items(B, {})["edge"] if e["refs"] == ["J1"]][0]
+    assert IT.front_vec(B, {}, "J1", row) == pytest.approx(CN.classify(B, "J1", {})["opening"])
+
+
+def test_a_side_entry_without_a_direction_is_reported(tmp_path):
+    B = load(tmp_path, conn("J1", 50, 40, "Hdr_Vertical"))
+    c = cons(J1={})
+    c["intent"]["connectors"] = {"J1": {"entry": "side"}}
+    assert CN.classify(B, "J1", c)["key"] is None
+    assert CN.mate_rooms(B, c)[1] == ["J1"]
+    assert [r["name"] for r in bad(B, c) if "J1" in str(r)]
