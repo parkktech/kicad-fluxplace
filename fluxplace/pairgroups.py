@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+COPPER = ("clearance", "shorting_items", "tracks_crossing", "hole_clearance", "hole_to_hole", "copper_edge_clearance")
+OVER = 4                                # one pair over its limit weighs as much as so many connections left no way
 GROUP_MAX = 12                          # pairs of one group: more in one lay makes one start slower than it is worth
 
 
@@ -49,11 +51,20 @@ def groups(pairs, parts, prefixes=()):
 
 
 def score(audit, shut=()):
-    """Smaller is better: (pairs over their limit or not measured, connections left no way, pairs with uneven legs, the share of the
-    limits used)."""
+    """Smaller is better: (pairs open or not measured, OVER for every pair over its limit and one for every connection left no way,
+    pairs with uneven legs, the share of the limits used).  A pair a little too uneven can be tuned later, a shut-in pin cannot be
+    freed while the pair lies there."""
     rows = list(audit.values())
-    over = [r for r in rows if r.get("status") in ("unknown", "open") or (r.get("skew") or 0) > (r.get("limit") or float("inf"))]
-    return (len(over), len(shut), sum(r.get("status") == "mismatch" for r in rows), round(sum((r.get("skew") or 0) / (r.get("limit") or 1) for r in rows), 4))
+    blind = sum(r.get("status") in ("unknown", "open") for r in rows)
+    over = sum((r.get("skew") or 0) > (r.get("limit") or float("inf")) for r in rows)
+    return (blind, OVER * over + len(shut), sum(r.get("status") == "mismatch" for r in rows),
+            round(sum((r.get("skew") or 0) / (r.get("limit") or 1) for r in rows), 4))
+
+
+def _faults(board):
+    """Places where copper breaks a rule, by KiCad's own check."""
+    from . import drcguard as DG
+    return sum(v.get("severity") == "error" and v.get("type") in COPPER for v in DG.drc_json(board).get("violations") or [])
 
 
 def one(job):
@@ -64,12 +75,15 @@ def one(job):
     flow["autoroute"] = dict(flow.get("autoroute") or {}, seed=job["seed"], grid_mm=job["grid"], threads=job["threads"], seconds=job["seconds"], supplies=False)
     pairs = [tuple(p) for p in job["pairs"]]
     cons, own, along = dict(cons, flow=flow), {n for p in pairs for n in p}, set(job.get("along") or ())
-    r = SR.lay(job["board"], cons, nets=sorted(own | along), budget_s=job["seconds"])
+    r = SR.lay(job["board"], cons, nets=sorted(own | along), budget_s=job["seconds"], keep=bool(along))
     rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why") or (f"{r['conflicts']:.0f} places in conflict after {r['time']:.0f} s" if r.get("conflicts") else None), "time": r.get("time")}
-    if r["status"] == "ran" or (along and r["status"] == "partial"):          # what stays open may be one laid along: the audit says it of a pair
+    good = r["status"] == "ran"
+    if good or (along and r["status"] in ("partial", "not clean")):          # what is open or in conflict may be one laid along, which is not written
         SR.write(job["board"], job["out"], [i for i in r["items"] if i["net"] in own], r["ripped"], lock=True)
+        good = good or _faults(job["out"]) <= _faults(job["board"])
+    if good:
         shut = AR.walled(job["out"], cons, out=job.get("later") or ()) - set(job.get("known") or ())
-        rec.update(shut=sorted(shut), score=score(PA.audit(RD.load(job["out"]), pairs, cons, {}), shut))
+        rec.update(status="ran", shut=sorted(shut), score=score(PA.audit(RD.load(job["out"]), pairs, cons, {}), shut))
     with open(job["rec"], "w") as f:
         json.dump(rec, f)
     return rec

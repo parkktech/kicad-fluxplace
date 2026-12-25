@@ -80,7 +80,8 @@ def test_the_engine_steps_back_as_far_as_asked(tmp_path, monkeypatch):
 def test_a_connection_left_no_way_counts_more_than_uneven_legs():
     even, uneven = {"status": "complete", "skew": 0.1, "limit": 1.0}, {"status": "mismatch", "skew": 0.9, "limit": 1.0}
     assert GR.score({1: uneven}) < GR.score({1: even}, ["XTAL"]) < GR.score({1: even}, ["XTAL", "GND U1.7"])
-    assert GR.score({1: {"status": "open"}}) > GR.score({1: even}, ["XTAL"])
+    over = {"status": "mismatch", "skew": 1.2, "limit": 1.0}
+    assert GR.score({1: {"status": "open"}}) > GR.score({1: over}) > GR.score({1: even}, ["XTAL"]) and GR.score({1: over}) < GR.score({1: even}, list("ABCDE"))
 
 
 def test_the_next_starts_lay_the_nets_that_were_left_no_way_along(monkeypatch, tmp_path):
