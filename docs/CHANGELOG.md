@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `ready` line `layers`: the role of each copper layer, and `LAYER_ROLES_NO_AREA` when a supply needs an area and no layer may carry one. See docs/LAYERS.md.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

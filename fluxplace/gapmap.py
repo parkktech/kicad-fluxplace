@@ -36,6 +36,7 @@ _X = {
     "PLACE_ESCAPE_UNRESERVED": ("pin-escape", "floorplan"),
     "FANOUT_PIN_UNROUTED": ("pin-escape", "floorplan"),
     "CONGESTION": ("ghost-hot", "placetour"),
+    "LAYER_ROLES_NO_AREA": (None, OWNER_DATA),     # a supply needs an area and no layer may carry one: roles or layer count, the person decides
     "SWLOOP_LARGE": ("row-pin-bypass", "floorplan"),
     "MAG_": ("row-other", "floorplan"),
     "HOLE_TO_HOLE": ("clearance", "floorplan"),

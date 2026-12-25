@@ -256,6 +256,7 @@ def evaluate(spec, cons, facts, board, ds_dir, sess, parts_res, api=False, allow
         lines.append(pair_class_line(cons, cls, detail))
         lines.append(budget_line(spec, cons, B, rows, planes, detail))
         lines.append(density_line(spec, cons, B))
+        lines.append(layer_line(spec, cons, B, sess, detail))
         from . import readychecks as KO
         pl, pf = KO.placement_line(B, cons, spec)
         lines.append(pl)
@@ -313,6 +314,16 @@ def density_line(spec, cons, B):
     if over:
         return _line("density", FAIL, f"FAIL {txt}", [f"density: side {', '.join(over)} over {lim['fail'] * 100:.0f} % courtyard utilisation"])
     return _line("density", WARN if worn else PASS, txt)
+
+
+def layer_line(spec, cons, B, sess, detail):
+    """What each copper layer is for (layerplan.py): FAIL when a supply that needs an area has no layer that may carry one."""
+    from . import layerplan as LY
+    r, found = LY.roles(B, cons), LY.conflict(B, cons)
+    detail["layers"] = {"roles": r["roles"], "source": r["source"], "findings": [{"level": f[0], "code": f[1], "msg": f[2]} for f in found]}
+    bad = [f for f in found if f[0] == FAIL]
+    return _line("layers", FAIL if bad else WARN if found else PASS, f"{len(B['copper'])} layers, {LY.spell(r['stack'])} ({r['source']})",
+                 [f"{code} {msg}" for _lv, code, msg, _d in bad + [f for f in found if f not in bad]])
 
 
 def _fixed_inputs(spec, cons, B):
@@ -594,7 +605,7 @@ def cmd_ready(a):
                        "questions": sess.open, "fixed_reasons": detail.get("fixed_reasons", []),
                        "pairs_unclassified": detail.get("pairs_unclassified", []), "spice": detail.get("spice", []),
                        "placement_classes": detail.get("placement_classes", []), "stages": detail.get("stages", []),
-                       "pair_budget": detail.get("pair_budget")}, fh, indent=1)
+                       "pair_budget": detail.get("pair_budget"), "layers": detail.get("layers")}, fh, indent=1)
         if detail.get("power_plan"):
             with open(stem + ".power-plan.json", "w") as fh:
                 json.dump(detail["power_plan"], fh, indent=1)
