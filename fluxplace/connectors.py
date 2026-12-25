@@ -85,7 +85,7 @@ def classify(B, ref, cons=None, answers=None):
     if op == "z" or ent == "top":
         out.update(entry="top", how="declared")
     elif op in DIRS or ent == "side":
-        key = op if op in DIRS else geo
+        key = _library_to_file(part, None, op)[1] if op in DIRS else geo      # written as drawn in the library, like [intent.mate]
         out.update(entry="side", key=key, how="declared")
     elif (answers or {}).get(short) in ("side", "top"):
         out.update(entry=answers[short], key=geo if answers[short] == "side" else None, how="answer")
@@ -246,9 +246,9 @@ def mate_rooms(B, cons, rows=None):
             if row["entry"] != "card":
                 missing.append(ref)
             continue
+        _mate_check(ref, m)
         if m.get("none"):
             continue
-        _mate_check(ref, m)
         box = tuple(float(v) for v in m["housing"]) if m.get("housing") else None
         box = _library_to_file(part, box)[0] or local_court(part)
         grip = {k: float(v) for k, v in (m.get("grip_mm") or {}).items()}

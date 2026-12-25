@@ -153,3 +153,26 @@ def test_unused_entry_and_unknown_entry_direction_are_reported(tmp_path):
     assert [r["name"] for r in rows(B, cons({"C1": 1.0}, J1={}, J77={})) if r["met"] is False] == ["[intent.mate] J77"]
     row = dict(CN.classify(B, "J1", {}, {}), entry="unknown", key=None)
     assert CN.mate_rooms(B, cons(J1={}), rows=[row])[1] == ["J1"]
+
+
+@pytest.mark.parametrize("side", ["+y", "-y", "+x"])
+def test_declared_opening_and_housing_share_one_convention_on_both_sides(tmp_path, side):
+    """the way out leaves the housing on the side the library drawing names, whichever way the part is turned over."""
+    box = {"+y": [-2, 0, 2, 6], "-y": [-2, -6, 2, 0], "+x": [0, -2, 6, 2]}[side]
+    for back in (False, True):
+        B = load(tmp_path, conn("J1", 50, 40, "Plug_Horizontal", **({"side": "B"} if back else {})))
+        c = cons(J1={"housing": box, "travel_mm": 5})
+        c["intent"]["connectors"] = {"J1": {"entry": "side", "opening": side}}
+        reg = {r["name"]: r["box"] for r in CN.mate_rooms(B, c)[0]}
+        h, w = reg["plug room of J1"], reg["way out of J1"]
+        i = "xy".index(side[1])
+        assert (w[i] + w[i + 2]) * (h[i] + h[i + 2]) > 0, (side, back)              # both on one side of the pads
+
+
+def test_an_unknown_key_beside_none_stops_and_a_header_named_h1_is_no_screw(tmp_path):
+    B = load(tmp_path, conn("J1", 50, 40, "Hdr_Vertical"))
+    with pytest.raises(SystemExit):
+        CN.mate_rooms(B, cons(J1={"none": True, "grp_mm": 1}))
+    B = load(tmp_path, conn("J1", 50, 40, "Hdr_Vertical") + conn("H1", 54, 40, "PinHeader_Vertical"))
+    low = cons({"H1": 2.0}, J1={"grip_mm": {"+x": 4.0}, "grip_above_mm": 3.0}, H1={"none": True})
+    assert not [r for r in bad(B, low) if r["name"].startswith("hand room of J1")]

@@ -2031,10 +2031,14 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
     res["blocked"] = [p for v in per.values() for p in v["blocked"]]
     res["fanout_ok"] = not blocked
     res["board"] = out_path
-    iss = LGL.Legal(Bn, cons, MD.fixed_set(Bn, cons)).issues()
+    held = MD.fixed_set(Bn, cons)
+    iss = LGL.Legal(Bn, cons, held).issues()
     res["legality"] = {k: len(v) for k, v in iss.items()}
     res["legality_new"] = LG.new_issues(iss, base_in)
-    res["legality_new"]["off the board"] = LG.off_board(Bn)      # also when the input had them there
+    res["legality_new"]["off the board"] = LG.off_board(Bn, held)      # also when the input had them there
+    res["held_off_board"] = sorted(set(LG.off_board(Bn)) - set(res["legality_new"]["off the board"]))
+    if res["held_off_board"]:
+        print(f"  [{tag}] WARN locked part(s) beside the outline, not moved: {', '.join(res['held_off_board'])}", flush=True)
     res["construct_failed"] = sorted(P.noseat)
     try:                                         # crossings and wire length of the board that is written (and of the input), not of the search's model
         res["source"], res["annealed"] = measured(path_g, cons, spec), measured(out_path, cons, spec)

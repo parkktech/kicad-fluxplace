@@ -27,3 +27,11 @@ def test_chip_without_its_own_capacitor(tmp_path):
     B = load(tmp_path, chip("U1", 40, 40, "+3V3") + chip("U2", 70, 40, "+3V3", n=1) + cap("C1", 70, 34, "+3V3"))
     assert ("SUPPLY_NO_CAP", "FAIL") in codes(B, {"C1": "U2.1"})
     assert codes(B, {"C1": "U1.1"}) == []
+
+
+def test_the_ready_gate_runs_both_checks(tmp_path):
+    from fluxplace import preroute as PR
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3") + chip("U2", 70, 40, "+3V3", n=1) + cap("C1", 70, 34, "+3V3"))
+    r = PR.run(B, {"power": {"+3V3": {"support": {"C1": "U2.9"}}}}, None, escape=False)
+    got = {f["code"] for f in (r[0] if isinstance(r, tuple) else r)}
+    assert {"SUPPORT_MAP", "SUPPLY_NO_CAP"} <= got

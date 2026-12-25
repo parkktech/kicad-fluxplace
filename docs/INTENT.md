@@ -89,6 +89,8 @@ opening = "+y"
 edge = false             # a side-entry connector that is NOT meant to sit on an edge
 overhang_mm = 0.5
 ```
+`opening` and every side in `[intent.mate]` are written as the footprint is drawn in the library, seen from its own front; a part on
+the back is turned over for you (y is mirrored, then the part is rotated).
 
 Part heights for `max_height_mm`: `[placement.heights]` (`"U2*" = 2.3` by reference or `"C_1210*" = 2.7` by footprint
 name, first match wins), else an estimate for chip passives

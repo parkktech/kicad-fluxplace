@@ -352,7 +352,7 @@ class Zones:
         if ref in z["allow"] or (z["only"] is not None and ref not in z["only"]):
             return False
         body = any(not q.get("np") for q in part["pads"])
-        if z.get("plug") and _SCREW.match(ref):
+        if z.get("plug") and _SCREW.match(ref) and len({str(q["num"]) for q in part["pads"]} - {""}) < 2:      # H1 may also be a pin header
             return True                            # a screw head stands higher than the fingers and the plug may reach, on both sides
         if (not body or _MECH.match(ref)) and (not z["holes"] or z["max_h"] is not None):
             return False                           # mounting hardware has no height: it counts only where nothing may be

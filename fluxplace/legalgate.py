@@ -37,10 +37,11 @@ def new_issues(iss, base):
     return {k: sorted(set(v) - set((base or {}).get(k, []))) for k, v in iss.items()}
 
 
-def off_board(B):
-    """refs whose courtyard lies wholly beside the outline: never excusable by the input, where a fresh board parks its parts."""
+def off_board(B, held=()):
+    """refs whose courtyard lies wholly beside the outline: never excusable by the input, where a fresh board parks its parts.
+    `held`: parts the stage may not move; they are the caller's to name, not the stage's to fail on."""
     x0, y0, x1, y1 = B["bbox"]
-    return sorted(r for r, p in B["parts"].items() if p.get("court") and
+    return sorted(r for r, p in B["parts"].items() if r not in held and p.get("court") and
                   (p["court"][2] <= x0 or p["court"][0] >= x1 or p["court"][3] <= y0 or p["court"][1] >= y1))
 
 
