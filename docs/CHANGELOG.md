@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Escape reservation (`route-ready`, fan-out claims): a pin that finds no via site because a neighbour's reservation took it gets one when the
+  neighbour can take another. Fewer `PLACE_ESCAPE_UNRESERVED`; the sites of the neighbours concerned can differ from before.
 - `[[intent.near]]` between parts that share only a supply is measured on that supply however many pads it has (before: rails of more than
   12 pads fell back to any two pads, so a capacitor turned the wrong way could pass). Boards may show new misses. See docs/INTENT.md.
 - `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement

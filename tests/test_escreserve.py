@@ -105,3 +105,31 @@ def test_reserved_vias_of_one_net_keep_hole_to_hole(tmp_path):
         sites = [c["site"] for c in r if c["net"] == "VX"]
         gap[h2h] = min((math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(sites) for b in sites[i + 1:]), default=9.0)
     assert gap[0.0] < 1.2 < 9.0 and gap[0.0] < gap[1.0] and gap[1.0] >= 0.2 + 1.0 - 1e-6
+
+
+def _walled(tmp_path, windows, name):
+    """supply pads of C1 (VA) at x 50 and C2 (VB) at x 53 on the front; the back is one wall of foreign pads with `windows` (centres) that hold one via each."""
+    h = 0.5
+    xs = sorted({44.0, 59.0, *(x + s for x, _y in windows for s in (-h, h))})
+    ys = sorted({34.0, 46.0, *(y + s for _x, y in windows for s in (-h, h))})
+    wall = []
+    for x0, x1 in zip(xs, xs[1:]):
+        for y0, y1 in zip(ys, ys[1:]):
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            if not any(abs(cx - x) < h and abs(cy - y) < h for x, y in windows):
+                wall.append(G.pad(str(len(wall) + 1), round(cx - 50, 4), round(cy - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4)))
+    one = lambda ref, x, net: G.fp(ref, x, 40, [G.pad("1", 0, 0, net), G.pad("2", 0, -9, "GND")])
+    return RD.load(G.board(tmp_path, one("C1", 50, "VA") + one("C2", 53, "VB") + G.fp("W1", 50, 40, wall, side="B"), name=name))
+
+
+def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):
+    """C1 goes first and takes the nearest window, the only one C2 can reach; C1 has a second one. The order of the pins must not make C2 a fault."""
+    from fluxplace import escres as ER
+    cons = {"power": {"VA": {}, "VB": {}}}
+    r = ER.plan(_walled(tmp_path, [(51.4, 40.8), (48.0, 40.8)], "two.kicad_pcb"), cons, None)
+    site = {x["ref"]: x["site"] for x in r["reserved"]}
+    assert r["unreserved"] == [] and r["needy"] == 2 and len(r["reserved"]) == 2
+    assert abs(site["C2"][0] - 51.4) < 0.3 and abs(site["C1"][0] - 48.0) < 0.3
+    # one window for two pins stays a fault, and the pin that has it keeps it
+    r = ER.plan(_walled(tmp_path, [(51.4, 40.8)], "one.kicad_pcb"), cons, None)
+    assert [x["ref"] for x in r["reserved"]] == ["C1"] and [x["ref"] for x in r["unreserved"]] == ["C2"]

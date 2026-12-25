@@ -9,7 +9,8 @@ Which pins (generic; nothing board specific):
 Per pin: the nearest legal via site (pocket.Field: pad pocket at design clearance, a through via that fits on every layer,
 outside every pad, clear of the reservations already made) with the stub lane to it and a one-track EXIT lane of `lane_mm` (1.5)
 on some layer from the site.  `plan` returns reservations and the pins that could not be reserved (what crowds them: the walls
-of the pocket).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
+of the pocket).  The order of the pins must not decide: a pin that finds no site while a neighbour's reservation is in the way gets
+one when that neighbour can take another (`_make_room`).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
 stub + via copper (the fan-out stage), so no later routing can consume it.  The map keeps them under `escapes`.
 
     [escape]
@@ -112,7 +113,9 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
     todo.sort(key=lambda t: (min((CL.RD._seg_dist(t["pad"]["x"], t["pad"]["y"], a[0], a[1], b[0], b[1]) for a, b, _n in corr), default=99), t["ref"], t["pin"]))
     res, bad = [], []
     pack = PK.NP.Pack(B) if todo and PK.NP.lib() else None
-    for t in todo:
+
+    def reserve(t, res):
+        """the reservation of pin `t` beside those of `res` -> (reservation | None, the field that was searched)."""
         pad, net = t["pad"], t["net"]
         half = max(pad["ex"], pad["ey"])                    # sites are searched around the pad's edge: the middle of a power tab is all pad
         win = max(ep["window"], half + ep["radius"] + ep["lane"])
@@ -157,19 +160,62 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
             if best:
                 break
         if not best:
-            F0 = F
-            pocket = CL.analyse_pad(ctx, F0, pad, net, {l: np.zeros((F0.ny, F0.nx), bool) for l in F0.copper}, ([], [], []))
-            crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \
-                f"no via site within {ep['radius']} mm that fits on every layer"
-            bad.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "crowd": crowd})
-            continue
+            return None, F
         dl, l, j, i, d, ex = best
         lane = _backtrack(F, d, j, i, step)
         x, y = F.xy(j, i)
-        res.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "layer": l, "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)],
-                    "site": [round(float(x), 3), round(float(y), 3)], "lane": lane, "width": tw, "via": vd, "mm": round(dl, 2),
-                    "exit_layer": ex[0], "exit": [[round(float(x), 3), round(float(y), 3)], [float(v) for v in ex[1]]]})
+        return {"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "layer": l, "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)],
+                "site": [round(float(x), 3), round(float(y), 3)], "lane": lane, "width": tw, "via": vd, "mm": round(dl, 2),
+                "exit_layer": ex[0], "exit": [[round(float(x), 3), round(float(y), 3)], [float(v) for v in ex[1]]]}, F
+
+    owner = {}                                              # id(reservation) -> its pin
+    stuck = []
+    for t in todo:
+        got, _F = reserve(t, res)
+        if got:
+            owner[id(got)] = t
+            res.append(got)
+        else:
+            stuck.append(t)
+    for t in stuck:
+        if _make_room(t, res, owner, reserve, ep["radius"]):
+            continue
+        pad, net = t["pad"], t["net"]
+        got, F = reserve(t, res)                            # a neighbour that moved for another pin may have left room here
+        if got:
+            owner[id(got)] = t
+            res.append(got)
+            continue
+        pocket = CL.analyse_pad(ctx, F, pad, net, {l: np.zeros((F.ny, F.nx), bool) for l in F.copper}, ([], [], []))
+        crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \
+            f"no via site within {ep['radius']} mm that fits on every layer"
+        bad.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "crowd": crowd})
     return {"reserved": res, "unreserved": bad, "needy": len(todo)}
+
+
+def _make_room(t, res, owner, reserve, radius):
+    """pin `t` found no site beside the reservations `res`: let one neighbour, then all of them, give way and take the next best site.
+    `res` changes only when every pin concerned owns a reservation afterwards."""
+    pad = t["pad"]
+    reach = 2 * radius + max(pad["ex"], pad["ey"])          # a site further away cannot touch a site or a lane of this pin
+    away = lambda r: math.hypot(r["site"][0] - pad["x"], r["site"][1] - pad["y"])
+    near = sorted((r for r in res if away(r) <= reach), key=away)
+    if not near or not reserve(t, [r for r in res if all(r is not q for q in near)])[0]:
+        return False                                        # copper is in the way, not a reservation
+    for out in [[r] for r in near] + ([near] if len(near) > 1 else []):
+        rest = [r for r in res if all(r is not q for q in out)]
+        new = []
+        for who in [t] + [owner[id(r)] for r in out]:
+            got, _F = reserve(who, rest + [g for g, _w in new])
+            if not got:
+                break
+            new.append((got, who))
+        else:
+            for got, who in new:
+                owner[id(got)] = who
+            res[:] = rest + [g for g, _w in new]
+            return True
+    return False
 
 
 def _exit(F, j, i, via_layer, tw, step, lane):
