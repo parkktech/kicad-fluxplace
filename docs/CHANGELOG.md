@@ -2,10 +2,26 @@
 
 ## Unreleased
 
+- `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement
+  stages repair their result until every check passes. Each round the worst finding gets the cheapest repair; a step stays only when no
+  hard fault is new and the total is better. `PASSED` (exit 0) only when every check ran and passed and KiCad is clean; else the best
+  board, what is left and exit 1 (`BUDGET`, `NOT_CHECKED`, `IMPOSSIBLE`, `EXHAUSTED`). Held parts never move, a hard `[intent]` rule is
+  never broken or broken further by a repair, the user's copper areas stay. Off unless it is asked for (docs/commands/route.md).
+  A `.kicad_pro` or `.kicad_dru` beside `O` that is not the input's is moved to `<name>.old` (next free name) and named, never removed.
 - `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
   written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
   distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.
 - `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
+- Fixed (supply plan, returns): each declared return has its own barrel count. A measured overload raises the ask of the part it was
+  measured at, at most to three times what its current asks; a part whose own count stands and measures met no longer fails because a
+  neighbour was raised. A plated hole in a ground pad is counted and measured as one barrel of its drill, and the rest of the current
+  gets barrels beside the pad: before, any hole switched the return off, unmeasured. A return that was not measured is reported as
+  `NOT CHECKED`; a `[[dcdrop]]` row on a ground that is not read as a return is a `WARN` line.
+- Changed: a `[[dcdrop]]` row whose `net` is a ground (`from` = a part, `current_a` above 0) now also declares the current that returns
+  through the pads of that part. The supply plan (`fluxplace/supplyplan.py`) stands the barrels this current asks beside those pads, down to
+  the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
+  report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
+  ground planes, less what the plated holes of its own pads carry`.
 
 ## 0.31.0 - 2026-12-24
 
