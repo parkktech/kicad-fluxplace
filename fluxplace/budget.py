@@ -326,6 +326,8 @@ def escape_rows(B, cons):
         pitch = round(d, 4)
         pad = round(2 * (ps[a]["ex"] if along_x else ps[a]["ey"]), 4)
         sig = [q for q in ps if 2 * min(q["ex"], q["ey"]) <= 2 * pitch]      # without thermal and shell pads
+        if not sig:
+            continue                                                         # the boxes of long pads at 45 degrees: no rings can be counted
         x0, x1 = min(q["x"] for q in sig), max(q["x"] for q in sig)
         y0, y1 = min(q["y"] for q in sig), max(q["y"] for q in sig)
         # rings: pad rows counted from the nearest outward edge (a perimeter part and a two-row connector are 1 deep)

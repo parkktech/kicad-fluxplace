@@ -32,7 +32,7 @@ def grid(tmp_path, layers, nx=4, ny=4, links=2, pitch=8.0, supply="VA"):
     return p
 
 
-def cons(planes=None, layers=6, amps=5.0, engine=True, **kw):
+def cons(planes=None, layers=6, amps=3.0, engine=True, **kw):
     c = {"flow": {"autoroute": {"enable": engine}}, "power": {"VA": {"pour": True, "current_a": amps}}}
     if planes is not None:
         c["preroute"] = {"plane_layers": list(planes), "signal_layers": [n for n in LY.names(layers) if n not in planes]}
@@ -87,7 +87,7 @@ def test_written_roles_win(tmp_path):
 
 
 def test_a_supply_without_a_layer_is_said_before_routing(tmp_path):
-    """Two ground planes, a 5 A supply as a pour: the engine laid it as a thin track over the signal layers and nothing said so."""
+    """Two ground planes, a supply of several amps as a pour: the engine laid it as a thin track over the signal layers and nothing said so."""
     B = RD.load(grid(tmp_path, 6))
     c = cons(["In1.Cu", "In4.Cu"])
     (level, code, text, d), = LY.conflict(B, c)
@@ -114,3 +114,71 @@ def test_ready_carries_the_finding(tmp_path):
     c, detail = cons(["In1.Cu", "In4.Cu"]), {}
     ln = RY.layer_line({}, c, RD.load(p), QS.Session(p, c, {}, False, "ready"), detail)
     assert ln["status"] == "FAIL" and "LAYER_ROLES_NO_AREA" in ln["blockers"][0] and detail["layers"]["roles"]["In3.Cu"] == "S"
+
+
+# ------------------------------------------------------------------ 2 enough
+GOOD = ["In1.Cu", "In3.Cu", "In4.Cu"]
+
+
+def test_the_same_wires_need_more_on_fewer_layers(tmp_path):
+    B, c = RD.load(grid(tmp_path, 6, links=3)), cons(amps=0.2)
+    m = LY.measure(B, c)
+    share = {s: next(r["value"] for r in LY.judge(m, s, c)["rows"] if r["key"] == "wire") for s in ("SS", "SGGS", "SGSSGS")}
+    assert share["SS"] == pytest.approx(share["SGGS"], rel=0.2) and share["SGSSGS"] < 0.6 * share["SGGS"]
+    assert LY.judge(m, "SS", c, grow_mm=10)["rows"][0]["value"] < share["SS"]          # more room, less crowded
+
+
+def test_verdict_goes_from_ok_to_tight_to_not_enough(tmp_path):
+    B, c = RD.load(grid(tmp_path, 6, links=3)), cons(amps=0.2)
+    wire = LY.assess(B, c)["rows"][0]["value"]
+    at = lambda **k: LY.assess(B, dict(c, layer_plan=k))["level"]                                  # noqa: E731
+    assert at(wire_tight=wire * 1.1) == LY.OK
+    assert at(wire_tight=wire * 0.9, wire_short=wire * 1.1) == LY.TIGHT
+    assert at(wire_tight=wire * 0.5, wire_short=wire * 0.9) == LY.SHORT
+
+
+def test_a_supply_laid_as_a_track_takes_signal_room(tmp_path):
+    B = RD.load(grid(tmp_path, 6))
+    m = LY.measure(B, cons())
+    a, b = (LY.judge(m, s, cons()) for s in ("SGSPGS", "SGSSGS"))
+    assert a["rows"][0]["value"] * 3 < b["rows"][0]["value"] * 4                         # as lengths: three signal layers against four
+    assert next(r for r in b["rows"] if r["key"] == "supplies")["level"] == LY.SHORT
+
+
+def test_supply_areas_that_crowd_their_layer_are_said(tmp_path):
+    B = RD.load(grid(tmp_path, 6))
+    level = lambda amps: next(r for r in LY.assess(B, cons(GOOD, amps=amps))["rows"] if r["key"] == "supplies")["level"]      # noqa: E731
+    assert level(3) == LY.OK and level(30) == LY.TIGHT
+
+
+def test_rings_and_pins_warn_and_never_refuse(tmp_path):
+    B, c = RD.load(grid(tmp_path, 6)), cons(amps=0.2)
+    m = dict(LY.measure(B, c), rings=[("U1", 9, 6)])
+    assert LY.judge(m, "SGSSGS", c)["level"] == LY.TIGHT and "U1" in LY.summary(LY.judge(m, "SGSSGS", c))
+    assert LY.judge(dict(m, rings=[], pins=10 ** 6), "SGSSGS", c)["level"] == LY.TIGHT
+    for key, (_v, calibrated, why) in LY.THRESHOLDS.items():
+        assert why and (calibrated or not key.endswith("_short")), key
+
+
+def test_the_fewest_layers_come_first(tmp_path):
+    B = RD.load(grid(tmp_path, 6, links=1))
+    assert LY.assess(B, cons(amps=0.2, engine=False))["fewest"] == 2
+    assert LY.assess(B, cons(amps=0.2, engine=False, pairs={"USB": {"impedance_diff": 90}}))["fewest"] == 4     # a pair wants ground beside it
+    assert LY.assess(B, cons())["fewest"] == 6                                           # the engine wants three plane layers for an area
+    assert "2 layers would do" in LY.summary(LY.assess(B, cons(amps=0.2, engine=False)))
+
+
+def test_wires_are_not_judged_before_the_parts_are_placed(tmp_path):
+    B, c = RD.load(grid(tmp_path, 6, links=3)), cons(GOOD, layer_plan={"wire_tight": 0.001, "wire_short": 0.002})
+    assert LY.assess(B, c)["level"] == LY.SHORT
+    for p in B["parts"].values():
+        p["pos"] = (p["pos"][0] + 500, p["pos"][1])
+    v = LY.assess(B, c)
+    assert v["level"] == LY.OK and "not placed yet" in LY.summary(v) and v["fewest"] is None
+
+
+def test_a_part_turned_by_45_degrees_does_not_stop_the_budget(tmp_path):
+    """The box of a long pad at 45 degrees is wider than two pitches: no pad was left to count rings on, and the check ended in a ValueError."""
+    from fluxplace import budget as BG
+    pads = [PG.pad(i + 1, 0.5 * i, 0, f"N{i}", w=0.3, h=1.5, ang=45) for i in range(24)]
+    assert BG.escape_rows(RD.load(PG.board(tmp_path, PG.fp("U1", 20, 20, pads))), {}) == []

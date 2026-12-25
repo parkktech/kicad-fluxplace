@@ -159,7 +159,7 @@ def conflict(B, cons, rails=None):
         text = (f"{len(wide)} supply(ies) need an area and no layer may carry one ({', '.join(wide[:6])}{' ...' if len(wide) > 6 else ''}; "
                 f"{big} needs {rails[big]['track_mm']:g} mm): plane layers {', '.join(planes) or 'none'}"
                 + (", supply areas go only between the first and the last of at least three" if engine else "")
-                + "; they would be laid as tracks over the signal layers. ")
+                + ("; they would be laid as tracks over the signal layers. " if engine else "; their copper takes its room from the signal layers. "))
         text += (f"Write {spell(propose)}: " + " ".join(lines_for(cu, propose)[1:]) if propose else
                  f"No structure of {len(cu)} layers has such a layer" + (" for the whole-board engine" if engine else ""))
         out.append((FAIL if engine else WARN, "LAYER_ROLES_NO_AREA", text, {"nets": wide, "propose": propose}))
@@ -172,3 +172,137 @@ def conflict(B, cons, rails=None):
                 out.append((WARN, "LAYER_PAIR_NO_GROUND", f"pairs {fam} may run on {', '.join(bad)}: no ground layer beside it; "
                             f"layers with one: {', '.join(cu[i] for i in controlled_layers(stack)) or 'none'}", {"nets": [], "propose": None}))
     return out
+
+
+# ------------------------------------------------------------------ is the count enough
+# key: (value, calibrated, reason).  Overridable: `[layer_plan] <key>`.  A number that is not calibrated may say TIGHT, never NOT ENOUGH.
+# Calibration: docs/LAYERS.md.
+THRESHOLDS = {
+    "wire_tight": (0.15, True, "24 synthetic boards laid by the whole-board engine on 2 and 4 signal layers: all up to 0.157 came out clean, "
+                   "0.159 to 0.189 was mixed"),
+    "wire_short": (0.21, True, "same boards: none of the three from 0.214 on came out clean, the last that did had 0.189"),
+    "supply_tight": (0.5, False, "areas follow the parts, not a straight line, and keep gaps to each other and to every via; half the layer is an estimate"),
+    "pins_tight": (23.0, False, "the densest of the finished public boards looked at has 22.6"),
+}
+OK, TIGHT, SHORT = "OK", "TIGHT", "NOT ENOUGH"
+_ORDER = (OK, TIGHT, SHORT)
+
+
+def limit(cons, key):
+    return float(((cons or {}).get("layer_plan") or {}).get(key, THRESHOLDS[key][0]))
+
+
+def _outline_mm2(B):
+    from . import fluxmap as FM
+    p = FM._outline(B)
+    x0, y0, x1, y1 = B["bbox"]
+    box = (x1 - x0) * (y1 - y0)
+    got = abs(sum(p[i][0] * p[(i + 1) % len(p)][1] - p[(i + 1) % len(p)][0] * p[i][1] for i in range(len(p)))) / 2
+    return got if got > 0.1 * box else box                          # an outline that could not be chained: its box
+
+
+OFF_BOARD = 0.05                 # more than this share of the parts beside the outline: not placed yet, no wire length means anything
+
+
+def measure(B, cons, spec=None, cls=None):
+    """The numbers of a placed board that do not depend on its layers.  Lengths are Manhattan lengths of each net's shortest tree."""
+    from . import budget as BG, density as DN, ratsnest as RN
+    cls = cls if cls is not None else NC.classify(B, cons, spec)
+    rails = supplies(cons, len(B["copper"]))
+    way, ways = {}, {}
+    for net, a, b in RN.board_edges(B, cls, also=set(rails)):
+        ways[net] = ways.get(net, 0) + 1
+        way[net] = way.get(net, 0.0) + abs(a[0] - b[0]) + abs(a[1] - b[1])
+    x0, y0, x1, y1 = B["bbox"]
+    off = [r for r, p in B["parts"].items() if not (x0 <= p["pos"][0] <= x1 and y0 <= p["pos"][1] <= y1)]
+    lim, util = DN.limits(cons), None
+    try:
+        sides = DN.usage(B, cons, spec)["sides"]
+        util = max(s["util"] for s in sides.values())
+    except Exception:                                                # noqa: BLE001 - parts density only orders the ways out, it is no verdict
+        pass
+    pitch = B["track"] + B["clearance"]
+    return {"copper": list(B["copper"]), "area_mm2": _outline_mm2(B), "size": (x1 - x0, y1 - y0), "pitch_mm": pitch,
+            "pins": sum(1 for p in B["pads"] if p["net"] and not p.get("np")),
+            "signal_mm": sum(v for n, v in way.items() if n not in rails),
+            "rails": {n: {"mm": way.get(n, 0.0), "width": r.get("track_mm") or B["track"], "pour": r["pour"], "area": needs_area(r),
+                          # equal loads along a chain: the full width at the source, none behind the last load
+                          "mm2": way.get(n, 0.0) * (r.get("track_mm") or B["track"]) * (ways.get(n, 1) + 1) / (2 * ways.get(n, 1))} for n, r in rails.items()},
+            "clearance": B["clearance"], "placed": len(off) <= OFF_BOARD * len(B["parts"]), "controlled": controlled(cons) or any(v["class"] in ("pair", "rf") for v in cls.values()),
+            "parts_util": util, "parts_warn": lim["warn"],
+            "rings": [(e["name"], e["rows_deep"], e["layers_needed"]) for e in BG.escape_rows(B, cons)]}
+
+
+def judge(m, stack, cons, grow_mm=0.0):
+    """Is `stack` enough for the board measured in `m`, grown by `grow_mm` on every side?  -> {level, stack, rows [{key, level, value,
+    tight, short, text}]}.  The level is the worst row's."""
+    engine, n_sig, planes = engine_on(cons), stack.count("S"), len(stack) - stack.count("S")
+    w, h = m["size"]
+    area = max(m["area_mm2"] + 2 * grow_mm * (w + h) + 4 * grow_mm ** 2, 1e-6)
+    lay = (max(0, planes - 2) if engine else stack.count("P"))       # layers that carry supply areas
+    on_tracks = [r for r in m["rails"].values() if not (r["pour"] and lay)]
+    wire = m["signal_mm"] + sum(r["mm"] * (r["width"] + m["clearance"]) / m["pitch_mm"] for r in on_tracks)
+    rows = []
+
+    def row(key, value, tight, short, text):
+        level = SHORT if short is not None and value > short else TIGHT if tight is not None and value > tight else OK
+        rows.append({"key": key, "level": level, "value": round(value, 3), "tight": tight, "short": short, "text": text})
+    room = n_sig * area / m["pitch_mm"]
+    if not m["placed"]:
+        rows.append({"key": "wire", "level": OK, "value": None, "tight": None, "short": None, "text": "parts not placed yet: wires and supply areas not judged"})
+    else:
+        row("wire", wire / room if room else math.inf, limit(cons, "wire_tight"), limit(cons, "wire_short"),
+            f"wire {wire:.0f} mm on {n_sig} signal layer(s) with {room:.0f} mm of tracks side by side: {100 * wire / room if room else 999:.0f} %")
+    wide = [r for r in m["rails"].values() if r["area"]]
+    if wide and lay and m["placed"]:
+        need = sum(r["mm2"] for r in wide)
+        row("supplies", need / (lay * area), limit(cons, "supply_tight"), None,
+            f"supply areas {need:.0f} mm2 on {lay} layer(s) of {area:.0f} mm2: {100 * need / (lay * area):.0f} %")
+    elif wide and not lay:
+        rows.append({"key": "supplies", "level": SHORT if engine else TIGHT, "value": None, "tight": None, "short": None,
+                     "text": f"{len(wide)} supply(ies) need an area, no layer for one"})
+    deep = [r for r in m["rings"] if r[2]]
+    if deep:
+        name, rings, need = max(deep, key=lambda r: r[2])
+        # closed form that counts every ball as a signal: it may warn, not refuse
+        row("rings", need, n_sig, None, f"{name}: {rings} ring(s) of pins need {need} signal layer(s) of {n_sig}")
+    pins = m["pins"] / (area / 100) / max(n_sig, 1)
+    row("pins", pins, limit(cons, "pins_tight"), None, f"{pins:.1f} pins per cm2 and signal layer")
+    return {"level": max((r["level"] for r in rows), key=_ORDER.index), "stack": stack, "rows": rows}
+
+
+def power_layers(m, cons):
+    """How many layers of supply areas the board wants: enough that they stay under the tight limit."""
+    need = sum(r["mm2"] for r in m["rails"].values() if r["area"]) if m["placed"] else 0
+    return max(1, math.ceil(need / (limit(cons, "supply_tight") * max(m["area_mm2"], 1e-6)))) if any(r["area"] for r in m["rails"].values()) else 0
+
+
+def controlled(cons):
+    """Does the board have pairs or RF nets of a controlled impedance?"""
+    c = cons or {}
+    return bool((c.get("rf") or {}).get("nets")) or any(isinstance(p, dict) and p.get("impedance_diff") for p in (c.get("pairs") or {}).values())
+
+
+def fewest(m, cons):
+    """The smallest layer count of the table whose structure is OK for the board, None when none is."""
+    for n in COUNTS:
+        row = structure(n, power_layers(m, cons))
+        if not (n == 2 and m["controlled"]) and judge(m, row["stack"], cons)["level"] == OK:
+            return n
+    return None
+
+
+def assess(B, cons, spec=None, cls=None):
+    """The verdict on the board as it is laid out now.  -> judge()'s dict with the measured numbers, the roles and the fewest layers."""
+    m = measure(B, cons, spec, cls)
+    r = roles(B, cons)
+    return dict(judge(m, r["stack"], cons), measured=m, source=r["source"], roles=r["roles"], fewest=fewest(m, cons) if m["placed"] else None)
+
+
+def summary(v):
+    """One line: the verdict with the numbers behind it."""
+    n = len(v["stack"])
+    worst = [r for r in v["rows"] if r["level"] != OK] or v["rows"][:1]
+    few = v.get("fewest")
+    hint = f"; {few} layers would do by these numbers" if few and few < n else ""
+    return f"{n} layers {spell(v['stack'])}: {v['level']} ({'; '.join(r['text'] for r in worst)}){hint}"
