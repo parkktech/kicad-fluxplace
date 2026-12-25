@@ -623,7 +623,8 @@ def close(ctx, kinds, ev, stage="placegaps", clock=time.time, budget_min=None):
                     memo.add(key)
                     tried += 1
                     cands = sorted(RUNGS[rung](g, ctx) or [], key=lambda c: c["id"])[:CANDS_PER_RUNG]
-                    if not cands and kind.startswith("row-") and rung not in DIAG_RUNGS:           # a leftover row is never silent: the rung says why it had nothing to try
+                    says = (rung, g["id"]) in (ctx.get("why_none") or {}) if rung == "pocket-pack" else kind.startswith("row-") and rung not in DIAG_RUNGS
+                    if not cands and says:           # a leftover row is never silent: the rung says why it had nothing to try
                         out["refused"].append({"gap": g["id"], "rung": rung, "check": "no-candidate",
                                                "why": (ctx.get("why_none") or {}).get((rung, g["id"])) or "the rung proposed no move"})
                     winner = None
@@ -674,6 +675,8 @@ def close(ctx, kinds, ev, stage="placegaps", clock=time.time, budget_min=None):
         out["accepted"] = out["accepted"][:fin["kept"]]
         out["refused"] += fin["refused"]
         base = {"gaps": _sort(fin["gaps"]), "state": fin["state"], "refusal": None}
+    for k in [k for k in ctx.get("row_reports") or {} if (("pocket-pack", k) in (ctx.get("why_none") or {})) and k not in {g["id"] for g in base["gaps"]}]:
+        del ctx["row_reports"][k]                       # a pocket that another repair closed later
     out.update(gaps_out=list(base["gaps"]), score_out=score(base["gaps"], base["state"]))
     try:
         cin_questions(ctx, out)
@@ -1608,6 +1611,7 @@ class FileEval(Evaluator):
 
     def __init__(self, ctx, board, input_board, workdir, legal_base=None, measure=None, guards=None, drc_ref_board=None, quick=None):
         self.ctx, self.input_board, self.work = ctx, input_board, workdir
+        ctx["can_flip"] = True                                   # this evaluator can write a part on the other side
         self.drc_board = drc_ref_board or input_board
         self.legal_base, self.measure, self.guards = legal_base, measure, dict(guards or {})
         self.quick = dict(quick or {})       # cheap guards (seconds): checked per trial that would improve the score, with the DRC
@@ -1652,7 +1656,16 @@ class FileEval(Evaluator):
         from . import legalgate as LG, placetour as PT, routediag as RD
         self.n += 1
         p = os.path.join(self.work, f"t{self.n}-{cand['id']}.kicad_pcb")
-        ok, probs, _rem = PT._apply(self.board_path, cand["moves"], p, False)
+        flips = sorted(cand.get("flips") or ())
+        ok, probs, _rem = PT._apply(self.board_path, {r: (v[0], v[1], (180.0 - v[2]) % 360.0) if r in flips else v for r, v in cand["moves"].items()}, p, False)
+        if ok and flips:                                         # pcbnew turns the parts over and must agree with the model
+            from . import flip as FL
+            pre = RD.load(p)
+            try:
+                probs = FL.verify(pre, p, flips, FL.flip_file(p, p, flips))
+            except RuntimeError as e:
+                probs = [str(e)]
+            ok = not probs
         if not ok:
             return {"gaps": [], "state": {}, "refusal": "legal:guard " + "; ".join(probs[:2])}
         if self.pro:
@@ -2476,6 +2489,7 @@ NUDGE_MAGS = (1.0, 2.0, NUDGE_MAX_MM)
 PIN_TRY = 3                             # far-re-deal / home: pins tried per part
 SWAP_TRY = 4                            # swap-seat: partners tried per part
 ROOM_STEPS = (1, 2, 3)                  # make-room: neighbours stepped out per candidate
+POCKETS_S = 300.0                       # pocket-pack: all pockets of one run together
 NO_RE_DEAL = ("net", "explicit")        # a part tied to ONE IC by its net (sense / feedback / own pair) has no other pin to serve
 _DIRS8 = tuple((math.cos(i * math.pi / 4), math.sin(i * math.pi / 4)) for i in range(8))
 
@@ -2816,9 +2830,68 @@ def _r_pull(g, ctx):
     return out[:CANDS_PER_RUNG]
 
 
-DISPATCH["support-far"] = ["home", "nudge", "far-re-deal", "swap-seat"]
+def _hard_missed(rows):
+    """{hard intent item: mm or count missed}; the support limits are the search's own (pocketpack.Limits)."""
+    return {f"{r['kind']}:{r['name']}": _excess(r) for r in rows or [] if r.get("hard") and r.get("met") is False and r.get("kind") != "support"}
+
+
+def _r_pocket_pack(g, ctx):
+    """`pocket-pack` (gaps support-far, and row-other for a hard [[intent.near]] row): the small parts with a hard limit in the pocket are
+    taken out together and seated by an exact search; when no packing exists, one large movable neighbour is moved up to 2 mm and the search
+    runs again (pocketpack.solve). A pocket without an answer is named in the floorplan's lines."""
+    from . import backside as BS, flip as FL, geom as GM, intent as IT, placetour as PT, pocketpack as PP
+    B, cons, mov = ctx.B(), ctx["cons"], _movable_set(ctx)
+    if g["kind"] == "support-far":
+        ref = g["refs"][0]
+    else:
+        near = [n for n in IT.items(B, cons)["near"] if n["hard"] and not n.get("chain")] if str(g["row"]).startswith("intent:near:") else []
+        ref = next((r for n in near for r in n["refs"] if g["row"] == f"intent:near:{n['name']}: {r} - {n['to']}"), None)
+        if ref is None:
+            return []
+    left = POCKETS_S - ctx.get("_pocket_s", 0.0)
+    if left <= 0:
+        why = f"not searched: the pockets of this run already took {POCKETS_S:g} s"
+        _why(ctx, "pocket-pack", g, why)
+        ctx.setdefault("row_reports", {})[g["id"]] = {"name": ref, "why": why}
+        return []
+    rows0 = _hard_missed(ctx.intent_rows())
+
+    def accept(moves, flips):
+        B2 = copy.deepcopy(B)
+        for r in flips:
+            GM.flip(B2["parts"][r])
+        for r, (x, y, a) in moves.items():
+            GM.place(B2["parts"][r], x, y, a)
+        rows1 = _hard_missed(IT.check(B2, cons, ctx["spec"]))
+        bad = sorted(k for k in rows1 if rows1[k] > rows0.get(k, 0.0) + 1e-6)
+        return f"{bad[0]} would miss its limit" if bad else None
+
+    t0 = time.monotonic()
+    back = None
+    if ctx.get("can_flip") and BS.active(cons) and ctx.need("_pcbnew", FL.available):
+        stubs, may = {r for pc in PT._pieces(B) for r in pc["refs"]}, BS.guard(B, cons, ctx["spec"], template={s["ref"] for c in ctx.clusters() or [] if c.get("layout") for s in c["supports"]})
+        back = lambda r: r not in stubs and may(r)                  # noqa: E731 - copper on a pad would stay on the other side
+    res = PP.solve(B, cons, ctx.clusters(), ref, mov, back=back, accept=accept, seconds=min(PP.TIME_S, left))
+    ctx["_pocket_s"] = ctx.get("_pocket_s", 0.0) + time.monotonic() - t0
+    if res["status"] != "fits":
+        _why(ctx, "pocket-pack", g, res["why"])
+        if res["group"][1:] or res["tried"]:
+            ctx.setdefault("row_reports", {})[g["id"]] = {"name": ref, "why": res["why"]}
+        return []
+    big = res["shifted"]
+    c = _cand("pocket-pack", ref, f"shift-{big[0]}" if big else "same", res["moves"],
+              f"{', '.join(r for r in sorted(res['moves']) if not big or r != big[0])} seated together" +
+              (f" after {big[0]} moved by ({big[1]:g}, {big[2]:g}) mm" if big else ""))
+    if res["flips"]:
+        c["flips"] = res["flips"]
+    return [c]
+
+
+DISPATCH["support-far"] = ["home", "nudge", "far-re-deal", "swap-seat", "pocket-pack"]
+DISPATCH["row-other"] = ["pocket-pack"]
 DISPATCH["support-starved"] = ["make-room"]
 DISPATCH["net-budget"] = ["pull"]
 if "net-bound" in DISPATCH:                     # A8 (w62-placebounds) adds the kind; its gaps use this same rung (adapter keyed on the kind name)
     DISPATCH["net-bound"] = ["pull"]
-RUNGS.update({"home": _r_home, "nudge": _r_nudge, "far-re-deal": _r_far_re_deal, "swap-seat": _r_swap_seat, "make-room": _r_make_room, "pull": _r_pull})
+RUNGS.update({"home": _r_home, "nudge": _r_nudge, "far-re-deal": _r_far_re_deal, "swap-seat": _r_swap_seat, "make-room": _r_make_room, "pull": _r_pull,
+              "pocket-pack": _r_pocket_pack})

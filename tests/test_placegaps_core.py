@@ -31,9 +31,9 @@ def test_every_kind_has_a_detector_and_only_ghost_open_and_row_rail_have_rungs_s
                                                           "row-cin-side": ["template-turn", "unit-turn", "clear-side", "unit-shift", "cin-re-deal"],
                                                           "row-template": ["template-turn", "clear-side"], "row-pin-bypass": ["re-deal"],
                                                           "row-away": ["feasible", "push-out", "re-seat"], "row-flight": ["push-out"], "via-forbidden": ["clear-region"],
-                                                          "support-far": ["home", "nudge", "far-re-deal", "swap-seat"], "support-starved": ["make-room"], "net-budget": ["pull"], "net-bound": ["pull"]}
+                                                          "support-far": ["home", "nudge", "far-re-deal", "swap-seat", "pocket-pack"], "row-other": ["pocket-pack"], "support-starved": ["make-room"], "net-budget": ["pull"], "net-bound": ["pull"]}
     assert set(PG.RUNGS) == {"unblock", "seal", "endpoint", "pull-load", "pour-need", "template-turn", "unit-turn", "clear-side", "re-deal", "cin-re-deal", "clear-region",
-                             "unit-shift", "feasible", "push-out", "re-seat", "home", "nudge", "far-re-deal", "swap-seat", "make-room", "pull"}
+                             "unit-shift", "feasible", "push-out", "re-seat", "home", "nudge", "far-re-deal", "swap-seat", "make-room", "pull", "pocket-pack"}
     assert len(set(PG.ORDER)) == len(PG.ORDER)
     assert PG.ORDER.index("ghost-open") < PG.ORDER.index("row-cin-side") < PG.ORDER.index("support-far") < PG.ORDER.index("part-stock")
 
