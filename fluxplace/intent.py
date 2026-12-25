@@ -19,6 +19,12 @@ Full reference with examples: docs/INTENT.md. Keys (all under `[intent]`; every 
   [intent.support]   follow = true (an IC's support parts move with it), decap_hard = true (a decoupling cap beyond its
                      limit fails the gate), hard = false (same for the other support parts), waive = [refs]
   [intent.connectors] REF = {entry = "side"|"top", opening = "+x", edge = false}; see connectors.py
+  [intent.mate]      REF or footprint glob = {...}: room to push a plug in and pull it out. housing = [x0, y0, x1, y1] (outline of
+                     the MATED plug, footprint frame; default the courtyard), above_mm (parts up to this height may stand
+                     under it; absent = nothing), grip_mm = {"+y" = 6.0} (finger or tool room beside it), grip_above_mm (height
+                     where fingers reach, default above_mm), travel_mm = 15 (side entry: how far the plug is drawn back),
+                     allow = [refs], none = "reason" (nothing is plugged by hand). Once the table exists every connector needs
+                     an entry, and two plugs may not need the same room.
   [intent]           edge_gap_mm = 1.0, plug_mm = 5.0 (default clear depth of a facing part), enabled = true,
                      lead_protrusion_mm = 1.5 (how far through-hole leads reach into a region on the other side),
                      near_gap_mm = 1.5 (pad-to-pad room left when an IC is seated next to its `near` partner)
@@ -157,6 +163,8 @@ def items(B, cons):
                        "keep": str(e.get("keep", "out")).lower(), "max_h": e.get("max_height_mm"),
                        "refs": match(parts, e["refs"]) if e.get("refs") else None, "allow": set(match(parts, e.get("allow"))),
                        "hard": bool(e.get("hard", True))})
+    rooms, unmated = CN.mate_rooms(B, cons)
+    region += rooms
     group = []
     for i, e in enumerate(sec.get("group", []) or []):
         refs = [r for r in _list(e.get("refs")) if r in parts]
@@ -171,7 +179,8 @@ def items(B, cons):
     sup = sec.get("support") or {}
     support = {"follow": bool(sup.get("follow", True)), "decap_hard": bool(sup.get("decap_hard", True)),
                "hard": bool(sup.get("hard", False)), "waive": set(match(parts, sup.get("waive")))}
-    return {"edge": edge, "near": near, "away": away, "region": region, "group": group, "support": support, "connectors": conn}
+    return {"edge": edge, "near": near, "away": away, "region": region, "group": group, "support": support, "connectors": conn,
+            "mate": rooms, "unmated": unmated}
 
 
 def effective(cons, B=None):
@@ -266,6 +275,8 @@ def swept_rect(B, g):
 
 
 def region_rect(B, r):
+    if r.get("box"):                               # a footprint-frame box that moves and turns with its part (plug room)
+        return CN.world_box(B["parts"][r["under"]], r["box"])
     if r.get("rect"):
         return tuple(float(v) for v in r["rect"])
     if r.get("under") in B["parts"]:
@@ -465,6 +476,12 @@ def check(B, cons, spec=None, among=None, only_kinds=None):
             rows.append(_row("group" if kind == "swept" else "region", name, hard_of.get(name, True), not bad, len(bad), 0, det,
                              bad[:8] + sorted(zs[0]["allow"] if kind == "swept" else ())))
         if want("connectors"):
+            for a, b, refs in CN.mate_clashes(B, it["mate"]):
+                if any(seen(r) for r in refs):
+                    rows.append(_row("connector", f"{a} / {b}", True, False, "overlap", "free", "the two plugs need the same room", refs))
+            for ref in it["unmated"]:
+                rows.append(_row("connector", f"{ref} plug room", True, False, "unknown", "declared",
+                                 "size of the mated plug not given: [intent.mate]", [ref]))
             for c in it["connectors"]:
                 if c["entry"] == "unknown":
                     rows.append(_row("connector", f"{c['ref']} entry direction", False, None, "unknown", "side|top",

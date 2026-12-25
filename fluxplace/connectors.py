@@ -14,6 +14,7 @@
 
 Table: `fluxplace intent BOARD` prints it (section `connectors`) and writes it to the JSON report.
 """
+import fnmatch
 import re
 
 from . import geom as GM
@@ -28,6 +29,7 @@ EDGE_LAUNCH = re.compile(r"edge[-_ ]?(mount|launch)", re.I)
 NOT_CONN = re.compile(r"crystal|oscillator|resonator|xtal|testpoint|test[-_ ]?point|mounting|fiducial", re.I)
 DIRS = {"+x": (1.0, 0.0), "-x": (-1.0, 0.0), "+y": (0.0, 1.0), "-y": (0.0, -1.0)}
 ASYM_MM, ASYM_RATIO = 2.0, 0.5
+TRAVEL_MM = 15.0         # how far a side-entry plug is drawn back to come out
 
 
 def is_connector(ref, part):
@@ -161,6 +163,86 @@ def overhang_max(part, key, edge_clearance=0.3):
     """the most a side-entry footprint can pass the outline with its pads still on the board: the courtyard beyond the
     pads on the opening side, less the edge clearance."""
     return max(0.0, local_slack(part)[key] - edge_clearance) if key else 0.0
+
+
+# ---------------------------------------------------------------- room to plug and unplug
+def mate_spec(cons, ref, part):
+    """the `[intent.mate]` entry of a connector (key = ref glob or footprint-name glob, first match wins), or None."""
+    fp = str(part.get("fp", "")).split(":")[-1]
+    for g, v in (((cons or {}).get("intent") or {}).get("mate") or {}).items():
+        if isinstance(v, dict) and (fnmatch.fnmatch(ref, g) or fnmatch.fnmatch(fp, g)):
+            return v
+    return None
+
+
+def local_court(part):
+    px, py = part["pos"]
+    c = part["court"]
+    cs = [GM.rot(x - px, y - py, -part["angle"]) for x, y in ((c[0], c[1]), (c[2], c[1]), (c[2], c[3]), (c[0], c[3]))]
+    return (min(a for a, _ in cs), min(b for _, b in cs), max(a for a, _ in cs), max(b for _, b in cs))
+
+
+def world_box(part, box):
+    """board-frame bounding rectangle of a footprint-frame box."""
+    px, py = part["pos"]
+    cs = [GM.rot(x, y, part["angle"]) for x, y in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3]))]
+    return (px + min(a for a, _ in cs), py + min(b for _, b in cs), px + max(a for a, _ in cs), py + max(b for _, b in cs))
+
+
+def _grow(box, key, mm):
+    x0, y0, x1, y1 = box
+    return {"-x": (x0 - mm, y0, x0, y1), "+x": (x1, y0, x1 + mm, y1), "-y": (x0, y0 - mm, x1, y0), "+y": (x0, y1, x1, y1 + mm)}[key]
+
+
+def mate_rooms(B, cons, rows=None):
+    """Room every plug needs, from `[intent.mate]` (see intent.py) -> ([region], [ref without an entry]). A region is an
+    `[[intent.region]]` keep-out tied to its connector (`under` + a footprint-frame `box`), so it moves and turns with it."""
+    if not ((cons or {}).get("intent") or {}).get("mate"):
+        return [], []
+    out, missing = [], []
+    for row in table(B, cons, answers_of(cons)) if rows is None else rows:
+        ref = row["ref"]
+        part, m = B["parts"][ref], None
+        m = mate_spec(cons, ref, part)
+        if m is None:
+            if row["entry"] != "card":
+                missing.append(ref)
+            continue
+        if m.get("none"):
+            continue
+        box = tuple(float(v) for v in m["housing"]) if m.get("housing") else local_court(part)
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise SystemExit(f"[intent.mate] {ref}: housing = [x0, y0, x1, y1] in the footprint frame, x0 < x1 and y0 < y1")
+        grip = {k: float(v) for k, v in (m.get("grip_mm") or {}).items()}
+        if set(grip) - set(DIRS):
+            raise SystemExit(f"[intent.mate] {ref}: grip_mm takes the sides +x, -x, +y, -y of the footprint")
+        above = m.get("above_mm")
+        base = {"under": ref, "rect": None, "margin": 0.0, "sides": {part["side"][0]}, "keep": "out", "refs": None,
+                "allow": {r for r in B["parts"] if any(fnmatch.fnmatch(r, g) for g in m.get("allow") or [])}, "hard": True}
+        if row["entry"] == "side":
+            if not row["key"]:
+                missing.append(ref)
+                continue
+            box = _grow(box, row["key"], float(m.get("travel_mm", TRAVEL_MM)))
+        out.append(dict(base, name=f"plug room of {ref}", box=box, max_h=above, mate="housing"))
+        for k, mm in sorted(grip.items()):
+            if mm > 0:
+                out.append(dict(base, name=f"hand room of {ref} {k}", box=_grow(box, k, mm), max_h=m.get("grip_above_mm", above),
+                                mate="grip"))
+    return out, missing
+
+
+def mate_clashes(B, regions):
+    """[(region name, region name, refs)] of plugs that cannot be in (or be gripped) at the same time as another plug."""
+    out = []
+    for i, a in enumerate(regions):
+        for b in regions[i + 1:]:
+            if a["under"] == b["under"] or not (a["sides"] & b["sides"]) or "housing" not in (a["mate"], b["mate"]) \
+                    or b["under"] in a["allow"] or a["under"] in b["allow"]:
+                continue
+            if GM.overlap(world_box(B["parts"][a["under"]], a["box"]), world_box(B["parts"][b["under"]], b["box"]), -0.02):
+                out.append((a["name"], b["name"], [a["under"], b["under"]]))
+    return out
 
 
 def format_table(rows):

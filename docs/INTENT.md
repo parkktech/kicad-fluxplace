@@ -93,6 +93,26 @@ overhang_mm = 0.5
 Part heights for `max_height_mm`: `[placement.heights]` (`"U2*" = 2.3` by reference or `"C_1210*" = 2.7` by footprint
 name, first match wins), else an estimate for chip passives
 from the size code in the footprint name, else **unknown = treated as tall** (the gate prints "height unknown").
+### Room to plug and unplug: `[intent.mate]`
+
+Two parts that do not overlap can still make a plug useless: the mated housing is wider than the header, a latch needs a finger,
+a right-angle plug has to be drawn back. `[intent.mate]` (key = ref or footprint glob, first match wins) reserves that room; the
+zones move and turn with the connector and are held by the placers, the legaliser and the gate like any other region.
+
+```toml
+[intent.mate."J1"]
+housing = [-3.75, -2.1, 3.75, 2.1]   # outline of the MATED plug in the footprint frame (default: the courtyard)
+above_mm = 0.5                       # parts up to this height may stand under it (absent = nothing)
+grip_mm = {"-y" = 4.0}               # finger or tool room, latch side first
+grip_above_mm = 4.0                  # height where the fingers reach (default above_mm)
+travel_mm = 15                       # side entry only: how far the plug is drawn back
+[intent.mate."J2"]
+none = "board-to-board, held by the stack"   # nothing is plugged by hand
+```
+
+Once the table exists, a connector without an entry fails (`size of the mated plug not given`), a part whose height is unknown
+counts as too tall, and two plugs that need the same room fail. Card sockets keep their swept area instead.
+
 `[[intent.region]] rect` is a registered coordinate (`fit-sheet` shifts it).
 
 ## Connectors
