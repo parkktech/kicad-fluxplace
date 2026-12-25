@@ -1406,3 +1406,77 @@ def test_two_nets_laid_first_that_must_cross_leave_one_open_and_a_board(tmp_path
                    (("R1", "ANT", 1, 10), ("R2", "ANT", 19, 10), ("R3", "LO", 10, 1), ("R4", "LO", 10, 19)))
     r, out, _ = run(rules(make(tmp_path, body, (20, 20), layers=2)), tmp_path, dict(cons(), rf={"nets": ["ANT", "LO"], "max_vias": 0}))
     assert r["status"] == "partial" and r["sealed"] == r["open"] == 1 and r["conflicts"] == 0 and os.path.exists(out), r
+
+
+@needs_rust
+def test_a_plan_whose_via_may_not_stand_where_it_is_only_leads(tmp_path):
+    """The plan goes under the wall with two vias and is laid as it is. With a pad of another net 0.35 mm beside the first via
+    (room for the track, not for the via) and with two vias of its own 0.3 mm apart it is not laid: the search sets the vias."""
+    def at():
+        return sorted((float(w[2]), float(w[3])) for w in (ln.split() for ln in open(tmp_path / "h.sol")) if w[:2] == ["VIA", "A"])
+    under = "F.Cu 10 10 B.Cu 10 10 B.Cu 20 10 F.Cu 20 10 F.Cu 26 10\n"
+    r = engine(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 " + under)[0]
+    assert clean(r) and at() == [(10, 10), (20, 10)] and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r = engine(tmp_path, wall("-1 0") + f"PAD F2 1 W 1 0 0 10 10.65 {rect(10, 10.65, 0.6, 0.6)}\nTRACE A 0.2 F.Cu 4 10 " + under)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"], r
+    assert all(math.hypot(max(abs(x - 10) - 0.3, 0), max(abs(y - 10.65) - 0.3, 0)) >= 0.425 - 1e-6 for x, y in at()), at()
+    r = engine(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 F.Cu 8 10 B.Cu 8 10 B.Cu 8.3 10 F.Cu 8.3 10 " + under)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"], r
+    assert all(math.dist(a, b) >= 0.45 - 1e-6 for a in at() for b in at() if a != b), at()
+
+
+@needs_rust
+def test_copper_without_a_hole_on_a_plane_is_a_wall_for_the_areas_of_that_layer_only(tmp_path):
+    """A strip of a signal net on one inner plane from edge to edge, parts of two supplies on both sides of it. No area of a
+    supply is planned across the strip on its layer, and on the other supply plane the areas pass under it."""
+    def inside(poly, x, y):
+        return sum((a[1] > y) != (b[1] > y) and x < a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) for a, b in zip(poly, poly[-1:] + poly)) % 2
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK]
+    t += [f"LOOP {rect(20, 15, 40, 30)}", "NET GND G 0.2 0.2 0 - 0", "NET VA P 0.2 0.2 0.5 - 0", "NET VB P 0.2 0.2 0.5 - 0", "NET W S 0.2 0.2 0 - 0"]
+    for ref, x, y, net in (("C1", 6, 15, "VA"), ("C2", 34, 15, "VA"), ("C3", 6, 6, "VB"), ("C4", 34, 24, "VB"), ("C5", 12, 24, "VA"), ("C6", 28, 6, "VB")):
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, 1, 0.8)}", f"PAD {ref} 2 GND 1 0 0 {x} {y + 1.6} {rect(x, y + 1.6, 0.8, 0.8)}"]
+    for strip, other in (("In3.Cu", "In4.Cu"), ("In4.Cu", "In3.Cu")):
+        r = engine(tmp_path, "\n".join(t + [f"PAD X1 1 W {1 << EIGHT.index(strip)} 0 0 20 15 {rect(20, 15, 1, 28.8)}"]) + "\n")[0]
+        over = collections.Counter()
+        for w in (ln.split() for ln in open(tmp_path / "h.sol")):
+            if w[0] == "ZONE" and w[1] != "GND":
+                v = [float(a) for a in w[7:7 + 2 * int(w[6])]]
+                over[w[2]] += sum(inside(list(zip(v[::2], v[1::2])), 20, y) for y in range(2, 29))
+        assert clean(r) and over[strip] == 0 and over[other] > 0, (strip, over)
+
+
+@needs_rust
+def test_a_fault_the_measurement_finds_on_the_laid_board_fails_the_route(tmp_path, monkeypatch):
+    """A plan without a fault whose copper, once the signals are laid, harms the ground: that is no passed route either."""
+    class Late(Planned):
+        def final(self, out, cons, work, plan):
+            plan["fail"] = [{"text": "ground is cut in 2 pieces at 20.0,15.0"}]
+    r, out, _ = planned(tmp_path, monkeypatch, Late())
+    assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 20.0,15.0"] and r["supplies"] == {"VP": "met"}, r
+
+
+def test_an_rf_net_leaves_out_the_outer_layer_whose_width_is_another(tmp_path, monkeypatch):
+    """The engine lays a net at one width. With 0.3 mm on the front, where its pads are, and 0.5 mm on the back for the same
+    impedance, the back is no layer of the net; with nearly the same width on both it is."""
+    from fluxplace import rfroute
+    b = make(tmp_path, PG.two("R1", 3, 5, "ANT", "B") + PG.two("R2", 10, 5, "ANT", "B") + PG.two("R3", 6, 8, "B", "C"), (14, 10))
+    for back, layers in ((0.5, "1"), (0.31, "129")):
+        monkeypatch.setattr(rfroute, "widths", lambda board, c, nets, outer, back=back: {
+            n: {"w": None, "layers": {"F.Cu": {"w": 0.3}, "B.Cu": {"w": back}}} for n in nets})
+        row = {w[1]: w for w in lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"], "max_vias": 0}), "NET")[1]}["ANT"]
+        assert float(row[3]) == 0.3 and row[11:] == ["0", layers], (back, row)
+
+
+@needs_rust
+def test_a_net_laid_first_is_not_laid_narrower_than_its_width(tmp_path):
+    """A net of 0.5 mm through a slot of 0.8 mm in a wall on both layers. A plain net takes the next narrower width there. A net
+    with a limit of vias has the width of its impedance: it stays open and is named, it is not laid at another width."""
+    def slot(rule):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+        t += [f"NET A S 0.5 0.2 0 - 0{rule}", "NET W S 0.2 0.2 0 - 0", f"PAD R1 1 A 1 0 0 4 10 {rect(4, 10, 0.6, 0.6)}", f"PAD R2 1 A 1 0 0 26 10 {rect(26, 10, 0.6, 0.6)}"]
+        return "\n".join(t + [f"PAD F1 1 W 3 0 0 15 5.1 {rect(15, 5.1, 1, 9)}", f"PAD F2 1 W 3 0 0 15 14.9 {rect(15, 14.9, 1, 9)}"]) + "\n"
+    r = engine(tmp_path, slot(""))[0]
+    assert r["open"] == r["sealed"] == 0 and min(s[4] for s in segs(tmp_path, "A")) == 0.3, r
+    r = engine(tmp_path, slot(" 0 0 0 0 0"))[0]
+    assert r["open"] == r["sealed"] == 1 and r["conflicts"] == r["rule_errors"] == 0 and not segs(tmp_path, "A"), r
+    assert [n for n in r["notes"] if n.startswith("sealed A ")], r["notes"]
