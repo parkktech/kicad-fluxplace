@@ -709,6 +709,7 @@ def test_rules_no_longer_beside_the_input_do_not_stay_beside_the_result_to_judge
     stale.write_text('(version 1)\n(rule wide (constraint track_width (min 2mm)))\n')
     code, rec, out, _ = loop(tmp_path, b, cons(60))
     assert code == 0 and rec["state"] == L.PASSED and not stale.exists() and faults(out) == []
+    assert (tmp_path / "out.kicad_dru.old").read_text().startswith("(version 1)")    # moved, not removed
     work = tmp_path / "w"
     work.mkdir()
     (work / "c1.kicad_dru").write_text(stale.name)
@@ -844,3 +845,25 @@ def test_a_build_slower_than_the_time_of_a_step_does_not_cost_the_step_its_lay(t
     c["flow"]["autoroute"]["seconds"] = 0.2                                          # the timer ends the step's children after 0.7 s
     out, _ = LP._whole(LP.Files(str(work)), c, 1, LP.Budget(0), b)
     assert out and not slow
+
+
+def test_the_users_own_rules_and_project_beside_the_result_are_moved_aside_and_named_never_removed(tmp_path, capsys):
+    b = TA.rules(TA.crossing(tmp_path))                                              # the input has a project and no rules file
+    mine = {".kicad_dru": '(version 1)\n(rule mine (constraint track_width (min 2mm)))\n', ".kicad_pro": '{"mine": true}'}
+    for ext, text in mine.items():
+        (tmp_path / ("out" + ext)).write_text(text)
+    (tmp_path / "out.kicad_dru.old").write_text("older")                             # an earlier one is not written over either
+    code, rec, out, _ = loop(tmp_path, b, cons(60))
+    said = [ln for ln in capsys.readouterr().out.splitlines() if "moved to" in ln]
+    assert code == 0 and rec["state"] == L.PASSED and faults(out) == []
+    assert (tmp_path / "out.kicad_dru.old").read_text() == "older" and (tmp_path / "out.kicad_dru.old.1").read_text() == mine[".kicad_dru"]
+    assert (tmp_path / "out.kicad_pro.old").read_text() == mine[".kicad_pro"] and not (tmp_path / "out.kicad_dru").exists()
+    pro = json.load(open(tmp_path / "out.kicad_pro"))                                # the input's, as KiCad wrote it out again
+    assert "mine" not in pro and pro["board"]["design_settings"]["rules"]["min_track_width"] == 0.13
+    assert len(said) == 2 and all(str(tmp_path / n) in ln for n, ln in zip(("out.kicad_pro", "out.kicad_dru.old.1"), said))
+    code, rec, out, _ = loop(tmp_path, b, cons(60))                                  # the same again: what lies there is the input's
+    assert code == 0 and "moved to" not in capsys.readouterr().out
+    assert sorted(p.name for p in tmp_path.iterdir() if ".old" in p.name) == ["out.kicad_dru.old", "out.kicad_dru.old.1", "out.kicad_pro.old"]
+    (tmp_path / "out.kicad_pro").write_text('{"mine": 2}')                           # edited by hand after that run
+    code, rec, out, _ = loop(tmp_path, b, cons(60))
+    assert code == 0 and "moved to" in capsys.readouterr().out and (tmp_path / "out.kicad_pro.old.1").read_text() == '{"mine": 2}'

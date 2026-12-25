@@ -246,8 +246,9 @@ hard rule is undone, and so is a step that breaks a hard rule further that the i
 `[intent]` no rule is judged). Copper areas on the input board stay; nets with areas keep their copper when a part of theirs is moved.
 
 The result, record and review request of an earlier run are removed when the command starts: what lies there afterwards is this run's.
-The result carries the project and rules files of the input (`.kicad_pro`, `.kicad_dru`); one beside `O` that the input does not have is
-removed, since it would judge a board it was not written for. The engine is built before the time of the first step starts.
+The result carries the project and rules files of the input (`.kicad_pro`, `.kicad_dru`). Another one that lies beside `O` (the input has
+none, or it was written or edited by hand since the last run) is never removed or written over: it is moved to `O.kicad_dru.old` / `O.kicad_pro.old` (the next free name:
+`.old.1`, ...) and one line names it. The engine is built before the time of the first step starts.
 End states (last line and `O.route.json`): `PASSED` (exit 0) = every check ran and passed and KiCad is clean. Exit 1 with the best board
 written, what is left and the repair it would try next: `BUDGET` (time over), `NOT_CHECKED` (a check could not run; the line names the
 input it needs, for example `[flow.signoff] enable`), `IMPOSSIBLE` (every fault left carries a proof), `EXHAUSTED` (no piece has anything
