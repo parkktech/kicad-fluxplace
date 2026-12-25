@@ -1095,9 +1095,31 @@ def test_a_small_net_with_a_wide_clearance_does_not_narrow_the_areas_of_the_othe
         r, w, _ = engine(tmp_path, text, threads=1)
         assert clean(r), (cl, r)
         got[cl] = w["VP"][1]
-        gaps = {ln.split()[1]: float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ") and " In" in ln}
-        assert gaps["VP"] == 0.2 and gaps.get("VS", cl) == cl, (cl, gaps)          # each area carries its own net's clearance
+        gaps = {(w[1], w[2][:2], float(w[4])) for w in (ln.split() for ln in open(tmp_path / "h.sol")) if w[0] == "ZONE"}
+        outer = {g[0] for g in gaps if g[1] != "In"}
+        # each area carries its own net's clearance, on the outer layers too
+        assert "VP" in {g[0] for g in gaps} and outer and all(g[2] == (cl if g[0] == "VS" else 0.2) for g in gaps), (cl, gaps)
     assert all(got[cl] >= got[0.2] - 2 * (cl - 0.2) - 0.4 - 1e-6 for cl in got), got
+
+
+@needs_rust
+@needs_cli
+def test_one_net_class_with_a_wide_clearance_costs_the_other_nets_nothing(tmp_path):
+    """Two single pads of a net of its own class between the parts of a dense board. With 0.5 mm for that class alone the board
+    is laid as completely, KiCad finds nothing, and the ground on the outer layers keeps its copper but for the wider ring round
+    that one net: every outer area was written with the widest clearance of the board and lost that much round every pad, track
+    and via."""
+    lone = lambda ref, x, y: PG.fp(ref, x, y, [PG.pad("1", 0, 0, "W", 0.8, 0.8)])       # noqa: E731
+    copper = {}
+    for cl in (FINE["clearance"], 0.5):
+        d = tmp_path / str(cl)
+        d.mkdir()
+        b = rules(supplies(d, more=lone("T1", 9, 9) + lone("T2", 25, 17)), others=[{"name": "Wide", "pattern": "W", "clearance": cl}])
+        r, out, _ = run(b, d, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+        assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), (cl, r)
+        outer = [z for z in pcbnew.LoadBoard(out).Zones() if z.GetNetname() == "GND" and z.GetLayerName() in ("F.Cu", "B.Cu")]
+        copper[cl] = sum(z.CalculateFilledArea() for z in outer)
+    assert copper[0.5] > 0.9 * copper[FINE["clearance"]] > 0, copper
 
 
 def ruled(tmp_path, text):
