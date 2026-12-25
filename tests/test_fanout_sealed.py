@@ -229,3 +229,25 @@ def test_a_via_window_narrower_than_the_search_step_is_found(tmp_path):
                      args(clearance=0.127, via=0.46, drill=0.2), ["U1"])
     vias = [round(p["via"][0] - 40.0, 2) for p in res["pins"] if p["ref"] == "U1" and p.get("via") and p["pin"][0] != "W"]
     assert {0.5, 2.0, 3.5} <= set(vias), res["pins"]
+
+
+def test_copper_chosen_in_the_same_run_blocks_the_way_out_of_a_pin(tmp_path):
+    """a free pad, then the same pad with the stubs and vias of other pins chosen in this run round it; copper of its own net does not count."""
+    path = PB.write(tmp_path, PB.fp("U1", 40, 40, [PB.pad("1", 0, 0, "N1", 0.3, 0.3), PB.pad("2", 8, 0, "N2", 0.3, 0.3)]))
+    job = {"params": FO._params(args(), {"track_mm": 0.127, "clearance_mm": 0.12, "via_mm": 0.46, "drill_mm": 0.2}),
+           "signal_layers": ["F.Cu", "B.Cu"], "nets": {}, "parts": {}}
+    code = ("import sys,json,pcbnew,types;sys.path.insert(0,sys.argv[1]);import fluxplace.fanout_helper as H\n"
+            "b=pcbnew.LoadBoard(sys.argv[2]);F=H.Fan(b,json.loads(sys.argv[3]),lambda *a:None)\n"
+            "pin=types.SimpleNamespace(net='N1',c=(40.0,40.0),piece_c=None,pad_obs=())\n"
+            "q=[(39.4,39.4),(40.6,39.4),(40.6,40.6),(39.4,40.6)]\n"
+            "ring=lambda net,layer:[(net,H.Cand('surf',layer,(q[i],q[(i+1)%4]),None,0.127,0,0,0)) for i in range(4)]\n"
+            "vias=[('N2',H.Cand('via','B.Cu',((x,y),(x,y)),(x,y),0.127,0,0,0)) for x in (39.4,40.0,40.6) for y in (39.4,40.0,40.6) if (x,y)!=(40.0,40.0)]\n"
+            "run=lambda ch:F.free_run(pin,'F.Cu',F.chosen_caps(ch),enough=1.0)[0]\n"
+            "print('R',json.dumps([run([]),run(ring('N2','F.Cu')),run(ring('N2','B.Cu')),run(ring('N1','F.Cu')),run(vias)]))")
+    r = subprocess.run(["/usr/bin/python3", "-c", code, os.path.join(os.path.dirname(__file__), ".."), path, json.dumps(job)],
+                       capture_output=True, text=True)
+    line = [x for x in r.stdout.splitlines() if x.startswith("R ")]
+    assert line, r.stderr[-800:]
+    free, ring, other_layer, own_net, vias = json.loads(line[0][2:])
+    assert free >= 1.0 and other_layer >= 1.0 and own_net >= 1.0
+    assert ring < 1.0 and vias < 1.0
