@@ -284,15 +284,21 @@ def supply_caps(B, cons=None, spec=None, clusters=None):
         from . import clusters as CL
         clusters, _ = CL.build(B, cons, spec)
     owned = {(c["ic"], x["net"]) for c in clusters for x in c["supports"] if x["ref"].startswith("C")}
+    serves = {(x["ref"], x["net"]): c["ic"] for c in clusters for x in c["supports"]}
     for ref, p in sorted(parts.items()):
         if not re.match(r"^U\d", ref):
             continue
         n = Counter(q["net"] for q in p["pads"] if q["net"] in power and not NC.is_ground(q["net"]))
         for net, k in sorted(n.items()):
             if k >= 4 and (ref, net) not in owned:
+                # name what the rail has: a capacitor that is drawn but given to another part is a row to change, not a part to add
+                caps = sorted(r for r, x in parts.items() if re.match(r"^C\d", r) and any(q["net"] == net for q in x["pads"]))
+                named = (power[net].get("support") or {})
+                by = [f"{c} ({named.get(c) or serves.get((c, net)) or 'no owner'})" for c in caps]
+                why = (f"the {len(caps)} capacitors of that rail serve other parts: {', '.join(by[:8])}{', ...' if len(by) > 8 else ''}; "
+                       f'give it one of them in [power."{net}"] support, or draw one more') if caps else "the netlist has no capacitor on that rail: draw one"
                 out.append(_f("FAIL" if len(p["pads"]) > 16 else "WARN", "SUPPLY_NO_CAP",
-                              f'{ref}: {k} pads on {net} and no capacitor of that rail belongs to it; name them in [power."{net}"] support',
-                              refs=[ref], value=k))
+                              f"{ref}: {k} pads on {net} and no capacitor of that rail belongs to it; {why}", refs=[ref], value=k))
     return out
 
 

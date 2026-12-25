@@ -35,3 +35,12 @@ def test_the_ready_gate_runs_both_checks(tmp_path):
     r = PR.run(B, {"power": {"+3V3": {"support": {"C1": "U2.1", "C7": "U1.2"}}}}, None, escape=False)
     got = {f["code"] for f in (r[0] if isinstance(r, tuple) else r)}
     assert {"SUPPORT_MAP", "SUPPLY_NO_CAP"} <= got
+
+
+def test_the_message_tells_a_capacitor_given_away_from_one_that_is_not_drawn(tmp_path):
+    two = chip("U1", 40, 40, "+3V3") + chip("U2", 70, 40, "+3V3", n=1)
+    msg = lambda B, sup: next(f["msg"] for f in PCK.supply_caps(B, {"power": {"+3V3": {"support": sup}}}) if f["code"] == "SUPPLY_NO_CAP")
+    given = msg(load(tmp_path, two + cap("C1", 70, 34, "+3V3")), {"C1": "U2.1"})
+    assert "C1 (U2.1)" in given and "no capacitor on that rail" not in given
+    none = msg(load(tmp_path, two), {})
+    assert "the netlist has no capacitor on that rail" in none
