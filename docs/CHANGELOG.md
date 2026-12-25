@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;
+  its heat is graded against the rating, and the parts behind it at the clamp's hot upper voltage. Without the facts it fails as before.
 - `[intent.connectors] opening`, `[placement.connectors] opening` and `[[intent.edge]] front` are read as the footprint is drawn in the library,
   like `[intent.mate]`: for a part on the BACK `+y` and `-y` are now turned over. Results change for back-side parts that declare one of them.
 - Escape reservation: uses `[escape] via_pad_gap_mm` like the fan-out solver, and two pins of one net on one part may share a via.
