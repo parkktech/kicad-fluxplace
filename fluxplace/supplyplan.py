@@ -192,6 +192,12 @@ def terminals(board, cons, layers=None):
     return _terminals(board, cons, layers)[0]
 
 
+def _names_a_pin(rows, ref):
+    """Whether the current of load `ref` stands in a [[dcdrop]] row that names one pin of it (the row power._pad_amps reads)."""
+    to = [d["to"] if isinstance(d.get("to"), list) else [d.get("to")] for d in rows if d.get("current_a")]
+    return next(("." in str(x[0]) for x in to if len(x) == 1 and str(x[0]).split(".")[0] == ref), False)
+
+
 def _terminals(board, cons, layers=None):
     """-> (the rows of terminals, notes, what is told about the currents).  A note is (net, text, reason): a fact that is missing
     or wrong in the constraints; with a reason the supply is not met whatever its copper measures, because the current it was
@@ -221,6 +227,8 @@ def _terminals(board, cons, layers=None):
                 continue
             a, said = PW._pad_amps(p, pins, drows, main, r["current_a"], r.get("max_v") or 0.0)
             draws[p[0]] = None if a is None or draws.get(p[0], 0) is None else draws.get(p[0], 0) + a
+            if a and _names_a_pin(drows, p[0]):                # `to = ["Q1.1"]`: the part draws it once, not once a pad
+                draws[p[0]] = a
             if a:
                 how.setdefault(p[0], said)
         named.append((name, _stated(cons, net, r)))
@@ -825,10 +833,26 @@ def judge(board, cons, work, plan=None, nets=None):
         out.update(_measured(dst))
     for n, why in wrong.items():
         out[n] = dict(out.get(n) or {"sets": []}, met=False, why=why)
+    if plan is not None and not plan.get("routed"):
+        _to_router(plan, out)
     if plan is not None:
         plan["measured"] = dict(plan.get("measured") or {}, **out) if nets is not None else out
         plan["met"] = sorted(n for n, d in plan["measured"].items() if d["met"])
     return out
+
+
+def _to_router(plan, measured):
+    """Before the signals are routed: a load without a branch of its own in the plan (small enough for a plain track) and without
+    copper yet is the router's to join.  It is named under "router" and does not fail its supply here; after routing (final) every
+    load is asked for again."""
+    ends = {(e["net"], e["to"]) for e in plan.get("edges") or []}
+    for net, d in measured.items():
+        bare = {s["loads"][0] for s in d["sets"] if len(s["loads"]) == 1 and s["reached_mm"] == 0 and (net, s["loads"][0]) not in ends}
+        if not bare or d.get("why") != "width" or not any(n == net for n, _ in ends):          # a supply without a plan excuses nothing
+            continue
+        d["router"] = sorted(bare)
+        if not d.get("via_over") and all(s["met"] for s in d["sets"] if not set(s["loads"]) <= bare):
+            d.update(met=True, why="-")
 
 
 def _measured(path):
@@ -918,6 +942,7 @@ def ground(board, layers, clearance=0.2, without=None):
     ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
     zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
     main = _main_ground(b)
+    speck = math.pi / 4 * (b.GetDesignSettings().m_ViasMinSize / 1e6) ** 2          # a loose piece no via land fits on: the board's own fill drops it, it cuts nothing
     box = b.GetBoardEdgesBoundingBox()
     for name in layers:
         if main and not any(z.IsOnLayer(ids[name]) for z in zones):
@@ -940,7 +965,7 @@ def ground(board, layers, clearance=0.2, without=None):
     for name in layers:
         parts = []
         for z in (z for z in zones if z.IsOnLayer(ids[name])):
-            parts += _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name]))
+            parts += [d for d in _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name])) if d["joined"] or d["mm2"] >= speck]
         parts.sort(key=lambda d: (-d["mm2"], d["at"]))
         out[name] = {"pieces": len(parts), "mm2": round(sum(d["mm2"] for d in parts), 1), "parts": [d["mm2"] for d in parts],
                      "loose": [d for d in parts[1:] if not d["joined"]]}

@@ -17,6 +17,7 @@ Every number comes from the board file and the constraints:
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   [flow.autoroute] nice = 19                  how far the engine steps back for other work (0 = not at all): on a busy machine a start
                                               at 19 gets no time and ends unfinished
+  [flow.autoroute] supply_cell_mm = 0.25      grid of the supply plan; a finer one reaches between the pins of small packages
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
@@ -543,7 +544,8 @@ def _supplies(base, txt, cons, work, log):
     except ImportError:
         return {"refuse": "[flow.autoroute] supplies = true, but this FluxPlace has no supply planner (fluxplace/supplyplan.py): "
                           "nothing was laid; switch the option off to lay the supplies without a plan"}
-    return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log)
+    return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log,
+                  **({"cell": float(config(cons)["supply_cell_mm"])} if config(cons).get("supply_cell_mm") else {}))
 
 
 def _supply_input(txt, plan):

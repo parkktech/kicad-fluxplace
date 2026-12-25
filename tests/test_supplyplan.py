@@ -1346,3 +1346,45 @@ def test_the_copper_weight_of_a_named_stackup_profile_is_declared():
                       if all(r.get("weight_oz") for r in p["layers"] if r["type"] == "copper"))
     oz, notes = SP.weights({"stackup": {"profile": name}}, [r["name"] for r in rows])
     assert oz == {r["name"]: r["weight_oz"] for r in rows} and not notes
+
+
+def test_a_load_named_by_one_pin_draws_its_current_once(monkeypatch):
+    """`to = ["Q1.1"]` on a part with three pads on the supply gave every pad the whole current: 5 A became 15 A."""
+    pads = [("J1", 0, 0, "", "1")] + [("Q1", 1, i, "", str(i + 1)) for i in range(3)]
+    monkeypatch.setattr(PW, "_board_ctx", lambda *a: {"pads": {"VP": pads}, "b": None})
+    monkeypatch.setattr(SP, "board_words", lambda *a: {})
+    monkeypatch.setattr(SP, "_open_returns", lambda *a: [])
+    c = {"power": {"VP": {"source": "J1", "max_current_ma": 5000, "pour": True}}, "dcdrop": [{"net": "VP", "from": "J1", "to": ["Q1.1"], "current_a": 5.0}]}
+    load = lambda: [float(r.split()[3]) for r in SP._terminals("x", c)[0] if r.startswith("LOAD")]                  # noqa: E731
+    assert load() == [5.0]
+    c["dcdrop"][0]["to"] = ["Q1"]
+    assert load() == [pytest.approx(5.0)]
+
+
+def test_a_small_load_is_the_routers_before_routing_and_asked_for_after_it():
+    one = lambda load, got, need=1.0: {"loads": load, "need_mm": need, "reached_mm": got, "met": got >= need}          # noqa: E731
+    plan = {"edges": [{"net": "VP", "to": "U2"}]}
+    got = {"VP": {"met": False, "why": "width", "via_over": 0, "sets": [one(["U2"], 2.0), one(["U3"], 0.0, 0.04), one(["U2", "U3"], 2.0)]}}
+    SP._to_router(plan, got)
+    assert got["VP"]["met"] and got["VP"]["router"] == ["U3"]
+    short = {"VP": {"met": False, "why": "width", "via_over": 0, "sets": [one(["U2"], 0.0), one(["U3"], 0.0, 0.04)]}}
+    SP._to_router(plan, short)
+    assert not short["VP"]["met"] and short["VP"]["router"] == ["U3"]                 # a load the plan has a branch for is never excused
+    bare = {"VP": {"met": False, "why": "width", "via_over": 0, "sets": [one(["U2"], 0.0)]}}
+    SP._to_router({"edges": []}, bare)
+    assert not bare["VP"]["met"] and "router" not in bare["VP"]                         # nor any load of a supply that has no plan
+
+
+def test_a_load_its_own_track_carries_gets_no_branch(tmp_path):
+    """0.34 A at the pin of a small regulator failed a whole supply, though the net's track carries it."""
+    body = SB.power("U1", 10, 15, "VP") + SB.power("U2", 50, 15, "VP") + SB.power("U3", 30, 25, "VP")
+    board, c = SB.make(tmp_path, body, (60, 30)), SB.cons({"VP": ("U1", {"U2": 12.0, "U3": 0.34})})
+    txt = str(tmp_path / "in.txt")
+    AR.export(board, txt, c)
+    ends = lambda: {e["to"] for e in SP.plan(txt, board, c, str(tmp_path))["edges"]}                               # noqa: E731
+    with open(txt) as f:
+        rows = f.read().splitlines()
+    for track, gets in ((0.02, {"U2", "U3"}), (0.3, {"U2"})):
+        with open(txt, "w") as f:
+            f.write("\n".join(" ".join(r.split()[:3] + [str(track)] + r.split()[4:]) if r.startswith("NET VP ") else r for r in rows) + "\n")
+        assert ends() == gets, track
