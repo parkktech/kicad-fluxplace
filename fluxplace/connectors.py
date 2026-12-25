@@ -175,6 +175,44 @@ def mate_spec(cons, ref, part):
     return None
 
 
+MATE_KEYS = {"housing", "above_mm", "grip_mm", "grip_above_mm", "travel_mm", "allow", "none"}
+
+
+def _mate_check(name, m):
+    """an entry that cannot be read as written stops the run: a misspelt key would otherwise reserve nothing."""
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    bad = sorted(set(m) - MATE_KEYS)
+    if bad:
+        raise SystemExit(f"[intent.mate] {name}: unknown key {', '.join(bad)} (known: {', '.join(sorted(MATE_KEYS))})")
+    h = m.get("housing")
+    if h is not None and not (isinstance(h, (list, tuple)) and len(h) == 4 and all(num(v) for v in h) and h[0] < h[2] and h[1] < h[3]):
+        raise SystemExit(f"[intent.mate] {name}: housing = [x0, y0, x1, y1] in the footprint frame, x0 < x1 and y0 < y1")
+    g = m.get("grip_mm")
+    if g is not None and not (isinstance(g, dict) and not set(g) - set(DIRS) and all(num(v) and v >= 0 for v in g.values())):
+        raise SystemExit(f"[intent.mate] {name}: grip_mm = {{\"+x\" = mm, ...}} takes the sides +x, -x, +y, -y of the footprint, mm >= 0")
+    for k in ("above_mm", "grip_above_mm", "travel_mm"):
+        if k in m and not (num(m[k]) and m[k] >= 0):
+            raise SystemExit(f"[intent.mate] {name}: {k} is a number of mm, 0 or more")
+
+
+def mate_unused(B, cons):
+    """entries of `[intent.mate]` that fit no connector of the board: a wrong ref would otherwise pass in silence."""
+    tab = ((cons or {}).get("intent") or {}).get("mate") or {}
+    con = [(r, str(p.get("fp", "")).split(":")[-1]) for r, p in B["parts"].items() if is_connector(r, p)]
+    return [g for g in tab if not any(fnmatch.fnmatch(r, g) or fnmatch.fnmatch(fp, g) for r, fp in con)]
+
+
+TURNED = {"+y": "-y", "-y": "+y"}
+
+
+def _library_to_file(part, box, side=None):
+    """an entry is written as the footprint is drawn in the library; KiCad mirrors y when the part is turned over, before it rotates."""
+    if part["side"][0] != "B":
+        return box, side
+    return (box and (box[0], -box[3], box[2], -box[1])), TURNED.get(side, side)
+
+
 def local_court(part):
     px, py = part["pos"]
     c = part["court"]
@@ -210,24 +248,22 @@ def mate_rooms(B, cons, rows=None):
             continue
         if m.get("none"):
             continue
-        box = tuple(float(v) for v in m["housing"]) if m.get("housing") else local_court(part)
-        if box[2] <= box[0] or box[3] <= box[1]:
-            raise SystemExit(f"[intent.mate] {ref}: housing = [x0, y0, x1, y1] in the footprint frame, x0 < x1 and y0 < y1")
+        _mate_check(ref, m)
+        box = tuple(float(v) for v in m["housing"]) if m.get("housing") else None
+        box = _library_to_file(part, box)[0] or local_court(part)
         grip = {k: float(v) for k, v in (m.get("grip_mm") or {}).items()}
-        if set(grip) - set(DIRS):
-            raise SystemExit(f"[intent.mate] {ref}: grip_mm takes the sides +x, -x, +y, -y of the footprint")
         above = m.get("above_mm")
         base = {"under": ref, "rect": None, "margin": 0.0, "sides": {part["side"][0]}, "keep": "out", "refs": None,
                 "allow": {r for r in B["parts"] if any(fnmatch.fnmatch(r, g) for g in m.get("allow") or [])}, "hard": True}
-        if row["entry"] == "side":
-            if not row["key"]:
-                missing.append(ref)
-                continue
-            box = _grow(box, row["key"], float(m.get("travel_mm", TRAVEL_MM)))
+        way = float(m.get("travel_mm", TRAVEL_MM))
+        if row["entry"] == "side" and row["key"] and way > 0:
+            out.append(dict(base, name=f"way out of {ref}", box=_grow(box, row["key"], way), max_h=above, mate="housing"))
+        elif row["entry"] == "unknown" or (row["entry"] == "side" and not row["key"]):
+            missing.append(ref)                          # the housing is reserved below, the way out cannot be
         out.append(dict(base, name=f"plug room of {ref}", box=box, max_h=above, mate="housing"))
         for k, mm in sorted(grip.items()):
             if mm > 0:
-                out.append(dict(base, name=f"hand room of {ref} {k}", box=_grow(box, k, mm), max_h=m.get("grip_above_mm", above),
+                out.append(dict(base, name=f"hand room of {ref} {k}", box=_grow(box, _library_to_file(part, None, k)[1], mm), max_h=m.get("grip_above_mm", above),
                                 mate="grip"))
     return out, missing
 

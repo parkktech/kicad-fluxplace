@@ -53,6 +53,7 @@ SIDES = ("left", "right", "top", "bottom")
 NORMAL = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}
 ATTACH_MM = 15.0
 _MECH = re.compile(r"^(MH|MK|FID|TP|H)\d")
+_SCREW = re.compile(r"^(MH|H)\d")
 _CHIP = re.compile(r"(?:^|[:_])(R|C|L|FB|LED|D)_(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?:_|$)")
 _CHIP_H = {"R": {"0201": 0.26, "0402": 0.4, "0603": 0.5, "0805": 0.6, "1206": 0.65, "1210": 0.65, "1812": 0.7,
                  "2010": 0.65, "2512": 0.65},
@@ -316,7 +317,7 @@ class Zones:
                                    "allow": allow, "only": set(r["refs"] or ()), "holes": False})
             else:
                 self.z.append({"name": r["name"], "kind": "region", "rect": rect, "sides": r["sides"], "max_h": r["max_h"],
-                               "allow": allow, "only": set(r["refs"]) if r["refs"] is not None else None, "holes": False})
+                               "allow": allow, "only": set(r["refs"]) if r["refs"] is not None else None, "holes": False, "plug": bool(r.get("mate"))})
         for g in it["group"]:
             if g["swept"] and all(ok(r) for r in g["swept"]):
                 side = g["side"] or parts[g["refs"][0]]["side"][0]
@@ -351,6 +352,8 @@ class Zones:
         if ref in z["allow"] or (z["only"] is not None and ref not in z["only"]):
             return False
         body = any(not q.get("np") for q in part["pads"])
+        if z.get("plug") and _SCREW.match(ref):
+            return True                            # a screw head stands higher than the fingers and the plug may reach, on both sides
         if (not body or _MECH.match(ref)) and (not z["holes"] or z["max_h"] is not None):
             return False                           # mounting hardware has no height: it counts only where nothing may be
         if part["side"][0] not in z["sides"]:
@@ -481,7 +484,9 @@ def check(B, cons, spec=None, among=None, only_kinds=None):
                     rows.append(_row("connector", f"{a} / {b}", True, False, "overlap", "free", "the two plugs need the same room", refs))
             for ref in it["unmated"]:
                 rows.append(_row("connector", f"{ref} plug room", True, False, "unknown", "declared",
-                                 "size of the mated plug not given: [intent.mate]", [ref]))
+                                 "size of the mated plug or its entry direction not given: [intent.mate], [intent.connectors]", [ref]))
+            for g in CN.mate_unused(B, cons):
+                rows.append(_row("connector", f"[intent.mate] {g}", False, False, "no connector", "a connector", "the entry fits no part of this board", []))
             for c in it["connectors"]:
                 if c["entry"] == "unknown":
                     rows.append(_row("connector", f"{c['ref']} entry direction", False, None, "unknown", "side|top",

@@ -101,16 +101,20 @@ zones move and turn with the connector and are held by the placers, the legalise
 
 ```toml
 [intent.mate."J1"]
-housing = [-3.75, -2.1, 3.75, 2.1]   # outline of the MATED plug in the footprint frame (default: the courtyard)
+housing = [-3.75, -2.1, 3.75, 2.1]   # outline of the MATED plug (default: the courtyard)
 above_mm = 0.5                       # parts up to this height may stand under it (absent = nothing)
 grip_mm = {"-y" = 4.0}               # finger or tool room, latch side first
 grip_above_mm = 4.0                  # height where the fingers reach (default above_mm)
-travel_mm = 15                       # side entry only: how far the plug is drawn back
+travel_mm = 15                       # side entry only: how far the plug is drawn back beyond the housing
 [intent.mate."J2"]
 none = "board-to-board, held by the stack"   # nothing is plugged by hand
 ```
 
-Once the table exists, a connector without an entry fails (`size of the mated plug not given`), a part whose height is unknown
+Every box and side is written as the footprint is drawn in the library, seen from its own side; for a part on the back FluxPlace mirrors
+it as KiCad does. A side entry reserves the housing and, beyond it, the way out. An entry that fits no connector is reported, a misspelt
+key or a wrong number stops the run.
+
+Once the table exists, a connector without an entry or without a known entry direction fails (`size of the mated plug or its entry direction not given`), a part whose height is unknown
 counts as too tall, and two plugs that need the same room fail. Card sockets keep their swept area instead.
 
 `[[intent.region]] rect` is a registered coordinate (`fit-sheet` shifts it).
