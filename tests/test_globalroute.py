@@ -232,3 +232,18 @@ def test_swap_candidates_listed_not_applied(tmp_path):
     cons = {"swap": {"group": {"g": {"pads": ["L0.1", "L3.1"]}}}}
     sw, base = PL.swap_candidates(B, cons, None)
     assert sw and sw[0]["group"] == "g" and {q["net"] for q in B["pads"] if q["ref"] == "L0"} == {"SIG0"}
+
+
+def test_a_run_cut_by_its_time_limit_leaves_no_net_untried(tmp_path):
+    """The limit ends the negotiation, never the first round: a net that was not tried has no overflow, so a cut run would look better
+    than a finished one, and a choice between placements would be made on it."""
+    B = RD.load(channel_board(tmp_path, 16, gap=1.0))
+    gr = PL.run(B, {}, None, ignore_routing=True)["gr"]
+    full = set(gr.order)
+    assert len(full) == 16
+    cut = GR.GlobalRoute(B, {}, gr.cls, gr.pr, gr.plan, True)
+    cut.build()
+    over = cut.route_all(time_limit=1e-9)
+    assert len(cut.trace) == 1                                   # it was cut: no second round
+    assert set(cut.order) == full and all(cut.routes.get(n) for n in full)
+    assert over > 0 and over == cut.total_overflow()              # and the conflicts of the cut run are counted
