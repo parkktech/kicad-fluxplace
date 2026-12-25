@@ -44,3 +44,13 @@ def test_checkout_change_mid_run_is_not_seen_and_resume_reuses_the_copy(fake):
     shutil.rmtree(work / ".code")                             # operator asks for new code
     CF.freeze(str(work))
     assert in_fresh_process("fluxplace.probe", "v") == "v2"
+
+
+def test_a_child_is_started_after_the_freeze_when_the_copy_lacks_a_part_of_the_running_code(fake, monkeypatch):
+    """A resumed run reuses the copy an older checkout froze.  What the running code needs to start a child is loaded with it,
+    not at the first call: then it would be read from the copy, which may not have it (this one has two files)."""
+    import fluxplace
+    monkeypatch.delitem(sys.modules, "fluxplace.drccache", raising=False)        # as in a process that has not started a child yet
+    monkeypatch.delattr(fluxplace, "drccache", raising=False)
+    CF.freeze(str(fake[1]))
+    assert in_fresh_process("fluxplace.probe", "v") == "v1"
