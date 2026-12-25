@@ -385,6 +385,63 @@ def test_hard_locked_nets_keep_their_copper(tmp_path):
     assert sum(w[1] == "@lock" for w in rows) == 1 and all(w[3] != "ANT" for w in rows)
 
 
+def test_an_rf_net_without_copper_carries_its_layers_and_its_via_limit(tmp_path):
+    """Laid by the engine it was a plain net at class width: any layer, any number of vias."""
+    b = make(tmp_path, PG.two("R1", 3, 5, "ANT", "B") + PG.two("R2", 10, 5, "ANT", "B") + PG.two("R3", 6, 8, "B", "C"), (14, 10))
+    r, rows = lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"], "max_vias": 0}), "NET")
+    row = {w[1]: w for w in rows}
+    assert r["hard_laid"] == ["ANT"] and row["ANT"][9:] == ["0", "0", "0", "129"] and len(row["B"]) == 9
+    r, rows = lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"]}, nets={"ANT": {"max_vias": 2}}), "NET")
+    assert {w[1]: w for w in rows}["ANT"][9:] == ["0", "0", "2", "129"]
+
+
+def wall(rule, back=False):
+    """Net A from left to right on the front of a two-layer board with a long pad of another net between: the short way is under
+    it on the back, the way on the front goes around its end. `rule`: the via limit and the layers of A, the last words of its row."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += [f"NET A S 0.2 0.2 0 - 0 0 0 0 {rule}", "NET W S 0.2 0.2 0 - 0", f"PAD R1 1 A 1 0 0 4 10 {rect(4, 10, 0.6, 0.6)}"]
+    t += [f"PAD R2 1 A {2 if back else 1} 0 0 26 10 {rect(26, 10, 0.6, 0.6)}", f"PAD F1 1 W 1 0 0 15 11.5 {rect(15, 11.5, 1, 15)}"]
+    return "\n".join(t) + "\n"
+
+
+def laid(tmp_path, text, net="A"):
+    """-> the result numbers, the layers of the net's tracks, its length, its vias."""
+    r, _, vias = engine(tmp_path, text)
+    segs = [ln.split() for ln in open(str(tmp_path / "h.sol")) if ln.startswith(f"SEG {net} ")]
+    return r, {s[2] for s in segs}, sum(math.dist((float(s[3]), float(s[4])), (float(s[5]), float(s[6]))) for s in segs), vias[net]
+
+
+@needs_rust
+def test_a_net_stays_on_its_layers(tmp_path):
+    r, layers, _, vias = laid(tmp_path, wall("-1 0"))
+    assert layers == {"F.Cu", "B.Cu"} and vias == 2                  # free: under the wall
+    r, layers, length, vias = laid(tmp_path, wall("-1 1"))
+    assert r["open"] == r["conflicts"] == 0 and layers == {"F.Cu"} and vias == 0 and length > 24
+
+
+@needs_rust
+def test_a_net_keeps_its_limit_of_vias_or_stays_open(tmp_path):
+    r, layers, _, vias = laid(tmp_path, wall("0 0"))
+    assert r["open"] == r["conflicts"] == 0 and layers == {"F.Cu"} and vias == 0
+    r, _, _, vias = laid(tmp_path, wall("1 0", back=True))             # one pad on the back: one via is needed and allowed
+    assert r["open"] == 0 and vias == 1
+    r, layers, _, vias = laid(tmp_path, wall("0 0", back=True))        # and not allowed: said, not laid over the limit
+    assert r["open"] == 1 and r["sealed"] == 1 and not layers and vias == 0
+    assert any(n.startswith("sealed A") and "at most 0 vias" in n for n in r["notes"]), r["notes"]
+
+
+@needs_rust
+def test_a_net_with_a_limit_goes_first_and_the_others_go_around_it(tmp_path):
+    """Seven plain nets cross the straight line of a net without vias: laid with the others it went around all of them."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET A S 0.2 0.2 0 - 0 0 0 0 0 0", f"PAD R1 1 A 1 0 0 3 10 {rect(3, 10, 0.6, 0.6)}", f"PAD R2 1 A 1 0 0 27 10 {rect(27, 10, 0.6, 0.6)}"]
+    for i in range(7):
+        x = 6 + 3 * i
+        t += [f"NET B{i} S 0.2 0.2 0 - 0", f"PAD T{i} 1 B{i} 1 0 0 {x} 4 {rect(x, 4, 0.6, 0.6)}", f"PAD U{i} 1 B{i} 1 0 0 {x} 16 {rect(x, 16, 0.6, 0.6)}"]
+    r, layers, length, vias = laid(tmp_path, "\n".join(t) + "\n")
+    assert r["open"] == r["conflicts"] == r["rule_errors"] == 0 and layers == {"F.Cu"} and vias == 0 and length < 24.5
+
+
 @needs_rust
 @needs_cli
 def test_copper_drawings_are_walls(tmp_path):
@@ -563,8 +620,11 @@ def test_large_pads_side_by_side_keep_their_copper_under_a_heavier_supply(tmp_pa
 
 
 def test_the_plating_goes_to_the_engine(tmp_path):
-    _, rows = lines(crossing(tmp_path), tmp_path, cons(), "RULE")
-    assert len(rows[0]) == 10 and float(rows[0][9]) == PW._plating_um() / 1000
+    """The plating is the tenth word of RULE; the board's least number of spokes follows it as the eleventh and last."""
+    board = crossing(tmp_path)
+    _, rows = lines(board, tmp_path, cons(), "RULE")
+    spokes = pcbnew.LoadBoard(board).GetDesignSettings().m_MinResolvedSpokes
+    assert len(rows[0]) == 11 and float(rows[0][9]) == PW._plating_um() / 1000 and rows[0][10] == str(spokes) == "2"
 
 
 # ---------------------------------------------------------------- tracks on a board of two layers, input written directly
@@ -590,6 +650,36 @@ def test_an_input_without_a_net_ends_at_once(tmp_path):
     # the limit only turns the endless run of the fault into a failure; the answer takes milliseconds
     out = subprocess.run([AR.binary(), txt, sol, "threads=2"], capture_output=True, text=True, timeout=120).stdout
     assert "result conflicts 0 sealed 0 blind 0 rule_errors 0 open 0 width_short 0 tracks 0 vias 0" in out and open(sol).read() == ""
+
+
+def test_an_input_without_an_outline_is_refused_with_a_sentence(tmp_path, capfd):
+    """The engine ended with an abort and no word on an input without outline or track layer, or with a word that is no number:
+    it says what is wrong and ends with code 2."""
+    head = "RULE 0.1 0.6 0.3 0.2 0.25 0.3 0.2 10\n"
+    for text, word in ((head + "LAYER F.Cu S 1\nNET A S 0.2 0.2 0 - 0 0\n", "no outline"),
+                       (head + "LOOP 4 0 0 9 0 9 9 0 9\nNET A S 0.2 0.2 0 - 0 0\n", "no layer for tracks"),
+                       (head + "LAYER F.Cu S 1\nLOOP 4 0 0 9 0 9 nine 0 9\nNET A S 0.2 0.2 0 - 0 0\n", '"nine" in the input is not a number')):
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, text)
+        assert word in capfd.readouterr().err
+
+
+def test_a_row_that_is_cut_short_is_refused_with_a_sentence(tmp_path, capfd):
+    """The engine ended with an abort and no word on a row with fewer words or points than its kind has, or with a word where a
+    whole number belongs: it names the row and ends with code 2. The same input with whole rows is laid."""
+    rows = ["RULE 0.1 0.6 0.3 0.2 0.25 0.3 0.2 10", "LAYER F.Cu S 1", "LOOP 4 0 0 9 0 9 9 0 9", "NET A S 0.2 0.2 0 - 0 0",
+            "PAD R1 1 A 1 0 0 2 2 4 1.5 1.5 2.5 1.5 2.5 2.5 1.5 2.5", "PAD R2 1 A 1 0 0 7 7 4 6.5 6.5 7.5 6.5 7.5 7.5 6.5 7.5"]
+    assert clean(engine(tmp_path, "\n".join(rows) + "\n")[0])
+    for at, row, word in ((0, "RULE 0.1 0.6 0.3", "cut short: RULE 0.1 0.6 0.3"), (1, "LAYER F.Cu", "cut short: LAYER F.Cu"),
+                          (3, "NET A S 0.2", "cut short: NET A S 0.2"), (3, "NET A  0.2 0.2 0 - 0 0", "empty word"),
+                          (4, "PAD R1 1 A 1 0 0 2 2 4 1.5 1.5 2.5 1.5", "says 4 points and has fewer"),
+                          (4, rows[4].replace(" A 1 0 0 ", " A x 0 0 "), '"x" in the input is not a whole number'),
+                          (2, "LOOP 2 0 0 9 0", "fewer than three corners"), (6, "AREA 1 1", "cut short: AREA 1 1"),
+                          (6, "OPEN - 1", "cut short: OPEN - 1")):
+        text = "\n".join(rows[:at] + [row] + rows[at + 1:]) + "\n"
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, text)
+        assert word in capfd.readouterr().err, row
 
 
 def segs(tmp_path, net):
@@ -760,6 +850,24 @@ def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearanc
 
 
 @needs_rust
+def test_one_net_with_a_wide_clearance_leaves_the_small_pads_of_the_area_nets_their_grid_points(tmp_path):
+    """Pads 0.28 mm wide at 0.5 mm, two of them on the ground and two on a supply that are laid as areas. One net elsewhere on the
+    board asks for 0.5 mm: the thin track of every area net took that clearance, found no grid point on such a pad and the pad
+    stayed open ("no grid point")."""
+    def board(gap):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK] + [f"LOOP {rect(15, 8, 30, 16)}"]
+        t += ["NET GND G 0.15 0.15 0 - 0", "NET VP P 0.15 0.15 0.5 - 0", "NET A S 0.15 0.15 0 - 0", "NET B S 0.15 0.15 0 - 0", f"NET Z S 0.15 {gap} 0 - 0"]
+        t += [f"PAD U1 {i + 1} {net} 1 0 0 {10 + 0.5 * i} 10 {rect(10 + 0.5 * i, 10, 0.28, 1.0)}" for i, net in enumerate(("A", "GND", "VP", "B", "GND", "VP"))]
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, 0.8, 0.8)}"
+              for ref, net, x, y in (("R1", "A", 5, 4), ("R2", "B", 16, 4), ("R3", "Z", 22, 4), ("R4", "Z", 27, 4), ("C1", "GND", 5, 12), ("C2", "VP", 25, 12))]
+        return "\n".join(t) + "\n"
+    for gap in (0.15, 0.5):
+        said = []
+        r, _, _ = engine(tmp_path, board(gap), log=said.append)
+        assert clean(r) and r["tracks"] >= 9 and not [ln for ln in said if "no grid point" in ln], (gap, r, said)
+
+
+@needs_rust
 def test_a_via_keeps_the_clearance_of_a_net_of_kind_f(tmp_path):
     """The via of another net beside copper of a net of kind F: the clearance that net asks for holds for the via as for the
     track. A front wall and a back wall of kind F with a slot between them, where the layer must change: 1.2 mm wide on the short
@@ -774,11 +882,48 @@ def test_a_via_keeps_the_clearance_of_a_net_of_kind_f(tmp_path):
 
 
 @needs_rust
+def test_a_via_keeps_its_own_clearance_not_the_widest_of_the_board(tmp_path):
+    """A front wall and a back wall with a slot of 1.2 mm between them, where the layer must change; the net and the walls ask
+    for 0.15 mm. A third net far away asks for 0.6 mm: every via took that, none fitted into the slot and the net stayed open."""
+    walls = [("K1", "H", 10.8, 5, 0.4, 10), ("K3", "H", 9.2, 5, 0.4, 10, "B")]
+    pads = [("J1", "A", 4, 2, 1, 1), ("J2", "A", 16, 2, 1, 1, "B"), ("J3", "Z", 3, 8, 1, 1), ("J4", "Z", 6, 8, 1, 1)]
+    r, _, vias = engine(tmp_path, two((20, 10), {"A": (0.15, 0.15, 0), "H": (0.3, 0.15, 0), "Z": (0.15, 0.6, 0)}, pads + walls).replace("NET H S ", "NET H F "))
+    at = [[float(v) for v in ln.split()[2:5]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA A ")]
+    assert clean(r) and vias["A"] == len(at) == 1 and min(at[0][0] - 9.4, 10.6 - at[0][0]) - at[0][2] / 2 > 0.15 - 1e-4, (r, at)
+
+
+@needs_rust
+def test_a_track_keeps_the_clearance_of_the_net_whose_via_it_passes(tmp_path):
+    """Net Z asks for 0.6 mm and changes layer in a slot between a front and a back wall; net A, with 0.15 mm, runs along the slot
+    and has to pass that via. The track kept from the via what it keeps from the thin track of Z in its middle, 0.15 mm less than
+    Z asks for: the engine counted rule errors of its own making. Above its middle the slot is wide enough for both."""
+    walls = [("K1", "H", 11.2, 2.5, 0.4, 5), ("K2", "H", 11.8, 7.5, 0.4, 5), ("K3", "H", 8.8, 2.5, 0.4, 5, "B"), ("K4", "H", 8.2, 7.5, 0.4, 5, "B")]
+    pads = [("J1", "Z", 4, 3, 1, 1), ("J2", "Z", 16, 3, 1, 1, "B"), ("J3", "A", 10, 1, 0.6, 0.6), ("J4", "A", 10, 9, 0.6, 0.6)]
+    r, _, vias = engine(tmp_path, two((20, 10), {"A": (0.15, 0.15, 0), "H": (0.3, 0.15, 0), "Z": (0.15, 0.6, 0)}, pads + walls).replace("NET H S ", "NET H F "))
+
+    def away(x, y, s):
+        t = max(0, min(1, ((x - s[0]) * (s[2] - s[0]) + (y - s[1]) * (s[3] - s[1])) / max((s[2] - s[0]) ** 2 + (s[3] - s[1]) ** 2, 1e-9)))
+        return math.hypot(x - s[0] - t * (s[2] - s[0]), y - s[1] - t * (s[3] - s[1]))
+    at = [[float(v) for v in ln.split()[2:5]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA Z ")]
+    gap = [away(x, y, s) - d / 2 - s[4] / 2 for x, y, d in at for s in segs(tmp_path, "A")]
+    assert clean(r) and vias["Z"] == len(at) >= 1 and min(gap) > 0.6 - 1e-4, (r, at, min(gap))
+
+
+@needs_rust
 def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
     pads = [("J1", "A", 6, 6, 1, 1), ("J2", "A", 34, 6, 1, 1), ("J3", "B", 8, 9, 1, 1), ("J4", "B", 32, 9, 1, 1)]
     r, _, _ = engine(tmp_path, two((40, 30), {"A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads, outline="4 0 0 20 10 40 0 20 30"))
     inside = lambda x, y: y > 0.5 * min(x, 40 - x) + 0.5 and y < 1.5 * min(x, 40 - x)       # noqa: E731
     assert clean(r) and all(inside(s[0], s[1]) and inside(s[2], s[3]) for n in "AB" for s in segs(tmp_path, n))
+
+
+@needs_rust
+def test_a_heavy_supply_whose_width_is_not_measured_says_so(tmp_path):
+    """5 A on small pads only: the measure runs between two parts with a large pad and there is none. No line at all read like
+    a supply that is wide enough."""
+    r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VA=5), field()))
+    said = [ln for ln in r["notes"] if ln.startswith("width VA ")]
+    assert clean(r) and "VA" not in w and len(said) == 1 and "not measured" in said[0], (r, said)
 
 
 @needs_rust
@@ -844,11 +989,11 @@ def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path, 
 PIN = '(pad "{}" thru_hole circle (at {} {}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
 
 
-def shut_pin(tmp_path):
+def shut_pin(tmp_path, shut=3, at=((1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15))):
     """A drilled ground pin whose spokes on the front are shut but one: a pad of another net sits in three of the four ways, on the
-    front only.  Three more ground pins stand free, and two nets have to be laid."""
-    near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))'
-            for i, (x, y) in enumerate([(1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15)])]
+    front only (`shut`: in fewer of them; `at`: where those pads sit).  Three more ground pins stand free, and two nets have to be
+    laid."""
+    near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))' for i, (x, y) in enumerate(at[:shut])]
     body = PG.fp("J1", 8, 8, [PIN.format(1, 0, 0, "GND")] + near) + PG.fp("J2", 14, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(3)])
     return rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
 
@@ -869,6 +1014,70 @@ def test_a_pad_with_room_for_one_spoke_only_is_left_out_of_the_area_there(tmp_pa
     AR.apply(out, str(tmp_path / "autoroute.sol"), str(tmp_path / "again.kicad_pcb"))
     assert sum(z.GetIsRuleArea() for z in pcbnew.LoadBoard(str(tmp_path / "again.kicad_pcb")).Zones()) == 1
     assert violations(str(tmp_path / "again.kicad_pcb")) == ({}, 0)
+
+
+def asks(board, spokes):
+    """Set the least number of spokes of a pad in the project of `board`."""
+    pro = board[:-len("kicad_pcb")] + "kicad_pro"
+    with open(pro) as f:
+        d = json.load(f)
+    d["board"]["design_settings"]["rules"]["min_resolved_spokes"] = spokes
+    with open(pro, "w") as f:
+        json.dump(d, f)
+    return board
+
+
+@needs_rust
+@needs_cli
+def test_an_area_keeps_as_many_spokes_on_a_pad_as_the_board_asks_for(tmp_path):
+    """The least number of spokes is a setting of the board; the engine counted against two whatever it was. A drilled pin with two
+    of its four ways shut on the front has two spokes there: on a board that asks for three it stayed in the area and KiCad called
+    it starved. It is kept out of the area on that layer now. A board that asks for one keeps a pin with one spoke in the area."""
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    for shut, spokes, out_of in ((2, 2, False), (2, 3, True), (3, 1, False)):
+        board = asks(shut_pin(tmp_path, shut), spokes)
+        assert lines(board, tmp_path, c, "RULE")[1][0][10] == str(spokes)
+        r, out, log = run(board, tmp_path, c)
+        kept = [ln for ln in log if "spokes:" in ln]
+        assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), (shut, spokes, r)
+        assert kept == [f"autoroute: spokes: 1 pads kept out of the area of their net on one layer, fewer than {spokes} spokes fit there"][:out_of], kept
+
+
+@needs_rust
+@needs_cli
+def test_an_area_on_an_outer_layer_keeps_the_clearance_of_its_net_not_the_gap_of_the_planes(tmp_path):
+    """The gap of the planes (0.2 mm) is for the layers inside. On a board with a smaller clearance the areas of the outer layers
+    were written with that gap too and the engine counted their spokes with it: the ground lost copper round every pad, and a pin
+    with a pad of another net 0.27 mm beside the end of three of its spokes was kept out of its area, though KiCad fills those
+    spokes at the clearance of the board."""
+    assert FINE["clearance"] < 0.2
+    beside = [(1.35, 0.78), (-0.78, 1.35), (-1.35, -0.78)]
+    r, out, log = run(shut_pin(tmp_path, at=beside), tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    assert not [ln for ln in log if "spokes:" in ln], log
+    with open(tmp_path / "autoroute.sol") as f:
+        gaps = {(w[2] in ("F.Cu", "B.Cu"), float(w[4])) for w in map(str.split, f) if w[0] == "ZONE"}
+    assert gaps == {(True, FINE["clearance"]), (False, 0.2)}
+
+
+@needs_rust
+def test_the_settings_of_the_laid_areas_are_one_named_value(tmp_path, monkeypatch):
+    """The gap of a relief, the width of a spoke and the least width of an area stood as bare numbers where the areas are drawn: a
+    placer that keeps sides of a pad free for its spokes had to copy them. They are AR.POUR: what the engine counts spokes with,
+    and what apply() draws."""
+    with open(AR.SRC) as f:
+        src = f.read()
+    engine_has = {k: float(re.search(rf"const {n}: f32 = ([0-9.]+);", src).group(1)) for k, n in (("gap", "RELIEF"), ("spoke", "SPOKE"), ("min", "THIN"))}
+    assert AR.POUR == dict(engine_has, connect="thermal")
+    def drawn(path):
+        return {tuple(round(pcbnew.ToMM(v), 3) for v in (z.GetThermalReliefGap(), z.GetThermalReliefSpokeWidth(), z.GetMinThickness()))
+                for z in pcbnew.LoadBoard(path).Zones() if not z.GetIsRuleArea()}
+    board = shut_pin(tmp_path)
+    r, out, _ = run(board, tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and drawn(out) == {(AR.POUR["gap"], AR.POUR["spoke"], AR.POUR["min"])}
+    monkeypatch.setattr(AR, "POUR", {"gap": 0.25, "spoke": 0.35, "min": 0.22, "connect": "thermal"})
+    AR.apply(board, str(tmp_path / "autoroute.sol"), str(tmp_path / "other.kicad_pcb"))
+    assert drawn(str(tmp_path / "other.kicad_pcb")) == {(0.25, 0.35, 0.22)}
 
 
 @needs_rust
@@ -962,9 +1171,31 @@ def test_a_small_net_with_a_wide_clearance_does_not_narrow_the_areas_of_the_othe
         r, w, _ = engine(tmp_path, text, threads=1)
         assert clean(r), (cl, r)
         got[cl] = w["VP"][1]
-        gaps = {ln.split()[1]: float(ln.split()[4]) for ln in open(tmp_path / "h.sol") if ln.startswith("ZONE ") and " In" in ln}
-        assert gaps["VP"] == 0.2 and gaps.get("VS", cl) == cl, (cl, gaps)          # each area carries its own net's clearance
+        gaps = {(w[1], w[2][:2], float(w[4])) for w in (ln.split() for ln in open(tmp_path / "h.sol")) if w[0] == "ZONE"}
+        outer = {g[0] for g in gaps if g[1] != "In"}
+        # each area carries its own net's clearance, on the outer layers too
+        assert "VP" in {g[0] for g in gaps} and outer and all(g[2] == (cl if g[0] == "VS" else 0.2) for g in gaps), (cl, gaps)
     assert all(got[cl] >= got[0.2] - 2 * (cl - 0.2) - 0.4 - 1e-6 for cl in got), got
+
+
+@needs_rust
+@needs_cli
+def test_one_net_class_with_a_wide_clearance_costs_the_other_nets_nothing(tmp_path):
+    """Two single pads of a net of its own class between the parts of a dense board. With 0.5 mm for that class alone the board
+    is laid as completely, KiCad finds nothing, and the ground on the outer layers keeps its copper but for the wider ring round
+    that one net: every outer area was written with the widest clearance of the board and lost that much round every pad, track
+    and via."""
+    lone = lambda ref, x, y: PG.fp(ref, x, y, [PG.pad("1", 0, 0, "W", 0.8, 0.8)])       # noqa: E731
+    copper = {}
+    for cl in (FINE["clearance"], 0.5):
+        d = tmp_path / str(cl)
+        d.mkdir()
+        b = rules(supplies(d, more=lone("T1", 9, 9) + lone("T2", 25, 17)), others=[{"name": "Wide", "pattern": "W", "clearance": cl}])
+        r, out, _ = run(b, d, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+        assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), (cl, r)
+        outer = [z for z in pcbnew.LoadBoard(out).Zones() if z.GetNetname() == "GND" and z.GetLayerName() in ("F.Cu", "B.Cu")]
+        copper[cl] = sum(z.CalculateFilledArea() for z in outer)
+    assert copper[0.5] > 0.9 * copper[FINE["clearance"]] > 0, copper
 
 
 def ruled(tmp_path, text):
@@ -1014,3 +1245,494 @@ def test_pairs_carry_their_return_distance_into_the_engine(tmp_path):
     b = rules(make(tmp_path, PG.two("R1", 3, 2, "D+", "D-") + PG.two("R2", 10, 8, "D+", "D-") + PG.two("R3", 3, 8, "A", "A"), (14, 10), layers=2))
     rows = {w[1]: w for w in lines(b, tmp_path, dict(cons(), review={"return_via_mm": 1.5}), "NET")[1]}
     assert float(rows["D+"][8]) == float(rows["D-"][8]) == 1.5 and float(rows["A"][8]) == 0
+
+
+class Planned:
+    """Stands for the planner of heavy supplies (fluxplace.supplyplan): the supply VP as one area on both inner planes from part to
+    part, with one place left open in it beside a small part of another supply, as the planner leaves it for that part's via."""
+    BOX, GAP = (4.0, 8.0, 36.0, 22.0), (20.7, 14.4, 21.9, 15.6)
+
+    def __init__(self, fail=(), short=False):
+        self.fail, self.short = [{"text": t} for t in fail], short
+
+    def fit(self, txt, base, cons, work, out, log):
+        (x0, y0, x1, y1), ring = self.BOX, lambda x0, y0, x1, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return {"areas": [("VP", n, ring(*self.BOX)) for n in ("In3.Cu", "In4.Cu")], "vias": [("VP", 6.0, 15.0), ("VP", 34.0, 15.0)],
+                "fail": self.fail, "measured": {"VP": {"met": True}}, "nets": {"VP": {}}}
+
+    def rects(self, plan):
+        (x0, y0, x1, y1), (a, b, c, d) = self.BOX, self.GAP
+        return [("VP", n, *r) for n in ("In3.Cu", "In4.Cu") for r in [(x0, y0, x1, b), (x0, d, x1, y1), (x0, b, a, d), (c, b, x1, d)]]
+
+    def ranks(self, areas):
+        return list(range(len(areas)))
+
+    def final(self, out, cons, work, plan):
+        plan["measured"]["VP"]["met"] = not self.short
+
+    def verdicts(self, plan):
+        return {"VP": "met" if plan["measured"]["VP"]["met"] else "SHORT: 9.0 A needs 8.3 mm, 6.0 mm measured"}
+
+
+def planned(tmp_path, monkeypatch, plan):
+    """The route of a small board with `plan` as the planner: VA has one part beside the place the plan left open and two outside."""
+    import fluxplace
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
+    monkeypatch.setattr(fluxplace, "supplyplan", plan, raising=False)
+    def part(ref, x, y, w, h, net):
+        return PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w, h), PG.pad("2", 0, h / 2 + 1.2, "GND", 0.8, 0.8)])
+    parts = [("Q1", 6, 15, 4, 3, "VP"), ("Q2", 34, 15, 4, 3, "VP"), ("C2", 20, 3, 1, 0.8, "VA"), ("C3", 12, 26, 1, 0.8, "VA"),
+             ("C4", 28, 3, 1, 0.8, "VB"), ("C5", 28, 26, 1, 0.8, "VB")]
+    body = "".join(part(*p) for p in parts) + PG.fp("C1", 20, 15, [PG.pad("1", 0, 0, "VA", 1, 0.8)])
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True)
+    c["power"]["VP"] = {"load_a": 9.0}
+    return run(rules(make(tmp_path, body, (40, 30))), tmp_path, c)
+
+
+@needs_rust
+@needs_cli
+def test_planned_supply_copper_is_fixed_copper_on_the_planes_too(tmp_path, monkeypatch):
+    """`[flow.autoroute] supplies`: the planned areas and vias are on the board, and the area of another supply ends at them. A via
+    in the place the plan left open would stand on no copper of its net: the part beside it is joined outside the planned area."""
+    r, out, _ = planned(tmp_path, monkeypatch, Planned())
+    assert r["status"] == "ran" and r["supplies"] == {"VP": "met"} and r["supply_fail"] == [], r
+    assert violations(out) == ({}, 0)
+    b = pcbnew.LoadBoard(out)
+    laid = [z for z in b.Zones() if z.GetNetname() == "VP"]
+    assert sorted(b.GetLayerName(z.GetFirstLayer()) for z in laid) == ["In3.Cu", "In4.Cu"]
+    rest = [o for o in b.Zones() if o.GetNetname() != "VP" and not o.GetIsRuleArea()]
+    assert rest and all(z.GetAssignedPriority() > o.GetAssignedPriority() for z in laid for o in rest)
+    at = {n: [(pcbnew.ToMM(t.GetPosition().x), pcbnew.ToMM(t.GetPosition().y)) for t in b.GetTracks()
+              if t.GetClass() == "PCB_VIA" and t.GetNetname() == n] for n in ("VP", "VA")}
+    assert sorted(round(x, 1) for x, _ in at["VP"]) == [6.0, 34.0]
+    x0, y0, x1, y1 = Planned.BOX
+    assert at["VA"] and not [p for p in at["VA"] if x0 < p[0] < x1 and y0 < p[1] < y1], "a via of VA where its area cannot reach"
+
+
+@needs_rust
+def test_a_plan_that_fails_or_measures_short_is_no_passed_route(tmp_path, monkeypatch):
+    """Only the measurement on the laid board says that a supply is met; a plan that fails lays no board at all."""
+    r, out, _ = planned(tmp_path, monkeypatch, Planned(fail=["ground is cut in 2 pieces at 12.0,9.0"]))
+    assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 12.0,9.0"] and not os.path.exists(out)
+    r, out, _ = planned(tmp_path, monkeypatch, Planned(short=True))
+    assert r["status"] == "supplies short" and r["supplies"]["VP"].startswith("SHORT: 9.0 A needs 8.3 mm"), r
+
+
+def test_a_ground_the_plan_gave_barrels_stays_the_ground_of_the_planes(tmp_path, monkeypatch):
+    """A plan may hold an area and barrels of the ground (what returns through a pad).  Only a supply the plan laid becomes a net
+    of tracks; the ground stays the net the engine lays on its planes, with the plan's copper as fixed copper of it."""
+    import fluxplace
+    plan, txt = Planned(), str(tmp_path / "in.txt")
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
+    monkeypatch.setattr(fluxplace, "supplyplan", plan, raising=False)            # the real planner may have been imported before
+    with open(txt, "w") as f:
+        f.write("RULE 0.2 0.6 0.3\nLAYER F.Cu S 1\nLAYER In3.Cu P 2\nLAYER In4.Cu P 2\nNET GND G 0.15 0.15 0.000 - 0 0\nNET VP P 0.15 0.15 9.000 - 0 0\n")
+    p = plan.fit(txt, None, None, None, None, None)
+    p["areas"].append(("GND", "F.Cu", [(1, 1), (3, 1), (3, 3), (1, 3)]))
+    p["vias"].append(("GND", 2.0, 2.0))
+    AR._supply_input(txt, p)
+    with open(txt) as f:
+        rows = [ln.split() for ln in f]
+    assert {w[1]: w[2] for w in rows if w[0] == "NET"} == {"GND": "G", "VP": "S"}
+    assert [w[3] for w in rows if w[:2] == ["PAD", "@supply"] and w[4] == "7"] == ["VP", "VP", "GND"]     # every barrel is fixed copper
+
+
+@needs_rust
+@needs_cli
+def test_a_ground_in_the_plan_keeps_its_planes_on_the_routed_board(tmp_path, monkeypatch):
+    """The same through the whole route: the plan holds a small area of the ground on the front and one barrel in it. Taken for a
+    net the plan laid, the ground lost every plane: the barrel hung on one layer and each ground pad was left to a track."""
+    class Grounded(Planned):
+        AT = (2.5, 26.0, 4.5, 28.0)
+
+        def fit(self, *a):
+            p, (x0, y0, x1, y1) = super().fit(*a), self.AT
+            p["areas"].append(("GND", "F.Cu", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))
+            p["vias"].append(("GND", 3.5, 27.0))
+            return p
+
+        def rects(self, plan):
+            return super().rects(plan) + [("GND", "F.Cu", *self.AT)]
+    r, out, _ = planned(tmp_path, monkeypatch, Grounded())
+    assert r["status"] == "ran" and r["open"] == 0 and r["supply_fail"] == [], r
+    b = pcbnew.LoadBoard(out)
+    on = {b.GetLayerName(z.GetFirstLayer()) for z in b.Zones() if z.GetNetname() == "GND" and not z.GetIsRuleArea()}
+    assert on & {"In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"}, on
+    assert violations(out) == ({}, 0)
+
+
+def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
+    def never(*a):
+        raise AssertionError("planned without being asked")
+    import fluxplace
+    stub = type("M", (), {"fit": never})()
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
+    monkeypatch.setattr(fluxplace, "supplyplan", stub, raising=False)
+    assert AR._supplies("b", "t", cons(), str(tmp_path), None) is None
+    assert AR._supplies("b", "t", cons(supplies=False), str(tmp_path), None) is None
+
+
+def test_supplies_asked_for_without_the_planner_in_the_tree_are_refused(tmp_path, monkeypatch):
+    """The option was dropped without a word and the board laid as if it were off."""
+    import fluxplace
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", None)                     # the import fails, as in a tree without the file
+    monkeypatch.delattr(fluxplace, "supplyplan", raising=False)
+    b = rules(make(tmp_path, PG.two("R1", 3, 5, "A", "B") + PG.two("R2", 10, 5, "A", "B"), (14, 10)))
+    r, out, _ = run(b, tmp_path, cons(supplies=True))
+    assert r["status"] == "not applicable" and "supplies = true" in r["why"] and "supplyplan.py" in r["why"] and not os.path.exists(out), r
+    assert AR._supplies(b, "t", cons(), str(tmp_path), None) is None                   # not asked for: nothing to refuse
+
+
+def dense(n, size, seed, apart=()):
+    """n nets of two pads each on the front of a square two-layer board, on seats 2 mm apart that `seed` picks; the nets `apart`
+    have their second pad on a net of its own, so nothing is laid for them. -> the input, the seats (two per net, in order)."""
+    rng = random.Random(seed)
+    seats = sorted(((2 + 2 * i, 2 + 2 * j) for i in range(size // 2 - 1) for j in range(size // 2 - 1)), key=lambda s: rng.random())
+    net = lambda k: f"N{k // 2}" + "b" * (k % 2 and k // 2 in apart)                              # noqa: E731
+    nets = {net(k): (0.2, 0.2, 0) for k in range(2 * n)}
+    return two((size, size), nets, [(f"R{k}", net(k), *seats[k], 0.8, 0.8) for k in range(2 * n)]), seats
+
+
+def as_planned(sol):
+    """The tracks and vias of a result as planned rows."""
+    rows = [ln.split() for ln in open(sol)]
+    t = [f"TRACE {w[1]} {w[7]} {w[2]} {w[3]} {w[4]} {w[2]} {w[5]} {w[6]}" for w in rows if w[0] == "SEG"]
+    return "\n".join(t + [f"TRACE {w[1]} 0.2 F.Cu {w[2]} {w[3]} B.Cu {w[2]} {w[3]}" for w in rows if w[0] == "VIA"]) + "\n"
+
+
+@needs_rust
+def test_a_planned_set_with_two_crossings_ends_clean_in_fewer_rounds(tmp_path):
+    """Planned traces are the first laying. The set here is the board as it was laid while two of its nets were not there, and
+    these two straight across on the back, over what lies there: all of it is laid as planned, the nets that cross are searched
+    anew like any track, and the board is clean in fewer rounds than from nothing."""
+    two_more = (3, 17)
+    text, seats = dense(40, 30, 1)
+    cold = engine(tmp_path, text)[0]
+    assert clean(engine(tmp_path, dense(40, 30, 1, apart=two_more)[0])[0])
+    plan = as_planned(tmp_path / "h.sol")
+    for i in two_more:
+        (ax, ay), (bx, by) = seats[2 * i], seats[2 * i + 1]
+        plan += f"TRACE N{i} 0.2 F.Cu {ax} {ay} F.Cu {ax + 1} {ay + 1} B.Cu {bx + 1} {by + 1} F.Cu {bx + 1} {by + 1} F.Cu {bx} {by}\n"
+    log = []
+    warm = engine(tmp_path, text + plan, log=log.append)[0]
+    first = next(ln for ln in log if "route 0:" in ln)
+    assert "planned 40 nets: 40 laid as planned, 0 lead the first search" in warm["notes"][0], warm["notes"]
+    assert "laid 0 in conflict" in first and int(first.split("in conflict ")[1].split()[0]) >= 4, first      # the two and what they cross
+    assert clean(cold) and clean(warm) and warm["rounds"] < cold["rounds"], (cold["rounds"], warm["rounds"])
+
+
+@needs_rust
+def test_a_board_given_as_its_own_plan_stays_as_it_is(tmp_path):
+    text = dense(30, 24, 4)[0]
+    cold = engine(tmp_path, text)[0]
+    rows = sorted(open(tmp_path / "h.sol"))
+    warm = engine(tmp_path, text + as_planned(tmp_path / "h.sol"))[0]
+    assert clean(cold) and clean(warm) and sorted(open(tmp_path / "h.sol")) == rows and warm["rounds"] < 3 < cold["rounds"]
+    # rows of a net that is not on the board change nothing
+    engine(tmp_path, text + "TRACE X 0.2 F.Cu 2 2 F.Cu 5 5\n")
+    assert sorted(open(tmp_path / "h.sol")) == rows
+
+
+@needs_rust
+def test_a_plan_is_kept_where_it_is_legal_and_leads_the_search_where_not(tmp_path):
+    """Without a plan the net goes under the wall with two vias. A plan round the end of the wall on the front is laid as it is. The
+    same plan with a foreign pad in its way is not laid: it leads the search, which follows it on the front and goes round the pad.
+    A plan that ends short of its pad leads too."""
+    way = "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10\n"
+    r, layers, length, vias = laid(tmp_path, wall("-1 0"))
+    assert layers == {"F.Cu", "B.Cu"} and vias == 2 and r["notes"] == []
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + way)
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and length == pytest.approx(38, abs=0.01), (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + f"PAD F2 1 W 1 0 0 12 2 {rect(12, 2, 0.6, 0.6)}\n" + way)
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and 38 < length < 40, (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 6\n")
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and r["notes"][0].startswith("planned 1 nets: 0 laid as planned, 1 lead")
+    # a net that is laid first keeps no plan; with no net left to take one the price of an overlap is still a number
+    log = []
+    r = engine(tmp_path, wall("-1 1") + way, log=log.append)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 0 lead the first search, 1 not used"] and "NaN" not in "".join(log)
+
+
+@needs_rust
+def test_a_plan_is_laid_without_its_loose_ends_and_a_plan_with_a_loop_only_leads(tmp_path):
+    """The plan round the wall, with more: a row that runs on past the pad (the part moved onto its old way), a change of layer
+    beyond the pad, a second way beside the first. Laid as they came they left a track that ends nowhere, a via for nothing, a net
+    laid twice. The first two are laid as planned without the end that reaches no pad; the loop is not laid, it leads."""
+    way = "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10"
+    for more in (" F.Cu 26 14\n", " F.Cu 27.5 10 B.Cu 27.5 10 B.Cu 27.5 12\n"):
+        r, layers, length, vias = laid(tmp_path, wall("-1 0") + way + more)
+        assert clean(r) and layers == {"F.Cu"} and vias == 0 and length == pytest.approx(38, abs=0.35), (more, layers, vias, length)
+        assert r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + way + "\nTRACE A 0.2 F.Cu 4 2 F.Cu 4 1 F.Cu 26 1 F.Cu 26 2\n")
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and length < 40, (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"]
+
+
+@needs_rust
+def test_a_plan_narrower_than_the_class_of_its_net_only_leads(tmp_path):
+    """The class of the net went to 0.5 mm after its way was planned at 0.2: laid as planned the track stayed 0.2, and a plan of
+    0.25 became 0.2 without a word. Such a plan leads and the search lays 0.5; a plan as wide as the class, or wider, is laid as
+    planned at the width of the class."""
+    board = wall("-1 0").replace("NET A S 0.2 ", "NET A S 0.5 ")
+    for w, kept in ((0.2, 0), (0.25, 0), (0.5, 1), (0.6, 1)):
+        r = engine(tmp_path, board + f"TRACE A {w} F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10\n")[0]
+        assert clean(r) and r["width_short"] == 0 and {s[4] for s in segs(tmp_path, "A")} == {0.5}, (w, r)
+        assert r["notes"] == [f"planned 1 nets: {kept} laid as planned, {1 - kept} lead the first search, 0 not used"], (w, r["notes"])
+
+
+@needs_rust
+def test_a_planned_row_that_is_cut_short_or_on_no_layer_is_refused(tmp_path, capfd):
+    for row, word in (("TRACE A 0.2 F.Cu 4 10 F.Cu 4", "cut short: TRACE A 0.2 F.Cu 4 10 F.Cu 4"), ("TRACE A 0.2 F.Cu 4 10", "cut short"),
+                      ("TRACE A 0.2 F.Cu 4 10 In9.Cu 4 2", "In9.Cu, which is no layer of the input")):
+        with pytest.raises(RuntimeError, match="exit 2"):
+            engine(tmp_path, wall("-1 0") + row + "\n")
+        assert word in capfd.readouterr().err
+
+
+@needs_rust
+@needs_cli
+def test_planned_traces_of_a_board_are_the_start_of_its_laying(tmp_path):
+    """Through the method: the planned way of a net by its name on the board, in the board's coordinates. Laid as planned, it is
+    the long way that no search would take, and KiCad finds nothing on the board."""
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, net, w=0.8, h=0.8)]) for ref, net, x in (("R1", "A B", 5), ("R2", "A B", 25), ("R3", "C", 15)))
+    b, c = rules(make(tmp_path, body, (30, 20), layers=2)), cons()
+    out, way = str(tmp_path / "out.kicad_pcb"), [("F.Cu", 5, 10), ("F.Cu", 5, 4), ("F.Cu", 25, 4), ("F.Cu", 25, 10)]
+    r = AR.repair(b, out, c, str(tmp_path), traces=[("A B", 0.2, way), ("not there", 0.2, way)])
+    ys = [float(ln.split()[4]) for ln in open(tmp_path / "autoroute.sol") if ln.startswith("SEG ")]
+    assert r["status"] == "ran" and clean(r) and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    assert min(ys) == pytest.approx(4, abs=0.06) and violations(out) == ({}, 0)
+
+
+def crossed():
+    """Two nets without vias whose pads stand crosswise at the board edges, where nothing passes behind a pad, and a plain net."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10, 10, 20, 20)}"]
+    for net, ends in (("A", ((1, 10), (19, 10))), ("B", ((10, 1), (10, 19)))):
+        t += [f"NET {net} S 0.2 0.2 0 - 0 0 0 0 0 0"] + [f"PAD {net}{i} 1 {net} 1 0 0 {x} {y} {rect(x, y, 0.8, 0.8)}" for i, (x, y) in enumerate(ends)]
+    t += ["NET C S 0.2 0.2 0 - 0", f"PAD C0 1 C 1 0 0 4 4 {rect(4, 4, 0.6, 0.6)}", f"PAD C1 1 C 1 0 0 16 16 {rect(16, 16, 0.6, 0.6)}"]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_two_nets_laid_first_that_must_cross_leave_one_open_and_a_board(tmp_path):
+    """Neither passes the other without a via and neither may have one. Both stayed laid across each other to the end: a rule
+    error, "not clean", no board. One is taken up, left open, counted and named; the other and the plain net are laid. The same
+    through the method, for two RF nets of a board: a board with one connection left, not none at all."""
+    r, _, vias = engine(tmp_path, crossed())
+    kept = {n for n in "AB" if segs(tmp_path, n)}
+    assert r["conflicts"] == r["rule_errors"] == 0 and r["sealed"] == r["open"] == 1 and len(kept) == 1 and segs(tmp_path, "C"), r
+    lost = ({"A", "B"} - kept).pop()
+    assert [n for n in r["notes"] if n.startswith(f"sealed {lost} ") and "at most 0 vias" in n] and not vias["A"] + vias["B"], r["notes"]
+    body = "".join(PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, w=0.8, h=0.8)]) for ref, net, x, y in
+                   (("R1", "ANT", 1, 10), ("R2", "ANT", 19, 10), ("R3", "LO", 10, 1), ("R4", "LO", 10, 19)))
+    r, out, _ = run(rules(make(tmp_path, body, (20, 20), layers=2)), tmp_path, dict(cons(), rf={"nets": ["ANT", "LO"], "max_vias": 0}))
+    assert r["status"] == "partial" and r["sealed"] == r["open"] == 1 and r["conflicts"] == 0 and os.path.exists(out), r
+
+
+@needs_rust
+def test_a_plan_whose_via_may_not_stand_where_it_is_only_leads(tmp_path):
+    """The plan goes under the wall with two vias and is laid as it is. With a pad of another net 0.35 mm beside the first via
+    (room for the track, not for the via) and with two vias of its own 0.3 mm apart it is not laid: the search sets the vias."""
+    def at():
+        return sorted((float(w[2]), float(w[3])) for w in (ln.split() for ln in open(tmp_path / "h.sol")) if w[:2] == ["VIA", "A"])
+    under = "F.Cu 10 10 B.Cu 10 10 B.Cu 20 10 F.Cu 20 10 F.Cu 26 10\n"
+    r = engine(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 " + under)[0]
+    assert clean(r) and at() == [(10, 10), (20, 10)] and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r = engine(tmp_path, wall("-1 0") + f"PAD F2 1 W 1 0 0 10 10.65 {rect(10, 10.65, 0.6, 0.6)}\nTRACE A 0.2 F.Cu 4 10 " + under)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"], r
+    assert all(math.hypot(max(abs(x - 10) - 0.3, 0), max(abs(y - 10.65) - 0.3, 0)) >= 0.425 - 1e-6 for x, y in at()), at()
+    r = engine(tmp_path, wall("-1 0") + "TRACE A 0.2 F.Cu 4 10 F.Cu 8 10 B.Cu 8 10 B.Cu 8.3 10 F.Cu 8.3 10 " + under)[0]
+    assert clean(r) and r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"], r
+    assert all(math.dist(a, b) >= 0.45 - 1e-6 for a in at() for b in at() if a != b), at()
+
+
+@needs_rust
+def test_copper_without_a_hole_on_a_plane_is_a_wall_for_the_areas_of_that_layer_only(tmp_path):
+    """A strip of a signal net on one inner plane from edge to edge, parts of two supplies on both sides of it. No area of a
+    supply is planned across the strip on its layer, and on the other supply plane the areas pass under it."""
+    def inside(poly, x, y):
+        return sum((a[1] > y) != (b[1] > y) and x < a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) for a, b in zip(poly, poly[-1:] + poly)) % 2
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10"] + [f"LAYER {n} {k} 1" for n, k in STACK]
+    t += [f"LOOP {rect(20, 15, 40, 30)}", "NET GND G 0.2 0.2 0 - 0", "NET VA P 0.2 0.2 0.5 - 0", "NET VB P 0.2 0.2 0.5 - 0", "NET W S 0.2 0.2 0 - 0"]
+    for ref, x, y, net in (("C1", 6, 15, "VA"), ("C2", 34, 15, "VA"), ("C3", 6, 6, "VB"), ("C4", 34, 24, "VB"), ("C5", 12, 24, "VA"), ("C6", 28, 6, "VB")):
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, 1, 0.8)}", f"PAD {ref} 2 GND 1 0 0 {x} {y + 1.6} {rect(x, y + 1.6, 0.8, 0.8)}"]
+    for strip, other in (("In3.Cu", "In4.Cu"), ("In4.Cu", "In3.Cu")):
+        r = engine(tmp_path, "\n".join(t + [f"PAD X1 1 W {1 << EIGHT.index(strip)} 0 0 20 15 {rect(20, 15, 1, 28.8)}"]) + "\n")[0]
+        over = collections.Counter()
+        for w in (ln.split() for ln in open(tmp_path / "h.sol")):
+            if w[0] == "ZONE" and w[1] != "GND":
+                v = [float(a) for a in w[7:7 + 2 * int(w[6])]]
+                over[w[2]] += sum(inside(list(zip(v[::2], v[1::2])), 20, y) for y in range(2, 29))
+        assert clean(r) and over[strip] == 0 and over[other] > 0, (strip, over)
+
+
+@needs_rust
+def test_a_fault_the_measurement_finds_on_the_laid_board_fails_the_route(tmp_path, monkeypatch):
+    """A plan without a fault whose copper, once the signals are laid, harms the ground: that is no passed route either."""
+    class Late(Planned):
+        def final(self, out, cons, work, plan):
+            plan["fail"] = [{"text": "ground is cut in 2 pieces at 20.0,15.0"}]
+    r, out, _ = planned(tmp_path, monkeypatch, Late())
+    assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 20.0,15.0"] and r["supplies"] == {"VP": "met"}, r
+
+
+def test_an_rf_net_leaves_out_the_outer_layer_whose_width_is_another(tmp_path, monkeypatch):
+    """The engine lays a net at one width. With 0.3 mm on the front, where its pads are, and 0.5 mm on the back for the same
+    impedance, the back is no layer of the net; with nearly the same width on both it is."""
+    from fluxplace import rfroute
+    b = make(tmp_path, PG.two("R1", 3, 5, "ANT", "B") + PG.two("R2", 10, 5, "ANT", "B") + PG.two("R3", 6, 8, "B", "C"), (14, 10))
+    for back, layers in ((0.5, "1"), (0.31, "129")):
+        monkeypatch.setattr(rfroute, "widths", lambda board, c, nets, outer, back=back: {
+            n: {"w": None, "layers": {"F.Cu": {"w": 0.3}, "B.Cu": {"w": back}}} for n in nets})
+        row = {w[1]: w for w in lines(b, tmp_path, dict(cons(), rf={"nets": ["ANT"], "max_vias": 0}), "NET")[1]}["ANT"]
+        assert float(row[3]) == 0.3 and row[11:] == ["0", layers], (back, row)
+
+
+@needs_rust
+def test_a_wide_track_leaves_a_tight_pad_thin_at_its_own_clearance_not_the_widest_of_the_board(tmp_path):
+    """A net of 0.5 mm and 0.2 mm clearance ends on a small pad between two pads of other nets, 0.6 mm apart: only a thin track at
+    that clearance reaches it. Another net of the board asks for 0.5 mm clearance. The thin piece at the pad was once laid at the
+    widest clearance of the board, and the pad stayed open."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET A S 0.5 0.2 0 - 0", "NET H S 0.2 0.5 0 - 0", "NET X S 0.2 0.2 0 - 0", "NET Y S 0.2 0.2 0 - 0"]
+    t += [f"PAD R1 1 A 1 0 0 10 10 {rect(10, 10, 0.2, 0.2)}", f"PAD R2 1 A 1 0 0 22 10 {rect(22, 10, 0.6, 0.6)}"]
+    t += [f"PAD R3 1 H 1 0 0 4 3 {rect(4, 3, 0.6, 0.6)}", f"PAD R4 1 H 1 0 0 8 3 {rect(8, 3, 0.6, 0.6)}"]
+    t += [f"PAD F1 1 X 3 0 0 10 10.8 {rect(10, 10.8, 1.2, 1.0)}", f"PAD F2 1 Y 3 0 0 10 9.2 {rect(10, 9.2, 1.2, 1.0)}"]
+    r = engine(tmp_path, "\n".join(t) + "\n")[0]
+    assert clean(r) and r["width_short"] == 0, r
+    laid = segs(tmp_path, "A")
+    thin = sum(math.hypot(s[2] - s[0], s[3] - s[1]) for s in laid if s[4] < 0.5)
+    assert {s[4] for s in laid} == {0.2, 0.5} and thin <= 1.2 + 1e-6, laid
+
+
+@needs_rust
+def test_a_net_laid_first_is_not_laid_narrower_than_its_width(tmp_path):
+    """A net of 0.5 mm through a slot of 0.8 mm in a wall on both layers. A plain net takes the next narrower width there. A net
+    with a limit of vias has the width of its impedance: it stays open and is named, it is not laid at another width."""
+    def slot(rule):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+        t += [f"NET A S 0.5 0.2 0 - 0{rule}", "NET W S 0.2 0.2 0 - 0", f"PAD R1 1 A 1 0 0 4 10 {rect(4, 10, 0.6, 0.6)}", f"PAD R2 1 A 1 0 0 26 10 {rect(26, 10, 0.6, 0.6)}"]
+        return "\n".join(t + [f"PAD F1 1 W 3 0 0 15 5.1 {rect(15, 5.1, 1, 9)}", f"PAD F2 1 W 3 0 0 15 14.9 {rect(15, 14.9, 1, 9)}"]) + "\n"
+    r = engine(tmp_path, slot(""))[0]
+    assert r["open"] == r["sealed"] == 0 and min(s[4] for s in segs(tmp_path, "A")) == 0.3, r
+    r = engine(tmp_path, slot(" 0 0 0 0 0"))[0]
+    assert r["open"] == r["sealed"] == 1 and r["conflicts"] == r["rule_errors"] == 0 and not segs(tmp_path, "A"), r
+    assert [n for n in r["notes"] if n.startswith("sealed A ")], r["notes"]
+
+
+def box(x0, y0, x1, y1):
+    return rect((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0)
+
+
+def no_fill(tmp_path, layer):
+    """-> the middle of every outline that keeps a pad out of the area of its net on this layer."""
+    rows = [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"NOFILL {layer} ")]
+    return [(round(sum(r[0::2]) / len(r[0::2]), 3), round(sum(r[1::2]) / len(r[1::2]), 3)) for r in rows]
+
+
+@needs_rust
+def test_two_vias_of_different_nets_keep_the_larger_of_their_two_clearances(tmp_path):
+    """Two nets that both change the layer, one with 0.2 mm clearance and one with 0.5 mm. Vias may stand in one short slot between
+    their pads and in the far part of the board. Two vias fit into the slot at 0.2 mm, not at 0.5 mm: one net goes the long way."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10.5, 10, 21, 20)}"]
+    t += ["NET A S 0.2 0.2 0 - 0", "NET B S 0.2 0.5 0 - 0"]
+    t += [f"PAD R1 1 A 1 0 0 5 10 {rect(5, 10, 0.6, 0.6)}", f"PAD R1 2 A 2 0 0 5 8 {rect(5, 8, 0.6, 0.6)}"]
+    t += [f"PAD R2 1 B 1 0 0 16 10 {rect(16, 10, 0.6, 0.6)}", f"PAD R2 2 B 2 0 0 16 8 {rect(16, 8, 0.6, 0.6)}"]
+    # no via below y = 15, but for the middles from x = 10.0 to 10.9 on the row y = 10
+    t += [f"AREA 1 0 3 {box(*b)}" for b in [(0, 0, 9.77, 15), (11.13, 0, 21, 15), (9.77, 0, 11.13, 9.77), (9.77, 10.23, 11.13, 15)]]
+    r = engine(tmp_path, "\n".join(t) + "\n")[0]
+    at = {n: [[float(v) for v in ln.split()[2:4]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"VIA {n} ")] for n in "AB"}
+    assert clean(r) and at["A"] and at["B"], (r, at)
+    assert min(math.dist(a, b) for a in at["A"] for b in at["B"]) >= 0.45 + 0.5 - 1e-6, at
+
+
+@needs_rust
+def test_a_hole_in_an_area_takes_the_larger_clearance_of_the_two_nets(tmp_path):
+    """Three drilled pads of other nets in a row across a narrow board, 0.9 mm apart, and ground pads on both sides of the row.
+    At 0.13 mm clearance the ground of the planes passes between the pads. When the pads' nets or the ground ask for 0.5 mm, the
+    holes round the pads close the row on every layer, and the ground on one side is cut off: that is said, not hidden."""
+    def fence(pads, ground):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+        t += [f"LOOP {rect(6, 2.8, 12, 5.6)}", f"NET GND G 0.13 {ground} 0 - 0"] + [f"NET W{i} S 0.13 {pads} 0 - 0" for i in range(3)]
+        t += [f"PAD R{i} 1 GND 1 0 0 {x} 2.8 {rect(x, 2.8, 0.6, 0.6)}" for i, x in enumerate((2, 9, 10.5))]
+        t += [f"PAD J{i} 1 W{i} 15 0.5 0 6 {y} {rect(6, y, 1.0, 1.0)}" for i, y in enumerate((0.9, 2.8, 4.7))]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, fence(0.13, 0.13))[0])
+    for pads, ground in [(0.5, 0.13), (0.13, 0.5)]:
+        r = engine(tmp_path, fence(pads, ground))[0]
+        assert r["open"] > 0 and r["conflicts"] == r["rule_errors"] == 0, (pads, ground, r)
+        assert [n for n in r["notes"] if n.startswith("open GND ")], r["notes"]
+
+
+@needs_rust
+def test_two_areas_that_meet_on_an_outer_layer_keep_the_gap_of_their_two_nets(tmp_path):
+    """A drilled ground pin that needs all four spokes, and 1.4 mm beside it the pad of a supply with its own area on the front.
+    Half way the two areas meet. At 0.13 mm clearance ground copper is left at the end of the spoke on that side. When one of the
+    two nets asks for 0.5 mm, the ground stops before it and the pin is kept out of the area there. The 0.5 mm of a third net
+    that is far away changes nothing."""
+    def beside(supply, ground):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1"] + [f"LAYER In{i}.Cu P 1" for i in (1, 2, 3)]
+        t += ["LAYER B.Cu S 1", f"LOOP {rect(12, 8, 24, 16)}", f"NET GND G 0.13 {ground} 0 - 0", f"NET VS P 0.13 {supply} 2 - 0"]
+        t += ["NET VT P 0.13 0.5 2 - 0", f"PAD J1 1 GND 31 0.9 0 8 8 {rect(8, 8, 1.6, 1.6)}", f"PAD R1 1 VS 1 0 0 10.5 8 {rect(10.5, 8, 0.6, 0.6)}"]
+        t += [f"PAD R2 1 VT 1 0 0 20 13 {rect(20, 13, 0.6, 0.6)}"]
+        t += [f"PAD R3 1 GND 1 0 0 3 3 {rect(3, 3, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}"]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, beside(0.13, 0.13))[0]) and no_fill(tmp_path, "F.Cu") == []
+    for supply, ground in [(0.5, 0.13), (0.13, 0.5)]:
+        assert clean(engine(tmp_path, beside(supply, ground))[0]) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)], (supply, ground)
+
+
+@needs_rust
+def test_two_areas_that_meet_on_a_plane_keep_the_gap_of_their_two_nets(tmp_path):
+    """Two drilled supply pins 3.6 mm apart that need all four spokes, each in the area of its net on the supply plane. The larger
+    area steps back from where they meet. At 0.13 mm clearance its copper still reaches the end of the spoke on that side. When
+    its net asks for 0.5 mm it does not, and the pin is kept out of the area there. The 0.5 mm of a third supply that is far
+    away changes nothing."""
+    def pins(large, third):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1"] + [f"LAYER In{i}.Cu P 1" for i in (1, 2, 3)]
+        t += ["LAYER B.Cu S 1", f"LOOP {rect(12, 8, 24, 16)}", "NET GND G 0.13 0.13 0 - 0", f"NET VS P 0.13 {large} 0.5 - 0"]
+        t += ["NET VT P 0.13 0.13 0.5 - 0", f"NET VU P 0.13 {third} 0.5 - 0"]
+        t += [f"PAD J1 1 VS 31 0.9 0 14 8 {rect(14, 8, 1.6, 1.6)}", f"PAD J2 1 VT 31 0.9 0 17.6 8 {rect(17.6, 8, 1.6, 1.6)}"]
+        t += [f"PAD R1 1 VS 1 0 0 4 4 {rect(4, 4, 0.6, 0.6)}", f"PAD R2 1 VT 1 0 0 21 12 {rect(21, 12, 0.6, 0.6)}"]
+        t += [f"PAD R5 1 VU 1 0 0 6 11 {rect(6, 11, 0.6, 0.6)}"]
+        t += [f"PAD R3 1 GND 1 0 0 3 13 {rect(3, 13, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}"]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, pins(0.13, 0.5))[0]) and no_fill(tmp_path, "In2.Cu") == []
+    assert clean(engine(tmp_path, pins(0.5, 0.13))[0]) and no_fill(tmp_path, "In2.Cu") == [(14.0, 8.0)]
+
+
+def lone_pin(other):
+    """A drilled ground pin that needs all four spokes, on a board with 0.13 mm clearance and ground planes inside, and one pad of
+    another net on the front: `other` is the rest of its row, from the middle on."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += [f"LOOP {rect(12, 8, 24, 16)}", "NET GND G 0.13 0.13 0 - 0", "NET X S 0.13 0.13 0 - 0", f"PAD J1 1 GND 15 0.9 0 8 8 {rect(8, 8, 1.6, 1.6)}"]
+    t += [f"PAD R3 1 GND 1 0 0 3 3 {rect(3, 3, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}", f"PAD F1 1 X 1 0 0 {other}"]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_ground_on_an_outer_layer_passes_a_slot_that_is_wide_enough_at_the_clearance_of_its_nets(tmp_path):
+    """The pad of the other net lies round the pin like a C. Through a slot of 0.55 mm the board's 0.13 mm clearance leaves
+    0.29 mm of ground: the ground inside is joined to the rest and the pin keeps its spokes. The 0.2 mm gap of the planes would
+    shut that slot. A slot of 0.4 mm is shut at 0.13 mm too: the ground inside holds nothing, and the pin is kept out of it."""
+    def ring(slot):
+        a, b = 8 - slot / 2, 8 + slot / 2
+        c = [(5.6, 5.6), (10.4, 5.6), (10.4, a), (9.8, a), (9.8, 6.2), (6.2, 6.2), (6.2, 9.8), (9.8, 9.8), (9.8, b), (10.4, b), (10.4, 10.4), (5.6, 10.4)]
+        return lone_pin(f"8 8 {len(c)} " + " ".join(f"{x} {y}" for x, y in c))
+    assert clean(engine(tmp_path, ring(0.55))[0]) and no_fill(tmp_path, "F.Cu") == []
+    assert clean(engine(tmp_path, ring(0.4))[0]) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)]
+
+
+@needs_rust
+def test_a_pad_on_an_outer_layer_only_shuts_a_spoke_at_the_clearance_of_that_layer(tmp_path):
+    """The pad of the other net is on the front only, 0.265 mm from the end of one spoke: more than the board's 0.13 mm clearance
+    and half the narrowest copper, less than that with the 0.2 mm gap of the planes. The spoke counts and is kept free: the pin
+    stays in the area and gets no via of its own. At 0.15 mm the spoke is shut: the pin is kept out and gets its via."""
+    def beside(far):
+        x = 8 + 0.8 + 0.305 + far + 0.3
+        return lone_pin(f"{x} 8 {rect(x, 8, 0.6, 0.6)}")
+    r, _, vias = engine(tmp_path, beside(0.265))
+    assert clean(r) and no_fill(tmp_path, "F.Cu") == [] and vias["GND"] == 2, (r, vias)
+    r, _, vias = engine(tmp_path, beside(0.15))
+    assert clean(r) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)] and vias["GND"] == 3, (r, vias)

@@ -51,7 +51,7 @@ def draft(B, cons=None, spec=None):
             at_edge = g[s] <= 1.5
             lines = ["[[intent.edge]]", f'refs = ["{ref}"]', f'side = "{s if at_edge else "any"}"', 'facing = "out"']
             if r["key"]:
-                lines.append(f'front = "{r["key"]}"')
+                lines.append(f'front = "{CN._library_to_file(p, None, r["key"])[1]}"')      # written as drawn in the library: front_vec turns it over
             if g[s] < 0:
                 lines.append(f"overhang_mm = {math.ceil(-g[s] * 10) / 10:g}")
             where = f"sits on the {s} edge now" if at_edge else f"is {g[s]:.1f} mm from the nearest edge now"
@@ -72,7 +72,7 @@ def draft(B, cons=None, spec=None):
         f = IT.front_vec(B, cons, ref)
         if f is None:
             continue
-        key = CN.local_key(parts[ref], f)
+        key = CN._library_to_file(parts[ref], None, CN.local_key(parts[ref], f))[1]
         block("derived", f"{ref} ({str(parts[ref]['fp']).split(':')[-1]}) carries a keep-out rule area on its {key} side "
               f"(an antenna or a mating zone): that side should face out across an edge",
               ["[[intent.edge]]", f'refs = ["{ref}"]', 'side = "any"', 'facing = "out"', f'front = "{key}"'])

@@ -707,6 +707,34 @@ def spec_check(spec, ds_dir, mpn_map=None, strict=True, log=print):
                             f"{ref} {mpn}: {detail}; not found: {', '.join(missing[:8])}"))
     return out
 
+# What clears each document fault; the refusal line names it, because the
+# finding itself scrolls away or is cut by a caller that keeps only the last line.
+_CURE = {
+    "MPN_MISSING": "give the part an mpn",
+    "DATASHEET_MISSING": "put its datasheet in the datasheet folder",
+    "PINMAP_MISSING": "add a pinmap with its pinmap_source",
+    "PINMAP_EVIDENCE_WEAK": "cite the page that prints the pin names in pinmap_source, "
+                            "or map a differently printed name with pin_alias",
+}
+
+
+def refusal(fails):
+    """The one-line reason `schematic` stops with: how many parts, which fault
+    on which part, and what clears it. fails = [("FAIL", code, ref, msg)]."""
+    by = {}
+    for _lvl, code, ref, _msg in fails:
+        refs = by.setdefault(code, [])
+        if ref not in refs:
+            refs.append(ref)
+    n = len({ref for _lvl, _code, ref, _msg in fails})
+    why = "; ".join("%s on %s%s: %s" % (
+        code, ", ".join(map(str, refs[:6])),
+        " and %d more" % (len(refs) - 6) if len(refs) > 6 else "",
+        _CURE.get(code, "see the finding above")) for code, refs in by.items())
+    return ("schematic: refusing to generate — %d part(s) fail the document check. %s. "
+            "(--undocumented overrides.)" % (n, why))
+
+
 _TEMP_LINE = re.compile(
     r"(?:operating|ambient|working|functional)[^\n]{0,80}?temp(?:erature|\.)?[^\n]{0,140}?"
     r"(-\s?\d{1,3}|\b0)\s*(?:°\s*C|C\b|℃)?\s*(?:to|~|\.\.\.?|…|–|-|—|/)\s*\+?\s?(\d{1,3})\s*(?:°\s*C|C\b|℃)",

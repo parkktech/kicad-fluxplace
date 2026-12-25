@@ -300,15 +300,40 @@ def test_capacitor_at_a_tied_input_does_not_serve_the_supply_pin(tmp_path):
     assert len(rows) == 1 and rows[0]["verdict"] == "fail"
 
 
-def test_no_supply_fact_keeps_every_pad(tmp_path):
+def _named(pad4):
+    return {"components": [{"ref": "U101", "mpn": "X1", "pinmap": {"VCC": "1", pad4: "4"}}]}
+
+
+def test_no_supply_fact_keeps_every_pad_that_is_no_input_by_name(tmp_path):
     B = _supply_board(tmp_path, [("C101", 30, 30, "100nF")])                  # own bypass far from both pads
-    rows = CL.pin_demand(B, _PLANNED, _SUP_SPEC, facts={})
+    rows = CL.pin_demand(B, _PLANNED, _named("XQ"), facts={})                 # a name that says nothing: it may be a supply pin
     assert len(rows) == 1 and (rows[0]["pad"], rows[0]["pin_kind"]) == ("4", "unlisted")
+    rows = CL.pin_demand(B, _PLANNED, _SUP_SPEC, facts={})                    # an enable input tied high draws no supply current
+    assert len(rows) == 1 and (rows[0]["pad"], rows[0]["pin_kind"]) == ("1", "unlisted")
+
+
+def test_a_bypass_capacitor_belongs_to_the_supply_pin_not_to_an_input_tied_high(tmp_path):
+    B = _supply_board(tmp_path, [("C101", 14, 11, "100nF"), ("C102", 40, 40, "100nF")])      # C101 2 mm from pad 4, 6.3 mm from pad 1
+    at = lambda spec: {s["ref"]: s["pad"] for c in CL.build(B, {}, spec)[0] for s in c["supports"] if s["ic"] == "U101"}      # noqa: E731
+    for name in ("EN", "2B", "IN1-", "2PRE", "OE_N", "~CLR", "IN2+", "1D", "EN/UVLO", "/OE", "INP", "MR"):
+        assert at(_named(name))["C101"] == "1", name
+    for name in ("VREF", "VDD2", "AVDD", "XQ", "PVIN", "BIAS", "VIN/EN", "VOUT/SENSE"):
+        assert at(_named(name))["C101"] == "4", name
+    assert at(None)["C101"] == "4"                                            # no pin names: the nearest pad, as before
+    no_supply = {"components": [{"ref": "U101", "pinmap": {"2A": "1", "2B": "4"}}]}
+    assert at(no_supply)["C101"] == "4"                                       # no pad is named as a supply: nothing to prefer
+
+
+def test_a_far_capacitor_is_not_near_because_an_input_tied_high_is(tmp_path):
+    B = _supply_board(tmp_path, [("C412", 14, 11, "100nF")])                  # the second IC's part, parked at U101's tied input
+    spec = {"components": _SUP_SPEC["components"] + [{"ref": "U412", "pinmap": {"VCC": "1"}}]}
+    s = next(s for c in CL.build(B, _PLANNED, spec)[0] for s in c["supports"] if s["ref"] == "C412")
+    assert (s["ic"], s["pad"], s["how"] == "near") == ("U412", "1", False) and s["dist"] > s["limit"]
 
 
 def test_fact_that_names_no_pad_on_this_rail_keeps_every_pad(tmp_path):
     B = _supply_board(tmp_path, [("C101", 30, 30, "100nF")])
-    rows = CL.pin_demand(B, _PLANNED, _SUP_SPEC, facts={"X1": {"supply_pins": ["VBAT"]}})
+    rows = CL.pin_demand(B, _PLANNED, _named("XQ"), facts={"X1": {"supply_pins": ["VBAT"]}})
     assert len(rows) == 1 and (rows[0]["pad"], rows[0]["pin_kind"]) == ("4", "unlisted")
 
 
@@ -487,11 +512,11 @@ def _review_far(B, spec):
 
 def test_pin_demand_lists_every_supply_pin_the_review_would_warn_on(tmp_path):
     # C412: the only capacitor of VAUX, bulk value, 9 mm from U412's supply pin (the part table: bulk, 15 mm, ok)
-    # C7: flat numbering on +3V3, 2 mm from U101's EN pad and 6 mm from its VCC pad (the part table: near EN, ok)
+    # C7: flat numbering on +3V3, 2 mm from U101's EN pad and 6 mm from its VCC pad (the part table: far from VCC)
     B, spec = _graded(tmp_path, [("C412", 49, 9.5, "VAUX", "10uF"), ("C7", 14, 11, "+3V3", "100nF")])
     cons = {"power": {"VAUX": {"max_current_ma": 500}}}
     cl, _ = CL.build(B, cons, spec)
-    assert not CL.far_parts(cl)                                             # the part table alone sees nothing
+    assert [s["ref"] for _ic, s in CL.far_parts(cl)] == ["C7"]              # the part table alone does not see C412
     assert _review_far(B, spec) == ["U101", "U412"]
     rows = {r["ic"]: r for r in CL.pin_demand(B, cons, spec)}               # no bypass-sized part of a planned rail: only the review's rule speaks
     assert sorted(rows) == ["U101", "U412"]
@@ -514,6 +539,7 @@ def test_an_ic_the_netlist_gives_no_capacitor_is_named_and_not_dealt(tmp_path):
 
 def test_rehome_serves_the_supply_pin_from_a_tie_off_and_gives_a_sole_bulk_part_the_pin_limit(tmp_path):
     B, spec = _graded(tmp_path, [("C412", 49, 9.5, "VAUX", "10uF"), ("C101", 14, 11, "+3V3", "100nF")])
+    spec["components"][0]["pinmap"] = {"VCC": "1", "XQ": "4"}                # a tie-off whose name does not say so: build() cannot leave it out
     cons = {"power": {"VAUX": {"max_current_ma": 500}}}                      # planned: a 10 uF part is bulk (15 mm)
     cl, _ = CL.build(B, cons, spec)
     at = lambda ref: next(s for c in cl for s in c["supports"] if s["ref"] == ref)

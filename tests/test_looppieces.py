@@ -892,7 +892,8 @@ def test_a_project_beside_the_result_is_the_inputs_when_it_judges_a_board_the_sa
         return doc
     cls = {"name": "Default", "clearance": 0.2, "track_width": 0.25}
     ds = {"rules": {"min_clearance": 0.13}, "rule_severities": {"clearance": "error"}, "drc_exclusions": [], "defaults": {"text": 1.0}}
-    doc = {"board": {"design_settings": ds, "3dviewports": []}, "net_settings": {"classes": [cls]}, "meta": {"filename": "a.kicad_pro"}}
+    doc = {"board": {"design_settings": ds, "3dviewports": []}, "net_settings": {"classes": [cls]}, "meta": {"filename": "a.kicad_pro"},
+           "component_class_settings": {"assignments": [], "sheet_component_classes": {"enabled": False}}}
     a = pro("a.kicad_pro", doc)
     opened = other(other(other(doc, ("meta",), {"filename": "b.kicad_pro"}), ("board", "design_settings", "defaults"), {"text": 2.0}),
                    ("net_settings", "classes"), [dict(cls, clearance=0.2000000000001)])
@@ -902,9 +903,34 @@ def test_a_project_beside_the_result_is_the_inputs_when_it_judges_a_board_the_sa
     for path, value in ((("board", "design_settings", "rules", "min_clearance"), 0.2), (("board", "design_settings", "rules", "min_hole"), 0.3),
                         (("board", "design_settings", "rules"), None), (("board", "design_settings", "rule_severities", "clearance"), "ignore"),
                         (("board", "design_settings", "drc_exclusions"), ["clearance|1|2"]), (("net_settings", "classes"), [cls, cls]),
-                        (("net_settings", "classes"), [dict(cls, track_width=0.3)]), (("net_settings",), None), (("board",), {})):
+                        (("net_settings", "classes"), [dict(cls, track_width=0.3)]), (("net_settings",), None), (("board",), {}),
+                        (("component_class_settings", "assignments"), [{"component_class": "HOT", "conditions": {"REFERENCE": "U*"}}]),
+                        (("component_class_settings", "sheet_component_classes", "enabled"), True), (("component_class_settings",), None)):
         c = pro("c.kicad_pro", other(opened, path, value))
         assert not LP.same_rules(a, c) and not LP.same_rules(c, a), path
     assert not LP.same_rules(a, pro("d.kicad_pro", "no project")) and not LP.same_rules(a, pro("e.kicad_pro", "[1]"))
     r1, r2 = pro("a.kicad_dru", "(version 1)\n"), pro("b.kicad_dru", "(version 1)\n(rule x)\n")
     assert LP.same_rules(r1, r1) and not LP.same_rules(r1, r2)
+
+
+def test_a_copy_of_the_inputs_own_project_beside_the_result_is_the_inputs_and_stays(tmp_path, capsys):
+    b = TA.rules(TA.crossing(tmp_path))                                              # a project that names a few rules only
+    own = open(b[:-len("kicad_pcb")] + "kicad_pro").read()
+    (tmp_path / "out.kicad_pro").write_text(own)                                     # copied beside the result by hand
+    code, rec, out, _ = loop(tmp_path, b, cons(60))
+    best = json.load(open(tmp_path / "out.loop" / "state.json"))["best"]["board"]
+    work = json.load(open(os.path.splitext(best)[0] + ".kicad_pro"))                 # KiCad wrote all it knows into the loop's copy
+    assert code == 0 and rec["state"] == L.PASSED and len(work["board"]["design_settings"]["rules"]) > len(json.loads(own)["board"]["design_settings"]["rules"])
+    assert "moved to" not in capsys.readouterr().out and (tmp_path / "out.kicad_pro").read_text() == own
+    assert not [p.name for p in tmp_path.iterdir() if ".old" in p.name] and faults(out) == []
+
+
+def test_a_board_name_with_a_dot_in_it_keeps_the_same_project_beside_the_result(tmp_path):
+    src, dst = tmp_path / "demo.rev1.kicad_pcb", tmp_path / "out.rev1.kicad_pcb"
+    src.write_text("(kicad_pcb)")
+    doc = {"board": {"design_settings": {"rules": {"min_clearance": 0.13}}}, "net_settings": {"classes": []}}
+    (tmp_path / "demo.rev1.kicad_pro").write_text(json.dumps(doc))
+    mine = json.dumps(dict(doc, text_variables={"MINE": "1"}))                       # the same rules and something of the user's
+    (tmp_path / "out.rev1.kicad_pro").write_text(mine)
+    LP.put(str(src), str(dst))
+    assert dst.read_text() == "(kicad_pcb)" and (tmp_path / "out.rev1.kicad_pro").read_text() == mine

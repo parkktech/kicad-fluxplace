@@ -3268,9 +3268,7 @@ def cmd_schematic(a):
         for level, code, ref, msg in fails:
             print(f"  FAIL {code:24s} {msg}")
         if fails:
-            raise SystemExit(f"schematic: refusing to generate — {len(fails)} undocumented "
-                             f"part(s). Fetch datasheets / cite pinmap_source, or pass "
-                             f"--undocumented to override.")
+            raise SystemExit(PD2.refusal(fails))
     if getattr(a, "layout", "blocks") == "blocks":
         return _schematic_blocks(a)
     res = SC.generate(a.spec or a.board, a.out, title=a.title,

@@ -224,6 +224,14 @@ fewer opens and no more violations; what is left goes to the usual rounds. `"sta
 keep their copper. Supplies get areas on boards with more than two plane layers. Heavy supplies: compare the reported narrowest widths with the
 needed ones, the engine reports what does not fit.
 
+`[flow.autoroute] supplies = true` (off by default) plans the heavy supplies before any signal is routed (`fluxplace/supplyplan.py`): their
+areas and vias go to the engine as fixed copper, on signal and plane layers alike, and are measured on the finished board. Only that
+measurement says a supply is met: `"supplies"` in the route line carries one verdict per supply with its numbers, `supplies short` as status
+means one of them measures narrower than its current needs, `supplies failed` that the plan would harm the ground and no board was written.
+In a FluxPlace without `fluxplace/supplyplan.py` the option is refused (`not applicable`, the reason says so) and nothing is laid: it is
+never dropped silently. With the option on or off, copper without a hole on an inner plane layer (a locked track, a pad or planned
+copper there) is a wall for the areas of every other net on that layer, and on that layer only.
+
 `fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
 and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
@@ -248,8 +256,8 @@ hard rule is undone, and so is a step that breaks a hard rule further that the i
 The result, record and review request of an earlier run are removed when the command starts: what lies there afterwards is this run's.
 The result carries the project and rules files of the input (`.kicad_pro`, `.kicad_dru`). Another one that lies beside `O` is never
 removed or written over: it is moved to `O.kicad_dru.old` / `O.kicad_pro.old` (the next free name: `.old.1`, ...) and one line names
-it. A project beside `O` with the same rules, severities, exclusions and net classes (as when KiCad wrote it out again after the
-result was opened) is the input's: it stays as it is.
+it. A project beside `O` with the same rules, severities, exclusions, net classes and component classes as the input's own or as
+the copy the loop worked on (KiCad writes a project out again when the board is opened) is the input's: it stays as it is.
 The engine is built before the time of the first step starts.
 End states (last line and `O.route.json`): `PASSED` (exit 0) = every check ran and passed and KiCad is clean. Exit 1 with the best board
 written, what is left and the repair it would try next: `BUDGET` (time over), `NOT_CHECKED` (a check could not run; the line names the

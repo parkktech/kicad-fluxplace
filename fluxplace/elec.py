@@ -42,12 +42,14 @@ Port and isolation knowledge (docs/KNOWLEDGE.md; both grade FAIL only on a cited
                      (directly or at the computed divider voltage), a capacitor under its rating, a unidirectional clamp
                      (`bidirectional` false) on an AC net. WARN: the fact is missing (named), a unidirectional clamp on a port whose
                      `low_v` nobody stated, an IC behind a series resistor with no leg to ground whose clamp current is over
-                     `clamp_derate` of the pin's `clamp_ma` (FAIL over `clamp_ma` itself; WARN too when that fact is missing). INFO: one row per net
+                     `clamp_derate` of the pin's `clamp_ma` (FAIL over `clamp_ma` itself; WARN too when that fact is missing). A clamp to ground
+                     behind a series resistor may conduct when `vbr_min_v`, `vbr_max_v` and `clamp_w` are known: its heat is graded
+                     against `clamp_w` the same way, and the other parts there see its hot upper voltage. INFO: one row per net
                      with every margin. Ground and declared [power] rails are skipped (SUPPLY_RANGE / CAP_VOLTAGE_MARGIN own them).
   ISOLATION_FIT      a bus transceiver (a `cm_range_v` fact, or CANH/CANL pin names) against `[env] ground_offset_v`: not `isolated`
                      and the offset over its receiver common-mode range = FAIL; `isolated` with `[env] same_ground = true` and the
                      offset x `[elec] iso_margin` (2) inside the range = INFO "isolation may be unnecessary".
-  facts   vrwm_v vbr_min_v vz_v (V), bidirectional isolated (bool), abs_max_in_v (V, number or {pin: V, "all": V}), clamp_ma (mA, absolute maximum current into a pin), cm_range_v (+-V of the receiver)
+  facts   vrwm_v vbr_min_v vbr_max_v vz_v (V), clamp_w (W, steady power rating of a clamp as printed), bidirectional isolated (bool), abs_max_in_v (V, number or {pin: V, "all": V}), clamp_ma (mA, absolute maximum current into a pin), cm_range_v (+-V of the receiver)
   [ports] connectors = ["J1", "J2*"]   refs (globs) of the connectors that leave the product; none listed = not evaluated (INFO)
           dc_min_v = 12                DC every port pin must stand; default from `[env] transient`: auto-12v -> 12, auto-24v -> 24, else not evaluated
           low_v = 0                    lowest voltage a port pin sees vs board ground (negative: it swings below ground); unset = unknown
@@ -67,7 +69,7 @@ import re
 CODES = ("SUPPLY_RANGE", "SOURCE_OVERLOAD", "CONTACT_CURRENT", "FUSE_SIZING", "PIN_STRAP", "CAP_VOLTAGE_MARGIN", "SUPPLY_RANGE_UNKNOWN", "ELEC_NOT_EVALUATED",
          "PORT_DC_TOLERANCE", "ISOLATION_FIT")
 FACT_KEYS = ("no_supply", "no_bulk", "vin_min", "vin_max", "supply_pins", "i_max_ma", "i_out_max_a", "contact_a", "v_rated", "pin_rules", "pin_io", "decap_mm", "bulk_mm", "layout",
-             "vrwm_v", "vbr_min_v", "vz_v", "bidirectional", "abs_max_in_v", "clamp_ma", "cm_range_v", "isolated")
+             "vrwm_v", "vbr_min_v", "vbr_max_v", "clamp_w", "vz_v", "bidirectional", "abs_max_in_v", "clamp_ma", "cm_range_v", "isolated")
 _GND = re.compile(r"^(GND\w*|AGND|DGND|PGND|VSS\w*|EARTH|0V)$", re.I)
 _POWER = re.compile(r"^(\+?\d+V\d*\w*|V(CC|DD|BAT|BATT|IN|BUS)\w*)$", re.I)
 _VRATE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*V(?![\w])", re.I)
@@ -527,7 +529,26 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
             def bad(level, ref, text):
                 out.append(_f(level, code, f"{ref} on {net} ({j}, {v:g} V DC): {text}", refs=[ref, j]))
 
-            def part(ref, pin, vn, proven, how, rs=None):
+            def shunt(m):
+                """The clamp to ground that holds net m behind the port's series resistors: (ref, hot upper voltage, A, W, rating W), or None.
+                Needs both ends of the breakdown voltage and the steady power rating as facts; 10 % each way covers temperature."""
+                rs = [ohms(r) for r, _ in nets.get(m, ()) if r in comps and not comps[r].get("dnp") and _two_pin(comps[r], by_ref, r"^R\d")
+                      and other(r, m) in level0]
+                if not rs or not all(rs):
+                    return None
+                worst, held = max(v, -(low or 0.0)), []
+                for r, _ in nets.get(m, ()):
+                    fx = facts.get(_mpn(comps.get(r) or {"ref": r}, mpn_map)) or {}
+                    if not re.match(r"^(D|TVS)\d", r) or r not in comps or comps[r].get("dnp") or not any(_is_gnd(x) for x in by_ref.get(r, ())):
+                        continue
+                    lo, hi, w = (fx.get(k) for k in ("vbr_min_v", "vbr_max_v", "clamp_w"))
+                    if None in (lo, hi, w) or worst < float(lo):
+                        continue
+                    amp = (worst - 0.9 * float(lo)) * sum(1.0 / x for x in rs)                  # every resistor that feeds the net counts
+                    held.append((r, 1.1 * float(hi), amp, amp * 1.1 * float(hi), float(w)))
+                return min(held, key=lambda h: h[1]) if held else None
+
+            def part(ref, pin, vn, proven, how, rs=None, held=None):
                 """Grade one pin of one part at vn volts (proven: vn is arithmetic on stated values, not an upper bound)."""
                 c = comps.get(ref) or {"ref": ref}
                 fx = facts.get(_mpn(c, mpn_map)) or {}
@@ -549,7 +570,14 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                         bad("WARN", ref, f"{c.get('value', '')} has no fact `vrwm_v` (TVS / ESD array) or `vz_v` (zener, clamp): cannot tell "
                                          f"whether it conducts at {at}")
                         return
-                    if zv is not None and vn >= float(zv):
+                    if held and held[0] == ref:                             # conducts on purpose: its current and heat are known
+                        text = f"clamps {how.strip()}: {held[2] * 1e3:.3g} mA, {held[3]:.2g} W of {held[4]:g} W ({src.get('clamp_w')})"
+                        if held[3] > held[4] * derate:
+                            bad("FAIL" if held[3] > held[4] else "WARN", ref, f"{c.get('value', '')} {text}" + ("" if held[3] > held[4] else
+                                f"; keep it under {held[4] * derate:.3g} W ([ports] clamp_derate {derate:g}): raise the series resistor"))
+                        else:
+                            ok.append(f"{ref} {text}")
+                    elif zv is not None and vn >= float(zv):
                         bad("FAIL", ref, f"{c.get('value', '')} conducts: zener voltage {float(zv):g} V ({src.get('vz_v')}) at {at}")
                     elif bv is not None and vn >= float(bv):
                         bad("FAIL", ref, f"{c.get('value', '')} conducts and heats: breakdown from {float(bv):g} V ({src.get('vbr_min_v')}), "
@@ -618,6 +646,7 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                         continue
                     if m in level0 or any(r2 in conns for r2, _ in nets.get(m, ())):
                         continue
+                    held = None
                     legs = [ohms(r2) for r2, _ in nets.get(m, ()) if r2 != ref and r2 in comps and not comps[r2].get("dnp")
                             and _two_pin(comps[r2], by_ref, r"^R\d") and _is_gnd(other(r2, m))]
                     if rs and legs and all(legs):
@@ -626,11 +655,14 @@ def check_port_dc(spec, cons, facts, mpn_map, nets, by_ref, noeval):
                         how = f" on {m} (divider {c.get('value', '')} / {rb:.4g} ohm, {v / (rs + rb) * 1e3:.3g} mA)"
                     else:
                         vm, proven, how = v, False, f" on {m} (through {ref} {c.get('value', '')})"
+                        held = shunt(m)
+                        if held and held[1] < v:
+                            vm, proven, how = held[1], True, f" on {m} (through {ref} {c.get('value', '')}, held by {held[0]})"
                     for r2, p2 in nets.get(m, ()):
                         c2 = comps.get(r2)
                         if c2 and r2 != ref and not c2.get("dnp") and (r2, p2) not in done and not _two_pin(c2, by_ref, r"^R\d"):
                             done.add((r2, p2))
-                            part(r2, p2, vm, proven, how, None if proven else rs)
+                            part(r2, p2, vm, proven, how, None if proven else rs, held)
             if ok:
                 out.append(_f("INFO", code, f"{net} ({j}) at {v:g} V DC: " + "; ".join(ok), refs=sorted(refs | {j})))
     return out

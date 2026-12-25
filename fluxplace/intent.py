@@ -19,6 +19,12 @@ Full reference with examples: docs/INTENT.md. Keys (all under `[intent]`; every 
   [intent.support]   follow = true (an IC's support parts move with it), decap_hard = true (a decoupling cap beyond its
                      limit fails the gate), hard = false (same for the other support parts), waive = [refs]
   [intent.connectors] REF = {entry = "side"|"top", opening = "+x", edge = false}; see connectors.py
+  [intent.mate]      REF or footprint glob = {...}: room to push a plug in and pull it out. housing = [x0, y0, x1, y1] (outline of
+                     the MATED plug, footprint frame; default the courtyard), above_mm (parts up to this height may stand
+                     under it; absent = nothing), grip_mm = {"+y" = 6.0} (finger or tool room beside it), grip_above_mm (height
+                     where fingers reach, default above_mm), travel_mm = 15 (side entry: how far the plug is drawn back),
+                     allow = [refs], none = "reason" (nothing is plugged by hand). Once the table exists every connector needs
+                     an entry, and two plugs may not need the same room.
   [intent]           edge_gap_mm = 1.0, plug_mm = 5.0 (default clear depth of a facing part), enabled = true,
                      lead_protrusion_mm = 1.5 (how far through-hole leads reach into a region on the other side),
                      near_gap_mm = 1.5 (pad-to-pad room left when an IC is seated next to its `near` partner)
@@ -47,6 +53,7 @@ SIDES = ("left", "right", "top", "bottom")
 NORMAL = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}
 ATTACH_MM = 15.0
 _MECH = re.compile(r"^(MH|MK|FID|TP|H)\d")
+_SCREW = re.compile(r"^(MH|H)\d")
 _CHIP = re.compile(r"(?:^|[:_])(R|C|L|FB|LED|D)_(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?:_|$)")
 _CHIP_H = {"R": {"0201": 0.26, "0402": 0.4, "0603": 0.5, "0805": 0.6, "1206": 0.65, "1210": 0.65, "1812": 0.7,
                  "2010": 0.65, "2512": 0.65},
@@ -157,6 +164,8 @@ def items(B, cons):
                        "keep": str(e.get("keep", "out")).lower(), "max_h": e.get("max_height_mm"),
                        "refs": match(parts, e["refs"]) if e.get("refs") else None, "allow": set(match(parts, e.get("allow"))),
                        "hard": bool(e.get("hard", True))})
+    rooms, unmated = CN.mate_rooms(B, cons)
+    region += rooms
     group = []
     for i, e in enumerate(sec.get("group", []) or []):
         refs = [r for r in _list(e.get("refs")) if r in parts]
@@ -171,7 +180,8 @@ def items(B, cons):
     sup = sec.get("support") or {}
     support = {"follow": bool(sup.get("follow", True)), "decap_hard": bool(sup.get("decap_hard", True)),
                "hard": bool(sup.get("hard", False)), "waive": set(match(parts, sup.get("waive")))}
-    return {"edge": edge, "near": near, "away": away, "region": region, "group": group, "support": support, "connectors": conn}
+    return {"edge": edge, "near": near, "away": away, "region": region, "group": group, "support": support, "connectors": conn,
+            "mate": rooms, "unmated": unmated}
 
 
 def effective(cons, B=None):
@@ -209,7 +219,9 @@ def front_vec(B, cons, ref, item=None):
     """world unit vector of a part's opening / antenna end: the item's `front`, the connector table, else the part's own
     rule area (an antenna keep-out lies in front of the module). None when nothing says."""
     part = B["parts"][ref]
-    key = (section(cons).get("_front") or {}).get(ref) or (item or {}).get("front")
+    key = (section(cons).get("_front") or {}).get(ref)
+    if not key and (item or {}).get("front"):
+        key = item["front"] if item.get("src") == "connector" else CN._library_to_file(part, None, item["front"])[1]      # written as drawn in the library
     if key in CN.DIRS:
         return CN.world(part, key)
     if CN.is_connector(ref, part):
@@ -266,6 +278,8 @@ def swept_rect(B, g):
 
 
 def region_rect(B, r):
+    if r.get("box"):                               # a footprint-frame box that moves and turns with its part (plug room)
+        return CN.world_box(B["parts"][r["under"]], r["box"])
     if r.get("rect"):
         return tuple(float(v) for v in r["rect"])
     if r.get("under") in B["parts"]:
@@ -305,7 +319,7 @@ class Zones:
                                    "allow": allow, "only": set(r["refs"] or ()), "holes": False})
             else:
                 self.z.append({"name": r["name"], "kind": "region", "rect": rect, "sides": r["sides"], "max_h": r["max_h"],
-                               "allow": allow, "only": set(r["refs"]) if r["refs"] is not None else None, "holes": False})
+                               "allow": allow, "only": set(r["refs"]) if r["refs"] is not None else None, "holes": False, "plug": bool(r.get("mate"))})
         for g in it["group"]:
             if g["swept"] and all(ok(r) for r in g["swept"]):
                 side = g["side"] or parts[g["refs"][0]]["side"][0]
@@ -340,6 +354,8 @@ class Zones:
         if ref in z["allow"] or (z["only"] is not None and ref not in z["only"]):
             return False
         body = any(not q.get("np") for q in part["pads"])
+        if z.get("plug") and _SCREW.match(ref) and len({str(q["num"]) for q in part["pads"]} - {""}) < 2:      # H1 may also be a pin header
+            return True                            # a screw head stands higher than the fingers and the plug may reach, on both sides
         if (not body or _MECH.match(ref)) and (not z["holes"] or z["max_h"] is not None):
             return False                           # mounting hardware has no height: it counts only where nothing may be
         if part["side"][0] not in z["sides"]:
@@ -367,11 +383,19 @@ def _signal_nets(B):
     return {n: ps for n, ps in NC.net_pads(B).items() if not NC.is_ground(n) and len(ps) <= 12}
 
 
+def common_nets(pa, pb, nets):
+    """the nets a distance between two parts is measured on: the signals they share, else the supplies they share (a capacitor
+    stands at the supply pin however many pads that rail has on the board). Ground never counts. Empty: any two pads."""
+    from . import netclass as NC
+    both = {q["net"] for q in pa if q.get("net")} & {q["net"] for q in pb if q.get("net")}
+    return {n for n in both if n in nets} or {n for n in both if not NC.is_ground(n)}
+
+
 def link(B, a, b, nets=None):
-    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on a net they share, else the closest pads."""
+    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on the nets of `common_nets`, else the closest pads."""
     pa, pb = B["parts"][a]["pads"], B["parts"][b]["pads"]
     nets = _signal_nets(B) if nets is None else nets
-    shared = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+    shared = common_nets(pa, pb, nets)
     best = None
     for p in pa:
         for q in pb:
@@ -465,6 +489,14 @@ def check(B, cons, spec=None, among=None, only_kinds=None):
             rows.append(_row("group" if kind == "swept" else "region", name, hard_of.get(name, True), not bad, len(bad), 0, det,
                              bad[:8] + sorted(zs[0]["allow"] if kind == "swept" else ())))
         if want("connectors"):
+            for a, b, refs in CN.mate_clashes(B, it["mate"]):
+                if any(seen(r) for r in refs):
+                    rows.append(_row("connector", f"{a} / {b}", True, False, "overlap", "free", "the two plugs need the same room", refs))
+            for ref in it["unmated"]:
+                rows.append(_row("connector", f"{ref} plug room", True, False, "unknown", "declared",
+                                 "size of the mated plug or its entry direction not given: [intent.mate], [intent.connectors]", [ref]))
+            for g in CN.mate_unused(B, cons):
+                rows.append(_row("connector", f"[intent.mate] {g}", False, False, "no connector", "a connector", "the entry fits no part of this board", []))
             for c in it["connectors"]:
                 if c["entry"] == "unknown":
                     rows.append(_row("connector", f"{c['ref']} entry direction", False, None, "unknown", "side|top",

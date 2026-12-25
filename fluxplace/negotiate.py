@@ -62,6 +62,13 @@ def _poly(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
 
+def _words(names):
+    """Net name -> the one word the search reads it by: two names that differ by a blank only stay two nets ("A B" beside "A_B"
+    were one net to the search, and its copper went to one of them)."""
+    from .autoroute import words
+    return words(names)
+
+
 def export(board, txt, cons, moves=True):
     """Write the search input for `board`. -> {"nets", "movable", "fixed_nets"} or {"refuse": why}."""
     import pcbnew
@@ -74,6 +81,7 @@ def export(board, txt, cons, moves=True):
     ds = b.GetDesignSettings()
     pads = [p for f in b.GetFootprints() for p in f.Pads()]
     names = {str(n) for n in b.GetNetsByName().keys() if str(n)}
+    word = _words(names)
     fixed = {n for n in names if LP.level(n, cons, names) == LP.HARD}
     count = {}
     for p in pads:
@@ -162,7 +170,7 @@ def export(board, txt, cons, moves=True):
             q = shape(p, pcbnew.F_Cu if ly != 2 else pcbnew.B_Cu)
             big = min(p.GetSize(pcbnew.F_Cu if ly != 2 else pcbnew.B_Cu)) >= 2 * vd and not hole and f.GetPadCount() >= 5    # the exposed pad of an IC may hold vias of its own net
             if (ly or hole) and q:
-                rows.append(f"PAD {(p.GetNumber() or '_').replace(' ', '_')} {p.GetNetname().replace(' ', '_') or '-'} "
+                rows.append(f"PAD {(p.GetNumber() or '_').replace(' ', '_')} {word.get(p.GetNetname(), '-')} "
                             f"{ly} {hole:.3f} {int(big)} " + _poly([loc(v) for v in q]))
         if abs(rot / 90 - round(rot / 90)) > 1e-6:
             return {"refuse": f"{ref} stands at {rot:g} degrees"}
@@ -176,12 +184,12 @@ def export(board, txt, cons, moves=True):
         q = shape(t, pcbnew.F_Cu if via else t.GetLayer())
         if q:
             ly = 3 if via else (1 if t.GetLayer() == pcbnew.F_Cu else 2)
-            held.append(f"COPPER {t.GetNetname().replace(' ', '_') or '-'} {ly} {mm(t.GetDrillValue()) if via else 0:.3f} " + _poly(q))
+            held.append(f"COPPER {word.get(t.GetNetname(), '-')} {ly} {mm(t.GetDrillValue()) if via else 0:.3f} " + _poly(q))
     lines += sorted(held)
     for a, c, free, w in cfg.get("near") or []:
         (ra, pa), (rc, pc) = a.rsplit(".", 1), c.rsplit(".", 1)
         lines.append(f"KEEP {ra} {pa} {rc} {pc} {free} {w}")
-    lines += [f"STITCH {n.replace(' ', '_')} {float(d)}" for n, d in cfg.get("stitch") or []]
+    lines += [f"STITCH {word.get(n, n.replace(' ', '_'))} {float(d)}" for n, d in cfg.get("stitch") or []]
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "movable": movable, "fixed_nets": len(fixed)}
@@ -192,12 +200,13 @@ def apply(board, sol, out):
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
-    nets = {str(k).replace(" ", "_"): v for k, v in b.GetNetsByName().items()}
+    word = _words(str(k) for k in b.GetNetsByName().keys() if str(k))
+    nets = {word[str(k)]: v for k, v in b.GetNetsByName().items() if str(k)}
     fps = {f.GetReference().replace(" ", "_"): f for f in b.GetFootprints()}
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     laid = {w[1] for w in rows if w[0] in ("SEG", "VIA", "PATH")}
-    for t in [t for t in b.GetTracks() if t.GetNetname().replace(" ", "_") in laid and not t.IsLocked()]:
+    for t in [t for t in b.GetTracks() if word.get(t.GetNetname()) in laid and not t.IsLocked()]:
         b.Delete(t)
     n, tied = {"moved": [], "tracks": 0, "vias": 0, "stitched": 0}, []
     for w in rows:

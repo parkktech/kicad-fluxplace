@@ -346,7 +346,7 @@ def _links(B, cons, spec, num, f):
             steps = []
             for a, b in pairs:
                 pa, pb = P[a]["pads"], P[b]["pads"]
-                both = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+                both = IT.common_nets(pa, pb, nets)
                 steps.append([((a, p), (b, q)) for p in pa for q in pb if not both or (p["net"] == q["net"] and p["net"] in both)])
             if pairs and all(a != b for a, b in pairs):
                 link(n["max"], min(4.0, n["weight"] / 5), n["hard"], False, steps)

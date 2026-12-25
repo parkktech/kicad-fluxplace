@@ -181,3 +181,17 @@ def test_browser_fetch_spaces_requests_two_seconds_per_host(monkeypatch):
     PD._browser_get("https://a.example/2.pdf")                 # same host 0.5 s later: waits the remaining 1.5 s
     PD._browser_get("https://b.example/3.pdf")                 # another host: no wait
     assert len(calls) == 3 and slept == [1.5]
+
+
+def test_refusal_names_the_fault_the_part_and_the_cure():
+    """The last line alone must tell what is wrong: a cited page without the pin
+    names once read as "1 undocumented part" although its datasheet was there."""
+    from fluxplace import partdocs as PD
+    one = PD.refusal([("FAIL", "PINMAP_EVIDENCE_WEAK", "Q7", "Q7 X1: 0/3 pin names")])
+    assert "1 part(s)" in one and "PINMAP_EVIDENCE_WEAK on Q7" in one
+    assert "pin_alias" in one and "datasheet folder" not in one
+    two = PD.refusal([("FAIL", "MPN_MISSING", "U1", "a"), ("FAIL", "PINMAP_MISSING", "U1", "b"),
+                      ("FAIL", "DATASHEET_MISSING", "U2", "c")])
+    assert "2 part(s)" in two and "MPN_MISSING on U1" in two and "DATASHEET_MISSING on U2" in two
+    many = PD.refusal([("FAIL", "DATASHEET_MISSING", "R%d" % k, "x") for k in range(9)])
+    assert "and 3 more" in many and "\n" not in many

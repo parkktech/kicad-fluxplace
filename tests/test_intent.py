@@ -105,6 +105,30 @@ def test_near_soft_is_a_two_pin_net_with_a_budget_and_no_base_makes_a_body(tmp_p
     assert rows(B, cons, "near")[-1]["met"] is True
 
 
+@pytest.mark.parametrize("more", [0, 20])
+def test_near_measures_a_capacitor_at_the_supply_pin_whatever_the_size_of_the_rail(tmp_path, more):
+    # C1's ground pad faces the chip and its supply pad the other way: the distance is supply pad to supply pin on every board
+    body = (g.ic("U1", 40, 40, ["VDD", "A", "GND", "B"]) + cap("C1", 45, 40, "GND", "VDD") +
+            "".join(cap(f"C{k + 10}", 5 + 4 * k, 70, "VDD") for k in range(more)))
+    cons = {"intent": {"near": [{"name": "dec", "refs": ["C1"], "to": "U1", "max_mm": 2, "hard": True}]}}
+    B = load(tmp_path, body)
+    u, c = (B["parts"][r]["pads"] for r in ("U1", "C1"))
+    want = min(((p["x"] - q["x"]) ** 2 + (p["y"] - q["y"]) ** 2) ** 0.5 for p in u for q in c if p["net"] == q["net"] == "VDD")
+    d, p, q, how = IT.link(B, "C1", "U1")
+    assert how == "net" and p["net"] == q["net"] == "VDD" and d == pytest.approx(want)
+    r = rows(B, cons, "near")[0]
+    assert r["value"] == pytest.approx(want, abs=0.01) and r["met"] is (want <= 2)
+    S = IT.Seater(B, cons).run()
+    assert rows(B, S.cons_out(), "near")[0]["met"] is True and IT.link(B, "C1", "U1")[1]["net"] == "VDD"
+
+
+def test_near_prefers_a_shared_signal_and_never_uses_ground(tmp_path):
+    rail = "".join(cap(f"C{k + 10}", 5 + 4 * k, 70, "VDD") for k in range(20))
+    B = load(tmp_path, g.ic("U1", 40, 40, ["VDD", "A", "GND", "B"]) + cap("R1", 45, 40, "VDD", "A") + cap("C2", 50, 40, "GND", "X") + rail)
+    assert IT.link(B, "R1", "U1")[1]["net"] == "A"                      # a pull-up belongs to its signal, not to the rail
+    assert IT.link(B, "C2", "U1")[3] == "pads"                          # only ground in common: any two pads
+
+
 # ------------------------------------------------------------------ away
 def test_away_hard_gate_zone_and_engine(tmp_path):
     body = g.ic("U1", 30, 30, ["SW", "B", "GND", "C"]) + g.ic("U9", 38, 30, ["RX", "D", "GND", "E"], locked=True)

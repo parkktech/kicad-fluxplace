@@ -51,7 +51,7 @@ from . import ratsnest as RN
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
-         "CONNECTOR_BLOCKED", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
+         "CONNECTOR_BLOCKED", "SUPPORT_MAP", "SUPPLY_NO_CAP", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
          "COLLISION"]
 
 
@@ -686,6 +686,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     if surface is not None:                       # (pins, routed) from surface_pins(board): SURFACE_ONLY pins are listed / checked
         f += surface_findings(B, surface[0], surface[1])
     f += PCK.connector_blocked(B, cons)
+    f += PCK.supply_caps(B, cons, spec)
     f += PCK.height_regions(B, cons)
     f += PCK.stale_copper(B)
     f += PCK.side_policy(B, cons, spec)

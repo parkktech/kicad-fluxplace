@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
+- `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
+- `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;
+  its heat is graded against the rating, and the parts behind it at the clamp's hot upper voltage. Without the facts it fails as before.
+- `[intent.connectors] opening`, `[placement.connectors] opening` and `[[intent.edge]] front` are read as the footprint is drawn in the library,
+  like `[intent.mate]`: for a part on the BACK `+y` and `-y` are now turned over. Results change for back-side parts that declare one of them.
+- Escape reservation: uses `[escape] via_pad_gap_mm` like the fan-out solver, and two pins of one net on one part may share a via.
+- A locked part beside the outline is named as a warning; a loose one still fails the floorplan.
+- A bypass capacitor is seated and graded at the chip's supply pin, not at an input tied to the same rail (needs pin names in the spec's
+  `pinmap` and a pad named as a supply; everything else as before). Boards may show capacitors as too far that passed beside a tied input.
+- Escape reservation (`route-ready`, fan-out claims): a pin that finds no via site because a neighbour's reservation took it gets one when the
+  neighbour can take another. Fewer `PLACE_ESCAPE_UNRESERVED`; the sites of the neighbours concerned can differ from before.
+- `[[intent.near]]` between parts that share only a supply is measured on that supply however many pads it has (before: rails of more than
+  12 pads fell back to any two pads, so a capacitor turned the wrong way could pass). Boards may show new misses. See docs/INTENT.md.
 - `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement
   stages repair their result until every check passes. Each round the worst finding gets the cheapest repair; a step stays only when no
   hard fault is new and the total is better. `PASSED` (exit 0) only when every check ran and passed and KiCad is clean; else the best
