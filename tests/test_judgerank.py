@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import boardgen as G
-from fluxplace import autoroute as AR, drcguard as DG, fastplace as F, placejudge as T, routediag as RD
+from fluxplace import autoroute as AR, drcguard as DG, fastplace as F, placejudge as T, routediag as RD, supplyplan as SP
 from fastkit import needs_pcbnew, needs_rust
 
 CLEAN = {"conflicts": 0, "sealed": 0, "blind": 0, "rule_errors": 0, "open": 0, "width_short": 0, "tracks": 9, "vias": 2, "length": 40.0, "time": 0.1, "rounds": 1}
@@ -135,9 +135,22 @@ def test_short_supplies_rank_a_placement_and_stay_short_to_the_route_stage(tmp_p
     assert F.same_placement(RD.load(out), RD.load(board))
 
 
-def whole_step(tmp_path, monkeypatch, smaller):
+def as_measured(work, **reached):
+    """Write the measurement of supplies that need 4.00 mm and reach `reached` (mm, by name) into the folder `work`, as the
+    supply planner's judge leaves it there. -> {supply: the verdict in words}, made from that measurement as the router makes it."""
+    path = os.path.join(work, "supplymeasure.out")
+    with open(path, "w") as f:
+        for n, got in reached.items():
+            f.write(f"MSET net={n} loads=U2 amps=3.000 need_mm=4.00 reached_mm={got:.2f} rise_c=10.1 carried={3.0 * got / 4.0:.3f} met=0 more=0 "
+                    f"at=10.00,5.00 layer=In1.Cu cut_vias=0\nMNET net={n} amps=3.000 carried={3.0 * got / 4.0:.3f} met=0 why=width rule_c=10.0 "
+                    "cell=0.100 cells=9 via_max=0.000 via_limit=0.000 via_over=0 via_at=0.00,0.00\n")
+    return {n: SP._verdict(m) for n, m in SP._measured(path).items()}
+
+
+def whole_step(tmp_path, monkeypatch, smaller, first=lambda r, work: r):
     """A judged step that may make the outline smaller, on a small board, with a stand-in for the router: every board in the
-    outline as it came is laid clean, one in a smaller outline as `smaller(result)` says.  -> the record of the step."""
+    outline as it came is laid clean as `first(result, folder)` says, one in a smaller outline as `smaller(result, folder)`.
+    -> the record of the step."""
     board = G.board(tmp_path, ics=3)
     cons = G.cons(fast={"seconds": 0.4, "threads": 4, "smallest": True, "tournament": {"route_seconds": 5, "rounds": 1, "sizes": 2}}, route={"supplies": True})
     full = RD.load(board)["bbox"]
@@ -145,8 +158,7 @@ def whole_step(tmp_path, monkeypatch, smaller):
     def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         box = RD.load(base)["bbox"]
         r = dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(3.0)}, supply_fail=[], notes=[])
-        if box[2] - box[0] < full[2] - full[0] - 0.5:
-            r = smaller(r)
+        r = smaller(r, work) if box[2] - box[0] < full[2] - full[0] - 0.5 else first(r, work)
         if not r["conflicts"]:
             shutil.copyfile(base, out)
         return r
@@ -160,7 +172,7 @@ def whole_step(tmp_path, monkeypatch, smaller):
 def test_a_router_the_time_limit_ended_in_a_smaller_outline_is_a_result_that_need_not_repeat(tmp_path, monkeypatch):
     """The router is cut short only in the smaller outlines, and they lose for it.  With more time the outline could have come
     out smaller: the result is not one that repeats, and the step says which runs were cut."""
-    rec = whole_step(tmp_path, monkeypatch, lambda r: dict(r, conflicts=3, stopped=1, notes=[STOP], status="not clean"))
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: dict(r, conflicts=3, stopped=1, notes=[STOP], status="not clean"))
     tn = rec["tournament"]
     cut = [x for x in tn["losers"] if (x.get("routed") or {}).get("stopped")]
     assert rec["status"] == "placed" and cut and "stopped" not in tn["winner"]["routed"], rec
@@ -173,30 +185,86 @@ def test_a_router_the_time_limit_ended_in_a_smaller_outline_is_a_result_that_nee
 def test_an_outline_that_makes_a_short_supply_shorter_is_no_smaller_board(tmp_path, monkeypatch):
     """One supply is short on every board, by a quarter of its width; in a smaller outline by half.  The count is the same, one
     short supply: the measure decides, the outline stays, and each smaller board says what it lost by."""
-    rec = whole_step(tmp_path, monkeypatch, lambda r: dict(r, supplies={"VDD": NECK.format(2.0)}))
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: dict(r, supplies={"VDD": NECK.format(2.0)}))
     tn = rec["tournament"]
     w = tn["winner"]
     assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"] and (w["routed"]["widths"], w["routed"]["lack"]) == (1, 0.25), rec
     small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
     assert small and all((x["routed"]["widths"], x["routed"]["lack"]) == (1, 0.5) for x in small)
-    assert any("its supplies are shorter there: 1 short, lacking 0.5 of their width, against 1 and 0.25" in x["reason"] for x in small), [x["reason"] for x in small]
+    assert any("its supplies are shorter there: VDD lacks 0.5 of its width against 0.25" in x["reason"] for x in small), [x["reason"] for x in small]
     assert len(tn["sizes"]) > 1 and not any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"].startswith("no smaller outline")
 
 
-def test_how_much_a_supply_is_short_is_read_from_the_routers_own_words():
-    """`lack` is the share of its width a short supply lacks, in both forms the router says it; words without the two numbers, or
-    with the width there (short for another reason), are the whole.  A run sums it over its short supplies, and it ranks before
-    the area: of two boards with one short supply each, the smaller board with the narrower supply is behind."""
+@needs_rust
+@needs_pcbnew
+def test_a_supply_that_is_nearly_met_is_not_behind_one_that_reaches_half(tmp_path, monkeypatch):
+    """A supply that needs 4.00 mm measures 3.97 mm in the outline as it came, and 2.00 mm in every smaller one.  The router's
+    words print a tenth of a millimetre: "needs 4.0 mm, 4.0 mm measured", not met.  Read from the words that was the whole width
+    missing, and the smaller outline with half the width won.  The measure is taken from the measurement itself: the outline
+    stays."""
+    said = {}
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: dict(r, supplies=as_measured(work, VDD=2.0)),
+                     lambda r, work: dict(r, supplies=said.setdefault("first", as_measured(work, VDD=3.97))))
+    assert "needs 4.0 mm for 10 K, 4.0 mm measured" in said["first"]["VDD"] and said["first"]["VDD"].startswith("NOT MET (width)")
+    tn = rec["tournament"]
+    w = tn["winner"]
+    assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"], rec
+    assert (w["routed"]["widths"], w["routed"]["lacks"]) == (1, {"VDD": 0.0075}) and w["kicad"]["status"] == "supplies short"
+    small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
+    assert small and all(x["routed"]["lacks"] == {"VDD": 0.5} for x in small)
+    assert any("its supplies are shorter there: VDD lacks 0.5 of its width against 0.0075" in x["reason"] for x in small), [x["reason"] for x in small]
+    assert not any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"].startswith("no smaller outline")
+
+
+@needs_rust
+@needs_pcbnew
+def test_one_supply_that_gets_much_shorter_is_not_paid_for_by_another(tmp_path, monkeypatch):
+    """Two supplies are short by half each in the outline as it came.  In a smaller outline one lacks 0.9 of its width and the
+    other 0.05: less in sum, and one supply nearly gone.  Each supply is compared for itself: the outline stays, and the reason
+    names the supply that got shorter."""
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: dict(r, supplies=as_measured(work, VDD=0.4, VIO=3.8)),
+                     lambda r, work: dict(r, supplies=as_measured(work, VDD=2.0, VIO=2.0)))
+    tn = rec["tournament"]
+    w = tn["winner"]
+    assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"], rec
+    assert (w["routed"]["lacks"], w["routed"]["worst"], w["routed"]["lack"]) == ({"VDD": 0.5, "VIO": 0.5}, 0.5, 1.0)
+    small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
+    assert small and all((x["routed"]["lacks"], x["routed"]["lack"]) == ({"VDD": 0.9, "VIO": 0.05}, 0.95) for x in small)
+    assert any(x["reason"].split("its supplies are shorter there: ")[-1].startswith("VDD lacks 0.9 of its width against 0.5") for x in small), [x["reason"] for x in small]
+    assert not any("VIO lacks" in x["reason"] for x in small) and tn["shrink"].startswith("no smaller outline")
+
+
+def test_how_much_a_supply_is_short_comes_from_its_measurement(tmp_path):
+    """`lack` is the share of its width a short supply lacks.  The router's words are rounded to a tenth of a millimetre; with
+    the measurement they were made from, the numbers are the measurement's.  Words alone (a run without that file) count as
+    printed, and a width that prints as all there is as half the last digit, never as the whole and never as nothing.  Words
+    without the two numbers, or of a supply that is short for another reason than its width, are the whole.  A run keeps the
+    measure per supply; the supply that lacks most ranks first, then the sum, both before the area."""
+    said = as_measured(str(tmp_path), A=3.97, B=2.0, C=3.949)
+    exact = T.records({"supplies": said}, str(tmp_path))
+    assert said["A"].startswith("NOT MET (width)") and "needs 4.0 mm for 10 K, 4.0 mm measured" in said["A"]
+    assert (T.lack(said["A"], exact["A"]), T.lack(said["B"], exact["B"]), T.lack(said["C"], exact["C"])) == (0.0075, 0.5, 0.0125)
+    assert T.lack(said["A"]) == 0.0125 and T.lack(said["B"]) == 0.5    # the words alone: half a tenth of 4 mm, and what they print
+    assert T.lack(said["A"], exact["B"]) == 0.0125                     # a measurement the words were not made from is not theirs
+    assert T.records({"supplies": said}, str(tmp_path / "none")) == {} and T.records({}, str(tmp_path)) == {}
     assert T.lack("width VBUS 3.0 A: needs 2.00 mm, reaches 1.50 mm as a track: SHORT") == 0.25
     assert T.lack(NECK.format(1.0)) == 0.75 and T.lack("NOT MET (width): U2 3.0 A needs 4.0 mm for 10 K, at least 3.0 mm measured (at most 12 K)") == 0.25
-    assert T.lack(SHORT["VDD"]) == 1.0 and T.lack("NOT MEASURED (planned only)") == 1.0 and T.lack(NECK.format(4.0)) == 1.0
+    assert T.lack(SHORT["VDD"]) == 1.0 and T.lack("NOT MEASURED (planned only)") == 1.0
+    assert T.lack("NOT MET (vias): U2 3.0 A needs 4.0 mm for 10 K, 4.0 mm measured (9.0 K) at 1,1 on F.Cu, via 3.00 of 2.00 A, 1 above the limit") == 1.0
+    assert T.lack("width VBUS 3.0 A: needs 2.00 mm, reaches 2.00 mm as a track, 1 of 2 vias at a layer change: SHORT") == 1.0
     m = T.measured(dict(CLEAN, width_short=2, notes=["width A 1.0 A: needs 1.0 mm, reaches 2.0 mm from U1 to U2, pads allow 2.0 mm",
                                                      "width B 3.0 A: needs 2.0 mm, reaches 1.0 mm from U1 to U3, pads allow 1.0 mm: SHORT, not possible at these pads"]))
-    assert (m["widths"], m["lack"]) == (2, 1.5)                        # one line says how much; the other short one is not described: the whole
+    assert (m["widths"], m["lacks"], m["worst"], m["lack"]) == (2, {"B": 0.5, T.UNNAMED: 1.0}, 1.0, 1.5)   # the short one without a line: the whole
+    run = lambda **reached: T.measured(dict(CLEAN, status="supplies short", supplies=as_measured(str(tmp_path), **reached)), str(tmp_path))   # noqa: E731
     grade = {"rules": {}, "score": 1.0}
-    wide = {"name": "a", "box": (0, 0, 30, 20), "grade": grade, "routed": T.measured(dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(3.0)}))}
-    tight = {"name": "b", "box": (0, 0, 20, 20), "grade": grade, "routed": T.measured(dict(CLEAN, status="supplies short", supplies={"VDD": NECK.format(2.0)}))}
+    wide = {"name": "a", "box": (0, 0, 30, 20), "grade": grade, "routed": run(VDD=3.0)}
+    tight = {"name": "b", "box": (0, 0, 20, 20), "grade": grade, "routed": run(VDD=2.0)}
     assert T.key(wide) < T.key(tight) and T.key(dict(tight, routed=wide["routed"])) < T.key(wide)
+    even = {"name": "c", "box": (0, 0, 30, 20), "grade": grade, "routed": run(VDD=2.0, VIO=2.0)}
+    one = {"name": "d", "box": (0, 0, 20, 20), "grade": grade, "routed": run(VDD=0.4, VIO=3.8)}
+    assert (one["routed"]["lack"], even["routed"]["lack"]) == (0.95, 1.0) and T.key(even) < T.key(one)   # less in sum, one nearly gone: behind
+    assert T.shorter(one, even) == ["VDD lacks 0.9 of its width against 0.5"] and T.shorter(even, one) == ["VIO lacks 0.5 of its width against 0.05"]
+    assert T.shorter(wide, wide) == [] and T.shorter(tight, wide) == ["VDD lacks 0.5 of its width against 0.25"]
 
 
 def test_the_router_is_the_engines_that_plan_and_measure_the_supplies_too(tmp_path, monkeypatch):

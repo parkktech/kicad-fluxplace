@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Judged step (`tournament`): how much a short supply lacks is taken from the measurement of the laid board, not from the router's words.
+  The words print a tenth of a millimetre while "met" is decided far finer: a supply that reached 3.97 of 4.00 mm printed as "needs 4.0 mm,
+  4.0 mm measured", counted as wholly missing, and a smaller outline with half the width won. A candidate now carries `lacks` (by supply),
+  `worst` and `lack`.
+- Judged step: the supplies are compared each for itself, the one that lacks most first, then their sum. An outline in which one supply
+  gets much shorter is refused although another gains more than that; the reason names the supply.
+- `place-routable` logs when the copies that judge placements gave no answer and the placements are judged one after the other (the same
+  answers in the time of one core); before, only a number in the module said so.
 - `place-routable` with a declared heavy supply no longer waits minutes per round: the copies that judge candidates hung in KiCad's library
   (the supply planner read the board in each) until their wait ran out, then every candidate was judged one after the other. The terminals of
   the supplies are read once, before the copies are made; a copy that would load a board ends with an error and its share is done in the

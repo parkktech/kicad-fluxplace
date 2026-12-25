@@ -981,13 +981,14 @@ def _job(k):
     return grade(outline(moved_board(B, moves[k])) if outline else moved_board(B, moves[k]), cons, spec, quick)
 
 
-def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
+def grades(B, cons, spec, moves, workers=1, quick=False, outline=None, log=None):
     """grade() of the board after each of `moves`, several at a time in forked copies of this process (the checks are plain Python and
     take one core each).  `outline(model)` -> the model to judge, for a candidate with another outline.  Same answers as one after the
     other.  A copy writes its answers to a pipe and leaves at once; one that hangs or dies is killed (not asked: a loaded board library
     catches the polite signal) and its share is done here.  What the checks need of the board file (the terminals of the heavy supplies)
     is read here, before the fork: a copy never loads a board, KiCad's library hangs in the copy of a process that has used it.  A copy
-    that tries is ended by the error, and `GRADED` says how many answers the copies gave."""
+    that tries is ended by the error, and `GRADED` says how many answers the copies gave.  When copies were made and answers are
+    missing, `log` is told how many are done here one after the other: the same answers, but the time of one core."""
     import pickle
     import select
     import signal
@@ -996,12 +997,13 @@ def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
     global _JOBS, _COPY
     moves = list(moves)
     _JOBS = (B, cons, spec, moves, quick, outline)
-    out, kids = {}, {}
+    out, kids, kids_made = {}, {}, False
     held = contextlib.ExitStack()
     try:
         held.enter_context(ends_read(B, cons))                         # before any copy is made
         k = min(workers, len(moves))
         if k > 1 and hasattr(os, "fork"):
+            kids_made = True
             sys.stdout.flush(), sys.stderr.flush()
             for w in range(k):
                 r, s = os.pipe()
@@ -1042,6 +1044,9 @@ def grades(B, cons, spec, moves, workers=1, quick=False, outline=None):
                     pass
             kids = {}
         GRADED.update(copies=len(out), here=len(moves) - len(out))
+        if kids_made and len(out) < len(moves) and log:
+            log(f"fastplace: the {k} copies that judge placements gave {len(out)} of {len(moves)} answers; the other {len(moves) - len(out)} "
+                "are judged here, one after the other (same answers, slower)")
         return [out[j] if j in out else _job(j) for j in range(len(moves))]
     finally:
         held.close()
@@ -1157,10 +1162,10 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         cands = [(s, mv) for s in (legal or sols)[:JUDGED] if (mv := poses(B, s["at"]))]
         # the cheap checks first, on all of them at once; the slow ones only for what these let through (the verdict is the same:
         # a rule that is worse in the cheap part is worse in the whole)
-        first = grades(B, cons, spec, [mv for _s, mv in cands], threads(cfg), quick=True)
+        first = grades(B, cons, spec, [mv for _s, mv in cands], threads(cfg), quick=True, log=log)
         crowded = lambda g: [k for k in g["rules"] if k.startswith("legality")]                   # noqa: E731
         stay = [k for k, g in enumerate(first) if not crowded(g) and not worse(g, old)]
-        full = dict(zip(stay, grades(B, cons, spec, [cands[k][1] for k in stay], threads(cfg))))
+        full = dict(zip(stay, grades(B, cons, spec, [cands[k][1] for k in stay], threads(cfg), log=log)))
         for k, (s, mv) in enumerate(cands):
             new = full.get(k) or first[k]
             crowd = crowded(new)

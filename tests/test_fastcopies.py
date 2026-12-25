@@ -29,11 +29,12 @@ def test_the_copies_that_judge_candidates_read_no_board_with_a_heavy_supply(tmp_
     monkeypatch.setattr(F, "GRADE_WAIT", (20.0, 2.0))
     del read[:]
     t0 = time.time()
-    got = F.grades(B, cons, None, moves, workers=3)
+    told = []
+    got = F.grades(B, cons, None, moves, workers=3, log=told.append)
     took = time.time() - t0
     assert got == one and F.GRADED == {"copies": 4, "here": 0} and len(read) == 1, (F.GRADED, read)
     assert took < 15.0, f"{took:.0f} s: the copies sat out their wait"
-    assert F._ENDS is None and F._COPY is False                        # nothing is held after the call
+    assert F._ENDS is None and F._COPY is False and told == []         # nothing is held after the call, and nothing to say
 
     def loads(M, cons):                                                # a check that loads the board in a copy: ended, and its share done here
         import pcbnew
@@ -41,5 +42,8 @@ def test_the_copies_that_judge_candidates_read_no_board_with_a_heavy_supply(tmp_
         return []
     monkeypatch.setattr(F, "narrowed", loads)
     t0 = time.time()
-    again = F.grades(B, cons, None, moves, workers=3)
+    again = F.grades(B, cons, None, moves, workers=3, log=told.append)
     assert again == one and F.GRADED == {"copies": 0, "here": 4} and time.time() - t0 < 15.0, F.GRADED
+    # judged one after the other is the same answer in the time of one core: the log says so, it is not only a number in the module
+    assert len(told) == 1 and "the 3 copies that judge placements gave 0 of 4 answers" in told[0] and "one after the other" in told[0], told
+    assert F.grades(B, cons, None, moves[:1], workers=3, log=told.append) == one[:1] and len(told) == 1   # no copies asked: nothing missing

@@ -139,11 +139,16 @@ intent, separations), then all but the best `finalists` by wire length and cross
 in memory (no board file), one thread each so that the numbers repeat, several at a time. The whole gate (the slow part; a rule worse than before =
 refused) judges the candidates that were routed without a fault, side by side; when none passes, a further round with other seeds and a longer
 search follows (`rounds`, 3). Rank: hard faults (the router's conflicts, sealed pins, open
-connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then how much the short supplies lack, then area, then vias, then
+connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then how much the supply that lacks most is short, then how much they all are, then area, then vias, then
 track length. A supply
 width is missed when the router itself counts it narrower than its current needs (`width_short`; a supply it measures as wide enough is no
-miss). How much is the share of its width each short supply lacks, added up, read from the router's own words (`lack`; words without the two
-widths count as the whole): an outline that leaves a short supply shorter is refused as a smaller board and says so. With `[flow.autoroute] supplies = true` every candidate is written as a board and laid as the route stage lays it, its heavy supplies
+miss). How much is the share of its width each short supply lacks (`lacks` of a candidate, by supply; `worst` the largest, `lack` their
+sum). With the supplies laid first the widths are the ones of the measurement itself (`supplymeasure.out` of that run, hundredths of a
+millimetre), not of the router's words, which print tenths: a supply that reaches 3.97 of 4.00 mm lacks 0.0075, not the whole. A run
+without that measurement is read as its words print it, a width that prints as all there as half the last digit; words without the two
+widths, or of a supply short for another reason (its vias), count as the whole. Each supply is compared for itself: an outline in which any
+supply is shorter than on the best clean board so far is refused as a smaller board and names that supply, whatever another supply gains.
+When the copies that judge candidates side by side give no answer and the candidates are judged one after the other, the log says how many. With `[flow.autoroute] supplies = true` every candidate is written as a board and laid as the route stage lays it, its heavy supplies
 planned, laid and measured first (one after the other, slower): a reason the plan fails is a hard fault, a supply that does not measure as
 met a missed width, and the router's `status` (`supplies short`, `supplies failed`) and its word on each supply stay in the record, in
 `NAME.tournament.json` and in what the route stage reports for the board it takes. A router the time limit ended says so (`stopped` of the
