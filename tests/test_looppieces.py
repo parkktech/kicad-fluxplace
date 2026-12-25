@@ -128,7 +128,7 @@ def test_a_track_too_close_and_an_open_net_are_laid_again(tmp_path):
     lp_files = LP.Files(str(work))
     rec = L.Loop(without_signoff(c, lp_files, b, LP.Budget(150)), seconds=150).run(b)
     assert rec["state"] == L.PASSED and faults(rec["board"]) == []
-    assert {h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"} <= {"net:scoperoute-group", "net:scoperoute-nets", "area:scoperoute-area"}
+    assert {h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"} <= {"net:coplace-through", "net:scoperoute-group", "net:scoperoute-nets", "area:scoperoute-area"}
     assert rec["learned"]["cured"]
 
 
@@ -513,6 +513,50 @@ def test_no_shift_takes_a_part_further_than_the_limit_from_where_the_run_began(t
             assert math.dist(at(r["board"], ref), at(first, ref)) <= max(off, CP.DRIFT_MM) + 1e-3
     apart = LP.push_parts(files, c, 1, budget).run(b, L.finding("drc", "courtyards_overlap", at=(6.7, 6), refs=["C1", "C2"]), 0, [])
     assert bool(apart) == free
+
+
+def fenced(tmp_path, locked=False):
+    """X lies in two halves, the open end in the middle of the board; each of its plugs stands behind a bow of another net, far
+    outside the box of the finding.  The straight way of both other nets would leave X room."""
+    one = lambda ref, x, y, n: PG.fp(ref, x, y, [PG.pad("1", 0, 0, n, 0.5, 0.5)], locked=True)     # noqa: E731
+    body = one("J1", 1.5, 6, "X") + one("J2", 28.5, 6, "X") + "".join(
+        one(f"K{i}", x, y, n) for i, (x, y, n) in enumerate(((6, 1.5, "A"), (6, 3.5, "A"), (24, 1.5, "B"), (24, 3.5, "B"))))
+    b = TA.rules(TA.make(tmp_path, body, (30, 8), layers=2))
+
+    def lay(bd):
+        for net, x, s in (("A", 6, 1), ("B", 24, -1)):
+            way = [(x, 1.5), (x + 2 * s, 1.5), (x + 2 * s, 7.4), (x, 7.4), (x, 3.5)]
+            for p, q in zip(way, way[1:]):
+                track(bd, net, p, q)
+        for t in bd.GetTracks():
+            t.SetLocked(locked)
+        z = pcbnew.ZONE(bd)                                                          # nothing on the back, no via: one layer to go
+        z.SetIsRuleArea(True)
+        z.SetDoNotAllowTracks(True), z.SetDoNotAllowVias(True), z.SetDoNotAllowPads(False), z.SetDoNotAllowZoneFills(False), z.SetDoNotAllowFootprints(False)
+        z.SetLayer(pcbnew.B_Cu)
+        z.Outline().NewOutline()
+        for p in ((0, 0), (30, 0), (30, 8), (0, 8)):
+            z.Outline().Append(pcbnew.VECTOR2I(pcbnew.FromMM(p[0]), pcbnew.FromMM(p[1])))
+        bd.Add(z)
+        track(bd, "X", (14, 6), (16, 6))
+    return edit(b, lay)
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_a_net_is_joined_through_blockers_outside_the_box_of_its_finding_unless_they_are_locked(tmp_path, locked):
+    b, files = fenced(tmp_path, locked), LP.Files(str(tmp_path / "w"))
+    files.start(b)
+    f = L.finding("open", "unconnected_items", at=(15, 6), nets=["X"], box=(14.5, 5.5, 15.5, 6.5))
+    f["like"] = []
+    r = LP.lay_through(files, cons(), 1, LP.Budget(60)).run(b, f, 0, [])
+    if locked:
+        assert r is None
+        return
+    places = lambda p: sorted((q.GetReference(), q.GetPosition().x, q.GetPosition().y) for q in pcbnew.LoadBoard(p).GetFootprints())     # noqa: E731
+    assert r and set(r["changed"]["nets"]) == {"A", "B", "X"} and r["changed"]["refs"] == [] and places(r["board"]) == places(b)
+    assert TA.violations(r["board"]) == ({}, 0)
+    small = LP._window(files, cons(), 1, LP.Budget(60), b, f, LP.WINDOWS_MM[0], steps=0)              # the box alone does not reach them
+    assert small is None
 
 
 def test_a_fault_of_courtyards_alone_is_not_for_the_engine_that_lays_nets():

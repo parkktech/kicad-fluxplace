@@ -9,8 +9,9 @@
 A board is a file in <out>.loop/ (a candidate is a new file, undo is removing it).  Each rung names the piece that does it today:
 
   adjust     silk: reference texts put where they are legal (only for findings on texts; copper has no piece on this rung yet)
-  net        scoperoute: the nets of a finding and of the nearest findings that ask for the same cure taken out and laid again
-             in one go, then those of the one finding
+  net        coplace without moving parts: the nets of a finding and of the nearest like it joined on the copper that is there,
+             blockers anywhere along them taken out piece by piece and laid again.  Then scoperoute: those nets taken out whole and
+             laid again in one go, then those of the one finding
   area       scoperoute: everything inside the box of the finding laid again, the box growing with the variation; the first
              repair for a starved pad or an island of a filled area (a net that owns a filled area is never taken out whole)
   supplies   autoroute: the whole board laid again with another seed (stand-in until the supplies can be planned alone)
@@ -889,19 +890,36 @@ def _wanted(f):
     return {n: float(f["limit"]) for n in f["nets"]} if wide and isinstance(f["limit"], (int, float)) and 0 < f["limit"] <= 10 else {}
 
 
-def _window(files, cons, seed, budget, board, f, margin, **kw):
-    """The engine for parts and copper on a window round the finding. -> its record, or None; what it answered goes to files.said
-    and, one line each, to coplace.jsonl in the work folder."""
+def _along(sc, nets, box, margin):
+    """`box` grown round all pads and copper of the nets that may be laid whole, and then round every track that crosses it: the
+    engine takes out only what lies wholly in its window."""
+    import pcbnew
+    from . import coplace as CP, scoperoute as SR
+    mm = lambda t: [pcbnew.ToMM(v) for b in (t.GetBoundingBox(),) for v in (b.GetLeft(), b.GetTop(), b.GetRight(), b.GetBottom())]     # noqa: E731
+    hull = lambda bs: (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))                       # noqa: E731
+    own = [t for n in nets if n not in sc.kept for _, t in sc.tracks.get(n, ())]
+    own += [p for f in sc.b.GetFootprints() for p in f.Pads() if p.GetNetname() in nets and p.GetNetname() not in sc.kept]
+    box = hull([box] + [CP._grown(mm(t), margin) for t in own])
+    cross = [mm(t) for n, ts in sc.tracks.items() if n and n not in sc.kept for _, t in ts if not t.IsLocked()]
+    return hull([box] + [CP._grown(b, 0.01) for b in cross if not SR._apart(b, box)])
+
+
+def _window(files, cons, seed, budget, board, f, margin, whole=False, **kw):
+    """The engine for parts and copper on a window round the finding, `whole`: round all of its nets. -> its record, or None; what it
+    answered goes to files.said and, one line each, to coplace.jsonl in the work folder."""
     from . import coplace as CP
     nets = sorted(f["nets"]) + sorted({n for g in f.get("made") or () for n in g["nets"]} - set(f["nets"]))
     if not f["box"] or not nets:
         return None
     b, out, secs = [f["box"]] + [g["box"] for g in f.get("made") or () if g["box"]], files.new(), min(WINDOW_S, budget.left())
     box = min(x[0] for x in b) - margin, min(x[1] for x in b) - margin, max(x[2] for x in b) + margin, max(x[3] for x in b) + margin
+    if whole:
+        box = _along(files.scene(board, cons), nets, box, margin)
     with budget.limit(secs):
         r = CP.cure(files.scene(board, cons), out, box, nets, files.work, _wanted(f), secs=secs, seed=seed, **kw)
     said = {k: r[k] for k in ("status", "why", "moved", "kept", "still", "refused_moves") if r.get(k)}
-    files.said[L.key(f)] = said
+    good = "result" in r and not r["result"]["open"] + r["result"]["clash"] and not r["kept"] and (r["status"] == "cured" or not r["result"]["kept"])
+    files.said[L.key(f)] = dict(said, clean=good, box=box)
     with open(os.path.join(files.work, "coplace.jsonl"), "a") as g:
         g.write(json.dumps(dict(said, finding=L.key(f), **{k: r[k] for k in ("box", "start", "result", "written") if k in r})) + "\n")
     return dict(r, board=out) if r["status"] == "cured" else None
@@ -910,12 +928,17 @@ def _window(files, cons, seed, budget, board, f, margin, **kw):
 def _windows(files, cons, seed, budget, board, group, margin, **kw):
     """One window after the other, each on the board the one before left; of those the longest row that KiCad finds no new hard
     fault in. -> a step for the loop, or None when none cured anything."""
-    from . import coplace as CP
+    from . import coplace as CP, scoperoute as SR
     if not CP.binary():
         return None
-    row = [{"board": board, "changed": {"refs": [], "nets": []}, "box": None}]
+    row, clean = [{"board": board, "changed": {"refs": [], "nets": []}, "box": None}], []
     for f in group:
+        if any(set(f["nets"]) <= nets and f["box"] and SR.within(box, [f["box"][:2], f["box"][2:]]) for nets, box in clean):
+            continue                                                   # a window before has left these nets without a fault here
         r = _window(files, cons, seed, budget, row[-1]["board"], f, margin, **kw)
+        said = files.said.get(L.key(f), {})
+        if said.get("clean"):
+            clean.append((set(f["nets"]), said["box"]))
         row += [r] if r else []
         if budget.left() <= 5.0:
             break
@@ -957,6 +980,16 @@ def _unbroken(files, row):
         k = (good + bad) // 2
         good, bad = (k, bad) if not fresh(row[k]) else (good, k)
     return max(good, 1)
+
+
+def lay_through(files, cons, seed, budget):
+    """The nets of a finding and of the nearest like it joined on the copper that is there, a window for each finding: what is in the
+    way anywhere along them, if it is not locked, is taken out piece by piece and laid again.  No part is moved.  (All in one window
+    takes longer: every net asked for has to come out better or equal.)  The variation is the room round the nets."""
+    def run(board, f, v, room):
+        group = ([f] + f["like"])[:GROUP_WINDOWS << min(f.get("streak", 0), GROUP_GROWS)]
+        return _windows(files, cons, seed, budget, board, group, WINDOWS_MM[v], whole=True, steps=0) if v < len(WINDOWS_MM) else None
+    return L.Repair("net", "coplace-through", run, "group", MOVES_FOR, PLACING)
 
 
 def move_parts(files, cons, seed, budget):
@@ -1112,7 +1145,8 @@ def today(cons, files, origin, budget):
     own = native_check(cons) or kicad_check(report, "drc", final=False)
     checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), intent_check(cons, files), kicad_check(report)]
     checks = [c for c in checks if c is not None]
-    repairs = [fit_silk(files, cons), join_thermal(files, report), join_area(files), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
+    repairs = [fit_silk(files, cons), join_thermal(files, report), join_area(files), lay_through(files, cons, seed, budget),
+               lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
                move_group(files, cons, seed, budget), move_parts(files, cons, seed, budget), push_parts(files, cons, seed, budget),
                make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]

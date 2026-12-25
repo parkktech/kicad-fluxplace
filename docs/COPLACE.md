@@ -1,7 +1,8 @@
 # coplace: parts and copper in one engine
 
 `fluxplace/native/coplace.rs` (engine), `fluxplace/coplace.py` (reads the board, writes the result). No command and no flag: the
-repair loop (`[flow.loop]`) calls it on the rung `parts`, before the older Python pieces `push-apart` and `make-room`.
+repair loop (`[flow.loop]`) calls it on the rung `net` for copper alone, and on the rung `parts` before the older Python pieces
+`push-apart` and `make-room`.
 
 ## Why
 
@@ -47,6 +48,8 @@ fall as far as the engine says; a filled area that no longer joins what it joine
 
 ## In the loop
 
+- `coplace-through` (rung `net`, before the lays that empty whole nets): copper only. The window reaches round all copper and pads of the
+  finding's nets, so blockers anywhere along them, also far outside the box of the finding, are taken out and laid again.
 - `coplace-group`: a window for each of up to 8 findings of the same kind, one after the other; twice as many after each step that was
   kept. KiCad checks the last board; when it has a new hard fault, the longest clean part of the row is kept.
 - `coplace`: one finding, the window 3, 6, then 12 mm round it.

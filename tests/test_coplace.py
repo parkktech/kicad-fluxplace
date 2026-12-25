@@ -100,14 +100,14 @@ def show(name, old, fixed, new):
           f"parts movable KiCad {v1} short {left(rep, 'short')} moved {[(m['part'], m['from'], m['to']) for m in rep['moved']]} {rep['result']}")
 
 
-def fence(tmp_path, locked=False, turn=0, **kw):
+def fence(tmp_path, locked=False, turn=0, more="", **kw):
     """A row of parts from edge to edge and X has to get through.  A track needs 0.6 mm between two pads and 0.7 mm between a pad
     and the edge; there are 0.35 mm and 0.68 mm.  The parts may only slide in their column."""
     pad1 = {0: (-0.5, 0), 90: (0, -0.5)}[turn]                         # a turned part whose pads lie as those of the others
     row = "".join(part(f"R{i}", 6, 0.93 + 0.85 * i, [("1", *pad1, f"L{i}", 0.5, 0.5), ("2", -pad1[0], -pad1[1], f"M{i}", 0.5, 0.5)], locked=locked, angle=turn) for i in range(8))
     ends = part("J1", 1.5, 3.9, [("1", 0, 0, "X", 0.8, 0.8)], locked=True) + part("J2", 10.5, 3.9, [("1", 0, 0, "X", 0.8, 0.8)], locked=True)
     rules = {"margin": 0.2, "part_gap": 0.15, "step": 0.35, "rooms": {f"R{i}": [5.1, 0, 6.9, 7.81] for i in range(8)}}
-    return make(tmp_path, row + ends, (12, 7.81), edge=0.3, **kw), rules
+    return make(tmp_path, row + ends + more, (12, 7.81), edge=0.3, **kw), rules
 
 
 def channel(tmp_path):
@@ -296,6 +296,21 @@ def test_a_hard_near_distance_holds_after_the_move(tmp_path, name, near, cures):
     assert (rep["status"] == "cured") == cures, rep["moved"]
 
 
+@pytest.mark.parametrize("off,cures", [(0.0, False), (-0.05, True)])
+def test_a_hard_away_distance_holds_after_the_move(tmp_path, off, cures):
+    """A small mark beside each end of the row: a part that steps to the edge comes nearer to it."""
+    from fluxplace import intent as IT, routediag as RD
+    marks = "".join(part(ref, 7.2, y, [("1", 0, 0, ref, 0.2, 0.1)], locked=True) for ref, y in (("M1", 0.36), ("M2", 7.45)))
+    board, rules = fence(tmp_path, more=marks)
+    B = RD.load(board)
+    rows = lambda least: [{"name": f"{r}{m}", "a": [r], "b": [m], "min_mm": least[r, m], "hard": True} for r, m in (("R0", "M1"), ("R7", "M2"))]      # noqa: E731
+    first = IT.check(B, {"intent": {"away": rows({("R0", "M1"): 0.0, ("R7", "M2"): 0.0})}}, None)
+    now = {(r["name"][:2], r["name"][2:4]): r["value"] for r in first if r["kind"] == "away"}
+    c = {"intent": {"away": rows({k: round(v + off, 3) for k, v in now.items()})}}
+    rep = by_loop(tmp_path, board, c, rooms=rules["rooms"], fixed=ROW[1:7])
+    assert (rep["status"] == "cured") == cures, (now, rep["moved"], rep["refused_moves"])
+
+
 def test_a_part_does_not_drift_further_than_the_limit_from_where_the_run_began(tmp_path):
     board, rules = fence(tmp_path)
     for name, off, cures in (("near", 1.9, True), ("far", 2.0, False)):   # so far to the side it has come already
@@ -453,3 +468,13 @@ def test_pieces_whose_copper_only_meets_are_joined(tmp_path):
     assert judge(str(shutil.copy(board, tmp_path / "in.kicad_pcb")), board)[1] == 0
     rep = CP.run(board, str(tmp_path / "out.kicad_pcb"), {"placement": {"edge_clearance_mm": 0.3}}, ["V"], check=True)
     assert rep["status"] == "nothing" and rep["start"]["open"] == 0
+
+
+def test_the_hard_limit_of_a_supply_capacitor_goes_to_the_engine_as_a_distance(tmp_path):
+    """The engine keeps it as it keeps a hard near distance; switched off in [intent.support] it is gone."""
+    import partsboards as PB
+    board = PB.dense(tmp_path)
+    of = lambda c: {steps[0][0][0][0]: limit for limit, steps in CP.Scene(board, c, str(tmp_path)).limits[0]}      # noqa: E731
+    got = of(PB.cons())
+    assert {f"C{i}" for i in range(1, 9)} <= set(got) and all(v > 0 for v in got.values())
+    assert of(PB.cons(intent={"support": {"decap_hard": False}})) == {}

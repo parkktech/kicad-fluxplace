@@ -65,8 +65,9 @@ def quad(ref, x, y, nets, body=7.0, pitch=0.5):
     return PG.fp(ref, x, y, pads + [PG.pad(str(len(nets) + 1), 0, 0, "GND", e, e)], court=(-c, -c, c, c), name="quad" + str(len(nets)))
 
 
-def dense(tmp, seed=1):
-    """One 48-pin chip with a capacitor at every supply pin, four 16-pin chips, rows of resistors between them. -> the bare board."""
+def dense(tmp, seed=1, mix=0):
+    """One 48-pin chip with a capacitor at every supply pin, four 16-pin chips, rows of resistors between them; `mix` pairs of its nets
+    go to the wrong corner and have to cross the board. -> the bare board."""
     rnd = random.Random(seed)
     cx, cy, body, refs = 30.0, 25.0, "", 0
     pins, sig, caps = [], [], []
@@ -89,6 +90,10 @@ def dense(tmp, seed=1):
     at = lambda s: (int(s[1:]) // 12, int(s[1:]) % 12)                 # side of the chip and place on it   # noqa: E731
     corner = lambda s: ((0 if at(s)[1] < 6 else 2), (2 if at(s)[1] < 6 else 3), (3 if at(s)[1] < 6 else 1), (1 if at(s)[1] < 6 else 0))[at(s)[0]]      # noqa: E731
     todo, r = {q: [s for s in sig if corner(s) == q] for q in range(4)}, 0
+    for _ in range(mix):
+        a, b = rnd.sample(range(4), 2)
+        i, k = rnd.randrange(len(todo[a])), rnd.randrange(len(todo[b]))
+        todo[a][i], todo[b][k] = todo[b][k], todo[a][i]
     for q, (x, y) in enumerate(small):
         nets = []
         for i in range(16):

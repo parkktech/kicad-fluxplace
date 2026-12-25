@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Repair loop (`[flow.loop]`): a net is joined on the copper that is there; unlocked tracks in its way are taken out piece by piece, also far
+  from the fault, and laid again (`coplace-through`, needs `rustc`). It comes before the lays that empty whole nets.
 - Repair loop (`[flow.loop]`): small parts in the way of a net are shifted, turned or swapped and the nets they touch laid again in one
   native step (docs/COPLACE.md; needs `rustc`, else the older steps run). No repair moves a part more than 2 mm (a longer part: its own
   length) from where it stood when the run began. A fault that is left names why no part was moved for it.

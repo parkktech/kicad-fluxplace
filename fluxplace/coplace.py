@@ -1,7 +1,7 @@
 """coplace: parts and copper of a window of a board in one engine (native/coplace.rs), so that routing may move a part.
 
   run(board, out, cons, nets=[...], box=(x0, y0, x1, y1))     cure the faults of `nets` inside the box
-  steps = 0                                                   copper only: no part is moved (scoperoute.lay_through)
+  steps = 0                                                   copper only: no part is moved (looppieces.lay_through)
 
 The engine gets the window as it is: every signal layer, the outline, all pads as they are drawn, the copper that is there.  It may
 take out and lay again only unlocked copper that lies wholly inside the box, piece by piece.  What stays as it is, and why, is in
