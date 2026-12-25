@@ -1232,7 +1232,7 @@ def asks(p):
                 had = e["got"]
             elif len(s["loads"]) == 1:
                 e, had = into.get((net, s["loads"][0])), s["need_mm"]
-            if e:
+            if e and had:                                 # a branch the plan itself could not lay lost nothing: asking more changes nothing
                 lost = had / max(s["reached_mm"], had / WIDEST)
                 wider[(net, e["to"])] = round(min(WIDEST, max(wider.get((net, e["to"]), 1.0), lost * LOST)), 4)
     return {"wider": wider, "tight": tight, **({"back": back} if back else {})}

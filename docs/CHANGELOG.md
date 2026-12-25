@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Supply planner: a supply branch that cannot be laid at all is reported as not met; it ended the run with a division by zero.
+- `SUPPLY_NO_SOURCE`: with `[flow.autoroute] supplies = true` the ready gate fails a heavy supply without a source part on the board and names the
+  parts that could be it. Before, the planner refused after minutes. `SUPPLY_SOURCE_SMALL` warns when the named source is a small part beside a
+  large one that joins the same rail.
+- Supply currents: a test point and a diode to ground draw 0 A, and a shunt is a series part of unknown current instead of V / R. They were planned with
+  the whole current of the supply, or with thousands of amperes. A declared `[[dcdrop]]` current now wins for every part. Results change for boards
+  whose loads are not declared.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

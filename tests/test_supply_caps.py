@@ -44,3 +44,25 @@ def test_the_message_tells_a_capacitor_given_away_from_one_that_is_not_drawn(tmp
     assert "C1 (U2.1)" in given and "no capacitor on that rail" not in given
     none = msg(load(tmp_path, two), {})
     assert "the netlist has no capacitor on that rail" in none
+
+
+def test_a_planned_supply_needs_a_source_on_the_board(tmp_path):
+    coil = g.fp("L1", 20, 40, [g.pad("1", -2, 0, "SW", 1.5, 1.5), g.pad("2", 2, 0, "+3V3", 1.5, 1.5)], name="L", court=(-3, -2, 3, 2))
+    rail = {"pour": True, "max_current_ma": 9000}
+    on = {"flow": {"autoroute": {"enable": True, "supplies": True}}}
+    said = lambda B, cons: [f["msg"] for f in PCK.supply_sources(B, cons) if (f["code"], f["level"]) == ("SUPPLY_NO_SOURCE", "FAIL")]
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3") + coil)
+    assert len(said(B, {"power": {"+3V3": rail}, **on})) == 1 and "L1" in said(B, {"power": {"+3V3": rail}, **on})[0]
+    assert said(B, {"power": {"+3V3": {**rail, "source": "L1"}}, **on}) == []
+    assert "J9 has no pad" in said(B, {"power": {"+3V3": {**rail, "source": "J9"}}, **on})[0]
+    assert said(B, {"power": {"+3V3": {**rail, "max_current_ma": 100}}, **on}) == []      # not one the planner lays
+    assert said(B, {"power": {"+3V3": rail}}) == []                                        # planner off
+    # a small helper transistor named as the source of a supply that a large one carries
+    fet = lambda ref, x, w: g.fp(ref, x, 40, [g.pad("1", -2, 0, "VIN", w, 1.0), g.pad("2", 2, 0, "+3V3", w, 1.0)], name="Q", court=(-3, -2, 3, 2))
+    small = lambda B, src: [f["refs"] for f in PCK.supply_sources(B, {"power": {"+3V3": {**rail, "source": src}}, **on}) if f["code"] == "SUPPLY_SOURCE_SMALL"]
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3") + fet("Q1", 20, 1.0) + fet("Q2", 60, 5.0))
+    assert small(B, "Q1") == [["Q1", "Q2"]] and small(B, "Q2") == []
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3") + fet("Q1", 20, 1.0) + fet("Q2", 60, 2.0))
+    assert small(B, "Q1") == []                                                            # nothing clearly larger to name instead
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3"))
+    assert "not placed yet" in said(B, {"power": {"+3V3": rail}, **on})[0]
