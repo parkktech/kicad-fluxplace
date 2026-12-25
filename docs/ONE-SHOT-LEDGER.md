@@ -771,4 +771,3 @@ Call-log bug: a global flag before the subcommand (`--no-sourcing review`) is lo
 | 2026-12-25 | pairs: a pair laid in its limits shut in the pins of other nets beside it | the others were unknown to the search | every pin within 1.5 mm of a pair pin is laid a short way to a via place along with the pairs (net kind E), not written |
 | 2026-12-25 | supplies: a 12 A load counted as met on a board without a plane layer (since 5f15039) | a load without a branch was the router's, also when its supply had no branch at all | such a supply is not met |
 | 2026-12-25 | pairs: a start ended with "engine failed (exit -9)" on a full machine | the probe for shut-in pins ran past 60 + 120 s and was ended by its own guard; the start was lost | OPEN: fewer starts at once |
-| 2026-12-25 | place: a [lock.at] row that moves a part without pads to the other side changed nothing and said nothing | under study | OPEN |
