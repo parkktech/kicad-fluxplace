@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
 from fluxplace import fastplace as F, routediag as RD
-from fastkit import (AREA, FAST, ROOM, SUPPLY, big, broken, chip, circuit, cons_of, corridor, grid, needs_rust,   # noqa: F401
+from fastkit import (AREA, FAST, ROOM, SUPPLY, big, broken, chip, circuit, cons_of, corridor, grid, needs_pcbnew, needs_rust,   # noqa: F401
                      one_engine, solved)                                                                  # (one_engine: a fixture)
 
 
@@ -105,11 +105,12 @@ def test_a_net_tie_keeps_room_for_a_via_of_each_of_its_nets(tmp_path):
 
 
 @needs_rust
+@needs_pcbnew
 def test_parts_leave_the_way_of_a_heavy_supply(tmp_path):
     """The copper of a supply needs its width from the source to the load.  Parts that stand in it are moved out; the wiring cost alone
     leaves them there.  The width comes from the supply's declared current."""
     from fluxplace import power as PW
-    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
+    B = RD.load(g.four_layers(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30))))
     (w,) = F.ways(B, SUPPLY)
     r = PW.rail(SUPPLY, "VBUS", layers=2)
     assert (w["a"], w["b"], w["pa"], w["pb"], w["la"] & w["lb"]) == ("J1", "U2", (5.0, 15.0), (35.0, 15.0), 1)
@@ -126,20 +127,23 @@ def test_parts_leave_the_way_of_a_heavy_supply(tmp_path):
     assert F.narrowed(F.moved_board(B, F.poses(B, sols[0]["at"])), SUPPLY)                 # without the rule they stay in the way
     assert F.worse(F.grade(B, SUPPLY, quick=True), F.grade(N, SUPPLY, quick=True))         # and a placement that narrows a supply is refused
     # parts that cannot move: counted by the judge, not held against the search
-    L = RD.load(g.board(tmp_path, corridor(locked=True) + chip("R9", 30, 5, "X1", "X2"), name="locked.kicad_pcb", outline=(0, 0, 40, 30)))
+    L = RD.load(g.four_layers(g.board(tmp_path, corridor(locked=True) + chip("R9", 30, 5, "X1", "X2"), name="locked.kicad_pcb", outline=(0, 0, 40, 30))))
     M, sols, _res = solved(L, SUPPLY, tmp_path)
     assert sols[0]["hard"] == 0 and len(F.narrowed(M, SUPPLY)) == 1
     assert not F.worse(F.grade(M, SUPPLY, quick=True), F.grade(L, SUPPLY, quick=True))
 
 
+@needs_pcbnew
 def test_the_ends_of_a_supply_come_from_what_is_declared(tmp_path, monkeypatch):
-    """No current, no way: a load without a declared current is left out, not guessed.  The supply planner's list is used when it is there."""
+    """No current, no way: a load without a declared current is left out, not guessed.  The supply planner's list is what is used
+    (its rows: SRC net part, LOAD net part amps); the planner reads the board with KiCad, so the board is one KiCad loads."""
     import types
-    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
+    B = RD.load(g.four_layers(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30))))
     assert F.ways(B, dict(SUPPLY, dcdrop=[])) == [] and F.ways(B, dict(SUPPLY, power={"VBUS": {"source": "J1", "pour": True}})) == []
     seen = []
     stub = types.SimpleNamespace(terminals=lambda board, cons, layers=None: seen.append(board) or ["SRC VBUS J1", "LOAD VBUS U2 6.0000", "LOAD VBUS R0 ?"])
     monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
+    monkeypatch.setattr(sys.modules["fluxplace"], "supplyplan", stub, raising=False)   # (an import that was made before stays on the package)
     assert [(w["a"], w["b"], w["amps"]) for w in F.ways(B, dict(SUPPLY, dcdrop=[]))] == [("J1", "U2", 6.0)] and seen == [B["file"]]
 
 
@@ -160,10 +164,11 @@ HEAVY = dict(ROOM, power={"VIN": {"current_a": 9, "source": "J1", "pour": True},
 
 
 @needs_rust
+@needs_pcbnew
 def test_a_small_net_on_both_faces_keeps_a_via_place_outside_the_heavy_supplies(tmp_path):
     """A pin between two heavy supplies, its capacitor behind it on the other face: every place for the one via the net needs lies in the
     width one of the supplies needs.  That is a fault of the placement, seen before any routing, and the capacitor is moved."""
-    B = RD.load(g.board(tmp_path, boost(), outline=(0, 0, 30, 20)))
+    B = RD.load(g.four_layers(g.board(tmp_path, boost(), outline=(0, 0, 30, 20))))
     assert sorted((w["net"], w["a"], w["b"]) for w in F.ways(B, HEAVY)) == [("SW", "U1", "U5"), ("VIN", "J1", "U1")]
     nd = F.needs(B, HEAVY)
     assert [(n["ref"], n["pad"], n["side"], n["group"], n["need"]) for n in nd if n["kind"] == "hop"] == [("C1", "1", 2, "BOOT", 1), ("U1", "3", 1, "BOOT", 1)]
@@ -180,19 +185,20 @@ def test_a_small_net_on_both_faces_keeps_a_via_place_outside_the_heavy_supplies(
     assert name in F.lacking(W, HEAVY, F.needs(W, HEAVY))                # without the record the capacitor stays where no via can stand
     assert F.worse(F.grade(B, HEAVY, quick=True), F.grade(N, HEAVY, quick=True))
     # a capacitor that cannot move: counted by the judge, not held against the search
-    L = RD.load(g.board(tmp_path, boost(locked=True) + chip("R9", 25, 4, "EN", "PG"), name="locked.kicad_pcb", outline=(0, 0, 30, 20)))
+    L = RD.load(g.four_layers(g.board(tmp_path, boost(locked=True) + chip("R9", 25, 4, "EN", "PG"), name="locked.kicad_pcb", outline=(0, 0, 30, 20))))
     M, sols, _res = solved(L, HEAVY, tmp_path)
     assert sols[0]["hard"] == 0 and F.lacking(M, HEAVY, F.needs(M, HEAVY)) == {name: 1}
     assert not F.worse(F.grade(M, HEAVY, quick=True), F.grade(L, HEAVY, quick=True))
 
 
 @needs_rust
+@needs_pcbnew
 def test_a_part_that_may_turn_over_is_asked_for_the_via_only_on_the_other_face(tmp_path):
     """On the face of its pin the capacitor needs no via: the judge asks for none.  The search knows the need for the case that it turns
     the part over, and whether it moves or turns it, the result has a place for every via it needs."""
     turn = dict(HEAVY, placement={"side": {"flip_cost": 0.0}})
     for side in "FB":
-        B = RD.load(g.board(tmp_path, boost(side=side), name=side + ".kicad_pcb", outline=(0, 0, 30, 20)))
+        B = RD.load(g.four_layers(g.board(tmp_path, boost(side=side), name=side + ".kicad_pcb", outline=(0, 0, 30, 20))))
         hop = [n for n in F.needs(B, turn) if n["kind"] == "hop"]
         assert bool(hop) == (side == "B")                                 # what the judge counts: the faces as they are
         text, _refs = F.export(B, turn)

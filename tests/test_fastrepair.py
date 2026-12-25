@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
 from fluxplace import fastplace as F, intent as IT, routediag as RD
-from fastkit import SUPPLY, broken, chip, circuit, cons_of, corridor, dist, grid, needs_rust, one_engine, planned, quad, solved   # noqa: F401  (one_engine: a fixture)
+from fastkit import SUPPLY, broken, chip, circuit, cons_of, corridor, dist, grid, needs_pcbnew, needs_rust, one_engine, planned, quad, solved   # noqa: F401  (one_engine: a fixture)
 
 REPAIR = {"seconds": 0, "threads": 1, "tidy": False}
 
@@ -105,11 +105,12 @@ def test_the_repair_clears_a_keep_out_laid_over_seats(tmp_path):
 
 
 @needs_rust
+@needs_pcbnew
 def test_the_repair_moves_the_parts_that_stand_in_the_way_of_a_supply(tmp_path):
     """Seven small parts stand across the way of a heavy supply.  None of them breaks a rule of its own: the way is narrowed, and
     the repair takes the parts that narrow it."""
     cons = dict(SUPPLY, flow={"fastplace": dict(SUPPLY["flow"]["fastplace"], **REPAIR)})
-    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
+    B = RD.load(g.four_layers(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30))))
     assert F.narrowed(B, cons) and not broken(B, cons)
     N, s = repaired(B, cons, tmp_path)
     assert s["hard"] == 0 and F.narrowed(N, cons) == [] and not broken(N, cons)
