@@ -22,7 +22,9 @@ result counts the supplies that stay below their need; "not possible at these pa
 
 Planned ways (repair(..., traces=...), TRACE rows of the input) are a start, never a lock: a net whose plan joins all its pads over
 free ground is laid as planned and is from then on a track like any other, searched anew where it lies across another net; a plan
-that does not leads the first search of its net.  `planned N nets: ...` says how many of each.  Without them nothing changes.
+that does not leads the first search of its net.  Ends of a plan that reach no pad are cut off before it is laid; a plan with a
+loop, or one narrower than its net's class asks for now, only leads.  `planned N nets: ...` says how many of each.  Without
+them nothing changes.
 """
 import collections
 import hashlib

@@ -1323,6 +1323,33 @@ def test_a_plan_is_kept_where_it_is_legal_and_leads_the_search_where_not(tmp_pat
 
 
 @needs_rust
+def test_a_plan_is_laid_without_its_loose_ends_and_a_plan_with_a_loop_only_leads(tmp_path):
+    """The plan round the wall, with more: a row that runs on past the pad (the part moved onto its old way), a change of layer
+    beyond the pad, a second way beside the first. Laid as they came they left a track that ends nowhere, a via for nothing, a net
+    laid twice. The first two are laid as planned without the end that reaches no pad; the loop is not laid, it leads."""
+    way = "TRACE A 0.2 F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10"
+    for more in (" F.Cu 26 14\n", " F.Cu 27.5 10 B.Cu 27.5 10 B.Cu 27.5 12\n"):
+        r, layers, length, vias = laid(tmp_path, wall("-1 0") + way + more)
+        assert clean(r) and layers == {"F.Cu"} and vias == 0 and length == pytest.approx(38, abs=0.35), (more, layers, vias, length)
+        assert r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
+    r, layers, length, vias = laid(tmp_path, wall("-1 0") + way + "\nTRACE A 0.2 F.Cu 4 2 F.Cu 4 1 F.Cu 26 1 F.Cu 26 2\n")
+    assert clean(r) and layers == {"F.Cu"} and vias == 0 and length < 40, (layers, vias, length)
+    assert r["notes"] == ["planned 1 nets: 0 laid as planned, 1 lead the first search, 0 not used"]
+
+
+@needs_rust
+def test_a_plan_narrower_than_the_class_of_its_net_only_leads(tmp_path):
+    """The class of the net went to 0.5 mm after its way was planned at 0.2: laid as planned the track stayed 0.2, and a plan of
+    0.25 became 0.2 without a word. Such a plan leads and the search lays 0.5; a plan as wide as the class, or wider, is laid as
+    planned at the width of the class."""
+    board = wall("-1 0").replace("NET A S 0.2 ", "NET A S 0.5 ")
+    for w, kept in ((0.2, 0), (0.25, 0), (0.5, 1), (0.6, 1)):
+        r = engine(tmp_path, board + f"TRACE A {w} F.Cu 4 10 F.Cu 4 2 F.Cu 26 2 F.Cu 26 10\n")[0]
+        assert clean(r) and r["width_short"] == 0 and {s[4] for s in segs(tmp_path, "A")} == {0.5}, (w, r)
+        assert r["notes"] == [f"planned 1 nets: {kept} laid as planned, {1 - kept} lead the first search, 0 not used"], (w, r["notes"])
+
+
+@needs_rust
 def test_a_planned_row_that_is_cut_short_or_on_no_layer_is_refused(tmp_path, capfd):
     for row, word in (("TRACE A 0.2 F.Cu 4 10 F.Cu 4", "cut short: TRACE A 0.2 F.Cu 4 10 F.Cu 4"), ("TRACE A 0.2 F.Cu 4 10", "cut short"),
                       ("TRACE A 0.2 F.Cu 4 10 In9.Cu 4 2", "In9.Cu, which is no layer of the input")):

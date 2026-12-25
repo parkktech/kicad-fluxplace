@@ -389,10 +389,30 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
             let near = (0..8).map(|d| (x + DX[d] as i64, y + DY[d] as i64)).filter(|&(a, b)| a >= 0 && b >= 0 && a < nx && b < ny).map(|(a, b)| (l * n) as u32 + (b * nx + a) as u32).find(|&m| joined(m));
             if let Some(m) = near { rows_at.entry(m).or_default().push(i); if last { paths[i].push(m) } else { paths[i].insert(0, m) } }
         } }
-        // the class: the widest of the net's own that the widest planned width allows, for the whole net: a net has one class, and
-        // the narrow places of a track are the search's to find
-        let wide = rows.iter().fold(0f32, |m, t| m.max(t.w)); let mut c = u.cls;
-        if u.alt.is_some() { while e.cls[c].0 * 2. > wide + EPS && e.lower[c] != c { c = e.lower[c] } }
+        // ends that reach no pad are cut off (a part that moved onto its old way, a change of layer beyond the pad): what is laid
+        // has no loose end. The whole plan still leads where it is not laid.
+        let lead: std::collections::HashSet<u32> = paths.iter().flatten().copied().collect();
+        let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
+        for w in paths.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] != w[1]) { for (a, b) in [(w[0], w[1]), (w[1], w[0])] { let v = nb.entry(a).or_default(); if !v.contains(&b) { v.push(b) } } }
+        let mut loose: Vec<u32> = nb.iter().filter(|(m, v)| v.len() < 2 && !pad.contains_key(m)).map(|(&m, _)| m).collect();
+        let mut gone = std::collections::HashSet::new();
+        while let Some(m) = loose.pop() {
+            if !gone.insert(m) { continue }
+            for b in nb.remove(&m).unwrap_or_default() { if let Some(v) = nb.get_mut(&b) { v.retain(|&x| x != m); if v.len() < 2 && !pad.contains_key(&b) { loose.push(b) } } }
+        }
+        if !gone.is_empty() {
+            for p in paths.iter_mut() { p.retain(|m| !gone.contains(m)); p.dedup() }
+            paths.retain(|p| p.len() > 1);
+            vias = paths.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] as usize % n == w[1] as usize % n).map(|w| (w[0] as usize % n) as u32).collect(); vias.sort(); vias.dedup();
+            rows_at.clear(); for (i, p) in paths.iter().enumerate() { for &m in p { rows_at.entry(m).or_default().push(i) } }
+        }
+        // a loop: more joints between pads and grid points than a tree has. Such a plan only leads.
+        let key = |m: u32| pad.get(&m).map_or(m as u64, |&i| 1 << 40 | i as u64);
+        let (mut vs, mut es) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for w in paths.iter().flat_map(|p| p.windows(2)) { let (a, b) = (key(w[0]), key(w[1])); vs.insert(a); vs.insert(b); if a != b { es.insert((a.min(b), a.max(b))); } }
+        let ring = es.len() >= vs.len();
+        // a plan narrower than the class of its net was made for other rules: it leads, and the search lays the width asked for now
+        let wide = rows.iter().fold(0f32, |m, t| m.max(t.w)); let c = u.cls; let narrow = wide + EPS < e.cls[c].0 * 2.;
         // free ground: the same questions the search asks at every step and at every via
         let id = (u.net + 1) as u16; let free = |s: u16| s == FREE || s == id; let vk = e.vk(u.net); let dvh = &e.dvh[vk][vk];
         let apart = |a: u32, b: u32| { let (a, b) = (a as i64, b as i64); a == b || dvh.len() < 2 || !dvh.contains(&((a % nx - b % nx) as i32, (a / nx - b / nx) as i32)) };
@@ -405,8 +425,8 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
             for j in pad.get(&m).copied().into_iter().chain(rows_at[&m].iter().map(|&j| np + j)) { let (a, b) = (root(&mut up, np + i), root(&mut up, j)); up[a] = b }
         } }
         let one = (1..up.len()).all(|i| root(&mut up, i) == root(&mut up, 0));
-        if legal && one { u.alt = u.alt.and(Some(e.lower[c]).filter(|&b| b != c)); u.cls = c; u.paths = paths; u.vias = vias; u.warm = 1; laid += 1 }
-        else { u.pull = paths.into_iter().flatten().collect(); u.warm = 2; led += 1 }
+        if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; laid += 1 }
+        else { u.pull = lead; u.warm = 2; led += 1 }
     }
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
     println!("planned {} nets: {laid} laid as planned, {led} lead the first search, {} not used", nets.len(), nets.len() - laid - led);
