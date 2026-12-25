@@ -69,7 +69,7 @@ def test_the_engine_steps_back_as_far_as_asked(tmp_path, monkeypatch):
     asked = []
     popen = AR.subprocess.Popen
     monkeypatch.setattr(AR.os, "nice", asked.append)
-    monkeypatch.setattr(AR.subprocess, "Popen", lambda *a, preexec_fn=None, **k: (preexec_fn(), popen(*a, **k))[1])
+    monkeypatch.setattr(AR.subprocess, "Popen", lambda *a, preexec_fn=None, **k: (preexec_fn and preexec_fn(), popen(*a, **k))[1])
     c = cons()
     SR.lay(board(tmp_path), c, nets={"D1_P"})
     c["flow"]["autoroute"]["nice"] = 5
