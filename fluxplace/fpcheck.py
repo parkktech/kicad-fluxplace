@@ -13,13 +13,16 @@ distance, so rotated and rounded pads are measured on their real outline (no rec
   --constraints C               clearance floor from [fab]/[route]; --json; --report-dir D (writes files only then)
 
 Codes (FAIL unless noted): FP_PAD_CLEARANCE, FP_PAD_HOLE_CLEARANCE, FP_KEEPOUT_SELF, FP_PAD_OUTSIDE_COURTYARD (WARN),
+FP_PINS_CLOCKWISE (a chip package drawn mirrored; WARN for a U/IC part of an unknown package family),
 FP_UNREADABLE, FP_UNCHECKED (pcbnew missing: the geometry is NOT CHECKED, which is a blocker, not a pass),
 FP_UNRESOLVED (the spec names a footprint that is in no library and not on the board: its pads are unknown), FP_LIB_UNKNOWN (WARN),
 LANDPATTERN_PAD_MISMATCH / _MISSING / _EXTRA, LANDPATTERN_VENDOR_MISSING.
 """
 import glob
 import hashlib
+import math
 import os
+import re
 import shutil
 import tempfile
 
@@ -106,6 +109,53 @@ def _near(a, b, m):
     return not (a[2] + m < b[0] or b[2] + m < a[0] or a[3] + m < b[1] or b[3] + m < a[1])
 
 
+_CHIP = re.compile(r"(?:^|[^A-Z])(?:[A-Z]{0,3}QFN|[A-Z]{0,3}DFN|[A-Z]{0,3}QFP|[A-Z]{0,3}SON|[A-Z]{0,3}SOP|[HTS]?SOIC|SO|TSOT|SOT|LGA|C?DIP|HSOF)(?![A-Z])", re.I)
+_REVERSED = re.compile(r"(?<!counter)(?<!counter-)(?<!anti)(?<!anti-)clockwise|reverse", re.I)
+
+
+def pin_turn(mid):
+    """{pin number: (x, y)} seen from the top, y down -> +1 when the pins run clockwise round the body, -1 when they run
+    anticlockwise, 0 when they do neither (one row, odd/even rows, a grid). Pads near the middle (thermal pads) are left out."""
+    if len(mid) < 5:
+        return 0
+    xs, ys = [m[0] for m in mid.values()], [m[1] for m in mid.values()]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    if min(max(xs) - min(xs), max(ys) - min(ys)) < 0.2 * max(max(xs) - min(xs), max(ys) - min(ys)):
+        return 0                               # one row of pins has no direction round a body
+    far = max(math.hypot(x - cx, y - cy) for x, y in mid.values())
+    ring = [(mid[k][0] - cx, mid[k][1] - cy) for k in sorted(mid)
+            if math.hypot(mid[k][0] - cx, mid[k][1] - cy) > 0.35 * far]
+    if len(ring) < 5:
+        return 0
+    step = [math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]) for a, b in zip(ring, ring[1:] + ring[:1])]
+    turn = sum(step)
+    if abs(turn) < 6.0 or sum(1 for d in step if d * turn < 0) > len(step) // 5:   # not once round, or zigzag
+        return 0
+    return 1 if turn > 0 else -1
+
+
+def _direction(fp, refs, who, name):
+    """The pins of a chip are numbered anticlockwise seen from above (JEDEC, IEC). Clockwise means the land pattern was drawn
+    from the bottom view: every net is then on a wrong pin and no other check sees it (copper, netlist and DRC all agree)."""
+    chip = bool(_CHIP.search(name or ""))
+    if not chip and not any(re.match(r"(?:U|IC)\d", r) for r in refs):
+        return []
+    if _REVERSED.search(name or "") or _REVERSED.search(fp.GetLibDescription() or ""):
+        return []                              # says so itself: a real reversed-bend or clockwise package
+    pts = {}
+    for p in fp.Pads():
+        if p.GetNumber().isdigit():
+            q = p.GetPosition()
+            pts.setdefault(int(p.GetNumber()), []).append((q.x, q.y))
+    turn = pin_turn({n: (sum(x for x, _ in v) / len(v), sum(y for _, y in v) / len(v)) for n, v in pts.items()})
+    if turn * (-1 if fp.IsFlipped() else 1) <= 0:
+        return []
+    return [_f(FAIL if chip else WARN, "FP_PINS_CLOCKWISE",
+               f"{who}: pins run clockwise seen from the top; chips are numbered anticlockwise, so the land pattern was probably drawn "
+               f"from the bottom view (mirrored). Compare with the datasheet's top view; a package that really runs clockwise says "
+               f"'clockwise' in its footprint name or description", refs)]
+
+
 def check_footprint(pcbnew, fp, ref="", clr=DEFAULT_CLEARANCE_MM, hole=DEFAULT_HOLE_MM):
     """All FP_* checks for one pcbnew FOOTPRINT -> [finding]. `ref` ('' for a library footprint) names the refs."""
     name = fp.GetFPID().GetLibItemName() if fp.GetFPID() else ""
@@ -151,6 +201,7 @@ def check_footprint(pcbnew, fp, ref="", clr=DEFAULT_CLEARANCE_MM, hole=DEFAULT_H
                               actual=round(d, 4), floor=hole))
     out += _keepout(pcbnew, fp, P, refs, who)
     out += _courtyard(pcbnew, fp, P, refs, who)
+    out += _direction(fp, refs, who, str(name))
     return out
 
 
