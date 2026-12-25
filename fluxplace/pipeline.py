@@ -742,6 +742,10 @@ def _st_route(c, n, board):
         if k_ng < k_was:
             board = cand                               # the rounds, audits and the todo list start from it
         print(f"  route: {name} {json.dumps(r_ng)}, {k_was} -> {k_ng} open connection(s)", flush=True)
+        if name == "autoroute":
+            from . import layerplan as LY
+            if LY.after_route(given, c.cons, r_ng, c.spec, c.answers, c.assume) == QS.EXIT:      # stalled: the person says how to go on
+                return {"verdict": "questions", "line": f"questions open: {QS.questions_path(given)}", "board": given, "next": [QS.questions_path(given)]}
 
     from . import routepost as RPO
     jgap = float(((c.cons or {}).get("route") or {}).get("join_gap_mm", 0.3))

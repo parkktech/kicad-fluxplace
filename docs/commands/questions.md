@@ -21,6 +21,7 @@ board. Decisive inferences are printed as `INFO inferred: ... because ...`, not 
 | `main-parts` | 20 or more free parts and nothing to build around: no connector on the board, or no connector / module / main chip held (`[placement] fixed`, `anchors`, `[lock.at]`, locked) and `fixed-parts` does not already ask about them | free, partial (`[placement] partial = "what is still missing"`) |
 | `rail-pour:NET` | a rail (>= `rail_min_pads`) with no plane or declared pour | tree, pour (zone on the outer layer of most pads) |
 | `rule-floors` | no `[fab]`/`[route]` floors and no design-rule minimums on the board | relaxed, standard, advanced |
+| `layer-count:NL-WxH`, `layer-stall:NL-WxH` | the layers do not do for the wires or supplies, or the whole-board search stalled ([LAYERS.md](../LAYERS.md)); a person only, never `[ai] decide` | keep, roles-STACK, move-parts, grow-MM, layers-N |
 | `spec-board` | the spec names parts/nets the board lacks (or the board has many parts the spec lacks) | trust-board, trust-spec |
 
 Agents: on exit 3 relay the questions to the user and wait. Never answer them, never pass `--assume-defaults` for a deliverable.

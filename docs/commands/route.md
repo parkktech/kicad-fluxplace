@@ -234,7 +234,8 @@ copper there) is a wall for the areas of every other net on that layer, and on t
 
 `fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
-and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
+and a clean board gets its review request beside it. A search that has stalled is stopped early and asks how to go on: exit 3, `--answer ID=CHOICE`
+([LAYERS.md](../LAYERS.md)). Without `--out`, or without the switch, `route` stays the estimate it was.
 
 ## Repaired until every check passes: `[flow.loop]`
 

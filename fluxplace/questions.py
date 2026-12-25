@@ -135,16 +135,16 @@ class Session:
     def inferred(self, what, because):
         self.notes.append(f"INFO inferred: {what} because {because}")
 
-    def ask(self, qid, topic, found, options, default, settle, apply=None):
+    def ask(self, qid, topic, found, options, default, settle, apply=None, person=False):
         """-> the chosen option.  Unanswered: the default is returned provisionally and the question is listed as open
-        (or, with --assume-defaults, as assumed)."""
+        (or, with --assume-defaults, as assumed).  `person`: only a person may answer it, `[ai] decide` does not."""
         ans = self.cli.get(qid, self.cons_ans.get(qid, self.map_ans.get(qid)))
         if ans is not None:
             if ans not in options:
                 raise SystemExit(f"answer {qid}={ans!r}: choose one of {', '.join(options)}")
             self.used[qid] = ans
             choice = ans
-        elif DC.enabled(self.cons):
+        elif DC.enabled(self.cons) and not person:
             q = {"id": qid, "topic": topic, "found": found, "default": default, "settle": settle,
                  "options": [{"choice": k, "consequence": v} for k, v in options.items()]}
             d = DC.decide(q, self.evidence.get(qid, ()), self.cons, self.log_dir)
@@ -656,10 +656,19 @@ def check_pinswap(S, B, cons, spec=None, **_):
 
 
 CHECKS["pinswap"] = check_pinswap
+
+
+def check_layers(S, B, cons, spec=None, cls=None, **_):
+    """the layers do not do for the wires, the supplies or a dense part: other roles, more room or more layers (layerplan.py)."""
+    from . import layerplan as LY
+    LY.ask(S, B, cons, spec, cls=cls)
+
+
+CHECKS["layers"] = check_layers
 TOPICS = {"fanout": ("spec-board", "layer-roles", "controlled", "floors", "rail-pour"),
           "modules": ("spec-board", "fixed-parts", "main-parts", "layer-roles", "controlled", "placement-sides"),
           "floorplan": ("spec-board", "fixed-parts", "main-parts", "layer-roles", "controlled", "connector-entry", "placement-sides"),
-          "route": ("spec-board", "rip-existing", "layer-roles", "controlled", "floors", "rail-pour", "pinswap")}
+          "route": ("spec-board", "rip-existing", "layer-roles", "layers", "controlled", "floors", "rail-pour", "pinswap")}
 
 
 def guard(a, cmd, board, cons, spec, topics=None, B=None):

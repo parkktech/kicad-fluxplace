@@ -227,6 +227,114 @@ def test_the_engine_is_stopped_on_the_plateau(tmp_path, engine):
     assert LY.watch(c, 10) is None                                     # the loop starts from the lay the engine writes at its end
 
 
+# ------------------------------------------------------------------ 4 the question
+def session(p, c, **kw):
+    from fluxplace import questions as QS
+    return QS.Session(p, c, kw.get("answers"), kw.get("assume", False), "test")
+
+
+def crowded(tmp_path, planes=GOOD, **kw):
+    """A board whose wires are over the limit on its present layers but not on two more."""
+    p = grid(tmp_path, 6, links=3)
+    c = cons(planes, **kw)
+    B = RD.load(p)
+    now = LY.assess(B, c)
+    more = LY.judge(now["measured"], LY.structure(8, 1)["stack"], c)
+    c["layer_plan"] = {"wire_tight": (now["rows"][0]["value"] + more["rows"][0]["value"]) / 2}
+    return p, c, B
+
+
+def test_the_question_ranks_the_ways_out_and_adds_layers_last(tmp_path):
+    p, c, B = crowded(tmp_path)
+    S = session(p, c)
+    choice, state, v = LY.ask(S, B, c)
+    (q,), keys = S.open, [o["choice"] for o in S.open[0]["options"]]
+    assert state == "open" and v["level"] == LY.TIGHT and q["default"] == "keep"
+    assert keys[0] == "keep" and keys[-1] == "layers-8" and any(k.startswith("grow-") for k in keys)
+    text = {o["choice"]: o["consequence"] for o in q["options"]}
+    assert "Sig/GND/Sig/PWR/GND/Sig/GND/Sig" in text["layers-8"] and "OK: wire" in text["layers-8"] and "cost x1.40" in text["layers-8"]
+    assert all("cost x" in t for k, t in text.items() if k != "keep")
+
+
+def test_other_roles_are_free_and_come_first(tmp_path):
+    p = grid(tmp_path, 6)
+    c, B = cons(["In1.Cu", "In4.Cu"]), RD.load(p)
+    S = session(p, c)
+    LY.ask(S, B, c)
+    assert [o["choice"] for o in S.open[0]["options"]][1] == "roles-SGSPGS"
+    qid = S.open[0]["id"]
+    S = session(p, c, answers={qid: "roles-SGSPGS"})
+    assert LY.ask(S, B, c)[1] == "answered" and not S.open
+    done = S.apply(c, None)[0]
+    assert done["preroute"]["plane_layers"] == GOOD and LY.conflict(B, done) == [] and c["preroute"]["plane_layers"] != GOOD
+
+
+def test_an_answer_is_not_asked_twice_but_a_changed_board_is(tmp_path):
+    p, c, B = crowded(tmp_path)
+    qid = LY.question_id(B)
+    S = session(p, c, answers={qid: "keep"})
+    LY.ask(S, B, c)
+    S.persist()
+    S = session(p, c)
+    assert LY.ask(S, B, c)[:2] == ("keep", "answered") and not S.open
+    x0, y0, x1, y1 = B["bbox"]
+    assert LY.question_id(dict(B, bbox=(x0, y0, x1 + 3, y1))) != qid and LY.question_id(B, {"best": 1}) != qid
+
+
+def test_assumed_defaults_keep_the_layers_and_say_so(tmp_path):
+    p, c, B = crowded(tmp_path)
+    S, said = session(p, c, assume=True), []
+    assert LY.ask(S, B, c)[:2] == ("keep", "assumed")
+    assert S.gate(out=said.append) == 0 and "kept at 6 without an answer" in "\n".join(said) and "ASSUMED: layer-count:" in "\n".join(said)
+    assert S.apply(c, None)[0]["preroute"] == c["preroute"]
+
+
+def test_the_model_never_answers_for_the_person(tmp_path, monkeypatch):
+    from fluxplace import decider as DC
+    p, c, B = crowded(tmp_path, ai={"decide": "on"})
+    monkeypatch.setattr(DC, "decide", lambda *a, **k: pytest.fail("asked the model"))
+    S = session(p, c)
+    assert LY.ask(S, B, c)[1] == "open"
+
+
+def test_nothing_is_asked_when_the_layers_do(tmp_path):
+    p, c = grid(tmp_path, 6, links=1), cons(GOOD)
+    S = session(p, c)
+    assert LY.ask(S, RD.load(p), c)[:2] == (None, "ok") and not S.open
+
+
+def test_an_answer_that_changes_the_board_is_held_until_it_is_done(tmp_path):
+    from fluxplace import ready as RY
+    p, c, B = crowded(tmp_path)
+    line = lambda **k: RY.layer_line({}, c, B, session(p, c, **k), {})                             # noqa: E731
+    qid = LY.question_id(B)
+    assert line()["status"] == "OPEN" and line(answers={qid: "keep"})["status"] == "WARN"
+    assert line(answers={qid: "layers-8"})["status"] == "FAIL" and "not carried out" in line(answers={qid: "layers-8"})["blockers"][0]
+
+
+def test_a_stalled_route_asks(tmp_path, engine, capsys):
+    """`route` on its own: exit 3 with the ways out, and exit 1 once the person has said to keep the layers."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from types import SimpleNamespace
+    import cli
+    p, c = grid(tmp_path, 6), cons(GOOD)
+    a = SimpleNamespace(board=p, out=str(tmp_path / "o.kicad_pcb"), guides=False, answer=[], assume_defaults=False)
+    old = cli._route_gate, cli._text_ctx
+    cli._route_gate, cli._text_ctx = (lambda *k, **q: None), (lambda a: (c, None))
+    try:
+        with pytest.raises(SystemExit) as e:
+            cli.cmd_route(a)
+        said = capsys.readouterr().out
+        assert e.value.code == 3 and "layer-stall:6L" in said and "layers-8:" in said and "stalled" in said
+        a.answer = [f"{LY.question_id(RD.load(p), True)}=keep"]
+        with pytest.raises(SystemExit) as e:
+            cli.cmd_route(a)
+        assert e.value.code == 1 and "answered before: keep" in capsys.readouterr().out
+    finally:
+        cli._route_gate, cli._text_ctx = old
+    assert LY.stalled({"conflicts": 3.0, "stopped": 1.0}) is None and LY.stalled({"conflicts": 3.0, "stopped": 0.0}) == {"best": 3}
+
+
 def test_wires_are_not_judged_before_the_parts_are_placed(tmp_path):
     B, c = RD.load(grid(tmp_path, 6, links=3)), cons(GOOD, layer_plan={"wire_tight": 0.001, "wire_short": 0.002})
     assert LY.assess(B, c)["level"] == LY.SHORT

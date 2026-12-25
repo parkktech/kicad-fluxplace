@@ -385,3 +385,161 @@ def watch(cons, seconds, log=None):
         p.warn = None
         return got
     return read
+
+
+# ------------------------------------------------------------------ the question
+def stalled(r):
+    """The engine's result `r` as a stall: stopped on the plateau, or ended by itself with conflicts left (all its new starts used up).
+    A run cut by its time limit is neither."""
+    if (r or {}).get("plateau"):
+        return r["plateau"]
+    return {"best": int(r["conflicts"])} if (r or {}).get("conflicts") and not r.get("stopped") else None
+
+
+def stall_text(p):
+    return plateau_text(p) if "round" in p else f"the search ended with {p['best']} connections in conflict, after every new start it makes"
+
+
+def crowders(B, cons, cls, top=4):
+    """The movable parts at the fullest places of the coarse route.  -> ([refs], share of the listed overflow that lies around them)."""
+    from . import modules as MD
+    cell = float(((cons or {}).get("preroute") or {}).get("cell_mm", 2.0))
+    spots, load = PR.congestion(B, cls, cons)["worst"], {}
+    fixed = MD.fixed_set(B, cons)
+    for ref, p in B["parts"].items():
+        if ref in fixed or p.get("locked"):
+            continue
+        c = p["court"]
+        for i, (_over, x, y) in enumerate(spots):
+            if c[0] - cell / 2 <= x <= c[2] + cell / 2 and c[1] - cell / 2 <= y <= c[3] + cell / 2:
+                load.setdefault(ref, set()).add(i)
+    weigh = lambda ids: sum(spots[i][0] for i in ids)                                              # noqa: E731
+    refs = sorted(load, key=lambda r: (-weigh(load[r]), r))[:top]
+    return refs, weigh(set().union(*(load[r] for r in refs))) / max(weigh(range(len(spots))), 1e-9) if refs else 0.0
+
+
+GROW_MM, GROW_MAX = 1, 30       # step and end of the growth tried, mm on every side
+
+
+def options(B, cons, spec, v, cls=None, stall=None):
+    """The ways out, cheapest first and more layers last.  -> {key: text}, `keep` first.  Every effect comes from judge() on the same
+    numbers; cost is relative to the board as it is (planopts.relative_cost)."""
+    from . import density as DN, fabcaps as FC, planopts as PO
+    m, now = v["measured"], v["stack"]
+    n, (w, h) = len(now), m["size"]
+    better = lambda j: _ORDER.index(j["level"]) < _ORDER.index(v["level"])                          # noqa: E731
+    say = lambda j: f"{j['level']}: " + "; ".join(r["text"] for r in j["rows"] if r["key"] in ("wire", "supplies"))     # noqa: E731
+    base = PO.relative_cost(w * h / 100, {}, n, cons or {}, base_layers=n)[0]
+    cost = lambda mm, k: PO.relative_cost((w + 2 * mm) * (h + 2 * mm) / 100, {}, k, cons or {}, base_layers=n)[0] / max(base, 1e-9)       # noqa: E731
+    out = {"keep": f"keep the {n} layers and go on as it is: {spell(now)}, {say(v)}"}
+    for row in STRUCTURES.get(n, ()):
+        j = judge(m, row["stack"], cons)
+        if row["stack"] != now and better(j):
+            out["roles-" + row["stack"]] = f"other roles, {spell(row['stack'])} ({row['when']}): {say(j)}; cost x1.00. " + " ".join(lines_for(m["copper"], row["stack"])[1:])
+    if cls is not None:
+        refs, share = crowders(B, cons, cls)
+        few = bool(stall) and stall["best"] <= max(1.0, _plateau(cons, "plateau_local") * stall.get("connections", 0))
+        if refs and (few or share >= 0.5):
+            out["move-parts"] = (f"make room around {', '.join(refs)}: {100 * share:.0f} % of the overflow at the fullest places lies there "
+                                 "(coarse route, an estimate); cost x1.00")
+    wire = next(r for r in v["rows"] if r["key"] == "wire")
+    lim, src = DN.enclosure_limit(B, cons, spec)
+    for mm in range(GROW_MM, GROW_MAX + 1, GROW_MM):
+        j = judge(m, now, cons, mm)
+        # a stall beyond what the numbers foresaw: a tenth less wire per track is a try, not a promise
+        if j["level"] == OK and (v["level"] != OK or (wire["value"] and j["rows"][0]["value"] <= 0.9 * wire["value"])):
+            size = (w + 2 * mm, h + 2 * mm)
+            over = lim and (size[0] > lim[0] or size[1] > lim[1])
+            out[f"grow-{mm}"] = (f"grow the outline by {mm} mm on every side to {size[0]:.0f} x {size[1]:.0f} mm"
+                                 + (f" (OVER the limit of {src})" if over else "") + f": {say(j)}; cost x{cost(mm, n):.2f}"
+                                 + ("; not calibrated for a stalled search" if v["level"] == OK else ""))
+            break
+    row = structure(n + 2, power_layers(m, cons))
+    if row:
+        j = judge(m, row["stack"], cons)
+        fabs = [f for f in FC.profile_list(((cons or {}).get("fab") or {}).get("profile")) if not FC.is_legacy(f)]
+        no = [f for f in fabs if not FC.offers(*FC.split(f), n + 2)]
+        full = m["parts_util"] is not None and m["parts_util"] >= m["parts_warn"]
+        out[f"layers-{n + 2}"] = (f"{n + 2} layers, {spell(row['stack'])}: {say(j)}; cost x{cost(0, n + 2):.2f}"
+                                  + (f"; not offered by {', '.join(no)}" if no else "")
+                                  + (f"; the parts fill {100 * m['parts_util']:.0f} % of a side, layers give them no room" if full else ""))
+    return out
+
+
+def question_id(B, stall=None):
+    """Names the state asked about, so a changed outline or layer count is a new question and the same one is never asked twice."""
+    x0, y0, x1, y1 = B["bbox"]
+    return f"layer-{'stall' if stall else 'count'}:{len(B['copper'])}L-{x1 - x0:.0f}x{y1 - y0:.0f}"
+
+
+_KNOWN = re.compile(r"keep|move-parts|roles-[SGP]+|grow-\d+|layers-\d+")
+
+
+def answer(S, qid):
+    a = S.cli.get(qid, S.cons_ans.get(qid, S.map_ans.get(qid)))
+    return a if a is not None and _KNOWN.fullmatch(a) else None
+
+
+def apply_roles(cons, stack):
+    """The answer `roles-STACK` in the constraints."""
+    cu = names(len(stack))
+    cons.setdefault("preroute", {}).update(signal_layers=[l for l, c in zip(cu, stack) if c == "S"], plane_layers=[l for l, c in zip(cu, stack) if c != "S"])
+
+
+def ask(S, B, cons, spec=None, v=None, cls=None, stall=None):
+    """Ask the person when the layers do not do; nothing is changed here but the roles, and those only by an answer.
+    -> (choice | None when there is nothing to ask, state: ok | open | answered | assumed, verdict)."""
+    cls = cls if cls is not None else NC.classify(B, cons, spec)
+    v = v or assess(B, cons, spec, cls)
+    no_area = [f for f in conflict(B, cons) if f[0] == FAIL]
+    if v["level"] == OK and not no_area and not stall:
+        return None, "ok", v
+    qid = question_id(B, stall)
+    n, choice = len(B["copper"]), answer(S, qid)
+    if choice is not None:
+        S.used[qid] = choice
+    else:
+        opts = options(B, cons, spec, v, cls, stall)
+        found = "; ".join(([stall_text(stall)] if stall else []) + [summary(v)])
+        choice = S.ask(qid, "layers", found, opts, "keep",
+                       "an answer; other roles are written as [preroute] signal_layers / plane_layers, a new size or layer count is made in the board",
+                       person=True)
+    if choice.startswith("roles-"):
+        S.appliers.append((lambda box, ch: apply_roles(box["cons"], ch[len("roles-"):]), choice))
+    state = "assumed" if qid in S.assumed else "answered" if qid in S.used else "open"
+    if state == "assumed":
+        S.notes.append(f"layers: kept at {n} without an answer (assumed); {summary(v)}")
+    return choice, state, v
+
+
+def before_route(board, cons, spec=None, answers=None):
+    """For `route` on its own: the roles an answer chose are in the constraints returned; a supply without an area layer is printed."""
+    from . import questions as QS, routediag as RD
+    B, S = RD.load(board), QS.Session(board, cons, answers, False, "route")
+    a = answer(S, question_id(B, True)) or answer(S, question_id(B))
+    if a and a.startswith("roles-"):
+        S.used[question_id(B)] = a
+        S.appliers.append((lambda box, ch: apply_roles(box["cons"], ch[len("roles-"):]), a))
+        cons = S.apply(cons, None)[0]
+        print(f"route: layer roles by answer: {spell(a[len('roles-'):])}")
+    for level, code, text, _d in conflict(B, cons):
+        print(f"route: {level} {code} {text}")
+    return cons
+
+
+def after_route(board, cons, r, spec=None, answers=None, assume=False, out=print):
+    """The question after a stalled search.  -> questions.EXIT when it is open, else 0."""
+    from . import questions as QS, routediag as RD
+    st = stalled(r)
+    if not st:
+        return 0
+    B, S = RD.load(board), QS.Session(board, cons, answers, assume, "route")
+    choice, state, v = ask(S, B, cons, spec, stall=st)
+    if state == "answered":
+        out(f"route: {stall_text(st)}; answered before: {choice}. Ways out now:")
+        for key, text in options(B, cons, spec, v, NC.classify(B, cons, spec), st).items():
+            out(f"  {key}: {text}")
+    code = S.gate(out=out)
+    if not code:
+        S.persist()
+    return code

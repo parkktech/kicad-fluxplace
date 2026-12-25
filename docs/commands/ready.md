@@ -16,7 +16,7 @@ Runs first in `pipeline` (stage `ready`) and standalone. Prints a checklist, one
 | `rails` | every rail of >= `[route] rail_min_pads` pads has a plane/pour or an answer | OPEN: `rail-pour:NET` = `tree` \| `pour` |
 | `main parts` | a connector, module or main chip is held, or `[placement] partial` is declared, or fewer than 20 parts are free | OPEN: `main-parts` |
 | `fixed parts` | anchors and mounting hardware locked or declared (`[placement] fixed`, `[lock.at]`) or answered | OPEN: `fixed-parts` |
-| `layers` | the layer roles have an area layer for every supply that needs one ([LAYERS.md](../LAYERS.md)) | FAIL `LAYER_ROLES_NO_AREA` with the lines to write |
+| `layers` | every supply that needs an area has a layer for it and the count is enough ([LAYERS.md](../LAYERS.md)) | FAIL `LAYER_ROLES_NO_AREA` with the lines to write, or an answered change of the board not made; OPEN: `layer-count:...` |
 | `outline` | an Edge.Cuts outline exists | FAIL |
 | `design-rule floors` | `[fab]`/`[route]` floors, the project's rules, or an answer | OPEN: `rule-floors` |
 | `board checks` | (without `--board`) UNCHECKED: rails, fixed parts, outline, floors not looked at | |
