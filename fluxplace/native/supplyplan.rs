@@ -38,6 +38,7 @@ const ROUGH: usize = 10_000;   // and before that roughly, on blocks for a graph
 const FINE: usize = 4;          // blocks of more cells than this let through more than the cells in them: no final answer from them
 const MESH: usize = 80_000;    // a supply's finished copper is checked on blocks for a graph of this size
 const REACH_MM: f32 = 8.;       // the most room a pad keeps for its own supply
+const BACK_MOST: f32 = 3.0;       // a return is never asked more than this many times the barrels of its current
 const BACK_NET: &str = "@return";  // in the name the returns to a ground are measured under
 const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the input has no layer heights
 
@@ -49,7 +50,7 @@ struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
 struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
-    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>, back: Vec<(usize, String, f32, f32, f32)>, back_tight: f32,
+    src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>, back: Vec<(usize, String, f32, f32, f32)>, back_tight: Vec<(usize, String, f32)>,
     planes: Vec<(usize, u8)>, plane_net: Vec<(usize, usize)>, ground: Option<usize>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
 fn bbox(p: &[P2]) -> [f32; 4] { p.iter().fold([1e9, 1e9, -1e9, -1e9], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]) }
@@ -135,7 +136,7 @@ fn bar_mm2(a: f32, rise: f32) -> f32 { (a / (0.048 * rise.powf(0.44))).powf(1. /
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).expect("input");
     let f = |s: &str| s.parse::<f32>().unwrap();
-    let mut q = Input { grid: 0.1, gap: 0.2, rise: 10., plate: 0.02, back_tight: 1., ..Default::default() };
+    let mut q = Input { grid: 0.1, gap: 0.2, rise: 10., plate: 0.02, ..Default::default() };
     let mut id: HashMap<String, usize> = HashMap::new();
     let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> { let n: usize = w[0].parse().unwrap(); (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
@@ -159,7 +160,7 @@ fn load(path: &str) -> Input {
             "PEAK" => if let Some(&n) = id.get(w[1]) { q.peaks.push((n, f(w[2]), f(w[3]))) },
             "HINT" => if let Some(&n) = id.get(w[1]) { q.hints.push((n, [f(w[2]), f(w[3])])) },
             "WIDER" => if let Some(&n) = id.get(w[1]) { q.wider.push((n, w[2].into(), f(w[3]).max(1.))) },
-            "TIGHT" if w[1].contains(BACK_NET) => q.back_tight = q.back_tight.max(f(w[2])),
+            "TIGHT" if w[1].contains(BACK_NET) => if let (Some(&n), true) = (id.get(w[1].split(BACK_NET).next().unwrap()), w.len() > 3) { q.back_tight.push((n, w[2].into(), f(w[3]).clamp(1., BACK_MOST))) },
             "TIGHT" => if let Some(&n) = id.get(w[1]) { q.tight.push((n, f(w[2]).max(1.))) },
             "BACK" => if let Some(&n) = id.get(w[1]) { q.back.push((n, w[2].into(), f(w[3]), w.get(4).map_or(0., |x| f(x)), w.get(5).map_or(0., |x| f(x)))) },
             "PLANE" => if let Some(l) = q.layers.iter().position(|y| y.name == w[1]) {
@@ -554,7 +555,7 @@ fn fan_reach(amps: f32, per_via: f32) -> f32 { ((amps / per_via).sqrt() * 0.56 +
 fn reserve(q: &Input, b: &mut Board, jobs: &[Job], backs: &[Back]) {
     let supplies = jobs.iter().flat_map(|j| j.terms.iter().map(move |t| (j.net, t.reach, &t.pads)));
     let mut near = vec![f32::MAX; b.g.n];
-    for (net, reach, pads) in supplies.chain(backs.iter().map(|k| (k.net, k.reach, &k.pads))) {
+    for (net, reach, pads) in supplies.chain(backs.iter().filter(|k| k.need > 0).map(|k| (k.net, k.reach, &k.pads))) {
         for &p in pads {
             let d = &q.pads[p];
             let (x0, y0, x1, y1) = b.g.window(d.bb, REACH_MM);
@@ -568,16 +569,23 @@ fn reserve(q: &Input, b: &mut Board, jobs: &[Job], backs: &[Back]) {
 }
 
 /// A current that leaves a part through its pads on a ground (BACK row) and the barrels that take it to the planes.  `why`:
-/// `-`, or why no barrel is asked: `hole` (a pin through the board reaches every plane itself), `no_pad`.
+/// `-`, or why nothing is asked: `no_pad`.  `whole`: the barrels its current asks; `holes`: how many plated holes its pads
+/// have themselves, and `held`: how many barrels they are worth, each hole counted as a barrel of its own drill.
 #[derive(Clone)]
-struct Back { part: String, net: usize, layer: usize, pads: Vec<usize>, amps: f32, peak: (f32, f32), reach: f32, need: usize, vias: usize, why: &'static str }
+struct Back { part: String, net: usize, layer: usize, pads: Vec<usize>, amps: f32, peak: (f32, f32), reach: f32, need: usize, vias: usize, why: &'static str, at: Vec<P2>, whole: f32, by_current: usize, holes: usize, held: f32 }
 
-/// The pads of a part on a ground that need barrels: those on the outer layer of the first of them.
+/// How many times the barrels of its current the return of `part` to `net` is asked: 1, or what a measurement of its own
+/// barrels asked (TIGHT row with the part).
+fn back_tight(q: &Input, net: usize, part: &str) -> f32 {
+    q.back_tight.iter().filter(|k| k.0 == net && k.1 == part).map(|k| k.2).fold(1., f32::max)
+}
+
+/// The pads of a part on a ground that barrels stand beside: those on the outer layer of the first of them without a hole
+/// (of the first, where each has one).
 fn ground_pads(q: &Input, part: &str, net: usize) -> Result<(usize, Vec<usize>), &'static str> {
     let all: Vec<usize> = (0..q.pads.len()).filter(|&p| q.pads[p].part == part && q.pads[p].net == net).collect();
-    if all.is_empty() { return Err("no_pad") }
-    if all.iter().any(|&p| q.pads[p].hole > 0.) { return Err("hole") }
-    let layer = q.pads[all[0]].mask.trailing_zeros() as usize;
+    let first = *all.iter().find(|&&p| q.pads[p].hole <= 0.).or(all.first()).ok_or("no_pad")?;
+    let layer = q.pads[first].mask.trailing_zeros() as usize;
     Ok((layer, all.into_iter().filter(|&p| q.pads[p].mask >> layer & 1 == 1).collect()))
 }
 
@@ -585,13 +593,15 @@ fn ground_pads(q: &Input, part: &str, net: usize) -> Result<(usize, Vec<usize>),
 fn backs(q: &Input) -> Vec<Back> {
     let per_via = via_amps(q.vh, q.plate, q.rise);
     let mut all: Vec<Back> = q.back.iter().filter(|k| k.2 > 0.).map(|(net, part, amps, peak, secs)| {
-        let plain = (via_load(q, *amps, (*peak, *secs)) / per_via - 1e-3).ceil();     // by the current; a measurement asks a share more of whole barrels
-        let load = plain * per_via * q.back_tight;
-        let k = Back { part: part.clone(), net: *net, layer: 0, pads: vec![], amps: *amps, peak: (*peak, *secs), reach: fan_reach(load, per_via), need: 0, vias: 0, why: "-" };
-        match ground_pads(q, part, *net) {
-            Ok((layer, pads)) => Back { layer, pads, need: (load / per_via - 1e-3).ceil() as usize, ..k },
-            Err(why) => Back { why, ..k },
-        }
+        let whole = (via_load(q, *amps, (*peak, *secs)) / per_via - 1e-3).ceil();     // by the current; a measurement asks a share more of whole barrels
+        let k = Back { part: part.clone(), net: *net, layer: 0, pads: vec![], amps: *amps, peak: (*peak, *secs), reach: 0., need: 0, vias: 0, why: "-", at: vec![],
+                       whole, by_current: 0, holes: 0, held: 0. };
+        let Ok((layer, pads)) = ground_pads(q, part, *net) else { return Back { why: "no_pad", ..k } };
+        let drills: Vec<f32> = pads.iter().map(|&p| q.pads[p].hole).filter(|&h| h > 0.).collect();
+        let held = drills.iter().map(|&h| via_amps(h, q.plate, q.rise)).sum::<f32>() / per_via;
+        let ask = |tight: f32| (whole * tight - held - 1e-3).ceil().max(0.);        // what the holes of the pads carry asks no barrel
+        let need = ask(back_tight(q, *net, part));
+        Back { layer, pads, need: need as usize, by_current: ask(1.) as usize, holes: drills.len(), held, reach: fan_reach(need * per_via, per_via), ..k }
     }).collect();
     all.sort_by(|a, c| c.amps.total_cmp(&a.amps).then(a.part.cmp(&c.part)));
     all
@@ -614,6 +624,7 @@ fn returns(q: &Input, b: &mut Board, backs: &mut [Back]) {
             if !via_legal(q, b, id, p) { continue }
             stand_via(q, b, k.net, p, c);
             (k.vias, last) = (k.vias + 1, d);
+            k.at.push(p);
         }
         if k.vias == 0 { continue }
         for c in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y * g.nx + x)) {
@@ -1813,11 +1824,11 @@ fn report_returns(q: &Input, b: &Board, backs: &[Back], out: &mut String) {
     for (net, l) in laid { copper_rows(q, b, net, l, out) }
     let per_via = via_amps(q.vh, q.plate, q.rise);
     for k in backs {
-        let limit = per_via * k.amps / (via_load(q, k.amps, k.peak) * q.back_tight).max(1e-6);
+        let limit = per_via * k.amps / (via_load(q, k.amps, k.peak) * back_tight(q, k.net, &k.part)).max(1e-6);
         let at = k.pads.first().map_or([0.; 2], |&p| q.pads[p].c);
-        let plain = if k.need > 0 { (via_load(q, k.amps, k.peak) / per_via - 1e-3).ceil() as usize } else { 0 };      // before any measurement asked for more
-        let _ = writeln!(out, "RETURN part={} net={} layer={} at={:.2},{:.2} amps={:.3} peak_a={:.3} peak_s={:.3} need={} by_current={} vias={} via_limit={:.3} short={} why={}",
-                         k.part, q.nets[k.net].name, q.layers[k.layer].name, at[0], at[1], k.amps, k.peak.0, k.peak.1, k.need, plain, k.vias, limit, (k.vias < k.need) as u8, k.why);
+        let _ = writeln!(out, "RETURN part={} net={} layer={} at={:.2},{:.2} amps={:.3} peak_a={:.3} peak_s={:.3} need={} by_current={} vias={} via_limit={:.3} short={} why={} whole={} holes={} held={:.3}",
+                         k.part, q.nets[k.net].name, q.layers[k.layer].name, at[0], at[1], k.amps, k.peak.0, k.peak.1, k.need, k.by_current, k.vias, limit, (k.vias < k.need) as u8, k.why, k.whole, k.holes, k.held);
+        for p in &k.at { let _ = writeln!(out, "RVIA {} {} {:.4} {:.4}", q.nets[k.net].name, k.part, p[0], p[1]); }
     }
 }
 

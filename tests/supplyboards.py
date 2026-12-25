@@ -39,9 +39,9 @@ def edge(pts):
                    for a, b in zip(pts, pts[1:] + pts[:1]))
 
 
-def keepout(x0, y0, x1, y1, layers="*.Cu", vias="not_allowed"):
+def keepout(x0, y0, x1, y1, layers="*.Cu", vias="not_allowed", copper="not_allowed"):
     return (f'(zone (net 0) (net_name "") (layers "{layers}") (name "wall") (hatch edge 0.5) '
-            f'(keepout (tracks not_allowed) (vias {vias}) (pads allowed) (copperpour not_allowed) (footprints allowed)) '
+            f'(keepout (tracks {copper}) (vias {vias}) (pads allowed) (copperpour {copper}) (footprints allowed)) '
             f'(polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n')
 
 
@@ -222,18 +222,38 @@ def two_supplies(tmp_path):
     return make(tmp_path, body, (60, 41)), cons({"VP": ("U1", {"U2": 14.0}), "VQ": ("U3", {"U4": 9.0})})
 
 
-def returning(tmp_path, amps=12.0, pad=(6.0, 2.4), peak=None, walled=False, declared=True, hole=0.0, more=""):
+def returning(tmp_path, amps=12.0, pad=(6.0, 2.4), peak=None, walled=False, declared=True, hole=0.0, more="", thermal=0.0):
     """What U2 takes comes back through its one pad on the ground, of the size `pad`; a row on GND declares it (`peak`: amps
     and seconds of its short case).  `walled`: vias may stand nowhere round that pad but in the gap to the supply's pad.
-    `hole`: the drill of that pad when it is a pin through the board.  `more`: what else is on the board."""
-    back = thru("3", 1.0 + pad[0] / 2, 0, "GND", pad[1], hole) if hole else PG.pad("3", 1.0 + pad[0] / 2, 0, "GND", *pad)
-    load = PG.fp("U2", 46, 15, [PG.pad("1", -3.6, 0, "VP", 6.0, 7.0), back])
+    `hole`: the drill of that pad when it is a pin through the board.  `more`: what else is on the board.  `thermal`: the
+    drill of one plated hole in the middle of that pad (a pad of the same number, 0.3 mm of copper round the hole)."""
+    back = [thru("3", 1.0 + pad[0] / 2, 0, "GND", pad[1], hole) if hole else PG.pad("3", 1.0 + pad[0] / 2, 0, "GND", *pad)]
+    back += [thru("3", 1.0 + pad[0] / 2, 0, "GND", thermal + 0.6, thermal)] if thermal else []
+    load = PG.fp("U2", 46, 15, [PG.pad("1", -3.6, 0, "VP", 6.0, 7.0)] + back)
     x1, y = 47 + pad[0], pad[1] / 2 + 0.6
     walls = keepout(46.6, 0.2, 59.8, 15 - y) + keepout(46.6, 15 + y, 59.8, 29.8) + keepout(x1 + 0.6, 15 - y, 59.8, 15 + y) if walled else ""
     c = cons({"VP": ("U1", {"U2": amps})})
     if declared:
         c["dcdrop"].append(dict({"net": "GND", "from": "U2", "current_a": amps}, **({"peak_a": peak[0], "peak_s": peak[1]} if peak else {})))
     return make(tmp_path, power("U1", 10, 15, "VP") + load + walls + more, (60, 30)), c
+
+
+def vias_only_in(room, far=5.0):
+    """Vias may stand nowhere within `far` of the box `room` (x0, y0, x1, y1) but inside it; copper may be everywhere."""
+    x0, y0, x1, y1 = room
+    boxes = [(x0 - far, y0 - far, x1 + far, y0), (x0 - far, y1, x1 + far, y1 + far), (x0 - far, y0, x0, y1), (x1, y0, x1 + far, y1)]
+    return "".join(keepout(*b, copper="allowed") for b in boxes)
+
+
+def two_returns(tmp_path, small=1.9, room=None, **kw):
+    """The board of returning() with a second, small load U5 beside it: each returns its own current through its own ground
+    pad, each declared in a row of its own.  `room`: the only box in which vias may stand round the ground pad of U5 (at 31.2, 11.1; 2.0 x 1.2 mm)."""
+    fence = vias_only_in(room) if room else ""
+    board, c = returning(tmp_path, more=power("U5", 28, 6, "VP") + fence, **kw)
+    amps = c["power"]["VP"]["max_current_ma"] / 1000
+    d = cons({"VP": ("U1", {"U2": amps, "U5": small})})
+    d["dcdrop"] += [r for r in c["dcdrop"] if r["net"] == "GND"] + [{"net": "GND", "from": "U5", "current_a": small}]
+    return board, d
 
 
 # ---- boards on which a plan can look good and the filled copper is not (the measurement has to say so) ----

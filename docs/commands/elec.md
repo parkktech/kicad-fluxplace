@@ -10,7 +10,9 @@ Changed: a `[[dcdrop]]` row on a ground net (`net = "GND"`, `from` = a part, `cu
 the current that returns through the pads of that part (and of `to`, where it is one part). The supply plan (`fluxplace/supplyplan.py`) stands
 the barrels this current asks beside those pads, down to the ground planes, and measures them like a supply; before, such a row gave a voltage
 drop budget only. `current_a = 0` says the current leaves through other pins and asks no barrel. The plan's report names every such row:
-`current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the ground planes`.
+`current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the ground planes, less what the plated holes
+of its own pads carry`. A plated hole in such a pad counts as one barrel of its own drill (0.3 mm: 0.8 A), not as a free way to every
+plane. A row on a ground with a negative `current_a`, or without a part in `from`, is not read as a return and the report warns.
 
 ## Ports and isolation ([KNOWLEDGE.md](../KNOWLEDGE.md) lessons 1-3)
 

@@ -65,13 +65,18 @@ Returns.  What comes back through the pads of a part on a ground is declared lik
 ground, `from` = the part (and `to`, where it is one part, the part the current leaves the board through), `current_a`, and
 for a short case `peak_a` with `peak_s` in the same row.  Before any supply is laid the engine stands the barrels this current
 asks beside those pads, down to the planes, with ground on the pads' layer between them (plan["returns"]: asked and standing);
-a pin through the board asks none.  The measurement then judges each return like a supply, from the planes through the barrels
+a plated hole in one of those pads counts as the barrel it is, by its own drill, and only the rest is asked.  Each part has its
+own count: a measured overload raises the ask of the part whose barrel it was found in, never above three times what its
+current asks, and a part fails on its barrels only where fewer stand than its own current asks or its own barrels measure
+above their limit.  The measurement then judges each return like a supply, from the planes through the barrels
 to the pads, under the name `GROUND@return` (with the seconds of its peak behind it): width and the current of every barrel.
-Barrels that do not all find room are a row in plan["fail"].  A return is never guessed: a part that takes more from the heavy
+Barrels that do not all find room are a row in plan["fail"]; a return that was not measured is reported as not checked.
+A return is never guessed: a part that takes more from the heavy
 supplies than it gives on, with pads on a ground and no such row, is named in plan["open_returns"] and in report(), and no
 barrel is sized for it; `current_a = 0` in its row says that its current leaves through other pins.
 A `[[dcdrop]]` row on a ground was read for its voltage drop only before; it now sizes barrels as well, and report() says so
-in the `current` line of that part (`its [[dcdrop]] row on GND sizes barrels to the ground planes`).
+in the `current` line of that part (`its [[dcdrop]] row on GND sizes barrels to the ground planes, less what the plated holes of its own pads carry`); a row on
+a ground that is not read as a return (negative current, no part named) is a WARN line.
 """
 import hashlib
 import math
@@ -235,7 +240,7 @@ def _terminals(board, cons, layers=None):
             doubts.append((name, f"the declared loads take {given:.2f} A together, above the {total:.2f} A of the supply: one of the figures is wrong"))
         drawn[net] = draws
     back, said = _returns(cons, word)
-    return rows + back, notes, {"currents": named + said, "doubts": doubts + _overfed(cons, rails, feeds, drawn, word),
+    return rows + back, notes, {"currents": named + said, "doubts": doubts + _overfed(cons, rails, feeds, drawn, word) + _unread_returns(cons, word),
                                 "open_returns": _open_returns(cons, (ctx or {}).get("b"), rails, feeds, drawn)}
 
 
@@ -267,8 +272,25 @@ def _returns(cons, word):
             rows.append(f"BACK {word.get(net, net)} {ref.replace(' ', '_')} {amps:.4f} {top if short else 0:.4f} {secs if short else 0:.4f}")
         said.append((word.get(net, net), f"{ref} returns {amps:g} A through its pads"
                      + (f", {top:g} A for {secs:g} s" if short and secs > 0 else ", its peak without peak_s: sized as a current that lasts" if short else "")
-                     + f": its [[dcdrop]] row on {net} " + ("sizes barrels to the ground planes" if amps > 0 else "asks no barrel")))
+                     + f": its [[dcdrop]] row on {net} " + ("sizes barrels to the ground planes, less what the plated holes of its own pads carry" if amps > 0 else "asks no barrel")))
     return rows, said
+
+
+def _unread_returns(cons, word):
+    """[(ground, text)] for every [[dcdrop]] row on a ground that gives a current and is still no return: a negative
+    current, or no one part it leaves through."""
+    from .autoroute import is_ground
+    out = []
+    for i, d in enumerate((cons or {}).get("dcdrop") or []):
+        amps = _number(d.get("current_a")) if isinstance(d, dict) else None
+        if amps is None or not is_ground(str(d.get("net") or "")):
+            continue
+        to = d["to"] if isinstance(d.get("to"), list) else [d.get("to")]
+        why = ("current_a is negative" if amps < 0 else
+               "" if d.get("from") or len(to) == 1 and to[0] else "it names no part the current leaves through (`from`, or one `to`)")
+        if why:
+            out.append((word.get(d["net"], d["net"]), f"[[dcdrop]] row {i + 1} on {d['net']} ({amps:g} A) is not read as a return: {why}; no barrel is sized for it"))
+    return out
 
 
 def _open_returns(cons, b, rails, feeds, drawn):
@@ -470,9 +492,12 @@ def read(path):
                 d = _fields(w[1:])
                 p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"]), "loose": int(d.get("loose", 0))})
             elif w[0] == "RETURN":
-                d = num(_fields(w[1:]), ("amps", "peak_a", "peak_s", "via_limit"))
+                d = num(_fields(w[1:]), ("amps", "peak_a", "peak_s", "via_limit", "held"))
                 p["returns"].append(dict(d, need=int(d["need"]), by_current=int(d["by_current"]), vias=int(d["vias"]), short=d["short"] == "1",
-                                         at=tuple(float(v) for v in d["at"].split(","))))
+                                         whole=int(d["whole"]), holes=int(d["holes"]),
+                                         at=tuple(float(v) for v in d["at"].split(",")), barrels=[]))
+            elif w[0] == "RVIA":
+                next(r for r in p["returns"] if (r["net"], r["part"]) == (w[1], w[2]))["barrels"].append((float(w[3]), float(w[4])))
             elif w[0] == "TIME":
                 p["secs"] = float(_fields(w[1:])["secs"])
     p["short"] = sorted(n for n, d in p["nets"].items() if d["short"])
@@ -708,7 +733,7 @@ def _return_groups(plan, nets=None):
     """{name: the returns of the plan measured under it}; only the names in `nets` when given."""
     groups = {}
     for r in (plan or {}).get("returns") or []:
-        if r["need"] and (nets is None or _return_name(r) in nets):
+        if r["why"] != "no_pad" and (nets is None or _return_name(r) in nets):
             groups.setdefault(_return_name(r), []).append(r)
     return groups
 
@@ -729,7 +754,7 @@ def _return_rows(name, rs, earth, names, planes, whole=True):
         if w[0] == "POLY" and w[2] in planes:
             filled.setdefault(w[2], []).append(_unflat(w[3:]))
     meets = lambda n, x, y: whole and n not in filled or any(_within(f[0], x, y) and not any(_within(h, x, y) for h in f[1:]) for f in filled.get(n, ()))    # noqa: E731
-    for i, w in enumerate(r.split() for r in earth):
+    for i, w in enumerate(_holes_as_barrels(earth, {r["part"]: r.get("layer") for r in rs}, names)):
         if w[0] in ("POLY", "SEG") and w[2] not in planes or w[0] == "PAD" and w[2] in parts:
             body.append(" ".join([w[0], name] + w[2:]))
         elif w[0] == "VIA":
@@ -739,6 +764,28 @@ def _return_rows(name, rs, earth, names, planes, whole=True):
             body += [f"PAD {name} PLANE v{i}.{i} {n} 0.0000 {x:.4f} {y:.4f} {ring}"
                      for n in names[names.index(w[6]):names.index(w[7]) + 1] if n in planes and meets(n, x, y)]
     return [f"NET {name} {sum(r['amps'] for r in rs):.4f}"], ends + body
+
+
+HOLE_LAND = 0.3                                           # the copper round a pad's hole that counts as its barrel's land, mm
+
+
+def _holes_as_barrels(earth, sides, names):
+    """The words of the ground rows `earth` with every pad that has a plated hole, of a part in `sides` ({part: the layer
+    its return leaves it on}), turned into what it is for that current: a pad without hole on that layer, its copper on the
+    other layers, and one barrel of the hole's own drill between them.  Otherwise a pin would join all its layers for free."""
+    out, seen = [], set()
+    rows = [r.split() for r in earth]
+    for w in rows:
+        if w[0] != "PAD" or w[2] not in sides or float(w[5]) <= 0:
+            out.append(w)
+            continue
+        out.append(w[:5] + ["0.0000"] + w[6:] if w[4] == sides[w[2]] else ["POLY", w[1], w[4]] + w[8:])
+        if (w[2], w[6], w[7]) not in seen:
+            seen.add((w[2], w[6], w[7]))
+            on = {v[4] for v in rows if v[0] == "PAD" and v[2:4] == w[2:4] and v[6:8] == w[6:8]}
+            through = [n for n in names if n in on]
+            out.append(["VIA", w[1], w[6], w[7], f"{float(w[5]) + HOLE_LAND:.4f}", w[5], through[0], through[-1]])
+    return out
 
 
 def _unflat(words):
@@ -778,7 +825,7 @@ def judge(board, cons, work, plan=None, nets=None):
 
 
 def _measured(path):
-    text = ("net", "loads", "why", "layer", "at", "via_at")
+    text = ("net", "loads", "why", "layer", "at", "via_at", "above")
     out = {}
     with open(path) as f:
         for w in (line.split() for line in f):
@@ -786,6 +833,7 @@ def _measured(path):
                 d = {k: (v if k in text else float(v)) for k, v in _fields(w[1:]).items()}
                 d["met"] = d["met"] == 1
                 if w[0] == "MNET":
+                    d["above"] = [tuple(float(v) for v in a.split(",")) for a in d.get("above", "").split(";") if a]
                     out.setdefault(d["net"], {"sets": []}).update(d)
                 else:
                     d["loads"] = d["loads"].split(",")
@@ -918,18 +966,43 @@ def _ground_verdict(p, before, after):
     return rows, fail + _return_fails(p)
 
 
-def _asked(r):
-    """The barrels a return asks, in words: by its current, and where the measurement found them sharing it unevenly, by that."""
-    return f"{r['by_current']} barrels" + (f" by its current, {r['need']} as they measured to share it," if r["need"] > r["by_current"] else "")
+def _held(r):
+    """What the plated holes of a return's own pads are counted for, in words."""
+    return f", the {r['holes']} plated hole(s) of its pads counted as {r['held']:.1f} of the {r['whole']} barrels its current asks" if r["holes"] else ""
+
+
+def _asked(r, said=False):
+    """The barrels a return asks, in words: by its current (named where `said`, or where there is a second number), and where
+    the measurement found them sharing it unevenly, by that."""
+    more = r["need"] > r["by_current"]
+    return f"{r['by_current']} barrels" + (" by its current" if said or more else "") + (f", {r['need']} as they measured to share it," if more else "")
+
+
+def _overload(p, r):
+    """The most a barrel of the return `r` measured above its limit, as a factor (1.0: none above); None where the return was
+    not measured.  A barrel above its limit counts for the return whose barrels or pads it stands nearest to."""
+    m = (p.get("measured") or {}).get(_return_name(r))
+    if not m or "via_limit" not in m:
+        return None
+    rs = _return_groups(p)[_return_name(r)]
+    far = lambda q, x, y: min(math.hypot(x - a, y - b) for a, b in [q["at"]] + q["barrels"])      # noqa: E731
+    mine = [i / limit for x, y, i, limit in m.get("above") or [] if min(rs, key=lambda q: (far(q, x, y), q["part"])) is r]
+    return max([1.0] + mine)
+
+
+def _return_short(p, r):
+    """Whether the return `r` fails on its barrels: fewer stand than its current asks, or fewer than a measurement asked on
+    top while its barrels still measure above their limit (or were not measured)."""
+    return r["vias"] < r["by_current"] or r["short"] and (_overload(p, r) or 2.0) > 1.0
 
 
 def _return_fails(p):
-    """A FAIL finding for every return whose barrels did not all find room beside its pads."""
+    """A FAIL finding for every return whose barrels did not all find room beside its pads (see _return_short)."""
     return [{"kind": "return_short", "layer": r["layer"], "nets": [r["net"]], "limit": r["need"], "value": r["vias"], "at": r["at"],
              "text": f"{r['amps']:g} A return through the pads of {r['part']} on {r['net']}"
                      + (f" ({r['peak_a']:g} A for {r['peak_s']:g} s)" if r["peak_a"] > r["amps"] else "")
-                     + f": {_asked(r)} to the planes are asked beside them on {r['layer']}, {r['vias']} find room"}
-            for r in p.get("returns") or [] if r["short"]]
+                     + f": {_asked(r, True)} to the planes are asked beside them on {r['layer']}, {r['vias']} find room"}
+            for r in p.get("returns") or [] if _return_short(p, r)]
 
 
 STEP_MM = 0.25                                            # a pair's way is looked at every so far
@@ -1015,12 +1088,17 @@ def report(p):
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
     for r in p.get("returns") or []:
         lines.append(f"return {r['part']}: {r['amps']:g} A to {r['net']}" + (f", peak {r['peak_a']:g} A for {r['peak_s']:g} s" if r["peak_a"] > r["amps"] else "")
-                     + (f", {_asked(r)} asked beside its pads on {r['layer']}, {r['vias']} stand" + (" SHORT" if r["short"] else "")
-                        if r["why"] == "-" else ", its pins go through the board to every plane: no barrel asked" if r["why"] == "hole" else ", no pad there"))
+                     + (_held(r) + (f", {_asked(r)} asked beside its pads on {r['layer']}, {r['vias']} stand" if r["need"] else ", no barrel asked beside them")
+                        + (" SHORT" if _return_short(p, r) else "") if r["why"] == "-" else ", no pad there"))
+    for name, rs in sorted(_return_groups(p).items()):
+        if p.get("measured") is not None and name not in p["measured"]:
+            lines.append(f"returns to {rs[0]['net']}: NOT CHECKED ({', '.join(sorted(r['part'] for r in rs))}): their barrels and copper were not measured")
     for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
         ground, turned, secs = net.partition(RETURN)
         lines += [f"returns to {ground}{' with a peak of ' + secs[:-1] + ' s' if secs else ''}:" if turned else f"supply {net}: nothing planned",
                   f"  measured on the copper: {_verdict(p['measured'][net])}"]
+        if turned and not p["measured"][net]["met"] and not p["measured"][net].get("via_limit"):
+            lines.append(f"  no barrel of these returns ends on a plane of {ground}: no plane layer holds this ground where they stand")
     lines += [f"open return {net}: {text}" for net, text in p.get("open_returns") or []]
     lines += [f"current {net}: {text}" for net, text in p.get("currents") or []]
     lines += [f"WARN {net}: {text}" for net, text in p.get("doubts") or []]
@@ -1125,22 +1203,29 @@ WIDEST = 3.0                                              # and never for more t
 
 
 def _ask_rows(asks):
-    wider, tight = (asks or {}).get("wider") or {}, (asks or {}).get("tight") or {}
-    return [f"WIDER {n} {part} {f:.4f}" for (n, part), f in sorted(wider.items())] + [f"TIGHT {n} {f:.4f}" for n, f in sorted(tight.items())]
+    wider, tight, back = ((asks or {}).get(k) or {} for k in ("wider", "tight", "back"))
+    return ([f"WIDER {n} {part} {f:.4f}" for (n, part), f in sorted(wider.items())] + [f"TIGHT {n} {f:.4f}" for n, f in sorted(tight.items())]
+            + [f"TIGHT {n}{RETURN} {part} {f:.4f}" for (n, part), f in sorted(back.items())])
 
 
 def asks(p):
     """What the measurement of the laid plan `p` asks of the next plan, on top of what `p` was asked:
-    {"wider": {(net, part): factor}, "tight": {net: factor}}.  wider: the branch that ends at `part` has to reach its need times
-    the factor, because the fill kept only so much of what the plan reached; tight: the vias of the supply are counted for a
-    limit that many times lower, because the barrels measured share the current worse than planned.  A load that measures
+    {"wider": {(net, part): factor}, "tight": {net: factor}, and where a return is asked more, "back": {(ground, part): factor}}.  wider: the branch that ends at
+    `part` has to reach its need times the factor, because the fill kept only so much of what the plan reached; tight: the vias
+    of the supply are counted for a limit that many times lower, because the barrels measured share the current worse than
+    planned; back: the same for the return of one part, counted from the barrels that stand for it and the holes of its pads
+    (a return is asked in whole barrels, so each ask is at least one more) and never above WIDEST times what its current asks.  A load that measures
     short alone while other loads hang behind it has no branch of its own: the branch that ends at it is asked."""
-    wider, tight = dict(p["asks"]["wider"]), dict(p["asks"]["tight"])
+    wider, tight, back = dict(p["asks"]["wider"]), dict(p["asks"]["tight"]), dict(p["asks"].get("back") or {})
+    for r in (r for rs in _return_groups(p).values() for r in rs):
+        over, key = _overload(p, r) or 1.0, (r["net"], r["part"])
+        if over > 1.0 and r["vias"] >= r["by_current"]:               # fewer than its current asks stand: asking more gains nothing
+            back[key] = round(min(WIDEST, max(back.get(key, 1.0), (r["vias"] + r["held"]) / r["whole"]) * over * LOST), 4)
     ends = {(e["net"],) + tuple(sorted(loads)): e for e, loads in _behind(p)}
     into = {(e["net"], e["to"]): e for e, _ in _behind(p)}
     for net, m in (p.get("measured") or {}).items():
-        if m.get("via_over") and m.get("via_limit"):
-            tight[net] = round(max(tight.get(net, 1.0), _standing(p, net)) * m["via_max"] / m["via_limit"] * LOST, 4)
+        if m.get("via_over") and m.get("via_limit") and RETURN not in net:
+            tight[net] = round(tight.get(net, 1.0) * m["via_max"] / m["via_limit"] * LOST, 4)
         for s in (s for s in m["sets"] if s["reached_mm"] < s["need_mm"]):
             e, had = ends.get((net,) + tuple(sorted(s["loads"]))), None
             if e:
@@ -1150,14 +1235,7 @@ def asks(p):
             if e:
                 lost = had / max(s["reached_mm"], had / WIDEST)
                 wider[(net, e["to"])] = round(min(WIDEST, max(wider.get((net, e["to"]), 1.0), lost * LOST)), 4)
-    return {"wider": wider, "tight": tight}
-
-
-def _standing(p, name):
-    """How many times the barrels its current asks stand for the returns measured as `name` (1 for a supply): a return is asked
-    in whole barrels, so the next ask counts from those that stand and is always at least one more."""
-    rs = _return_groups(p).get(name) or []
-    return max([r["vias"] / r["by_current"] for r in rs if r["by_current"]] or [1.0])
+    return {"wider": wider, "tight": tight, **({"back": back} if back else {})}
 
 
 def lack(p):

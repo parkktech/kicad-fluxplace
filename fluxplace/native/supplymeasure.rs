@@ -23,7 +23,7 @@
 //! Rows in:  RULE rise plating thickness [smallest gap] | LAYER name oz inner | NET name amps | PEAK net amps secs | SRC net part |
 //!           LOAD net part amps|? [its own peak] | SET net part,part | POLY net layer rings (n x y ..).. | SEG net layer x0 y0 x1 y1 width |
 //!           VIA net x y diameter drill top bottom | PAD net part key layer drill x y rings (n x y ..)..
-//! Rows out: MSET (one per set), MNET (one per supply), TIME (per supply and in all; the only rows that differ between runs).
+//! Rows out: MSET (one per set), MNET (one per supply; `above` = x,y,amps,limit of every barrel above its limit), TIME (per supply and in all; the only rows that differ between runs).
 use std::{collections::HashMap, env, fmt::Write as _, fs, time::Instant};
 
 const RHO: f64 = 1.72e-5;       // ohm mm, copper at 20 C
@@ -651,7 +651,7 @@ fn potentials(n: usize, edges: &[(u32, u32, f64)], draw: &[f64]) -> Vec<f64> {
     }
     x
 }
-struct Shared { most: f64, limit: f64, over: usize, at: P }
+struct Shared { most: f64, limit: f64, over: usize, at: P, above: Vec<(P, f64, f64)> }
 /// The barrel currents with every load drawing: ideal joints become one node, copper conducts cell to cell along the two axes.
 fn sharing(q: &Input, n: &Net, m: &Model, case: &Case) -> Shared {
     let g = &m.g;
@@ -682,12 +682,13 @@ fn sharing(q: &Input, n: &Net, m: &Model, case: &Case) -> Shared {
     let local: Vec<(u32, u32, f64)> = edges.iter().filter(|e| index[e.0 as usize] != NIL && index[e.1 as usize] != NIL).map(|e| (index[e.0 as usize], index[e.1 as usize], e.2)).collect();
     let x = if m.barrels.is_empty() { vec![0.; count + 1] } else { potentials(count, &local, &draw) };
     let volt = |node: u32| x[index[node as usize] as usize];
-    let mut s = Shared { most: 0., limit: 0., over: 0, at: [0.; 2] };
+    let mut s = Shared { most: 0., limit: 0., over: 0, at: [0.; 2], above: vec![] };
     let mut last = [f64::NAN; 2];                                   // a via with several barrels above the limit is one via
     for (b, e) in m.barrels.iter().zip(&edges[first..]) {
         if index[e.0 as usize] == NIL || index[e.1 as usize] == NIL { continue }
         let (i, limit) = ((e.2 * (volt(e.0) - volt(e.1))).abs(), via_cap(b.drill, q.plate, q.rise, case));
-        if i > limit * 1.001 && b.at != last { s.over += 1; last = b.at }
+        if i > limit * 1.001 && b.at != last { s.over += 1; last = b.at; s.above.push((b.at, i, limit)) }
+        else if i > limit * 1.001 && i > s.above.last().map_or(0., |a| a.1) { *s.above.last_mut().unwrap() = (b.at, i, limit) }
         if s.limit == 0. || i / limit > s.most / s.limit { s.most = i; s.limit = limit; s.at = b.at }
     }
     s
@@ -786,8 +787,10 @@ fn rows(q: &Input, n: &Net, r: &Ready, got: &[&(Answer, f64)], out: &mut String)
     let (whole, s) = (case_of(n, &r.m.known), shared.expect("every supply is asked for its sharing"));
     let unknown = n.loads.iter().any(|l| l.1.is_none());
     let why = if short > 0 { "width" } else if s.over > 0 { "vias" } else if unknown { "unknown_load" } else { "ok" };
-    let _ = writeln!(out, "MNET net={} amps={:.3} carried={:.3} met={} why={why} rule_c={:.1} cell={:.3} cells={} via_max={:.3} via_limit={:.3} via_over={} via_at={:.2},{:.2}",
-                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, q.rise, r.grid.h, r.cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1]);
+    let above: Vec<String> = s.above.iter().map(|(at, i, limit)| format!("{:.4},{:.4},{:.3},{:.3}", at[0], at[1], i, limit)).collect();
+    let _ = writeln!(out, "MNET net={} amps={:.3} carried={:.3} met={} why={why} rule_c={:.1} cell={:.3} cells={} via_max={:.3} via_limit={:.3} via_over={} via_at={:.2},{:.2}{}",
+                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, q.rise, r.grid.h, r.cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1],
+                     if above.is_empty() { String::new() } else { format!(" above={}", above.join(";")) });
     let _ = writeln!(out, "TIME net={} secs={:.2}", n.name, r.secs + got.iter().map(|g| g.1).sum::<f64>());
 }
 
