@@ -658,3 +658,28 @@ def test_a_copy_that_ends_in_the_middle_leaves_the_board_that_was_there(tmp_path
     with pytest.raises(OSError):
         LP.Files(str(tmp_path / "w")).save(str(src), str(dst))
     assert dst.read_text() == "OLD BOARD" and sorted(os.listdir(tmp_path)) == ["a.kicad_pcb", "b.kicad_pcb", "w"]
+
+
+def test_another_spec_starts_the_run_again_in_both_flows(tmp_path):
+    """The placement rules are judged with the spec: a run that did not pass is not continued under another one."""
+    place, route, c = tmp_path / "p", tmp_path / "r", cons(60)
+    place.mkdir(), route.mkdir()
+    b, stays = TA.crossing(route), L.finding("electrical", "RESISTANCE", hard=True, nets=["A"], limit=1.0, value=2.0)
+
+    def pieces(*a):
+        p = without_signoff(*a)
+        return p._replace(checks=p.checks + [L.Check("signoff", lambda board, scope: {"findings": [stays], "scope": None, "not_checked": []})], repairs=[])
+
+    def routed(spec):
+        log = []
+        assert LP.command(b, str(route / "out.kicad_pcb"), c, pieces=pieces, log=log.append, spec=spec) == 1
+        return any("continuing" in ln for ln in log)
+    assert [routed({"blocks": 1}), routed({"blocks": 1}), routed({"blocks": 2})] == [False, True, False]
+    b, c = close_parts(place), dict(c, placement={"fixed": ["R1", "R2"]})
+
+    def placed(spec):
+        log = []
+        assert LP.stage_step(b, c, log=log.append, spec=spec)["state"] == L.EXHAUSTED
+        return any("continuing" in ln for ln in log)
+    assert [placed({"blocks": 1}), placed({"blocks": 1}), placed({"blocks": 2})] == [False, True, False]
+    assert LP._input(b, c, spec={"blocks": 1}) == LP._input(b, c, spec={"blocks": 1}) != LP._input(b, c, spec={"blocks": 2}) != LP._input(b, c)

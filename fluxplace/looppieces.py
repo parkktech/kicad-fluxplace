@@ -882,13 +882,14 @@ def placing(cons, files, origin, budget):
 
 # ----------------------------------------------------------------------------------------------------------------- command
 
-def _input(board, cons, project=None):
-    """What a run is started from: the board, the project and rules files beside it (or beside `project`) and the constraints but
-    the time and the threads, which never change a result.  A stored state of other rules is not continued."""
+def _input(board, cons, project=None, spec=None):
+    """What a run is started from: the board, the project and rules files beside it (or beside `project`), the spec the placement
+    rules are judged with and the constraints but the time and the threads, which never change a result.  A stored state of other
+    rules is not continued."""
     c = copy.deepcopy(cons)
     for k in ("seconds", "threads"):
         c.get("flow", {}).get("loop", {}).pop(k, None)
-    h = hashlib.sha1(json.dumps(c, sort_keys=True, default=str).encode())
+    h = hashlib.sha1(json.dumps([c, spec], sort_keys=True, default=str).encode())
     for p in [board] + [os.path.splitext(project or board)[0] + ext for ext in SIDECARS]:
         h.update(p[-10:].encode())
         if os.path.exists(p):
@@ -958,7 +959,7 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
     files, budget = Files(stem + ".loop", spec), Budget(cfg.get("seconds", 600))
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)
-    rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons))
+    rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons, spec=spec))
     files.save(rec["board"], out)
     for name in ("learned", "escapes"):
         with open(os.path.join(files.work, name + ".json"), "w") as f:
@@ -995,7 +996,7 @@ def stage_step(board, cons, project=None, log=None, spec=None):
         return p
     lp = L.Loop(placing(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "place-state.json")), log=log, notes=files.held)
-    rec = lp.run(start, input=_input(board, cons, project))
+    rec = lp.run(start, input=_input(board, cons, project, spec))
     _name_locks(files, rec)
     if files.digest(rec["board"]) != files.digest(board):
         put(rec["board"], board, sidecars=board)                     # the board alone: its project file is the user's
