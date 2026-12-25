@@ -923,3 +923,14 @@ def test_a_copy_of_the_inputs_own_project_beside_the_result_is_the_inputs_and_st
     assert code == 0 and rec["state"] == L.PASSED and len(work["board"]["design_settings"]["rules"]) > len(json.loads(own)["board"]["design_settings"]["rules"])
     assert "moved to" not in capsys.readouterr().out and (tmp_path / "out.kicad_pro").read_text() == own
     assert not [p.name for p in tmp_path.iterdir() if ".old" in p.name] and faults(out) == []
+
+
+def test_a_board_name_with_a_dot_in_it_keeps_the_same_project_beside_the_result(tmp_path):
+    src, dst = tmp_path / "demo.rev1.kicad_pcb", tmp_path / "out.rev1.kicad_pcb"
+    src.write_text("(kicad_pcb)")
+    doc = {"board": {"design_settings": {"rules": {"min_clearance": 0.13}}}, "net_settings": {"classes": []}}
+    (tmp_path / "demo.rev1.kicad_pro").write_text(json.dumps(doc))
+    mine = json.dumps(dict(doc, text_variables={"MINE": "1"}))                       # the same rules and something of the user's
+    (tmp_path / "out.rev1.kicad_pro").write_text(mine)
+    LP.put(str(src), str(dst))
+    assert dst.read_text() == "(kicad_pcb)" and (tmp_path / "out.rev1.kicad_pro").read_text() == mine

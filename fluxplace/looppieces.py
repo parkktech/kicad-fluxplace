@@ -202,7 +202,7 @@ def put(src, dst, sidecars=None, origin=None):
     rules, or those of the board `origin`, stays as it is: what else it holds is not ours to replace."""
     s, d = os.path.splitext(sidecars or src)[0], os.path.splitext(dst)[0]
     pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS
-                            if os.path.exists(s + ext) and not (os.path.exists(d + ext) and _inputs(d + ext, ext, s, origin))]
+                            if os.path.exists(s + ext) and not (os.path.exists(d + ext) and _inputs(d + ext, ext, sidecars or src, origin))]
     for a, b in pairs:
         if os.path.abspath(a) == os.path.abspath(b):
             continue
