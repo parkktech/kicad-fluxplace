@@ -64,6 +64,26 @@ when its pads are where they were and its cells are still free, the others are l
 One two-pad part moved 3 mm on the test circuit: its two nets and at most four others laid again, under a third of the work. No stage
 writes them to a file yet.
 
+**Neatness: `[flow.fastplace] tidy = 0`** (the default; a number = weighted mm a part may cost for it; `false` = off). It comes after
+every other rule and has its own figures. *Rows:* parts of one size, face and direction that already stand in a row go on one centre line
+at an even pitch. *Circuits that repeat:* a chip with the same small parts on the same pins, found more than once (a small part belongs to
+the only such chip on one of its nets, or to the chip whose pin it supports), is searched a second time from the same start with those
+circuits tied together: a block moves and turns as one, a small part moves alike in every block, and a block with a held part is the
+model. That second result replaces the free one only when it breaks no rule more and its price is not above the free price plus the
+allowance. A move for a row is taken under the same condition. The allowance is `tidy` times the free share of the part's face, so on a
+full board wire length and trace room decide alone, and with 0 nothing is ever paid: the free search is the same, move for move, with and
+without the rule. Held parts do not move; a capacitor's place at its pin is in the price like every rule. Report per start (engine log,
+`neat` in the result and in the stage record, one line for the placement taken): parts on a line with a neighbour (same face, within three
+lengths + 3 mm, a centre line or a courtyard edge in common), parts in a row of like parts, repeated circuits placed alike.
+Measured with `tidy = 0` against off, same seeds and moves, 8 starts each, every start routed (all 0 faults, 0 width misses, before and
+after): mesh of 64 synthetic parts: in a row 8 to 27 -> 17 to 35 parts, price never higher, vias 453 -> 439, routed length 3309 -> 3321 mm;
+150 parts: in a row 11 to 44 -> 30 to 82, vias 1138 -> 1125, length 8597 -> 8592 mm; one circuit 8 times (57 parts): the tied result taken
+in 2 of 8 starts (price 2 and 10 % lower there), 6 of 6 blocks alike in those, vias 379 -> 355, length 2295 -> 2277 mm. `tidy = 0.5`
+bought a few more rows for up to 5.5 % price and 4 % routed length in single starts, which is why the default gives nothing. Limits: the
+tied search needs as many moves as the free one and every move of a small part is a move in each block, so a board with repeated circuits
+is searched about four times as long (8 blocks: 49 -> 208 s for 8 starts on a loaded machine; without repeated circuits only the row pass, 112 -> 119 s at 150 parts); of 8 equal chips 6 were one family because the
+support export had given two capacitors to one chip; rows are only straightened, never formed from scattered parts.
+
 **Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
 whole-board router (`[flow.autoroute]`) is the judge. Candidates = weights (`plain`, `uncrossed` = crossed connections cost wire, `open` = more channel
 and pin escape room, `tight` = less) x beginnings (`board` = the board as it is, `fresh` = every free part scattered, `spring` = the free parts laid out by their nets and the room on each

@@ -1,6 +1,6 @@
 // fastplace: simulated annealing of a whole placement (position, 90 degree turns, side) on both faces of a board.
 //
-// usage: fastplace IN OUT starts=8 threads=4 moves=4000000 seed=1 cap=120 plan=0 jam=0
+// usage: fastplace IN OUT starts=8 threads=4 moves=4000000 seed=1 cap=120 plan=0 jam=0 tidy=-1
 // IN is a text file written by fluxplace/fastplace.py (one record per line, see `read`); OUT lists every start, cheapest first.
 //
 // Overlaps are priced, not forbidden, while the search is warm: on a full board two parts can only trade places through each other.
@@ -15,7 +15,14 @@
 // With `plan=CELLS` (and a PLAN record) the traces of every start's placement are laid on a grid of one track pitch, over all signal
 // layers, with vias: nets that collide are laid again at a rising price until none collides, the faults fall no more, or CELLS cells
 // were looked at.  The best round is kept and measured as real copper by a separate check (`exact`).  The plan changes no placement.
-use std::collections::HashSet;
+//
+// With `tidy=MM` (0 or more) neatness is a rule of its own, after all the others.  Like parts that stand in a row go on one line
+// at an even pitch, each move only where it breaks no rule and costs at most MM per part, less where the board is full.  A board
+// with circuits that repeat (a chip with the same small parts on the same pins, more than once) is searched a second time from
+// the same start with those circuits tied to one arrangement: a block moves as one, a small part moves alike in every block.
+// That result is taken only when it breaks no rule more and is no dearer than the free one plus the same allowance; the free
+// search is the same, move for move, with and without.  The figures of neatness are written for every start (NEAT).
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -154,6 +161,7 @@ struct Board {
     wire: Option<Wire>,  // PLAN record: the rules the trace planner lays by
     taps: Vec<usize>,    // TAP records: pads that reach their net through a via
     laid: Vec<Drawn>,    // LAID records: the traces of an earlier plan, to begin the next one from
+    families: Vec<Vec<Block>>, // the circuits that repeat, see `families`
     starts: Vec<(u8, Tune)>, // START records: 0 = improve the input, 1 = warm, 2 = scattered, 3 = spring
     edges: Vec<(usize, usize, usize)>, // the straight connections of the small signal nets: pad, pad, net
     bin: f64,
@@ -163,6 +171,23 @@ struct Board {
     share: f64, // part of a cell's width that tracks in one direction can use on one layer
     nx: usize,
     ny: usize,
+}
+
+/// A family of circuits that repeat, given one arrangement: each block moves as one, and a small part moves in all of them alike.
+#[derive(Clone)]
+struct Tie {
+    chips: Vec<usize>,      // per block
+    slots: Vec<Vec<usize>>, // per seat of the arrangement: the small part that has it in each block
+}
+
+/// A pose turned about the origin of `h` (`turn` 0 and 1: a quarter turn one way and the other; else none), then shifted.
+fn swung(h: Pose, q: Pose, turn: usize, dx: f64, dy: f64) -> Pose {
+    let (x, y, t) = match turn {
+        0 => (q.y - h.y, h.x - q.x, 1),
+        1 => (h.y - q.y, q.x - h.x, 3),
+        _ => (q.x - h.x, q.y - h.y, 0),
+    };
+    Pose { x: h.x + x + dx, y: h.y + y + dy, turn: (q.turn + t) & 3, flip: q.flip }
 }
 
 /// Where a part stands: origin, quarter turns after the optional flip, and whether it changed side.
@@ -376,6 +401,8 @@ struct State<'a> {
     groups: Vec<usize>, // the groups a step touched
     whole: Vec<u32>,    // per group: the step that counts it from scratch
     again: Vec<usize>,  // those groups
+    ties: Vec<Tie>,     // the families of circuits that repeat and were given one arrangement
+    tied: Vec<Option<(usize, usize, usize)>>, // per part: its tie, its block there, and its seat in the arrangement (`CHIP`: the chip)
 }
 
 impl<'a> State<'a> {
@@ -423,6 +450,8 @@ impl<'a> State<'a> {
             groups: vec![],
             whole: vec![0; b.groups.len()],
             again: vec![],
+            ties: vec![],
+            tied: vec![None; n],
         };
         for i in 0..n {
             s.put(i, pose[i]);
@@ -1275,6 +1304,12 @@ impl<'a> State<'a> {
         moves.clear();
         let pool = if self.focus.is_empty() { &b.movable } else { &self.focus };
         let i = pool[rng.below(pool.len())];
+        if let Some((t, u, k)) = self.tied[i] {
+            if k == CHIP || rng.below(2) == 0 {
+                self.rigid(t, u, rng, span, moves);
+                return;
+            }
+        }
         let (p, kind) = (self.pose[i], rng.below(100));
         if kind < 10 {
             // two parts trade places
@@ -1314,18 +1349,103 @@ impl<'a> State<'a> {
             let (h, turn) = (self.pose[c[0]], rng.below(3));
             let (dx, dy) = (rng.spread(span), rng.spread(span));
             for &k in c {
-                let q = self.pose[k];
-                let (x, y, t) = match turn {
-                    0 => (q.y - h.y, h.x - q.x, 1),
-                    1 => (h.y - q.y, q.x - h.x, 3),
-                    _ => (q.x - h.x, q.y - h.y, 0),
-                };
-                moves.push((k, self.snap(Pose { x: h.x + x + dx, y: h.y + y + dy, turn: (q.turn + t) & 3, flip: q.flip })));
+                moves.push((k, self.snap(swung(h, self.pose[k], turn, dx, dy))));
             }
         } else {
             let q = Pose { x: p.x + rng.spread(span), y: p.y + rng.spread(span), ..p };
             moves.push((i, self.snap(q)));
         }
+        if !self.ties.is_empty() && moves.iter().any(|m| self.tied[m.0].is_some()) {
+            match self.echoed(moves) {
+                Some(v) => *moves = v,
+                None => moves.clear(),
+            }
+        }
+    }
+
+    /// The blocks that move as one from now on.
+    fn tie(&mut self, ties: Vec<Tie>) {
+        self.tied = vec![None; self.b.parts.len()];
+        for (t, tie) in ties.iter().enumerate() {
+            for (u, &c) in tie.chips.iter().enumerate() {
+                self.tied[c] = Some((t, u, CHIP));
+                for (k, slot) in tie.slots.iter().enumerate() {
+                    self.tied[slot[u]] = Some((t, u, k));
+                }
+            }
+        }
+        self.ties = ties;
+    }
+
+    /// A block of a tie as one: shifted by whole steps of the grid, sometimes turned about its chip.  Not when a part of it is held.
+    fn rigid(&self, t: usize, u: usize, rng: &mut Rng, span: f64, moves: &mut Vec<(usize, Pose)>) {
+        let (tie, g) = (&self.ties[t], self.b.grid);
+        let (h, turn) = (self.pose[tie.chips[u]], rng.below(4));
+        let (dx, dy) = ((rng.spread(span) / g).round() * g, (rng.spread(span) / g).round() * g);
+        let all = || std::iter::once(tie.chips[u]).chain(tie.slots.iter().map(|s| s[u]));
+        if all().any(|k| self.b.parts[k].fixed) {
+            return;
+        }
+        for k in all() {
+            moves.push((k, self.snap(swung(h, self.pose[k], turn, dx, dy))));
+        }
+    }
+
+    /// A plan of moves with what the ties add to it: a chip that shifts takes its block along, and a small part of a tied
+    /// block moves in every block of its family alike.  Nothing when a tie forbids the plan: a chip would turn alone, a part
+    /// that is held would have to follow, or two moves want one part in two places.
+    fn echoed(&self, moves: &[(usize, Pose)]) -> Option<Vec<(usize, Pose)>> {
+        let b = self.b;
+        let same = |p: Pose, q: Pose| (p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6 && p.turn == q.turn && p.flip == q.flip;
+        let put = |out: &mut Vec<(usize, Pose)>, i: usize, q: Pose| match out.iter().find(|m| m.0 == i) {
+            Some(m) => same(m.1, q),
+            None if b.parts[i].fixed => same(self.pose[i], q),
+            None => {
+                out.push((i, q));
+                true
+            }
+        };
+        let (mut out, mut gone) = (vec![], vec![]);
+        for &(i, q) in moves {
+            if let Some((t, u, CHIP)) = self.tied[i] {
+                let now = self.pose[i];
+                if q.turn != now.turn || q.flip != now.flip || !put(&mut out, i, q) {
+                    return None;
+                }
+                for slot in &self.ties[t].slots {
+                    let p = self.pose[slot[u]];
+                    if !put(&mut out, slot[u], Pose { x: p.x + q.x - now.x, y: p.y + q.y - now.y, ..p }) {
+                        return None;
+                    }
+                }
+                gone.push(t);
+            }
+        }
+        for &(i, q) in moves {
+            match self.tied[i] {
+                Some((_, _, CHIP)) => {}
+                Some((t, u, k)) => {
+                    let tie = &self.ties[t];
+                    if gone.contains(&t) || !put(&mut out, i, q) {
+                        return None;
+                    }
+                    for v in (0..tie.chips.len()).filter(|&v| v != u) {
+                        let (j, m) = (tie.slots[k][v], twin(self, tie.chips[u], tie.chips[v])?);
+                        let to = seat(self, m, tie.chips[u], tie.chips[v], i, q, j)?;
+                        if (to.flip != self.pose[j].flip && !b.parts[j].can_flip) || !put(&mut out, j, to) {
+                            return None;
+                        }
+                    }
+                }
+                None => {
+                    if !put(&mut out, i, q) {
+                        return None;
+                    }
+                }
+            }
+        }
+        out.retain(|m| !same(self.pose[m.0], m.1));
+        Some(out)
     }
 
     /// Where a plan of traces jammed (`hot`: x, y, weight) the cell is counted as full and `push` of its room more for each
@@ -2562,6 +2682,522 @@ impl<'a> Planner<'a> {
     }
 }
 
+// ---- neatness: like parts on common lines at an even pitch, and circuits that repeat placed alike ----
+
+const ON: f64 = 0.03; // mm: two centre lines or edges closer than this are one line
+const REACH: f64 = 3.0; // lengths of a part along a row: like parts farther apart are not one row
+const CHIP: usize = usize::MAX; // the seat of a block's chip
+const MODELS: usize = 8; // blocks of a family that are tried as the model for the others
+
+/// A chip with the small parts that hang on its pins.  The blocks of one family are the same small parts on the same pins of the
+/// same chip: one circuit that repeats.
+struct Block {
+    chip: usize,
+    parts: Vec<(u64, usize)>, // what a small part is and where it hangs, and the part
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 29)
+}
+
+fn centre(r: &Rect) -> (f64, f64) {
+    ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0)
+}
+
+/// What a part is, however it is turned: its number of pads, its size and how far its pads lie from the first one.
+fn shape(b: &Board, i: usize) -> u64 {
+    let (q, r) = (&b.parts[i], |v: f64| (v * 100.0).round() as i64 as u64);
+    let (w, h) = (q.court[2] - q.court[0], q.court[3] - q.court[1]);
+    let first = q.pads.first().map_or((0.0, 0.0), |&p| (b.pads[p].x, b.pads[p].y));
+    let k = mix(mix(q.pads.len() as u64, r(w.max(h))), r(w.min(h)));
+    q.pads.iter().fold(k, |k, &p| mix(k, r((b.pads[p].x - first.0).hypot(b.pads[p].y - first.1))))
+}
+
+/// The circuits that repeat.  A chip is a part of more than two pads of which the board has several; a small part (one or two pads)
+/// hangs on the chip that is the only chip of one of its nets or that a LINK names, or on a small part that hangs there already.
+/// Between two chips it goes to the one with fewer pads, then to the one it meets at the lower pin.
+fn families(b: &Board) -> Vec<Vec<Block>> {
+    let n = b.parts.len();
+    let shapes: Vec<u64> = (0..n).map(|i| shape(b, i)).collect();
+    let mut many: BTreeMap<u64, usize> = BTreeMap::new();
+    for i in (0..n).filter(|&i| b.parts[i].pads.len() > 2) {
+        *many.entry(shapes[i]).or_default() += 1;
+    }
+    let chip = |i: usize| b.parts[i].pads.len() > 2 && many[&shapes[i]] > 1;
+    let pin = |p: usize| b.parts[b.pads[p].part].pads.iter().position(|&k| k == p).unwrap() as u64;
+    let on: Vec<Vec<usize>> = b
+        .nets
+        .iter()
+        .map(|net| {
+            let mut v: Vec<usize> = net.pads.iter().map(|&p| b.pads[p].part).filter(|&i| chip(i)).collect();
+            v.sort();
+            v.dedup();
+            v
+        })
+        .collect();
+    let mut home: Vec<Option<(usize, u64)>> = vec![None; n];
+    loop {
+        let mut new = vec![];
+        for i in (0..n).filter(|&i| (1..=2).contains(&b.parts[i].pads.len()) && home[i].is_none()) {
+            let mut hangs: Vec<(usize, u64, u64, u64)> = vec![]; // the chip, its first pin there, the pad of the small part, what it meets
+            for &p in &b.parts[i].pads {
+                let Ok(net) = usize::try_from(b.pads[p].net) else { continue };
+                if let [u] = on[net][..] {
+                    let pins: Vec<u64> = b.nets[net].pads.iter().filter(|&&k| b.pads[k].part == u).map(|&k| pin(k)).collect();
+                    hangs.push((u, pins[0], pin(p), pins.iter().fold(1, |h, &v| mix(h, v))));
+                } else if on[net].is_empty() {
+                    let mut via: Vec<(usize, u64, u64)> = vec![];
+                    for &k in b.nets[net].pads.iter().filter(|&&k| b.pads[k].part != i) {
+                        if let Some((u, sig)) = home[b.pads[k].part] {
+                            via.push((u, sig, pin(k)));
+                        }
+                    }
+                    via.sort();
+                    if !via.is_empty() && via.iter().all(|v| v.0 == via[0].0) {
+                        hangs.push((via[0].0, u64::MAX, pin(p), via.iter().fold(2, |h, v| mix(mix(h, v.1), v.2))));
+                    }
+                }
+            }
+            let mut named: BTreeMap<(usize, u64), Vec<u64>> = BTreeMap::new();
+            for &(x, y) in b.parts[i].links.iter().flat_map(|&l| b.links[l].steps.iter().flatten()) {
+                for (own, other) in [(x, y), (y, x)] {
+                    if b.pads[own].part == i && chip(b.pads[other].part) {
+                        named.entry((b.pads[other].part, pin(own))).or_default().push(pin(other));
+                    }
+                }
+            }
+            for ((u, own), mut pins) in named {
+                pins.sort();
+                pins.dedup();
+                hangs.push((u, pins[0], own, pins.iter().fold(3, |h, &v| mix(h, v))));
+            }
+            let Some(u) = hangs.iter().map(|h| (b.parts[h.0].pads.len(), h.1, h.0)).min().map(|m| m.2) else { continue };
+            let mut mine: Vec<(u64, u64)> = hangs.iter().filter(|h| h.0 == u).map(|h| (h.2, h.3)).collect();
+            mine.sort();
+            new.push((i, u, mine.iter().fold(shapes[i], |h, m| mix(mix(h, m.0), m.1))));
+        }
+        if new.is_empty() {
+            break;
+        }
+        for (i, u, sig) in new {
+            home[i] = Some((u, sig));
+        }
+    }
+    let mut blocks: BTreeMap<usize, Vec<(u64, usize)>> = BTreeMap::new();
+    for i in 0..n {
+        if let Some((u, sig)) = home[i] {
+            blocks.entry(u).or_default().push((sig, i));
+        }
+    }
+    let mut all: BTreeMap<u64, Vec<Block>> = BTreeMap::new();
+    for (chip, mut parts) in blocks {
+        parts.sort();
+        all.entry(parts.iter().fold(shapes[chip], |h, p| mix(h, p.0))).or_default().push(Block { chip, parts });
+    }
+    all.into_values().filter(|f| f.len() > 1).collect()
+}
+
+fn close(p: (f64, f64), q: (f64, f64)) -> bool {
+    (p.0 - q.0).abs() < 0.01 && (p.1 - q.1).abs() < 0.01
+}
+
+/// The quarter turn and mirror that lay the pads of chip `t` on those of chip `u`, as both stand.
+fn twin(s: &State, t: usize, u: usize) -> Option<Pose> {
+    let (a, c) = (&s.b.parts[t].pads, &s.b.parts[u].pads);
+    let (o, e) = (s.pad[a[0]], s.pad[c[0]]);
+    let fits = |m: &Pose| a.iter().zip(c).all(|(&p, &q)| close(turned(s.pad[p].0 - o.0, s.pad[p].1 - o.1, *m), (s.pad[q].0 - e.0, s.pad[q].1 - e.1)));
+    (0..8u8).map(|k| Pose { x: 0.0, y: 0.0, turn: k & 3, flip: k > 3 }).find(fits)
+}
+
+/// A place at chip `t` as it lies at chip `u`; `m` lays `t` on `u`.
+fn through(s: &State, m: Pose, t: usize, u: usize) -> impl Fn((f64, f64)) -> (f64, f64) {
+    let (o, e) = (s.pad[s.b.parts[t].pads[0]], s.pad[s.b.parts[u].pads[0]]);
+    move |p| {
+        let v = turned(p.0 - o.0, p.1 - o.1, m);
+        (e.0 + v.0, e.1 + v.1)
+    }
+}
+
+/// Where part `j` stands at chip `u` as part `i` does at chip `t` when its pose is `q`: pad on pad, on the face that answers.
+fn seat(s: &State, m: Pose, t: usize, u: usize, i: usize, q: Pose, j: usize) -> Option<Pose> {
+    let (b, to) = (s.b, through(s, m, t, u));
+    let at = |k: usize, q: Pose| {
+        let v = turned(b.pads[k].x, b.pads[k].y, q);
+        (q.x + v.0, q.y + v.1)
+    };
+    let face = swapped(b.parts[i].sides, q.flip);
+    let (want, now) = (if m.flip { swapped(face, true) } else { face }, s.pose[j]);
+    let flip = [now.flip, !now.flip].into_iter().find(|&f| swapped(b.parts[j].sides, f) == want)?;
+    let goal: Vec<(f64, f64)> = b.parts[i].pads.iter().map(|&p| to(at(p, q))).collect();
+    let (mid, pads) = (to(centre(&placed(&b.parts[i].court, q))), &b.parts[j].pads);
+    let mut best: Option<(f64, Pose)> = None;
+    for turn in 0..4 {
+        let r = Pose { x: 0.0, y: 0.0, turn, flip };
+        let h = turned(b.pads[pads[0]].x, b.pads[pads[0]].y, r);
+        let r = Pose { x: goal[0].0 - h.0, y: goal[0].1 - h.1, ..r };
+        let c = centre(&placed(&b.parts[j].court, r));
+        let d = (c.0 - mid.0).hypot(c.1 - mid.1);
+        if pads.iter().zip(&goal).all(|(&p, g)| close(at(p, r), *g)) && best.map_or(true, |x| d < x.0 - 1e-9) {
+            best = Some((d, r));
+        }
+    }
+    best.map(|x| x.1)
+}
+
+/// The small parts of two blocks, pair by pair: by what they are, then by where they stand around the chip.
+fn mates(s: &State, m: Pose, t: &Block, u: &Block) -> Vec<(usize, usize)> {
+    let to = through(s, m, t.chip, u.chip);
+    let order = |k: &Block, own: bool| {
+        let mut v: Vec<(u64, i64, i64, usize)> = vec![];
+        for &(sig, i) in &k.parts {
+            let c = centre(&s.court[i]);
+            let c = if own { c } else { to(c) };
+            v.push((sig, (c.0 * 100.0).round() as i64, (c.1 * 100.0).round() as i64, i));
+        }
+        v.sort();
+        v
+    };
+    order(t, false).iter().zip(&order(u, true)).map(|(x, y)| (x.3, y.3)).collect()
+}
+
+/// The moves that give block `u` the arrangement of block `t` around its own chip, however that chip is turned and on whichever
+/// face it lies (none: it has that arrangement), or nothing when it cannot take it.
+fn alike(s: &State, t: &Block, u: &Block, hold: &[bool]) -> Option<Vec<(usize, Pose)>> {
+    let m = twin(s, t.chip, u.chip)?;
+    let mut moves = vec![];
+    for (i, j) in mates(s, m, t, u) {
+        let (q, now) = (seat(s, m, t.chip, u.chip, i, s.pose[i], j)?, s.pose[j]);
+        if (q.x - now.x).abs() > 1e-4 || (q.y - now.y).abs() > 1e-4 || q.turn != now.turn || q.flip != now.flip {
+            if hold[j] || (q.flip != now.flip && !s.b.parts[j].can_flip) {
+                return None;
+            }
+            moves.push((j, q));
+        }
+    }
+    Some(moves)
+}
+
+/// The blocks of a family in the order they are tried as the model: one with a part that is held first, then the most compact.
+fn models(s: &State, fam: &[Block]) -> Vec<usize> {
+    let spread = |k: &Block| {
+        let m = centre(&s.court[k.chip]);
+        k.parts.iter().map(|p| centre(&s.court[p.1])).map(|c| (c.0 - m.0).hypot(c.1 - m.1)).sum::<f64>()
+    };
+    let free = |k: &Block| k.parts.iter().all(|p| !s.b.parts[p.1].fixed);
+    let mut v: Vec<usize> = (0..fam.len()).collect();
+    v.sort_by(|&x, &y| free(&fam[x]).cmp(&free(&fam[y])).then(spread(&fam[x]).total_cmp(&spread(&fam[y]))).then(x.cmp(&y)));
+    v
+}
+
+/// Gives each family of circuits that repeat the arrangement of one of its blocks, whatever that costs where they stand, and ties
+/// the blocks that took it: the search goes on with each as one and with the arrangement as one.  The model is the block the
+/// most others can take (a part that is held keeps its place), then the one that costs least.  -> whether anything is tied
+fn bind(s: &mut State, price: f64) -> bool {
+    let b = s.b;
+    let hold: Vec<bool> = b.parts.iter().map(|p| p.fixed).collect();
+    let mut ties = vec![];
+    for fam in &b.families {
+        let cast = |s: &mut State, t: usize| {
+            let (mut took, mut cost, mut back) = (vec![], 0.0, vec![]);
+            for u in (0..fam.len()).filter(|&u| u != t) {
+                let Some(m) = twin(s, fam[t].chip, fam[u].chip) else { continue };
+                let pairs = mates(s, m, &fam[t], &fam[u]);
+                let Some(moves) = alike(s, &fam[t], &fam[u], &hold) else { continue };
+                back.push(moves.iter().map(|m| (m.0, s.pose[m.0])).collect::<Vec<_>>());
+                cost += s.step(&moves).total(price);
+                took.push((u, pairs));
+            }
+            (took, cost, back)
+        };
+        let mut best: Option<(usize, f64, usize)> = None;
+        for t in models(s, fam).into_iter().take(MODELS) {
+            let (took, cost, back) = cast(s, t);
+            for old in back.iter().rev() {
+                s.step(old);
+            }
+            if best.map_or(true, |x| took.len() > x.0 || took.len() == x.0 && cost < x.1 - 1e-9) {
+                best = Some((took.len(), cost, t));
+            }
+        }
+        let Some((many, _, t)) = best else { continue };
+        if many == 0 {
+            continue;
+        }
+        let mut tie = Tie { chips: vec![fam[t].chip], slots: fam[t].parts.iter().map(|p| vec![p.1]).collect() };
+        for (u, pairs) in cast(s, t).0 {
+            tie.chips.push(fam[u].chip);
+            for (i, j) in pairs {
+                let k = fam[t].parts.iter().position(|p| p.1 == i).unwrap();
+                tie.slots[k].push(j);
+            }
+        }
+        ties.push(tie);
+    }
+    let any = !ties.is_empty();
+    s.tie(ties);
+    any
+}
+
+/// Takes the moves when they break no rule more and cost no more than neatness may (`allow` per part); else nothing has moved.
+fn fair(s: &mut State, moves: &[(usize, Pose)], allow: &dyn Fn(&State, usize) -> f64) -> Option<f64> {
+    let wide;
+    let moves = if s.ties.is_empty() {
+        moves
+    } else {
+        wide = s.echoed(moves)?; // what is tied goes along
+        &wide[..]
+    };
+    let back: Vec<(usize, Pose)> = moves.iter().map(|m| (m.0, s.pose[m.0])).collect();
+    let may: f64 = moves.iter().map(|m| allow(s, m.0)).sum();
+    let c = s.step(moves);
+    if c.hard <= 1e-9 && c.soft <= may + 1e-9 {
+        return Some(c.soft);
+    }
+    s.step(&back);
+    None
+}
+
+/// Gives the blocks of a family the arrangement of block `model`, each where `fair` lets it. -> how many have it now (the model
+/// among them), what that cost, and the way back.
+fn cast(s: &mut State, fam: &[Block], model: usize, hold: &[bool], allow: &dyn Fn(&State, usize) -> f64) -> (Vec<usize>, f64, Vec<Vec<(usize, Pose)>>) {
+    let (mut same, mut cost, mut back) = (vec![model], 0.0, vec![]);
+    for u in (0..fam.len()).filter(|&u| u != model) {
+        let Some(moves) = alike(s, &fam[model], &fam[u], hold) else { continue };
+        let old: Vec<(usize, Pose)> = moves.iter().map(|m| (m.0, s.pose[m.0])).collect();
+        if moves.is_empty() {
+            same.push(u);
+        } else if let Some(c) = fair(s, &moves, allow) {
+            same.push(u);
+            cost += c;
+            back.push(old);
+        }
+    }
+    (same, cost, back)
+}
+
+/// One family: the model is the block whose arrangement the most others can take, then the one that costs least; of the blocks
+/// only the most compact ones are tried.  What is placed alike is held from then on.
+fn repeat(s: &mut State, fam: &[Block], hold: &mut [bool], allow: &dyn Fn(&State, usize) -> f64) {
+    let mut best: Option<(usize, f64, usize)> = None;
+    for t in models(s, fam).into_iter().take(MODELS) {
+        let (same, cost, back) = cast(s, fam, t, hold, allow);
+        for old in back.iter().rev() {
+            s.step(old);
+        }
+        if best.map_or(true, |b| same.len() > b.0 || same.len() == b.0 && cost < b.1 - 1e-9) {
+            best = Some((same.len(), cost, t));
+        }
+    }
+    let Some((many, _, t)) = best else { return };
+    if many < 2 {
+        return;
+    }
+    for u in cast(s, fam, t, hold, allow).0 {
+        hold[fam[u].chip] = true;
+        fam[u].parts.iter().for_each(|p| hold[p.1] = true);
+    }
+}
+
+/// Rows of like parts along x (`axis` 0) or y: the same faces, the same size as they stand, the same number of pads, their centres
+/// within half a part of one line across the row and no farther apart along it than `REACH` lengths.
+fn rows(s: &State, hold: &[bool], axis: usize) -> Vec<Vec<usize>> {
+    let b = s.b;
+    let mut kinds: BTreeMap<(u8, i64, i64, usize), Vec<usize>> = BTreeMap::new();
+    for i in (0..b.parts.len()).filter(|&i| !b.parts[i].pads.is_empty()) {
+        let c = &s.court[i];
+        kinds.entry((s.sides[i], ((c[2] - c[0]) * 20.0).round() as i64, ((c[3] - c[1]) * 20.0).round() as i64, b.parts[i].pads.len())).or_default().push(i);
+    }
+    let at = |i: usize| {
+        let m = centre(&s.court[i]);
+        if axis == 0 { m } else { (m.1, m.0) }
+    };
+    let mut out = vec![];
+    for v in kinds.values_mut().filter(|v| v.len() > 1 && v.iter().any(|&i| !hold[i])) {
+        let c = &s.court[v[0]];
+        let (long, wide) = if axis == 0 { (c[2] - c[0], c[3] - c[1]) } else { (c[3] - c[1], c[2] - c[0]) };
+        v.sort_by(|&i, &j| at(i).1.total_cmp(&at(j).1).then(at(i).0.total_cmp(&at(j).0)).then(i.cmp(&j)));
+        let mut used = vec![false; v.len()];
+        for a in 0..v.len() {
+            if used[a] {
+                continue;
+            }
+            let mut near: Vec<usize> = (a..v.len()).filter(|&k| !used[k] && at(v[k]).1 - at(v[a]).1 <= wide / 2.0).collect();
+            near.sort_by(|&x, &y| at(v[x]).0.total_cmp(&at(v[y]).0).then(x.cmp(&y)));
+            let me = near.iter().position(|&k| k == a).unwrap();
+            let (mut lo, mut hi) = (me, me);
+            while lo > 0 && at(v[near[lo]]).0 - at(v[near[lo - 1]]).0 <= REACH * long {
+                lo -= 1;
+            }
+            while hi + 1 < near.len() && at(v[near[hi + 1]]).0 - at(v[near[hi]]).0 <= REACH * long {
+                hi += 1;
+            }
+            used[a] = true;
+            if hi > lo {
+                near[lo..=hi].iter().for_each(|&k| used[k] = true);
+                out.push(near[lo..=hi].iter().map(|&k| v[k]).collect());
+            }
+        }
+    }
+    out
+}
+
+/// Puts a row on one line: that of a part in it that is held, else of its middle part.  All at once where that is fair, else each
+/// part that can.  -> the parts on the line
+fn level(s: &mut State, row: &[usize], axis: usize, hold: &[bool], allow: &dyn Fn(&State, usize) -> f64) -> Vec<usize> {
+    let across = |s: &State, i: usize| {
+        let m = centre(&s.court[i]);
+        if axis == 0 { m.1 } else { m.0 }
+    };
+    let line = match row.iter().find(|&&i| hold[i]) {
+        Some(&i) => across(s, i),
+        None => {
+            let mut v: Vec<f64> = row.iter().map(|&i| across(s, i)).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+    };
+    let shift = |s: &State, i: usize| {
+        let (d, q) = (line - across(s, i), s.pose[i]);
+        (i, if axis == 0 { Pose { y: q.y + d, ..q } } else { Pose { x: q.x + d, ..q } })
+    };
+    let mut off: Vec<usize> = row.iter().copied().filter(|&i| !hold[i] && (across(s, i) - line).abs() > 1e-6).collect();
+    off.sort_by(|&i, &j| (across(s, i) - line).abs().total_cmp(&(across(s, j) - line).abs()).then(i.cmp(&j)));
+    let all: Vec<(usize, Pose)> = off.iter().map(|&i| shift(s, i)).collect();
+    if !all.is_empty() && fair(s, &all, allow).is_none() {
+        for &i in &off {
+            let one = [shift(s, i)];
+            fair(s, &one, allow);
+        }
+    }
+    let on: Vec<usize> = row.iter().copied().filter(|&i| (across(s, i) - line).abs() < 1e-6).collect();
+    if on.len() > 1 { on } else { vec![] }
+}
+
+/// Gives the parts on one line an even pitch, a multiple of the grid where an end of the row may move.  Not where a part between
+/// the ends is held or stands on a line across (`bound`): that line would break.
+fn space(s: &mut State, row: &[usize], axis: usize, hold: &[bool], bound: &[bool], allow: &dyn Fn(&State, usize) -> f64) {
+    let along = |s: &State, i: usize| {
+        let m = centre(&s.court[i]);
+        if axis == 0 { m.0 } else { m.1 }
+    };
+    let mut v = row.to_vec();
+    v.sort_by(|&i, &j| along(s, i).total_cmp(&along(s, j)).then(i.cmp(&j)));
+    let n = v.len();
+    if n < 3 || v[1..n - 1].iter().any(|&i| hold[i] || bound[i]) {
+        return;
+    }
+    let (a, z, g) = (along(s, v[0]), along(s, v[n - 1]), s.b.grid);
+    let (ends, even) = ([hold[v[0]] || bound[v[0]], hold[v[n - 1]] || bound[v[n - 1]]], (z - a) / (n - 1) as f64);
+    let tries = if ends[0] && ends[1] { vec![(a, even)] } else { vec![(even / g).round() * g, (even / g).floor() * g, (even / g).ceil() * g].into_iter().map(|p| {
+        let slack = (z - a) - p * (n - 1) as f64;
+        (if ends[0] { a } else if ends[1] { a + slack } else { a + (slack / 2.0 / g).round() * g }, p)
+    }).collect() };
+    for (from, pitch) in tries {
+        let mut moves = vec![];
+        for (k, &i) in v.iter().enumerate() {
+            let (d, q) = (from + pitch * k as f64 - along(s, i), s.pose[i]);
+            if d.abs() > 1e-6 {
+                moves.push((i, if axis == 0 { Pose { x: q.x + d, ..q } } else { Pose { y: q.y + d, ..q } }));
+            }
+        }
+        if moves.is_empty() || fair(s, &moves, allow).is_some() {
+            return;
+        }
+    }
+}
+
+/// Rows along x, then along y, each put on its line; then the even pitch.
+fn straighten(s: &mut State, hold: &[bool], allow: &dyn Fn(&State, usize) -> f64) {
+    let mut lines: [Vec<Vec<usize>>; 2] = [vec![], vec![]];
+    for axis in 0..2 {
+        for row in rows(s, hold, axis) {
+            lines[axis].push(level(s, &row, axis, hold, allow));
+        }
+    }
+    let mut bound = [vec![false; s.b.parts.len()], vec![false; s.b.parts.len()]];
+    for axis in 0..2 {
+        lines[axis].iter().flatten().for_each(|&i| bound[axis][i] = true);
+    }
+    for axis in 0..2 {
+        for row in &lines[axis] {
+            space(s, row, axis, hold, &bound[1 - axis], allow);
+        }
+    }
+}
+
+/// The part of each face of the board that no part covers.
+fn spare(s: &State) -> [f64; 2] {
+    let b = s.b;
+    let mut whole = area(&b.bbox);
+    if !b.plain {
+        let cells = (0..b.nx * b.ny).filter(|&c| b.within(b.bbox[0] + ((c % b.nx) as f64 + 0.5) * b.cell, b.bbox[1] + ((c / b.nx) as f64 + 0.5) * b.cell)).count();
+        whole = cells as f64 * b.cell * b.cell;
+    }
+    let mut used = [0f64; 2];
+    for i in 0..b.parts.len() {
+        (0..2).filter(|&f| s.sides[i] & (1 << f) != 0).for_each(|f| used[f] += area(&s.court[i]));
+    }
+    used.map(|u| (1.0 - u / whole.max(1e-9)).clamp(0.0, 1.0))
+}
+
+/// The free part of the face a part stands on (of the fuller one when it stands on both).
+fn share(s: &State, room: &[f64; 2], i: usize) -> f64 {
+    (0..2).filter(|&f| s.sides[i] & (1 << f) != 0).map(|f| room[f]).fold(1.0, f64::min)
+}
+
+/// Neatness, after everything else is decided: like parts that stand in a row go on one line at an even pitch, and the circuits
+/// that repeat take the arrangement of one of them.  A move is taken only when it breaks no rule more and raises the price by no
+/// more than `give` (weighted mm for each part moved) times the free part of the board's face: where the board is full, wire
+/// length and room for traces decide alone.  Parts that are held do not move; a rule that keeps a part at a pin is in the price.
+/// -> parts moved
+fn tidy(s: &mut State, give: f64) -> usize {
+    let (b, room, before) = (s.b, spare(s), s.pose.clone());
+    let allow = move |s: &State, i: usize| give * share(s, &room, i);
+    let mut hold: Vec<bool> = b.parts.iter().map(|p| p.fixed).collect();
+    straighten(s, &hold, &allow);
+    let held = hold.clone();
+    for fam in &b.families {
+        if fam.iter().all(|k| s.tied[k.chip].is_none()) {
+            repeat(s, fam, &mut hold, &allow);
+        }
+    }
+    if hold != held {
+        straighten(s, &hold, &allow); // what a block took with it left its row
+    }
+    s.full();
+    (0..b.parts.len()).filter(|&i| s.pose[i] != before[i]).count()
+}
+
+/// The figures of neatness: parts, those on a line with a neighbour (a part on the same faces within three of its lengths and
+/// 3 mm shares a centre line or an edge of its box with it), those in a row (a like part stands on the same centre line within
+/// `REACH` lengths), blocks of circuits that repeat, those placed like another one.
+fn neat(s: &State) -> [usize; 5] {
+    let (b, n) = (s.b, s.b.parts.len());
+    let lined = |&i: &usize| {
+        let (c, m) = (&s.court[i], centre(&s.court[i]));
+        let reach = 3.0 * (c[2] - c[0]).max(c[3] - c[1]) + 3.0;
+        (0..n).filter(|&j| j != i && s.sides[j] == s.sides[i]).any(|j| {
+            let (d, o) = (&s.court[j], centre(&s.court[j]));
+            (o.0 - m.0).hypot(o.1 - m.1) <= reach && ((o.0 - m.0).abs() < ON || (o.1 - m.1).abs() < ON || (0..4).any(|k| (d[k] - c[k]).abs() < ON))
+        })
+    };
+    let like = |i: usize| {
+        let c = &s.court[i];
+        (s.sides[i], ((c[2] - c[0]) * 20.0).round() as i64, ((c[3] - c[1]) * 20.0).round() as i64, b.parts[i].pads.len())
+    };
+    let row = |&i: &usize| {
+        let (c, m) = (&s.court[i], centre(&s.court[i]));
+        (0..n).filter(|&j| j != i && like(j) == like(i)).map(|j| centre(&s.court[j])).any(|o| {
+            let d = ((o.0 - m.0).abs(), (o.1 - m.1).abs());
+            d.1 < ON && d.0 <= REACH * (c[2] - c[0]) || d.0 < ON && d.1 <= REACH * (c[3] - c[1])
+        })
+    };
+    let free = vec![false; n];
+    let same = |f: &Vec<Block>| (0..f.len()).filter(|&u| (0..f.len()).any(|t| t != u && alike(s, &f[t], &f[u], &free).is_some_and(|m| m.is_empty()))).count();
+    [n, (0..n).filter(lined).count(), (0..n).filter(row).count(), b.families.iter().map(|f| f.len()).sum(), b.families.iter().map(same).sum()]
+}
+
 struct Result {
     start: usize,
     cost: Cost,
@@ -2571,10 +3207,71 @@ struct Result {
     drift: f64,
     wire: f64,
     plan: Option<Figures>,
+    neat: [usize; 5],
+    moved: usize, // parts the pass for neatness moved
+    tied: Option<(f64, f64, bool)>, // the price without and with the circuits that repeat as one arrangement, and whether that was kept
 }
 
-/// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even); a START record
-/// names its own beginning, the spring start among them.
+/// The price of a rule violation at the part `f` of a search.
+fn fine(f: f64) -> f64 {
+    4.0 * 20f64.powf(f)
+}
+
+/// What a search runs by: how warm it begins, its longest move as a part of `size`, the moves of all its rounds, its hard stop.
+struct Search {
+    warm: f64,
+    stride: f64,
+    size: f64,
+    moves: usize,
+    rounds: usize,
+    end: Instant,
+}
+
+/// What a search found: the best placement of its last part with its price, the price now, and how far the price the single
+/// steps add up strayed from the price from scratch.
+struct Track {
+    best: (f64, Vec<Pose>),
+    run: Cost,
+    drift: f64,
+}
+
+/// One search from warm to cool, the price of a rule violation rising with it. -> true when its hard stop struck
+fn cool(s: &mut State, rng: &mut Rng, a: &Search, t: &mut Track) -> bool {
+    let last = fine(1.0);
+    let (mut plan, mut back): (Vec<(usize, Pose)>, Vec<(usize, Pose)>) = (vec![], vec![]);
+    for round in 0..a.rounds {
+        let f = round as f64 / (a.rounds - 1) as f64;
+        let (heat, now) = (a.warm * (0.05f64 / a.warm).powf(f), fine(f));
+        let span = (a.size * a.stride * (1.0 - f).powi(2)).max(0.4);
+        for _ in 0..a.moves / a.rounds {
+            s.propose(rng, span, &mut plan);
+            if plan.is_empty() {
+                continue;
+            }
+            back.clear();
+            back.extend(plan.iter().map(|m| (m.0, s.pose[m.0])));
+            let c = s.step(&plan);
+            let d = c.total(now);
+            t.run = Cost { hard: t.run.hard + c.hard, soft: t.run.soft + c.soft };
+            if d > 0.0 && rng.unit() >= (-d / heat).exp() {
+                let c = s.step(&back);
+                t.run = Cost { hard: t.run.hard + c.hard, soft: t.run.soft + c.soft };
+            }
+        }
+        let whole = s.full(); // from scratch: no rounding error builds up
+        t.drift = t.drift.max((whole.hard - t.run.hard).abs()).max((whole.soft - t.run.soft).abs());
+        t.run = Cost { hard: whole.hard, soft: whole.soft };
+        let cost = whole.total(last);
+        if f > 0.6 && cost < t.best.0 {
+            t.best = (cost, s.pose.clone());
+        }
+        if Instant::now() > a.end {
+            return true;
+        }
+    }
+    false
+}
+
 /// A short, cool search over the parts in `s.focus`; then every part is seated. -> the price from scratch
 fn local(s: &mut State, rng: &mut Rng, moves: usize, price: f64, span: f64) -> Cost {
     let (mut plan, mut back): (Vec<(usize, Pose)>, Vec<(usize, Pose)>) = (vec![], vec![]);
@@ -2636,7 +3333,10 @@ fn unjam<'a>(b: &'a Board, mut s: State<'a>, p: &mut Planner, mut fig: Figures, 
     (State::new(b, kept.0, tune), fig)
 }
 
-fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: usize, jams: usize) -> Result {
+/// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even); a START record
+/// names its own beginning, the spring start among them.
+#[allow(clippy::too_many_arguments)]
+fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: usize, jams: usize, give: f64) -> Result {
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
     let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
     let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
@@ -2656,52 +3356,44 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: 
         }
     }
     let mut s = State::new(b, pose, tune);
-    let price = |f: f64| 4.0 * 20f64.powf(f); // of a rule violation, over the run
-    let last = price(1.0);
-    let rounds = 200;
-    let mut plan: Vec<(usize, Pose)> = vec![];
-    let mut back: Vec<(usize, Pose)> = vec![];
-    let mut cut = false;
+    let (last, rounds) = (fine(1.0), 200);
+    let search = Search { warm, stride, size: w.max(h), moves, rounds, end };
     // the input itself is the result to beat
-    let mut best = (f64::MAX, s.pose.clone());
-    let mut run = s.full(); // the price as the single steps add it up, against the price from scratch: `drift`
-    let mut drift = 0f64;
+    let mut t = Track { best: (f64::MAX, s.pose.clone()), run: s.full(), drift: 0.0 };
     if kind == 0 {
-        best.0 = run.total(last);
+        t.best.0 = t.run.total(last);
     }
-    for round in 0..rounds {
-        let f = round as f64 / (rounds - 1) as f64;
-        let (heat, now) = (warm * (0.05f64 / warm).powf(f), price(f));
-        let span = (w.max(h) * stride * (1.0 - f).powi(2)).max(0.4);
-        for _ in 0..moves / rounds {
-            s.propose(&mut rng, span, &mut plan);
-            if plan.is_empty() {
-                continue;
-            }
-            back.clear();
-            back.extend(plan.iter().map(|m| (m.0, s.pose[m.0])));
-            let c = s.step(&plan);
-            let d = c.total(now);
-            run = Cost { hard: run.hard + c.hard, soft: run.soft + c.soft };
-            if d > 0.0 && rng.unit() >= (-d / heat).exp() {
-                let c = s.step(&back);
-                run = Cost { hard: run.hard + c.hard, soft: run.soft + c.soft };
-            }
-        }
-        let whole = s.full(); // from scratch: no rounding error builds up
-        drift = drift.max((whole.hard - run.hard).abs()).max((whole.soft - run.soft).abs());
-        run = Cost { hard: whole.hard, soft: whole.soft };
-        let cost = whole.total(last);
-        if f > 0.6 && cost < best.0 {
-            best = (cost, s.pose.clone());
-        }
-        if Instant::now() > end {
-            cut = true;
-            break;
+    // with neatness a board of circuits that repeat is searched twice: as without it (the same search, move for move), and with
+    // those circuits as one arrangement from the first move; which of the two is kept is decided below
+    let mut o = (give >= 0.0 && !b.families.is_empty()).then(|| State::new(b, s.pose.clone(), tune));
+    let mut cut = cool(&mut s, &mut rng, &search, &mut t);
+    let mut bound = None;
+    if let Some(o) = o.as_mut().filter(|_| !cut) {
+        if bind(o, fine(0.0)) {
+            let mut rng = Rng::new(seed.wrapping_mul(15_485_863).wrapping_add(start as u64)); // its own stream
+            let mut u = Track { best: (f64::MAX, o.pose.clone()), run: o.full(), drift: 0.0 };
+            cut = cool(o, &mut rng, &search, &mut u);
+            t.drift = t.drift.max(u.drift);
+            bound = (!cut).then(|| (u.best.1, o.ties.clone()));       // a search the time limit ended is no result to choose
         }
     }
+    let (best, drift) = (t.best, t.drift);
     let mut s = State::new(b, best.1, tune);
     s.settle(last);
+    let mut tied = None;
+    if let Some((pose, ties)) = bound {
+        let mut o = State::new(b, pose, tune);
+        o.settle(last);
+        o.tie(ties);
+        let (free, with, room) = (s.full(), o.full(), spare(&o));
+        let may: f64 = (0..b.parts.len()).filter(|&i| o.tied[i].is_some()).map(|i| give * share(&o, &room, i)).sum();
+        let kept = with.hard <= free.hard + 1e-9 && with.total(last) <= free.total(last) + may + 1e-9;
+        tied = Some((free.total(last), with.total(last), kept));
+        if kept {
+            s = o;
+        }
+    }
+    let moved = if give >= 0.0 { tidy(&mut s, give) } else { 0 };
     let mut plan = None;
     if let Some(mut p) = if work > 0 { Planner::new(b) } else { None } {
         let old = (!b.laid.is_empty()).then(|| {
@@ -2715,7 +3407,7 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: 
     }
     let cost = s.full();
     let wire = (0..b.nets.len()).filter(|&k| b.nets[k].weight > 0.0).map(|k| s.length(k)).sum();
-    Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift, plan }
+    Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift, plan, neat: neat(&s), moved, tied }
 }
 
 /// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, NEED, WAY, START,
@@ -2885,6 +3577,7 @@ fn index(b: &mut Board) {
     b.cell = b.cell.max(w.max(h) / 48.0);
     b.nx = (w / b.cell).ceil().max(1.0) as usize;
     b.ny = (h / b.cell).ceil().max(1.0) as usize;
+    b.families = families(b);
 }
 
 fn main() {
@@ -2901,6 +3594,7 @@ fn main() {
         return;
     }
     let (moves, seed, work, jams) = (opt("moves", 4e6) as usize, opt("seed", 1.0) as u64, opt("plan", 0.0) as usize, opt("jam", 0.0) as usize);
+    let give = opt("tidy", -1.0);
     let starts = if b.starts.is_empty() { opt("starts", 8.0) as usize } else { b.starts.len() };
     let end = begin + Duration::from_secs_f64(opt("cap", 120.0));
     let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<Result>::new()));
@@ -2911,8 +3605,13 @@ fn main() {
                 if k >= starts {
                     break;
                 }
-                let r = anneal(&b, k, moves, seed, end, work, jams);
+                let r = anneal(&b, k, moves, seed, end, work, jams, give);
                 println!("start {k}: cost {:.1}, rule violations {:.3}, {:.1} s", r.cost.soft, r.cost.hard, begin.elapsed().as_secs_f64());
+                if let Some((free, with, kept)) = r.tied {
+                    println!("start {k}: the circuits that repeat as one arrangement: price {with:.1} against {free:.1} without, {}", if kept { "kept" } else { "not kept" });
+                }
+                let [n, lined, row, blocks, same] = r.neat;
+                println!("start {k}: {lined} of {n} parts on a line with a neighbour, {row} in a row of like parts, {same} of {blocks} repeated circuits placed alike, {} parts moved for it", r.moved);
                 done.lock().unwrap().push(r);
             });
         }
@@ -2922,6 +3621,7 @@ fn main() {
     let mut out = String::new();
     for r in &all {
         out += &format!("SOL {} {:.4} {:.4} {} {:.2}\n", r.start, r.cost.hard, r.cost.soft, r.crossings, r.wire);
+        out += &format!("NEAT {} {} {} {} {} {} {}\n", r.start, r.neat[0], r.neat[1], r.neat[2], r.neat[3], r.neat[4], r.moved);
         if let Some(f) = &r.plan {
             out += &format!("PLAN {} {} {} {} {} {} {:.2} {} {} {} {} {}\n", r.start, f.jam, f.open, f.close, f.exact, f.vias, f.length, f.rounds, f.work, f.loops, f.first, f.stop);
             for h in &f.hot {

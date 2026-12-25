@@ -508,7 +508,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             for s in sols:
                 c = {"name": entries[s["start"]][0], "box": box, "mv": F.poses(B, s["at"]),
                      "engine": {"rule_violations": round(s["hard"], 3), "crossings": s["crossings"], "wire_mm": s["wire_mm"],
-                                **({"plan": s["plan"]} if "plan" in s else {})}}
+                                **({"plan": s["plan"]} if "plan" in s else {}), **({"neat": s["neat"]} if "neat" in s else {})}}
                 same = tuple(sorted((r, round(v[0], 2), round(v[1], 2), v[2], v[3]) for r, v in c["mv"].items()))
                 if s["hard"] > 1e-6:
                     lost(c, f"dropped by the engine: it breaks a placement rule (weight {s['hard']:.2f})")

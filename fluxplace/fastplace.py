@@ -549,6 +549,16 @@ STOPS = ("clean", "no fewer faults for the rounds it may wait", "the work it may
          "clean on the grid, but the exact check faults a trace or a via", "the time limit of the run struck")
 
 
+NEAT = ("parts", "on_a_line", "in_a_row", "blocks", "alike", "moved")                # the figures of neatness of a start, see `solve`
+
+
+def tidy(cfg):
+    """`tidy` of `[flow.fastplace]`: weighted mm a part may cost when it is moved for neatness (without the key 0: only what costs
+    nothing); false = no such pass (-1)."""
+    v = cfg.get("tidy", 0.0)
+    return -1.0 if v is None or v is False else 0.0 if v is True else max(0.0, float(v))
+
+
 def threads(cfg):
     return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
 
@@ -559,12 +569,21 @@ def plan_work(cfg, parts):
     return PLAN_WORK * parts if v is True else max(0, int(v or 0))
 
 
+def neatness(m):
+    """The report line of a placement's neatness, from its figures (`NEAT`)."""
+    share = lambda a, b: f"{a} of {b} ({100 * a / b:.0f} %)" if b else "none"                    # noqa: E731
+    return (f"neatness: {share(m['on_a_line'], m['parts'])} parts on a line with a neighbour, {share(m['in_a_row'], m['parts'])} in a row of like parts, "
+            f"repeated circuits placed alike: {share(m['alike'], m['blocks'])}")
+
+
 def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     """Runs the engine. -> ([{start, hard, cost, at: {ref: (x, y, quarter turns, flipped)}}] cheapest first, {the engine's totals}).
     With `plan` every start also carries `plan`: the figures of the traces laid over its placement (PLAN), why the planner stopped and
     where the faults are (`hot`: x, y, weight), and `laid`: its traces, [(net number, a tap to a plane, [(layer, x, y), ...])].  Given
     to `export` with the same or a slightly moved placement (`laid=`), the next plan begins from them.  With `jam` (rounds) the
-    parts where a plan has faults are moved apart and the plan is laid again, as long as that leaves fewer faults."""
+    parts where a plan has faults are moved apart and the plan is laid again, as long as that leaves fewer faults.
+    Every start carries `neat` (NEAT): of its `parts`, how many stand `on_a_line` with a neighbour and `in_a_row` of like parts, of the
+    `blocks` of circuits that repeat how many are placed `alike`, and how many parts the pass for neatness `moved` (`tidy`)."""
     exe = binary()
     if exe is None:
         raise RuntimeError("no Rust compiler")
@@ -573,9 +592,9 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
         fh.write(text)
     starts, n = text.count("\nSTART ") or max(1, int(cfg.get("starts", 8))), threads(cfg)
     secs = float(cfg.get("seconds", 20))
-    cap = 60 + 6 * secs * -(-starts // n)                              # only for a machine that is badly overloaded
+    cap = (60 + 6 * secs * -(-starts // n)) * (2 if tidy(cfg) >= 0 else 1)   # only for a machine that is badly overloaded; neatness may search twice
     p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}",
-                          f"plan={plan_work(cfg, len(refs))}", f"jam={int(cfg.get('jam', 0))}"],
+                          f"plan={plan_work(cfg, len(refs))}", f"jam={int(cfg.get('jam', 0))}", f"tidy={tidy(cfg):g}"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=lambda: os.nice(19))
     stop = threading.Timer(cap + 60, p.kill)
     stop.start()
@@ -599,6 +618,8 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
             w = line.split()
             if w[0] == "SOL":
                 sols.append({"start": int(w[1]), "hard": float(w[2]), "cost": float(w[3]), "crossings": int(w[4]), "wire_mm": float(w[5]), "at": {}})
+            elif w[0] == "NEAT":
+                sols[-1]["neat"] = dict(zip(NEAT, map(int, w[2:])))
             elif w[0] == "PLAN":
                 sols[-1]["plan"] = dict(zip(PLAN, (float(v) if "." in v else int(v) for v in w[2:])), stop=STOPS[int(w[-1])], hot=[])
             elif w[0] == "HOT":
@@ -846,7 +867,9 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
             models[s["start"]] = new
         tried.sort(key=lambda t: (t[0], any(not w.startswith("PLAN_SCORE") for w in t[5]), t[1], t[2]))   # of the refused, first those no rule holds back
         plans = {s["start"]: s["plan"] for s in sols if "plan" in s}
-        rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5], **({"plan": plans[t[2]]} if t[2] in plans else {})} for t in tried]
+        neat = {s["start"]: s["neat"] for s in sols if "neat" in s}
+        rec["judged"] = [{"start": t[2], "score": t[1], "refused": t[5], **({"plan": plans[t[2]]} if t[2] in plans else {}),
+                          **({"neat": neat[t[2]]} if t[2] in neat else {})} for t in tried]
         if not legal and tried and all(t[4] for t in tried):           # (a hard limit nobody can meet is not a lack of room: legality decides)
             return dict(rec, status="no room", why=f"none of {len(sols)} starts seats all {rec['movable']} movable parts legally; best start: {', '.join(tried[0][5])}")
         for bad, _score, start, mv, _crowd, why in tried:
@@ -873,7 +896,10 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
                 shutil.copyfile(cand, board)
                 if taken is not None:
                     taken.update(mv)
-                return dict(rec, status="placed", after=as_written, start=start, moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]))
+                if start in neat and log:
+                    log("fastplace: " + neatness(neat[start]))
+                return dict(rec, status="placed", after=as_written, start=start, moved=len(mv), flipped=sorted(r for r, m in mv.items() if m[3]),
+                            **({"neat": neat[start]} if start in neat else {}))
             rec["judged"][[j["start"] for j in rec["judged"]].index(start)]["refused"] = why
         first = rec["judged"][0] if tried else {"refused": ["no part moved"]}
         return dict(rec, why="; ".join(first["refused"][:4]))
