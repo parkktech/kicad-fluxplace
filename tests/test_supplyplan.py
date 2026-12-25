@@ -559,6 +559,38 @@ def test_the_measurement_gives_the_same_rows_every_time(tmp_path, engine):
     assert rows[0] == rows[1] and len(rows[0]) == 2
 
 
+def traced(tmp_path, engine, body, loads, amps):
+    """The measurement of one supply V with its trace.  -> (its row, seconds of its questions, seconds of the run, rounds)"""
+    src, dst = tmp_path / "t.in", tmp_path / "t.out"
+    src.write_text(f"RULE 10 0.02 1.6\n{LAYERS}NET V {amps}\nSRC V A\n{loads}\n{body}")
+    done = subprocess.run([engine[SP.JUDGE], str(src), str(dst)], check=True, capture_output=True, text=True,
+                          env={**os.environ, "SUPPLYMEASURE_TRACE": "1"})
+    asked, run = (float(SP._fields(r.split()[1:])["secs"]) for r in dst.read_text().splitlines() if r.startswith("TIME"))
+    rounds = [int(w[1]) for w in (line.split() for line in done.stderr.splitlines()) if w and w[0] == "potentials:"]
+    return SP._measured(str(dst))["V"], asked, run, rounds
+
+
+def test_the_sets_of_one_supply_are_asked_side_by_side(tmp_path, engine):
+    """One sheet, three loads: seven sets.  They were asked one after the other, so the supply with the most copper set the
+    time of the whole measurement however many threads stood idle."""
+    pads = "".join(f"PAD V {p} 1 In1.Cu 0 0 0 {box(38, y, 40, y + 4)}\n" for p, y in (("B", 11), ("C", 23), ("D", 35)))
+    sheet = f"POLY V In1.Cu {box(10, 10, 40, 40)}\nPAD V A 1 In1.Cu 0 0 0 {box(10, 10, 12, 40)}\n" + pads
+    m, asked, run, _ = traced(tmp_path, engine, sheet, "LOAD V B 1\nLOAD V C 1\nLOAD V D 1", 3)
+    assert m["met"] and len(m["sets"]) == 7 and all(t["met"] for t in m["sets"])
+    assert asked > 1.5 * run                                                     # one after the other: the same time
+
+
+def test_the_currents_of_the_barrels_are_found_in_a_fraction_of_the_rounds(tmp_path, engine):
+    """Two sheets of 12 mm joined by nine barrels, fed at one corner and loaded at the other: 27 466 points.  Scaled by the
+    diagonal alone the search took 668 rounds, each a pass over all the copper; with a sweep down and up it takes 136."""
+    vias = "".join(f"VIA V {x} {y} 0.6 0.3 F.Cu B.Cu\n" for x in (12, 16, 20) for y in (12, 16, 20))
+    sheets = (f"POLY V F.Cu {box(10, 10, 22, 22)}\nPOLY V B.Cu {box(10, 10, 22, 22)}\n"
+              f"PAD V A 1 F.Cu 0 0 0 {box(10, 10, 12, 12)}\nPAD V B 1 B.Cu 0 0 0 {box(20, 20, 22, 22)}\n" + vias)
+    m, _, _, rounds = traced(tmp_path, engine, sheets, "LOAD V B 6", 6)
+    assert len(rounds) == 1 and rounds[0] < 250
+    assert m["why"] == "vias" and m["via_over"] == 2 and m["via_max"] == pytest.approx(1.461, abs=0.002)   # as before
+
+
 def laid(tmp_path, made, **opts):
     """A generated board planned, laid, filled and measured.  -> (plan, the measurement of VP, its tightest set)."""
     p, board, c = solve(tmp_path, made, **opts)

@@ -35,6 +35,7 @@ const FINEST: f64 = 0.1;
 const COARSEST: f64 = 0.25;     // cells are never larger than this, nor than twice the smallest gap of the board's rules: a gap
                                 // KiCad leaves in copper of one net is seen from half a cell on, so larger cells give no verdict
 const OVER: f64 = 2.;           // a flow is followed up to this many times its current: beyond that it is "at least"
+const RELAX: f64 = 1.6;         // over-relaxation of the sweeps that precondition the potentials
 const MET: f64 = 0.9995;        // of its current a set has to get (the flow is counted in single precision)
 const DUST: f64 = 2e-3;           // an arc with less than this part of the smallest copper arc left counts as full: the flow reads that much low
 const INF: f32 = 1e9;
@@ -331,7 +332,7 @@ fn extent(n: &Net) -> Option<(P, P, f64)> {
 
 // ---- the cells as a graph ----
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Graph { head: Vec<u32>, next: Vec<u32>, to: Vec<u32>, cap: Vec<f32>, kind: Vec<u8>, eps: f32 }
 impl Graph {
     fn node(&mut self) -> u32 { self.head.push(NIL); self.head.len() as u32 - 1 }
@@ -350,7 +351,9 @@ impl Graph {
     }
     fn tail(&self, a: usize) -> usize { self.to[a ^ 1] as usize }
 }
+#[derive(Clone)]
 struct Barrel { arc: u32, drill: f64, at: P }
+#[derive(Clone)]
 struct Model { g: Graph, s: u32, t: u32, feed: u32, draw: Vec<u32>, load: Vec<u32>, barrels: Vec<Barrel>, known: Vec<usize> }
 
 fn copper_arcs(g: &mut Graph, grid: &Grid, c: &Cells) {
@@ -589,29 +592,59 @@ fn root(up: &mut [u32], mut x: u32) -> u32 {
     while up[x as usize] != x { up[x as usize] = up[up[x as usize] as usize]; x = up[x as usize] }
     x
 }
+/// The conductances of every node but the source, row by row: the neighbours before the node, then those after it
+/// (`mid` parts them); `diag` is the sum of all that end at the node, those to the source too.
+struct Rows { start: Vec<usize>, mid: Vec<usize>, to: Vec<(u32, f64)>, diag: Vec<f64> }
+
+fn rows_of(n: usize, edges: &[(u32, u32, f64)]) -> Rows {
+    let (mut diag, mut start) = (vec![0.; n], vec![0usize; n + 1]);
+    let inner = |e: &&(u32, u32, f64)| (e.0 as usize) < n && (e.1 as usize) < n;
+    for &(u, v, g) in edges { for k in [u, v] { if (k as usize) < n { diag[k as usize] += g } } }
+    for &(u, v, _) in edges.iter().filter(inner) { start[u as usize + 1] += 1; start[v as usize + 1] += 1 }
+    for k in 0..n { start[k + 1] += start[k] }
+    let (mut at, mut to) = (start.clone(), vec![(0u32, 0f64); start[n]]);
+    for &(u, v, g) in edges.iter().filter(inner) { for (a, b) in [(u, v), (v, u)] { to[at[a as usize]] = (b, g); at[a as usize] += 1 } }
+    let mut mid = vec![0; n];
+    for k in 0..n {
+        to[start[k]..start[k + 1]].sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        mid[k] = start[k] + to[start[k]..start[k + 1]].iter().filter(|t| (t.0 as usize) < k).count();
+    }
+    Rows { start, mid, to, diag }
+}
+
+impl Rows {
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        for k in 0..self.diag.len() { y[k] = self.diag[k] * x[k] - self.to[self.start[k]..self.start[k + 1]].iter().map(|&(j, g)| g * x[j as usize]).sum::<f64>() }
+    }
+    /// One sweep down the nodes and one back up (symmetric over-relaxation): with it the search needs a tenth of the rounds
+    /// that scaling by the diagonal alone takes on a plane of copper.
+    fn smooth(&self, r: &[f64], z: &mut [f64]) {
+        let n = self.diag.len();
+        for k in 0..n {
+            let before: f64 = self.to[self.start[k]..self.mid[k]].iter().map(|&(j, g)| g * z[j as usize]).sum();
+            z[k] = (r[k] + RELAX * before) / self.diag[k];
+        }
+        for k in (0..n).rev() {
+            let after: f64 = self.to[self.mid[k]..self.start[k + 1]].iter().map(|&(j, g)| g * z[j as usize]).sum();
+            z[k] = RELAX * (2. - RELAX) * z[k] + RELAX * after / self.diag[k];
+        }
+    }
+}
+
 /// Potentials of a net of conductances with currents drawn at some nodes; node `n` is the source and stays at zero.
 fn potentials(n: usize, edges: &[(u32, u32, f64)], draw: &[f64]) -> Vec<f64> {
-    let apply = |x: &[f64], y: &mut [f64]| {
-        y.fill(0.);
-        for &(u, v, g) in edges {
-            let d = g * (x[u as usize] - x[v as usize]);
-            y[u as usize] += d;
-            y[v as usize] -= d;
-        }
-        y[n] = 0.;
-    };
-    let mut diag = vec![0.; n + 1];
-    for &(u, v, g) in edges { diag[u as usize] += g; diag[v as usize] += g }
+    let a = rows_of(n, edges);
     let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-    let (mut x, mut r, mut ap) = (vec![0.; n + 1], draw.iter().map(|d| -d).chain([0.]).collect::<Vec<f64>>(), vec![0.; n + 1]);
-    let mut z: Vec<f64> = (0..=n).map(|k| r[k] / diag[k].max(1e-30)).collect();
+    let (mut x, mut r, mut ap, mut z) = (vec![0.; n + 1], draw.iter().map(|d| -d).collect::<Vec<f64>>(), vec![0.; n], vec![0.; n]);
+    a.smooth(&r, &mut z);
     let (mut p, mut rz) = (z.clone(), dot(&r, &z));
     let stop = 1e-6 * dot(&r, &r).sqrt();
     for round in 0..40_000 {
         if dot(&r, &r).sqrt() <= stop { if trace() { eprintln!("  potentials: {round} rounds, {n} nodes") }; break }
-        apply(&p, &mut ap);
+        a.apply(&p, &mut ap);
         let alpha = rz / dot(&p, &ap);
-        for k in 0..n { x[k] += alpha * p[k]; r[k] -= alpha * ap[k]; z[k] = r[k] / diag[k] }
+        for k in 0..n { x[k] += alpha * p[k]; r[k] -= alpha * ap[k] }
+        a.smooth(&r, &mut z);
         let next = dot(&r, &z);
         for k in 0..n { p[k] = z[k] + next / rz * p[k] }
         rz = next;
@@ -685,22 +718,64 @@ fn drawn(q: &Input, n: &Net, lo: P, hi: P, mut h: f64) -> (Grid, Cells) {
         h *= (cells.pos.len() as f64 / CELLS).sqrt();
     }
 }
-fn measure(q: &Input, n: &Net, out: &mut String) {
+/// One supply drawn and ready to be asked.
+struct Ready { grid: Grid, cells: Cells, m: Model, secs: f64 }
+
+/// The supply on its cells with its model, or why it cannot be measured.
+fn ready(q: &Input, n: &Net) -> Result<Ready, &'static str> {
     let t0 = Instant::now();
-    let fail = |out: &mut String, why: &str| { let _ = writeln!(out, "MNET net={} amps={:.3} carried=0.000 met=0 why={why}", n.name, n.amps); };
-    let Some((lo, hi, area)) = extent(n) else { return fail(out, "no_copper") };
-    if n.src.is_empty() { return fail(out, "no_source") }
+    let Some((lo, hi, area)) = extent(n) else { return Err("no_copper") };
+    if n.src.is_empty() { return Err("no_source") }
     let coarsest = COARSEST.min(2. * q.gap).max(0.05);          // half a cell is the narrowest gap that is surely seen
     let fit = ((hi[0] - lo[0]) * (hi[1] - lo[1]) / 3e6).sqrt();
     let (grid, cells) = drawn(q, n, lo, hi, FINEST.min(coarsest).max((area / CELLS).sqrt()).max(fit));
-    if grid.h > coarsest * 1.0001 { return fail(out, "too_large_to_measure") }
-    let mut m = model(&grid, &cells, n);
-    if m.known.is_empty() { return fail(out, "no_load") }
-    let (mut worst, mut short) = (1f64, 0);
-    for set in sets(n, &m.known) {
-        let t1 = Instant::now();
-        let f = ask(q, n, &mut m, &grid, &cells, &set);
-        if trace() { eprintln!("{} set {:?}: flow {:.2} s", n.name, set, t1.elapsed().as_secs_f64()) }
+    if grid.h > coarsest * 1.0001 { return Err("too_large_to_measure") }
+    let m = model(&grid, &cells, n);
+    if m.known.is_empty() { return Err("no_load") }
+    Ok(Ready { grid, cells, m, secs: t0.elapsed().as_secs_f64() })
+}
+
+/// One question to a supply: what reaches a set of its loads, or (no set) how its barrels share the current of all.
+struct Job<'a> { net: usize, n: &'a Net, r: &'a Ready, set: Option<Vec<usize>> }
+enum Answer { Set(Found), Share(Shared) }
+
+/// The questions of every supply that can be measured.  No question changes what another reads, so they are asked side by
+/// side: a supply with much copper no longer waits for its own sets one after the other.
+fn jobs<'a>(q: &'a Input, ready: &'a [Result<Ready, &'static str>]) -> Vec<Job<'a>> {
+    let mut all = vec![];
+    for (net, (n, r)) in q.nets.iter().zip(ready).enumerate() {
+        let Ok(r) = r else { continue };
+        all.extend(sets(n, &r.m.known).into_iter().map(|set| Job { net, n, r, set: Some(set) }));
+        all.push(Job { net, n, r, set: None });
+    }
+    all
+}
+
+fn answer(q: &Input, j: &Job) -> (Answer, f64) {
+    let t = Instant::now();
+    let a = match &j.set {
+        Some(set) => Answer::Set(ask(q, j.n, &mut j.r.m.clone(), &j.r.grid, &j.r.cells, set)),
+        None => Answer::Share(sharing(q, j.n, &j.r.m, &case_of(j.n, &j.r.m.known))),
+    };
+    if trace() { eprintln!("{} {:?}: {:.2} s", j.n.name, j.set, t.elapsed().as_secs_f64()) }
+    (a, t.elapsed().as_secs_f64())
+}
+
+/// The answers in the order of the questions; the largest supplies are asked first, their sharing before their sets.
+fn answers(q: &Input, all: &[Job]) -> Vec<(Answer, f64)> {
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(all[i].r.cells.pos.len()), all[i].set.is_some(), i));
+    let mut got: Vec<Option<(Answer, f64)>> = each(&order, |&i| answer(q, &all[i])).into_iter().map(Some).collect();
+    let mut place = vec![0; all.len()];
+    for (at, &i) in order.iter().enumerate() { place[i] = at }
+    place.into_iter().map(|at| got[at].take().unwrap()).collect()
+}
+
+/// The rows of one supply from the answers to its questions.
+fn rows(q: &Input, n: &Net, r: &Ready, got: &[&(Answer, f64)], out: &mut String) {
+    let (mut worst, mut short, mut shared) = (1f64, 0, None);
+    for (a, _) in got {
+        let f = match a { Answer::Set(f) => f, Answer::Share(s) => { shared = Some(s); continue } };
         let met = f.carried >= f.amps * MET;
         if f.amps > 0. { worst = worst.min(f.carried / f.amps) }
         short += !met as usize;
@@ -708,15 +783,27 @@ fn measure(q: &Input, n: &Net, out: &mut String) {
         let _ = writeln!(out, "MSET net={} loads={} amps={:.3} need_mm={:.2} reached_mm={:.2} rise_c={:.1} carried={:.3} met={} more={} at={:.2},{:.2} layer={} cut_vias={}",
                          n.name, names.join(","), f.amps, f.need, f.reached, f.rise, f.carried, met as u8, f.more as u8, f.at[0], f.at[1], f.layer, f.vias);
     }
-    let whole = case_of(n, &m.known);
-    let t1 = Instant::now();
-    let s = sharing(q, n, &m, &whole);
-    if trace() { eprintln!("{} sharing: {:.2} s", n.name, t1.elapsed().as_secs_f64()) }
+    let (whole, s) = (case_of(n, &r.m.known), shared.expect("every supply is asked for its sharing"));
     let unknown = n.loads.iter().any(|l| l.1.is_none());
     let why = if short > 0 { "width" } else if s.over > 0 { "vias" } else if unknown { "unknown_load" } else { "ok" };
     let _ = writeln!(out, "MNET net={} amps={:.3} carried={:.3} met={} why={why} rule_c={:.1} cell={:.3} cells={} via_max={:.3} via_limit={:.3} via_over={} via_at={:.2},{:.2}",
-                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, q.rise, grid.h, cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1]);
-    let _ = writeln!(out, "TIME net={} secs={:.2}", n.name, t0.elapsed().as_secs_f64());
+                     n.name, whole.unit, whole.unit * worst, (why == "ok") as u8, q.rise, r.grid.h, r.cells.pos.len(), s.most, s.limit, s.over, s.at[0], s.at[1]);
+    let _ = writeln!(out, "TIME net={} secs={:.2}", n.name, r.secs + got.iter().map(|g| g.1).sum::<f64>());
+}
+
+/// Every supply measured: its rows, or the one row that says why it cannot be.
+fn measure(q: &Input) -> String {
+    let ready = each(&q.nets, |n| ready(q, n));
+    let all = jobs(q, &ready);
+    let got = answers(q, &all);
+    let mut out = String::new();
+    for (k, (n, r)) in q.nets.iter().zip(&ready).enumerate() {
+        match r {
+            Ok(r) => rows(q, n, r, &all.iter().zip(&got).filter(|(j, _)| j.net == k).map(|(_, g)| g).collect::<Vec<_>>(), &mut out),
+            Err(why) => { let _ = writeln!(out, "MNET net={} amps={:.3} carried=0.000 met=0 why={why}", n.name, n.amps); }
+        }
+    }
+    out
 }
 
 fn trace() -> bool { env::var("SUPPLYMEASURE_TRACE").is_ok() }
@@ -743,8 +830,7 @@ fn main() {
     if args.len() < 3 { eprintln!("usage: supplymeasure INPUT OUTPUT"); std::process::exit(2) }
     let t0 = Instant::now();
     let q = parse(&fs::read_to_string(&args[1]).expect("input"));
-    let texts = each(&q.nets, |n| { let mut out = String::new(); measure(&q, n, &mut out); out });
-    let mut out = texts.concat();
+    let mut out = measure(&q);
     let _ = writeln!(out, "TIME secs={:.2}", t0.elapsed().as_secs_f64());
     fs::write(&args[2], out).expect("output");
 }
