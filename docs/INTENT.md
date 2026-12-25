@@ -24,6 +24,7 @@ Names below are examples.
 edge_gap_mm = 1.0        # how far from the outline still counts as "on the edge"
 plug_mm = 5.0            # default depth kept clear in front of a part that faces out
 lead_protrusion_mm = 1.5 # how far through-hole leads reach into a height-limited region on the OTHER side
+contradictions = "refuse" # rules that no placement can meet together stop the placer before it starts ("warn": reported only)
 near_gap_mm = 1.5        # pad-to-pad room left when an IC is seated next to its hard `near` partner (escape room)
 
 [[intent.edge]]          # part(s) on an outline edge
@@ -31,7 +32,7 @@ name = "radio-modules"
 refs = ["U20", "U21"]
 side = "not:top"         # any | left | right | top | bottom | "not:<side>" | a list of sides
 facing = "out"           # the opening / antenna end points across that edge
-front = "+x"             # that end in the FOOTPRINT frame (+x -x +y -y); needed when it cannot be derived (see below)
+front = "+x"             # that end as the footprint is DRAWN IN THE LIBRARY (+x -x +y -y; turned over for a part on the back); needed when it cannot be derived (see below)
 clear_mm = 3.0           # nothing may sit in front of it inside this depth (default plug_mm when facing = "out")
 overhang_mm = 0.5        # the courtyard may pass the outline by this much (pads stay inside)
 gap_mm = 1.0
@@ -39,7 +40,7 @@ hard = true              # default true
 
 [[intent.near]]          # keep parts together, with a budget
 name = "rf-in"
-chain = ["J1", "C7", "U3"]   # pad to pad along the chain, link by link (closest pads on the shared net), summed
+chain = ["J1", "C7", "U3"]   # pad to pad along the chain, link by link (closest pads on a shared signal; if they share none, on a shared supply; never on ground), summed
 max_mm = 12.0
 hard = true              # default false = a weighted cost
 weight = 3.0             # soft weight (hard: 20)
@@ -135,6 +136,12 @@ crystals, test points and mounting hardware are not connectors):
 
 ## How it is honoured
 
+0. **Rules that exclude each other are refused before anything is placed** (`contradict.find`; `fluxplace intent` lists them too): a
+   part with an explicit coordinate that stands in a hard room which excludes it, or outside the hard room it must be in; a part
+   whose hard keep-in room has no free place left for it between the rooms that exclude it; hard `near` distances that cannot
+   reach between two parts with explicit coordinates; a hard `near` below a hard `away` of the same pair. Each is proven from the
+   geometry alone, so there is no false alarm: change one of the rules that are named. A height nobody gave is not counted here
+   (the gate asks for it).
 1. **Hard intent is seated first, then held** (`intent.prepare`, run by `floorplan` and `place --strategy routable` before the
    search): rigid groups, hard `near` chains that start at a held part, edge parts (largest first, each with its support
    parts), the remaining hard `near` (no held member: the parts become one rigid body the floorplan moves as a block).

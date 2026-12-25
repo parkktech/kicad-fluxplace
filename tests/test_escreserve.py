@@ -2,6 +2,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as G
@@ -107,6 +109,34 @@ def test_reserved_vias_of_one_net_keep_hole_to_hole(tmp_path):
     assert gap[0.0] < 1.2 < 9.0 and gap[0.0] < gap[1.0] and gap[1.0] >= 0.2 + 1.0 - 1e-6
 
 
+def _walled(tmp_path, windows, name):
+    """supply pads of C1 (VA) at x 50 and C2 (VB) at x 53 on the front; the back is one wall of foreign pads with `windows` (centres) that hold one via each."""
+    h = 0.5
+    xs = sorted({44.0, 59.0, *(x + s for x, _y in windows for s in (-h, h))})
+    ys = sorted({34.0, 46.0, *(y + s for _x, y in windows for s in (-h, h))})
+    wall = []
+    for x0, x1 in zip(xs, xs[1:]):
+        for y0, y1 in zip(ys, ys[1:]):
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            if not any(abs(cx - x) < h and abs(cy - y) < h for x, y in windows):
+                wall.append(G.pad(str(len(wall) + 1), round(cx - 50, 4), round(cy - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4)))
+    one = lambda ref, x, net: G.fp(ref, x, 40, [G.pad("1", 0, 0, net), G.pad("2", 0, -9, "GND")])
+    return RD.load(G.board(tmp_path, one("C1", 50, "VA") + one("C2", 53, "VB") + G.fp("W1", 50, 40, wall, side="B"), name=name))
+
+
+def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):
+    """C1 goes first and takes the nearest window, the only one C2 can reach; C1 has a second one. The order of the pins must not make C2 a fault."""
+    from fluxplace import escres as ER
+    cons = {"power": {"VA": {}, "VB": {}}}
+    r = ER.plan(_walled(tmp_path, [(51.4, 40.8), (48.0, 40.8)], "two.kicad_pcb"), cons, None)
+    site = {x["ref"]: x["site"] for x in r["reserved"]}
+    assert r["unreserved"] == [] and r["needy"] == 2 and len(r["reserved"]) == 2
+    assert abs(site["C2"][0] - 51.4) < 0.3 and abs(site["C1"][0] - 48.0) < 0.3
+    # one window for two pins stays a fault, and the pin that has it keeps it
+    r = ER.plan(_walled(tmp_path, [(51.4, 40.8)], "one.kicad_pcb"), cons, None)
+    assert [x["ref"] for x in r["reserved"]] == ["C1"] and [x["ref"] for x in r["unreserved"]] == ["C2"]
+
+
 def test_reserved_via_uses_the_configured_gap_to_its_own_pad(tmp_path):
     """the check and the fan-out solver read the same `[escape] via_pad_gap_mm`: a multi-row part with a narrow window is not called sealed."""
     from fluxplace import escres as ER
@@ -129,7 +159,7 @@ def test_two_pins_of_one_net_may_leave_by_one_via(tmp_path):
     assert not p["unreserved"] and len({tuple(x["site"]) for x in p["reserved"]}) == 1
 
 
-def test_a_stuck_pin_is_placed_before_the_neighbour_that_took_its_site(tmp_path, monkeypatch):
+def test_a_stuck_pin_is_placed_before_the_neighbour_that_took_its_site(tmp_path):
     """pin 1 has two via windows, pin 2 one of the same two: pin 1 is reserved first, and gives way."""
     from fluxplace import escres as ER
     pads = [G.pad("1", 1.1, 0, "VY", 0.25, 0.25), G.pad("2", 0, 0, "VX", 0.25, 0.25), G.pad("3", 0.55, 0.6, "S1", 1.7, 0.25), G.pad("4", 0.55, -0.6, "S2", 1.7, 0.25),
@@ -138,5 +168,21 @@ def test_a_stuck_pin_is_placed_before_the_neighbour_that_took_its_site(tmp_path,
     cons = {"power": {"VX": {}, "VY": {}}, "escape": {"via_pad_gap_mm": 0.127}}
     r = ER.plan(B, cons, None)
     assert not r["unreserved"] and {x["pin"] for x in r["reserved"]} == {"1", "2"}
-    monkeypatch.setattr(ER, "RIP_MM", 0.0)                 # without the second chance pin 2 stays stuck
-    assert [x["pin"] for x in ER.plan(B, cons, None)["unreserved"]] == ["2"]
+
+
+@pytest.mark.parametrize("second", ["2", "1"])
+def test_pins_that_share_a_via_give_way_together(tmp_path, second):
+    """C1's two pads leave by one via in the only window C2 can reach: both move to the other window, also when they carry one pad number."""
+    from fluxplace import escres as ER
+    h, windows = 0.5, [(49.7, 40.8), (50.9, 40.8)]
+    xs = sorted({44.0, 56.0, *(x + s for x, _y in windows for s in (-h, h))})
+    wall = [G.pad(f"{a}{b}", round((x0 + x1) / 2 - 50, 4), round((y0 + y1) / 2 - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4))
+            for a, (x0, x1) in enumerate(zip(xs, xs[1:])) for b, (y0, y1) in enumerate(((34.0, 40.3), (40.3, 41.3), (41.3, 46.0)))
+            if not (b == 1 and any(abs((x0 + x1) / 2 - x) < h for x, _y in windows))]
+    body = (G.fp("C1", 50, 40, [G.pad("1", 0, 0, "VA", 0.4, 0.4), G.pad(second, 0.45, 0, "VA", 0.4, 0.4)])
+            + G.fp("C2", 47.7, 40, [G.pad("1", 0, 0, "VB", 0.4, 0.4)]) + G.fp("W1", 50, 40, wall, side="B"))
+    r = ER.plan(load(tmp_path, body), {"power": {"VA": {}, "VB": {}}}, None)
+    assert not r["unreserved"] and len(r["reserved"]) == r["needy"] == 3
+    a = {tuple(x["site"]) for x in r["reserved"] if x["ref"] == "C1"}
+    assert len(a) == 1 and abs(min(a)[0] - 50.9) < 0.3
+    assert [abs(x["site"][0] - 49.7) < 0.3 for x in r["reserved"] if x["ref"] == "C2"] == [True]

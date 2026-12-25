@@ -190,7 +190,8 @@ def opening(B, ref, cons):
     if decl == "z":
         return None, "declared"          # mates along z: no in-plane plug keep-out
     if decl in _DIRS:
-        lx, ly = _DIRS[decl]
+        from . import connectors as CN
+        lx, ly = _DIRS[CN._library_to_file(part, None, decl)[1]]      # one convention with [intent.connectors]: as drawn in the library
         dx, dy = GM.rot(lx, ly, part["angle"])
         return (round(dx, 6), round(dy, 6)), "declared"
     name = str(part.get("fp", ""))

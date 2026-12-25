@@ -176,3 +176,29 @@ def test_an_unknown_key_beside_none_stops_and_a_header_named_h1_is_no_screw(tmp_
     B = load(tmp_path, conn("J1", 50, 40, "Hdr_Vertical") + conn("H1", 54, 40, "PinHeader_Vertical"))
     low = cons({"H1": 2.0}, J1={"grip_mm": {"+x": 4.0}, "grip_above_mm": 3.0}, H1={"none": True})
     assert not [r for r in bad(B, low) if r["name"].startswith("hand room of J1")]
+
+
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("angle", [0, 90, 180])
+def test_every_reader_of_a_declared_side_turns_it_the_same_way(tmp_path, angle, back):
+    """[intent.connectors] opening, [placement.connectors] opening and [[intent.edge]] front name one side of the library drawing."""
+    from fluxplace import placechecks as PCK
+    B = load(tmp_path, conn("J1", 50, 40, "Plug_Horizontal", angle=angle, side="B" if back else "F"))
+    want = tuple(round(v, 6) for v in _lib(0, 1, angle, back))
+    c = {"intent": {"connectors": {"J1": {"entry": "side", "opening": "+y"}}}, "placement": {"connectors": {"J1": {"opening": "+y"}}}}
+    got = [CN.classify(B, "J1", c)["opening"], PCK.opening(B, "J1", c)[0], IT.front_vec(B, {}, "J1", {"front": "+y"})]
+    assert [pytest.approx(want, abs=1e-6)] * 3 == [tuple(g) for g in got]
+
+
+def test_a_grip_without_its_own_height_uses_the_height_of_the_housing(tmp_path):
+    B = board(tmp_path, 4)
+    r = {x["name"]: x["max_h"] for x in CN.mate_rooms(B, cons(J1={"above_mm": 2.5, "grip_mm": {"+x": 4.0}}))[0]}
+    assert r["hand room of J1 +x"] == r["plug room of J1"] == 2.5
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_the_default_room_of_a_lopsided_courtyard_turns_with_the_part(tmp_path, angle):
+    B = load(tmp_path, conn("J1", 50, 40, "Hdr_Vertical", court=(-1, -2, 5, 3), angle=angle))
+    p = B["parts"]["J1"]
+    r = [x for x in CN.mate_rooms(B, cons(J1={"above_mm": 0}))[0] if x["name"] == "plug room of J1"][0]
+    assert CN.world_box(p, r["box"]) == pytest.approx(tuple(p["court"]), abs=1e-6)

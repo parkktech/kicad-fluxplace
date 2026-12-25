@@ -219,7 +219,9 @@ def front_vec(B, cons, ref, item=None):
     """world unit vector of a part's opening / antenna end: the item's `front`, the connector table, else the part's own
     rule area (an antenna keep-out lies in front of the module). None when nothing says."""
     part = B["parts"][ref]
-    key = (section(cons).get("_front") or {}).get(ref) or (item or {}).get("front")
+    key = (section(cons).get("_front") or {}).get(ref)
+    if not key and (item or {}).get("front"):
+        key = item["front"] if item.get("src") == "connector" else CN._library_to_file(part, None, item["front"])[1]      # written as drawn in the library
     if key in CN.DIRS:
         return CN.world(part, key)
     if CN.is_connector(ref, part):
@@ -381,11 +383,19 @@ def _signal_nets(B):
     return {n: ps for n, ps in NC.net_pads(B).items() if not NC.is_ground(n) and len(ps) <= 12}
 
 
+def common_nets(pa, pb, nets):
+    """the nets a distance between two parts is measured on: the signals they share, else the supplies they share (a capacitor
+    stands at the supply pin however many pads that rail has on the board). Ground never counts. Empty: any two pads."""
+    from . import netclass as NC
+    both = {q["net"] for q in pa if q.get("net")} & {q["net"] for q in pb if q.get("net")}
+    return {n for n in both if n in nets} or {n for n in both if not NC.is_ground(n)}
+
+
 def link(B, a, b, nets=None):
-    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on a net they share, else the closest pads."""
+    """(distance mm, pad of a, pad of b, how) between two parts: the closest pads on the nets of `common_nets`, else the closest pads."""
     pa, pb = B["parts"][a]["pads"], B["parts"][b]["pads"]
     nets = _signal_nets(B) if nets is None else nets
-    shared = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+    shared = common_nets(pa, pb, nets)
     best = None
     for p in pa:
         for q in pb:
@@ -1036,8 +1046,9 @@ def prepare(board, cons, spec, workdir, log=print, name="intent-seated"):
     Without an `[intent]` table nothing happens."""
     if not section(cons):
         return board, cons, None
-    from . import boardwrite as BW, routediag as RD
+    from . import boardwrite as BW, contradict as CD, routediag as RD
     B = RD.load(board)
+    CD.refuse(B, cons, "intent", log)              # rules that exclude each other: said before any time is spent
     S = Seater(B, cons, spec, log=log).run()
     out = os.path.join(workdir, name + ".kicad_pcb")
     os.makedirs(workdir, exist_ok=True)
@@ -1180,7 +1191,7 @@ def gate(board, cons, spec, out=print, top=12, B=None):
 
 def cmd_intent(a):
     import json
-    from . import constraints as C, questions as QS, routediag as RD, boardwrite as BW
+    from . import constraints as C, contradict as CD, questions as QS, routediag as RD, boardwrite as BW
     spec = _BD.load_spec(a.spec) if a.spec else None
     cons = C.load(a.constraints)
     S, cons, spec = QS.guard(a, "intent", a.board, cons, spec, topics=("connector-entry",))
@@ -1191,6 +1202,7 @@ def cmd_intent(a):
         from . import lockat as LA
         src = LA.stage(a.board, cons, os.path.splitext(a.out)[0] + ".work", "intent")
         B = RD.load(src)
+        CD.refuse(B, cons, "intent --apply")
         st = Seater(B, cons, spec).run()
         BW.move_file(src, a.out, st.moves, post=False)
         S.mark(a.out)
@@ -1202,11 +1214,15 @@ def cmd_intent(a):
         board, cons = a.out, st.cons_out()
     B = RD.load(board)
     rows = check(B, cons, spec)
+    clash = CD.find(B, cons)
     rc, line = verdict(rows, cons)
     conn = items(B, cons)["connectors"]
     path = report(board, cons, spec, rows, {"connectors": conn})
     print(line + (f"; report {path}" if path else ""))
     full = bool(getattr(a, "full_output", False))
+    if clash:                                      # no other placement cures these: the rules themselves are to be changed
+        print(f"rules that no placement can meet: {len(clash)}\n" + "\n".join(CD.lines(clash, len(clash) if full else 12)))
+        rc = 1 if enabled(cons) and section(cons).get("contradictions") != "warn" else rc
     if not getattr(a, "quiet", False):
         txt = format_rows(rows, top=None if full else (a.top or 15), only_bad=not full)
         if txt:

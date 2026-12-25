@@ -9,7 +9,8 @@ Which pins (generic; nothing board specific):
 Per pin: the nearest legal via site (pocket.Field: pad pocket at design clearance, a through via that fits on every layer,
 outside every pad, clear of the reservations already made) with the stub lane to it and a one-track EXIT lane of `lane_mm` (1.5)
 on some layer from the site.  `plan` returns reservations and the pins that could not be reserved (what crowds them: the walls
-of the pocket).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
+of the pocket).  The order of the pins must not decide: a pin that finds no site while a neighbour's reservation is in the way gets
+one when that neighbour can take another (`_make_room`).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
 stub + via copper (the fan-out stage), so no later routing can consume it.  The map keeps them under `escapes`.
 
     [escape]
@@ -28,8 +29,6 @@ from . import routerules as RR
 
 CONTROLLED = ("pair", "rf", "clock")
 SHARE_MM = 1.2      # two pins of one net on one part may leave by one via this close (as the fan-out solver links them)
-RIP_TRIES = 6
-RIP_MM = 1.2        # reservations this close to a stuck pin are taken back and made again after it
 
 
 def params(cons):
@@ -116,8 +115,9 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
     todo.sort(key=lambda t: (min((CL.RD._seg_dist(t["pad"]["x"], t["pad"]["y"], a[0], a[1], b[0], b[1]) for a, b, _n in corr), default=99), t["ref"], t["pin"]))
     res, bad = [], []
     pack = PK.NP.Pack(B) if todo and PK.NP.lib() else None
-    def place(t):
-        """the reservation of one pin against everything in `res` -> (row, None) | (None, crowd)."""
+
+    def reserve(t, res):
+        """the reservation of pin `t` beside those of `res` -> (reservation | None, the field that was searched)."""
         pad, net = t["pad"], t["net"]
         half = max(pad["ex"], pad["ey"])                    # sites are searched around the pad's edge: the middle of a power tab is all pad
         win = max(ep["window"], half + ep["radius"] + ep["lane"])
@@ -149,14 +149,12 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
             if r["net"] != net or r["ref"] != t["ref"] or r.get("shared"):
                 continue
             j, i = int(round((r["site"][1] - F.Y[0, 0]) / step)), int(round((r["site"][0] - F.X[0, 0]) / step))
-            if 0 <= j < F.ny and 0 <= i < F.nx and math.hypot(r["site"][0] - pad["x"], r["site"][1] - pad["y"]) <= SHARE_MM:
-                for l in pl:
-                    d = PK.dist(F.free(l, tw) | seeds, seeds, step, limit=SHARE_MM + step)
-                    if l == r["layer"] and d[j, i] <= SHARE_MM:
-                        x, y = F.xy(j, i)
-                        return {**r, "ref": t["ref"], "pin": t["pin"], "why": t["why"], "shared": r["pin"], "mm": round(float(d[j, i]), 2),
-                                "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)],
-                                "lane": _backtrack(F, d, j, i, step)[:-1] + [r["site"]]}, None
+            if 0 <= j < F.ny and 0 <= i < F.nx and math.hypot(r["site"][0] - pad["x"], r["site"][1] - pad["y"]) <= SHARE_MM and r["layer"] in pl:
+                d = PK.dist(F.free(r["layer"], tw) | seeds, seeds, step, limit=SHARE_MM + step)
+                if d[j, i] <= SHARE_MM:
+                    return {**r, "ref": t["ref"], "pin": t["pin"], "why": t["why"], "shared": r["pin"], "mm": round(float(d[j, i]), 2),
+                            "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)],
+                            "lane": _backtrack(F, d, j, i, step)[:-1] + [r["site"]]}, F
         for l in pl:
             d = PK.dist(F.free(l, tw) | seeds, seeds, step)
             cand = ok & (d < PK.INF / 2)
@@ -175,62 +173,65 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
             if best:
                 break
         if not best:
-            F0 = F
-            pocket = CL.analyse_pad(ctx, F0, pad, net, {l: np.zeros((F0.ny, F0.nx), bool) for l in F0.copper}, ([], [], []))
-            crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \
-                f"no via site within {ep['radius']} mm that fits on every layer"
-            return None, crowd
+            return None, F
         dl, l, j, i, d, ex = best
         lane = _backtrack(F, d, j, i, step)
         x, y = F.xy(j, i)
         return {"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "layer": l, "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)],
-                    "site": [round(float(x), 3), round(float(y), 3)], "lane": lane, "width": tw, "via": vd, "mm": round(dl, 2),
-                    "exit_layer": ex[0], "exit": [[round(float(x), 3), round(float(y), 3)], [float(v) for v in ex[1]]]}, None
+                "site": [round(float(x), 3), round(float(y), 3)], "lane": lane, "width": tw, "via": vd, "mm": round(dl, 2),
+                "exit_layer": ex[0], "exit": [[round(float(x), 3), round(float(y), 3)], [float(v) for v in ex[1]]]}, F
 
-    def near(t):
-        """reservations of other nets close enough to stand in the way of pin `t`."""
-        x, y = t["pad"]["x"], t["pad"]["y"]
-        return [r for r in res if r["net"] != t["net"] and any(math.hypot(q[0] - x, q[1] - y) <= RIP_MM for q in [r["site"], r["exit"][1]] + r["lane"])]
-
-    by_pin = {(t["ref"], t["pin"]): t for t in todo}
+    owner = {}                                              # id(reservation) -> its pin
+    stuck = []
     for t in todo:
-        row, crowd = place(t)
-        if row:
-            res.append(row)
+        got, _F = reserve(t, res)
+        if got:
+            owner[id(got)] = t
+            res.append(got)
         else:
-            bad.append((t, crowd))
-    def settle(t, budget):
-        """place the stuck pin `t` first and its neighbours again after it; a neighbour that gets stuck may do the same. -> bool"""
-        gone = {(r["ref"], r["pin"]) for r in near(t)}
-        gone |= {(r["ref"], r["pin"]) for r in res if r.get("shared") and (r["ref"], r["shared"]) in gone}
-        res[:] = [r for r in res if (r["ref"], r["pin"]) not in gone]
-        todo2 = [by_pin[k] for k in sorted(gone)]
-        row, _c = place(t)
-        if not row:
-            return False
-        res.append(row)
-        for q in todo2:
-            row, _c = place(q)
-            if row:
-                res.append(row)
-            elif budget[0] <= 0:
-                return False
-            else:
-                budget[0] -= 1
-                if not settle(q, budget):
-                    return False
-        have = {(r["ref"], r["pin"]) for r in res}
-        return all(k in have for k in gone)
-
-    still = []
-    for t, crowd in bad:                                   # the order is a guess: a stuck pin goes first
-        old = list(res)
-        if not settle(t, [RIP_TRIES]):
-            res[:] = old
-            still.append((t, crowd))
-    bad = still
-    bad = [{"ref": t["ref"], "pin": t["pin"], "net": t["net"], "why": t["why"], "crowd": crowd} for t, crowd in bad]
+            stuck.append(t)
+    for t in stuck:
+        if _make_room(t, res, owner, reserve, ep["radius"]):
+            continue
+        pad, net = t["pad"], t["net"]
+        got, F = reserve(t, res)                            # a neighbour that moved for another pin may have left room here
+        if got:
+            owner[id(got)] = t
+            res.append(got)
+            continue
+        pocket = CL.analyse_pad(ctx, F, pad, net, {l: np.zeros((F.ny, F.nx), bool) for l in F.copper}, ([], [], []))
+        crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \
+            f"no via site within {ep['radius']} mm that fits on every layer"
+        bad.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "crowd": crowd})
     return {"reserved": res, "unreserved": bad, "needy": len(todo)}
+
+
+def _make_room(t, res, owner, reserve, radius):
+    """pin `t` found no site beside the reservations `res`: let one neighbour, then all of them, give way and take the next best site.
+    `res` changes only when every pin concerned owns a reservation afterwards."""
+    pad = t["pad"]
+    reach = 2 * radius + max(pad["ex"], pad["ey"])          # a site further away cannot touch a site or a lane of this pin
+    away = lambda r: math.hypot(r["site"][0] - pad["x"], r["site"][1] - pad["y"])
+    near = sorted((r for r in res if away(r) <= reach), key=away)
+    if not near or not reserve(t, [r for r in res if all(r is not q for q in near)])[0]:
+        return False                                        # copper is in the way, not a reservation
+    via = lambda r: (r["net"], tuple(r["site"]))            # pins that share a via give way together, its owner first
+    group = {via(r): sorted((q for q in res if via(q) == via(r)), key=lambda q: bool(q.get("shared"))) for r in near}
+    outs = list(group.values())
+    for out in outs + ([[r for g in outs for r in g]] if len(outs) > 1 else []):
+        rest = [r for r in res if all(r is not q for q in out)]
+        new = []
+        for who in [t] + [owner[id(r)] for r in out]:
+            got, _F = reserve(who, rest + [g for g, _w in new])
+            if not got:
+                break
+            new.append((got, who))
+        else:
+            for got, who in new:
+                owner[id(got)] = who
+            res[:] = rest + [g for g, _w in new]
+            return True
+    return False
 
 
 def _exit(F, j, i, via_layer, tw, step, lane):
