@@ -182,13 +182,17 @@ struct Eng { seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2
     /// the via sizes on the board (half via, half drill), the size each net takes, and per size the maps `sv`, `ov`, `oh` and the
     /// discs: `dtv[v][b]` a via of size v against a track of class b, `dvv[a][b]` and `dvh[a][b]` via against via and hole against hole
     vcl: Vec<(f32, f32, f32)>, nvk: Vec<usize>, dtv: Vec<Vec<Vec<(i32, i32)>>>, dvv: Vec<Vec<Vec<(i32, i32)>>>, dvh: Vec<Vec<Vec<(i32, i32)>>> }
-#[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
+#[derive(Default, Clone)] struct Unit { net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool, any: bool,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8 }
-struct Thr { g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, lax: bool, missed: usize }
-impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, lax: false, missed: 0 } } }
+struct Thr { g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, lax: bool, missed: usize, only: [i32; 4], pres: Option<f32> }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, lax: false, missed: 0, only: [0, 0, i32::MAX, i32::MAX], pres: None } } }
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]; const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
 fn atoms(n: usize) -> Vec<AtomicU32> { (0..n).map(|_| AtomicU32::new(0)).collect() }
+/// The most units left in conflict for the jams to be undone one by one.
+const MEND: usize = 250;
+/// So many squares without a unit less in conflict, and `mend` gives up; on a small board four per unit, it has fewer arrangements.
+const PATIENCE: usize = 600;
 impl Eng {
     fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, vcl: Vec<(f32, f32, f32)>, hh: f32, via: f32) -> Eng {
         let o = [(bb[0] / p).floor() * p, (bb[1] / p).floor() * p]; let (nx, ny) = (((bb[2] - o[0]) / p).ceil() as usize + 1, ((bb[3] - o[1]) / p).ceil() as usize + 1); let n = nx * ny;
@@ -217,7 +221,7 @@ impl Eng {
     }
     /// `dear`: times the cost of a via; infinite = no via at all
     fn search(&self, t: &mut Thr, u: &Unit, dear: f32) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
-        let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let hs = if near2 { 0.4f32 } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u8] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.slim[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
+        let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let pres = t.pres.unwrap_or(self.pres); let area = !self.soft.is_empty(); let hs = if near2 { 0.7f32 } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u8] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.slim[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
         let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
         let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
         let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
@@ -233,11 +237,11 @@ impl Eng {
                 if !u.plane && t.goal[q] == cur { end = q; break }
                 let l = q / n; let (x, y) = (k % self.nx, k / self.nx); let from = t.par[q]; let dp = self.dir[l];
                 for d in 0..8usize { if from < 8 { let turn = (d as i32 - from as i32).rem_euclid(8); if (3..=5).contains(&turn) { continue } }
-                    let (a, b) = (x as i32 + DX[d], y as i32 + DY[d]); if a < 0 || b < 0 || a >= self.nx as i32 || b >= self.ny as i32 { continue } let m = l * n + b as usize * self.nx + a as usize;
+                    let (a, b) = (x as i32 + DX[d], y as i32 + DY[d]); if a < t.only[0] || b < t.only[1] || a > t.only[2] || b > t.only[3] || a >= self.nx as i32 || b >= self.ny as i32 { continue } let m = l * n + b as usize * self.nx + a as usize;
                     let s = st[m]; if s != FREE && s != ids { continue }
                     let step = match d { 0 | 4 => dp[0], 2 | 6 => dp[1], _ => 0.7071 * (dp[0] + dp[1]) };
                     let o = if !nk.is_empty() && nk[m] == 1 { slim[m].load(Relaxed) } else { occ[m].load(Relaxed) };
-                    let f = foreign(o, id); let mut c = 1. + self.hist[m].load(Relaxed) as f32 * 0.0625 + f as f32 * self.pres;
+                    let f = foreign(o, id); let mut c = 1. + self.hist[m].load(Relaxed) as f32 * 0.0625 + f as f32 * pres;
                     if !self.soft.is_empty() { c += 1.5 * foreign(self.soft[m].load(Relaxed), id) as f32 } if !self.bias.is_empty() { c += self.bias[m] as f32 * 0.125 }
                     if near2 && u.pull.contains(&(m as u32)) { c *= 0.4 } if area && f == 0 && o > 0 { c *= 0.3 } let ng = g + step * c + if from < 8 && from as usize != d { 0.15 } else { 0. };
                     if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = d as u8; t.heap.push((std::cmp::Reverse(((ng + h(m % n)) * 256.) as u32), m as u32)) }
@@ -245,8 +249,8 @@ impl Eng {
                 if from >= 8 && from != 255 || dear == f32::INFINITY { continue }
                 let s = sv[k]; if s != FREE && s != ids { continue }
                 let near_own = |k: usize| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); vias.iter().any(|&v| { let v = v as usize; let (a, b) = ((v % self.nx) as i32 - x, (v / self.nx) as i32 - y); (a, b) != (0, 0) && a.abs() < 40 && b.abs() < 40 && hh > 1 && dvh.contains(&(a, b)) }) };
-                let ow = self.own[k].load(Relaxed); let shared = ow > 0 && foreign(ow, id) == 0; let fv = foreign(ov[k].load(Relaxed), id).max(oh[k].load(Relaxed).saturating_sub(ow >> 24)); let vc = dear * if shared && fv == 0 { 2. } else { self.via * (1. + self.hv[k].load(Relaxed) as f32 * 0.0625 + fv as f32 * self.pres) + self.vbias[k] as f32 };
-                if u.plane { if self.land.iter().enumerate().any(|(j, m)| m[k] == ids || (u.loose >> j & 1 == 1 && m[k] == self.gnd)) { let m = total + k; let ng = g + vc; if t.st[m] != cur || ng < t.g[m] { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
+                let ow = self.own[k].load(Relaxed); let shared = ow > 0 && foreign(ow, id) == 0; let fv = foreign(ov[k].load(Relaxed), id).max(oh[k].load(Relaxed).saturating_sub(ow >> 24)); let vc = dear * if shared && fv == 0 { 2. } else { self.via * (1. + self.hv[k].load(Relaxed) as f32 * 0.0625 + fv as f32 * pres) + self.vbias[k] as f32 };
+                if u.plane { if u.any || self.land.iter().enumerate().any(|(j, m)| m[k] == ids || (u.loose >> j & 1 == 1 && m[k] == self.gnd)) { let m = total + k; let ng = g + vc; if t.st[m] != cur || ng < t.g[m] { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
                 if nl > 1 && !near_own(k) { for j in 0..nl { if j == l || (u.lay != 0 && u.lay >> j & 1 == 0) { continue } let m = j * n + k; let s = st[m]; if s != FREE && s != ids { continue } let ng = g + vc * if u.plane { 2. } else { 1. }; if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse(((ng + h(k)) * 256.) as u32), m as u32)) } } }
             }
             if end == usize::MAX { if area && t.lax { t.missed += 1; continue } return None }
@@ -279,32 +283,111 @@ impl Eng {
     fn clash(&self, u: &Unit, mark: bool) -> usize { let id = (u.net + 1) as u32; let mut c = 0;
         for p in &u.paths { for &q in p { if foreign(self.seen(u.cls, q as usize), id) > 0 { c += 1; if mark { let h = &self.hist[q as usize]; if h.load(Relaxed) < 60000 { h.fetch_add(12, Relaxed); } } } } }
         let vk = self.vk(u.net); for &v in &u.vias { if foreign(self.ov[vk][v as usize].load(Relaxed), id) > 0 || self.oh[vk][v as usize].load(Relaxed) > self.own[v as usize].load(Relaxed) >> 24 { c += 1; if mark { let h = &self.hv[v as usize]; if h.load(Relaxed) < 60000 { h.fetch_add(8, Relaxed); } } } } c }
+    /// Every unit of `order` that overlaps, has no way or was asked to move is laid anew, by at most `busy` threads. -> (laid, steps)
+    fn lay_all(&self, us: &mut [Unit], order: &[usize], th: &mut [Thr], busy: usize, first: bool) -> (usize, u64) {
+        let next = AtomicUsize::new(0); let done = AtomicUsize::new(0); let pops = AtomicU64::new(0); let busy = busy.min(order.len()).clamp(1, th.len());
+        { let slots: Vec<std::sync::Mutex<&mut Unit>> = us.iter_mut().map(std::sync::Mutex::new).collect(); let e: &Eng = self; let (next, slots, done, pops) = (&next, &slots, &done, &pops);
+          std::thread::scope(|s| { for t in th.iter_mut().take(busy) { s.spawn(move || { t.pops = 0; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { break } let mut u = slots[order[i]].lock().unwrap();
+            if !first { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
+            // a net laid as planned is on the maps already; a plan that only leads does so for this one search
+            let led = if first { std::mem::take(&mut u.warm) } else { 0 }; if led == 1 { continue }
+            done.fetch_add(1, Relaxed);
+            // without a way a unit is tried again one step narrower; the tries are counted anew at every step, so the last step gets its own
+            match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a && !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear() } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
+        (done.into_inner(), pops.into_inner())
+    }
+    /// The units of `order` that overlap now, by jam: two that overlap in the same or in neighbouring squares of 16 grid steps are one jam.
+    fn jammed(&self, us: &[Unit], order: &[usize]) -> Vec<Vec<usize>> {
+        let mut at: HashMap<(usize, usize), Vec<usize>> = HashMap::new(); let mut hit = vec![];
+        for &i in order { let u = &us[i]; if u.sealed > 0 { continue } let id = (u.net + 1) as u32; let vk = self.vk(u.net); let n = hit.len(); let mut any = false;
+            for m in u.paths.iter().flatten().filter(|&&m| foreign(self.seen(u.cls, m as usize), id) > 0).map(|&m| m as usize % self.n).chain(u.vias.iter().filter(|&&v| foreign(self.ov[vk][v as usize].load(Relaxed), id) > 0 || self.oh[vk][v as usize].load(Relaxed) > self.own[v as usize].load(Relaxed) >> 24).map(|&v| v as usize)) {
+                any = true; let v = at.entry((m % self.nx / 16, m / self.nx / 16)).or_default(); if v.last() != Some(&n) { v.push(n) } }
+            if any { hit.push(i) } }
+        let mut up: Vec<usize> = (0..hit.len()).collect(); fn top(up: &mut [usize], mut i: usize) -> usize { while up[i] != i { up[i] = up[up[i]]; i = up[i] } i }
+        for (&(x, y), v) in &at { for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] { if let Some(w) = at.get(&(x + a, y + b)) { for &z in v.iter().chain(w) { let (p, q) = (top(&mut up, v[0]), top(&mut up, z)); let (p, q) = (p.min(q), p.max(q)); up[q] = p } } } }
+        let mut by: HashMap<usize, Vec<usize>> = HashMap::new(); for n in 0..hit.len() { let r = top(&mut up, n); by.entry(r).or_default().push(hit[n]) }
+        let mut out: Vec<(usize, Vec<usize>)> = by.into_iter().collect(); out.sort(); out.into_iter().map(|w| w.1).collect()
+    }
+    /// The nodes where `u` runs at the distance of a pair along `m`, its twin.
+    fn beside(&self, u: &Unit, m: &Unit) -> std::collections::HashSet<u32> {
+        let (r0, r1) = (u.want, u.want + 1.45 * self.p); let k = (r1 / self.p).ceil() as i32; let mut far = std::collections::HashSet::new(); let mut bad = std::collections::HashSet::new();
+        for y in -k..=k { for x in -k..=k { let d = ((x * x + y * y) as f32).sqrt() * self.p; if d > r1 { continue } let t = if d < r0 - 0.001 { &mut bad } else { &mut far }; for &q in m.paths.iter().flatten() { let k = q as usize % self.n; let (a, b) = ((k % self.nx) as i32 + x, (k / self.nx) as i32 + y); if a >= 0 && b >= 0 && a < self.nx as i32 && b < self.ny as i32 { t.insert((q as usize / self.n * self.n) as u32 + (b * self.nx as i32 + a) as u32); } } } }
+        for b in bad { far.remove(&b); } far
+    }
+    /// Another state of all units in place of this one, on the maps too.
+    fn swap(&self, us: &mut Vec<Unit>, old: Vec<Unit>) { for u in us.iter().filter(|u| !u.fixed) { self.count(u, false) } *us = old; for u in us.iter().filter(|u| !u.fixed) { self.count(u, true) } }
+    /// Overlapping units and overlapping places of the whole board.
+    fn faults(&self, us: &[Unit]) -> (usize, usize) { us.iter().filter(|u| !u.fixed).map(|u| self.clash(u, false)).filter(|&k| k > 0).fold((0, 0), |a, k| (a.0 + 1, a.1 + k)) }
+    /// What of a unit lies in the square `w` (grid steps), taken out of it: the unit without it, and per connected piece a unit that asks
+    /// for the same connections again (to the cut ends and to the pads the piece touched). None = nothing in there that can be laid again.
+    fn cut(&self, u: &Unit, w: [i32; 4], only: [i32; 4]) -> Option<(Unit, Vec<Unit>)> {
+        let n = self.n; let at = |b: [i32; 4], m: u32| { let k = m as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3] };
+        let part = |terms: Vec<Vec<u32>>, cap: Option<usize>| Unit { net: u.net, cls: u.cls, terms, plane: u.plane, any: u.any, want: u.want, loose: u.loose, lay: u.lay, cap, mate: usize::MAX, ..Default::default() };
+        let mut rest = part(vec![], None); if !u.paths.iter().flatten().chain(u.vias.iter()).any(|&m| at(w, m)) { return None }
+        if u.plane { if !u.terms[0].iter().any(|&m| at(only, m)) { return None } return Some((rest, vec![part(vec![u.terms[0].iter().copied().filter(|&m| at(only, m)).collect()], u.cap)])) }
+        let mut runs: Vec<(Vec<u32>, Vec<u32>)> = vec![];      // nodes inside, cut ends
+        for p in &u.paths { let mut i = 0; while i < p.len() { let a = i; let inside = at(w, p[i]); while i < p.len() && at(w, p[i]) == inside { i += 1 }
+            if inside { let mut ends = vec![]; if a > 0 { ends.push(p[a - 1]) } if i < p.len() { ends.push(p[i]) } runs.push((p[a..i].to_vec(), ends)) } else if i - a > 1 { rest.paths.push(p[a..i].to_vec()) } } }
+        rest.vias = u.vias.iter().copied().filter(|&v| !at(w, v)).collect(); let cap = u.cap.map(|c| c.saturating_sub(rest.vias.len()));
+        let mut up: Vec<usize> = (0..runs.len() + u.terms.len()).collect(); fn top(up: &mut [usize], mut i: usize) -> usize { while up[i] != i { up[i] = up[up[i]]; i = up[i] } i }
+        let mut who: HashMap<u32, usize> = HashMap::new(); for (i, r) in runs.iter().enumerate() { for &m in &r.0 { let o = *who.entry(m).or_insert(i); let (a, b) = (top(&mut up, o), top(&mut up, i)); up[a] = b } }
+        let mut met = vec![false; u.terms.len()]; for (j, v) in u.terms.iter().enumerate() { for m in v { if let Some(&o) = who.get(m) { met[j] = true; let (a, b) = (top(&mut up, o), top(&mut up, runs.len() + j)); up[a] = b } } }
+        let mut by: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
+        for (i, r) in runs.iter().enumerate() { let g = top(&mut up, i); let v = by.entry(g).or_default(); for &e in &r.1 { if !v.iter().any(|t| t[..] == [e]) { v.push(vec![e]) } } }
+        for (j, v) in u.terms.iter().enumerate() { if met[j] { let g = top(&mut up, runs.len() + j); by.entry(g).or_default().push(v.iter().copied().filter(|&m| at(only, m)).collect()) } }
+        let mut k: Vec<_> = by.into_iter().filter(|g| g.1.len() > 1).collect(); k.sort(); let parts: Vec<Unit> = k.into_iter().map(|g| part(g.1, cap)).collect(); if parts.is_empty() { None } else { Some((rest, parts)) }
+    }
+    /// The last jams: a few lanes in the wrong order, which no unit leaves alone. All copper in a square round a place of a jam is taken up
+    /// and laid again between the ends the square cuts, in another order; the outcome stays when no more units overlap than before, else
+    /// the old copper comes back. Outcomes as good as before stay too: that is how the search leaves a dead end. Squares that share neither
+    /// room nor a unit are worked on at the same time, one per thread; they are then judged one after the other.
+    fn mend(&mut self, us: &mut Vec<Unit>, th: &mut [Thr], until: Instant, tag: &str) -> usize {
+        struct Job { sd: u32, only: [i32; 4], out: Vec<(usize, Unit, usize, usize)>, ps: Vec<Unit>, shut: bool }
+        let mut now = self.faults(us); let t0 = Instant::now(); let (mut tries, mut took, mut said, mut last) = (0usize, 0usize, now.0, 0usize); let all: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect();
+        let free = th[0].only; let mut top = now; let mut kept = us.clone(); println!("{tag} mend: {} units in conflict", now.0); let mut sd = self.seed.wrapping_mul(7919).wrapping_add(2);
+        while now.0 > 0 && tries < last + PATIENCE.min(4 * all.len()) && Instant::now() < until {
+            let mut spots = vec![]; for &i in &all { let u = &us[i]; let id = (u.net + 1) as u32; let vk = self.vk(u.net); spots.extend(u.paths.iter().flatten().filter(|&&m| foreign(self.seen(u.cls, m as usize), id) > 0).map(|&m| m as usize % self.n)); spots.extend(u.vias.iter().filter(|&&v| foreign(self.ov[vk][v as usize].load(Relaxed), id) > 0 || self.oh[vk][v as usize].load(Relaxed) > self.own[v as usize].load(Relaxed) >> 24).map(|&v| v as usize)) }
+            if spots.is_empty() { break } sd = sd.wrapping_add(1); let rad = ([0.8f32, 1.4, 2.2, 3.5, 5.][(jitter(sd, 3) * 5.) as usize] / self.p) as i32; let clear = (1.2 / self.p) as i32;
+            let mut jobs: Vec<Job> = vec![]; for _ in 0..4 * th.len() { if jobs.len() == th.len() { break } sd = sd.wrapping_add(1);
+                let c = spots[(jitter(sd, 2) * spots.len() as f32) as usize]; let (cx, cy) = ((c % self.nx) as i32 + ((jitter(sd, 4) - 0.5) * rad as f32) as i32, (c / self.nx) as i32 + ((jitter(sd, 5) - 0.5) * rad as f32) as i32); let w = [cx - rad, cy - rad, cx + rad, cy + rad]; let only = [w[0] - 4, w[1] - 4, w[2] + 4, w[3] + 4];
+                if jobs.iter().any(|j| only[0] <= j.only[2] + clear && j.only[0] <= only[2] + clear && only[1] <= j.only[3] + clear && j.only[1] <= only[3] + clear) { continue }
+                let mut out = vec![]; let mut ps: Vec<Unit> = vec![]; for &i in &all { if let Some((rest, v)) = self.cut(&us[i], w, only) { let a = ps.len(); ps.extend(v); out.push((i, rest, a, ps.len())) } }
+                if ps.is_empty() || out.iter().any(|o| jobs.iter().any(|j| j.out.iter().any(|q| q.0 == o.0))) { continue } jobs.push(Job { sd, only, out, ps, shut: false }) }
+            if jobs.is_empty() { tries += 1; continue } tries += jobs.len(); let me: &Eng = self; let view: &Vec<Unit> = us;
+            std::thread::scope(|s| { for (j, t) in jobs.iter_mut().zip(th.iter_mut()) { s.spawn(move || me.again(j.sd, j.only, &mut j.out, &mut j.ps, view, t, until, &mut j.shut)); } }); for t in th.iter_mut() { t.only = free; t.pres = None }
+            for j in jobs { if j.shut { continue } let old: Vec<(usize, Unit)> = j.out.iter().map(|o| (o.0, us[o.0].clone())).collect(); for (i, _) in &old { self.count(&us[*i], false) }
+                for (i, rest, a, b) in j.out { let u = &mut us[i]; u.paths = rest.paths; u.vias = rest.vias; for p in &j.ps[a..b] { u.paths.extend(p.paths.iter().cloned()); u.vias.extend(&p.vias) } u.vias.sort(); u.vias.dedup(); self.stamp(&mut th[0], u) }
+                let got = self.faults(us); if got.0 <= now.0 { now = got; took += 1; if now < top { top = now; kept = us.clone(); if now.0 < said { said = now.0; last = tries; println!("{tag} mend: {} in conflict ({} places) after {tries} tries {:.1} s", now.0, now.1, t0.elapsed().as_secs_f32()) } } }
+                else { for (i, _) in &old { self.count(&us[*i], false) } for (i, u) in old { us[i] = u; self.count(&us[i], true) } } } }
+        if now > top { self.swap(us, kept); now = top }
+        println!("{tag} mend: {} units in conflict after {tries} tries, {took} taken, {:.1} s", now.0, t0.elapsed().as_secs_f32()); now.0
+    }
+    /// One square of `mend`: its pieces are laid until none overlaps; the maps are left as they were found.
+    fn again(&self, sd: u32, only: [i32; 4], out: &mut [(usize, Unit, usize, usize)], ps: &mut [Unit], us: &[Unit], t: &mut Thr, until: Instant, shut: &mut bool) {
+        for (i, rest, _, _) in out.iter_mut() { self.count(&us[*i], false); if !rest.paths.is_empty() || !rest.vias.is_empty() { self.stamp(t, rest) } } t.pops = 0;
+        let of: Vec<usize> = out.iter().enumerate().flat_map(|(o, v)| (v.2..v.3).map(move |_| o)).collect(); let twin: Vec<usize> = out.iter().map(|o| out.iter().position(|q| q.0 == us[o.0].mate).unwrap_or(usize::MAX)).collect();
+        for y in only[1].max(0)..=only[3].min(self.ny as i32 - 1) { for x in only[0].max(0)..=only[2].min(self.nx as i32 - 1) { let k = y as usize * self.nx + x as usize; self.hv[k].store(0, Relaxed); for l in 0..self.nl { self.hist[l * self.n + k].store(0, Relaxed) } } }
+        let mut s: Vec<usize> = (0..ps.len()).collect(); s.sort_by(|&a, &b| jitter(sd, a + 10).partial_cmp(&jitter(sd, b + 10)).unwrap()); let mut pres = 1.; t.only = only;
+        'rounds: for round in 0..25 { let mut hit = 0; for &a in &s { if round > 0 { if self.clash(&ps[a], true) == 0 { continue } self.count(&ps[a], false) } hit += 1; t.pres = Some(pres);
+                let m = twin[of[a]]; ps[a].pull.clear(); if m != usize::MAX { let v = Unit { paths: (out[m].2..out[m].3).flat_map(|b| ps[b].paths.iter().cloned()).collect(), ..Default::default() }; if !v.paths.is_empty() { ps[a].pull = self.beside(&ps[a], &v) } }
+                match self.route(t, &ps[a]) { Some((p, v, _)) => { ps[a].paths = p; ps[a].vias = v; self.stamp(t, &mut ps[a]) } None => { ps[a].cells.clear(); ps[a].vc.clear(); ps[a].hc.clear(); ps[a].sc.clear(); ps[a].vias.clear(); *shut = true; break 'rounds } } }
+            if hit == 0 || Instant::now() > until || t.pops > 4_000_000 { break } pres *= 1.35; let k = (jitter(sd, 50 + round) * s.len() as f32) as usize; s.rotate_left(k) }
+        for p in ps.iter() { self.count(p, false) } for o in out.iter() { self.count(&o.1, false) } for o in out.iter() { self.count(&us[o.0], true) }
+    }
     // all units at once: copper may overlap at first, overlap gets dearer until none is left
     fn negotiate(&mut self, us: &mut Vec<Unit>, threads: usize, iters: usize, steps: u64, until: Instant, tag: &str, again: Option<Vec<usize>>) -> usize {
         let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); let seed = self.seed; let key = |i: usize| us[i].len * (1. + 0.3 * jitter(seed, i)); order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.lax = true; t }).collect(); let on = again.is_some(); match again { Some(v) => { for &i in &v { us[i].shove = true } order = v; self.pres = 2. } None => for u in us.iter_mut() { if u.fixed || u.warm == 1 { self.stamp(&mut th[0], u) } } }
-        let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let mut spent = 0u64; let t0 = Instant::now(); let mut kept: Option<(usize, Vec<Unit>)> = None; let mut starts = 0u32;
+        let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let mut spent = 0u64; let t0 = Instant::now(); let mut kept: Option<(usize, Vec<Unit>)> = None; let mut starts = 0u32; let mut held: Option<(usize, Vec<Unit>)> = None; let mut from = 12;
         for it in 0..iters { self.rounds += 1;
             if it > 0 && !on { let mut twin = vec![]; for i in 0..us.len() { let m = us[i].mate; if m == usize::MAX || us[i].fixed || (it > 1 && !order.contains(&i)) || (it == 1 && m > i) { continue } if it == 1 { us[i].shove = true; if !order.contains(&i) { order.push(i) } } twin.push((i, m)) }
-                for (i, m) in twin { let (r0, r1) = (us[i].want, us[i].want + 1.45 * self.p); let k = (r1 / self.p).ceil() as i32; let mut far = std::collections::HashSet::new(); let mut bad = std::collections::HashSet::new(); let nodes: Vec<u32> = us[m].paths.iter().flatten().copied().collect();
-                    for y in -k..=k { for x in -k..=k { let d = ((x * x + y * y) as f32).sqrt() * self.p; if d > r1 { continue } let t = if d < r0 - 0.001 { &mut bad } else { &mut far }; for &q in &nodes { let k = q as usize % self.n; let (a, b) = ((k % self.nx) as i32 + x, (k / self.nx) as i32 + y); if a >= 0 && b >= 0 && a < self.nx as i32 && b < self.ny as i32 { t.insert((q as usize / self.n * self.n) as u32 + (b * self.nx as i32 + a) as u32); } } } }
-                    for b in bad { far.remove(&b); } us[i].pull = far } }
-            let next = AtomicUsize::new(0); let done = AtomicUsize::new(0); let pops = AtomicU64::new(0);
-            { let slots: Vec<std::sync::Mutex<&mut Unit>> = us.iter_mut().map(std::sync::Mutex::new).collect(); let e: &Eng = self; let (order, next, slots, done, pops) = (&order, &next, &slots, &done, &pops);
-              // few units left: fewer threads, since units laid at the same moment do not see each other and swap places for ever
-              let busy = (order.len() / 8).clamp(1, th.len());
-              std::thread::scope(|s| { for t in th.iter_mut().take(busy) { s.spawn(move || { t.pops = 0; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { break } let mut u = slots[order[i]].lock().unwrap();
-                if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
-                // a net laid as planned is on the maps already; a plan that only leads does so for this one search
-                let led = if it == 0 && !on { std::mem::take(&mut u.warm) } else { 0 }; if led == 1 { continue }
-                done.fetch_add(1, Relaxed);
-                // without a way a unit is tried again one step narrower; the tries are counted anew at every step, so the last step gets its own
-                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a && !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear() } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
-            // units laid at the same moment do not see each other: twins with the same ends take the same way, round after round. Those that
-            // overlap now are laid once more, one after the other, each with the others in place
-            { let again: Vec<usize> = order.iter().copied().filter(|&i| us[i].sealed == 0 && self.clash(&us[i], false) > 0).collect(); if it > 2 && again.len() <= TWINS { let t = &mut th[0]; t.pops = 0;
-                for i in again { let u = &mut us[i]; if self.clash(u, false) == 0 { continue } self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear();
-                    match self.route(t, u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1 } } self.stamp(t, u) } pops.fetch_add(t.pops, Relaxed); } }
+                for (i, m) in twin { us[i].pull = self.beside(&us[i], &us[m]) } }
+            // few units left: fewer threads, since units laid at the same moment do not see each other and swap places for ever
+            let (mut done, mut pops) = self.lay_all(us, &order, &mut th, (order.len() / 8).max(1), it == 0 && !on);
+            // twins with the same ends took the same way even so, round after round. Those that overlap now are laid once more: of the
+            // units of one jam one after the other, each with the others in place; jams apart from each other at the same time
+            if it > 2 { let jams = self.jammed(us, &order); if jams.iter().map(|j| j.len()).sum::<usize>() <= TWINS { for r in 0..jams.iter().map(|j| j.len()).max().unwrap_or(0) {
+                let row: Vec<usize> = jams.iter().filter_map(|j| j.get(r).copied()).collect(); let (d, p) = self.lay_all(us, &row, &mut th, usize::MAX, false); done += d; pops += p } } }
             let mut bad = vec![]; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
             // every unit, not only those just laid: three overlapping nets can hide one overlap from one of them (the sum of the ids fits), and it shows when the third has left
             for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if k > 0 && !(us[i].stay && us[i].sealed == 0) { bad.push(i) } }
@@ -313,13 +396,16 @@ impl Eng {
             let mut hit = vec![false; us.len()]; for &i in &bad { hit[i] = true }
             for i in 0..us.len() { let u = &mut us[i]; if !hit[i] { u.stuck = 0; continue } u.stuck += 1;
                 if u.stuck >= STUCK && !u.fixed { if let Some(a) = u.alt.take() { u.cls = a; u.alt = self.lower.get(a).copied().filter(|&b| b != a && !u.plane); u.stuck = 0; u.shove = true; best = usize::MAX } } }
-            left = bad.len(); let sealed = us.iter().filter(|u| u.sealed > 0).count(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done.load(Relaxed), self.pres, pops.load(Relaxed) as f32 / 1e6, t0.elapsed().as_secs_f32()) }
+            left = bad.len(); let sealed = us.iter().filter(|u| u.sealed > 0).count(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done, self.pres, pops as f32 / 1e6, t0.elapsed().as_secs_f32()) }
             if left == 0 && it > 0 && !us.iter().any(|u| u.sealed > 0 && u.sealed < 3) { break } if left < best { best = left; since = 0 } else { since += 1 }
             // the best round of all starts is what counts in the end, also when the time runs out in a worse one
             if left > 0 && it > 0 && kept.as_ref().map_or(true, |k| left < k.0) { kept = Some((left, us.clone())) }
-            if Instant::now() > until { if left > 0 { CUT.store(true, Relaxed) } break } spent += pops.load(Relaxed); if spent > steps { break }
+            if Instant::now() > until { if left > 0 { CUT.store(true, Relaxed) } break } spent += pops; if spent > steps { break }
             // no fewer conflicts for sixty rounds: the search goes round in a circle. The first laying starts again twice, with nothing laid,
             // no memory of the jams and the units in another order; the best of the starts is what counts in the end
+            // few enough left, and none that would still take a narrower class: jam by jam from the best round; with what that leaves the rounds go on
+            if it >= from && tag == "route" && left <= MEND && !bad.iter().any(|&i| us[i].alt.is_some() && us[i].sealed == 0) { if let Some((n, old)) = kept.take() { if n < left { self.swap(us, old) } }
+                left = self.mend(us, &mut th, until, tag); if left == 0 { break } if held.as_ref().map_or(true, |k| left < k.0) { held = Some((left, us.clone())) } bad = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay && self.clash(&us[i], false) > 0).collect(); from = it + 25 }
             if since > 60 { if on || starts >= 2 { break } starts += 1;
                 for u in us.iter_mut().filter(|u| !u.fixed && !u.stay) { self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); u.shove = true; u.stuck = 0 }
                 for h in self.hist.iter().chain(self.hv.iter()) { h.store(0, Relaxed) } self.pres = 0.5; best = usize::MAX; since = 0; let sd = self.seed + 1 + starts;
@@ -331,7 +417,7 @@ impl Eng {
                 for i in 0..us.len() { if !us[i].fixed && !us[i].stay && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } if it < 30 { self.pres = self.pres.min(LET) } } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && us[i].sealed < 3 && !order.contains(&i) { order.push(i) } }
             self.pres = (self.pres * 1.3).min(30.)
         }
-        if let Some((n, old)) = kept { if n < left { for u in us.iter().filter(|u| !u.fixed) { self.count(u, false) } *us = old; for u in us.iter().filter(|u| !u.fixed) { self.count(u, true) } left = n } }
+        for k in [kept, held] { if let Some((n, old)) = k { if n < left { self.swap(us, old); left = n } } } if left == 0 { CUT.store(false, Relaxed) }
         left
     }
 }
@@ -473,7 +559,7 @@ fn main() {
     let bb = bbox(&q.loops[0]); let nn = q.nets.len(); let sl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'S').collect(); let pl: Vec<usize> = (0..q.layers.len()).filter(|&i| q.layers[i].kind == b'P').collect(); let last = q.layers.len() - 1; let inner = |l: usize| l != 0 && l != last;
     // which nets get an area on the planes, and the track width of the others
     let ground = (0..nn).filter(|&i| q.nets[i].kind == b'G').max_by_key(|&i| q.nets[i].pads.len());
-    let role: Vec<u8> = q.nets.iter().enumerate().map(|(i, n)| match n.kind { b'G' if !pl.is_empty() => if Some(i) == ground { b'0' } else { b'G' }, b'P' if n.amps >= 0.3 && pl.len() > 2 => b'P', b'P' if n.amps == 0. => b'O', b'F' => b'F', _ => b'S' }).collect();
+    let role: Vec<u8> = q.nets.iter().enumerate().map(|(i, n)| match n.kind { b'E' => b'E', b'G' if !pl.is_empty() => if Some(i) == ground { b'0' } else { b'G' }, b'P' if n.amps >= 0.3 && pl.len() > 2 => b'P', b'P' if n.amps == 0. => b'O', b'F' => b'F', _ => b'S' }).collect();
     let need = |i: usize| -> f32 { let n = &q.nets[i]; let w = sl.iter().map(|&l| width(n.amps, q.layers[l].oz, inner(l), q.rise)).fold(n.w, f32::max); if role[i] == b'O' { w.max(0.5) } else { w } };
     let mut ws: Vec<(f32, f32)> = vec![]; 
     // track widths come in steps; above the last step every whole mm is one, so no width is cut off
@@ -603,7 +689,11 @@ fn main() {
     { let mut by: HashMap<usize, Vec<u32>> = HashMap::new(); for (i, v) in fixed { by.entry(i).or_default().push(v) } let mut k: Vec<_> = by.into_iter().collect(); k.sort(); for (i, v) in k { us.push(Unit { net: i, vias: v, fixed: true, ..Default::default() }) } }
     let nodes = |p: usize, c: usize| -> Vec<u32> { let d = &q.pads[p]; let id = (d.net + 1) as u16; let lay = q.nets.get(d.net).map_or(0, |t| t.lay); let (x0, y0, x1, y1) = e.window(d.bb, 0.); let mut v = vec![]; for pass in 0..2 { for y in y0..=y1 { for x in x0..=x1 { let k = y * nx + x; let r = e.xy(k); if inside(&d.poly, r) && (pass == 1 || rim(&d.poly, r) >= 0.06) { for (l, &g) in sl.iter().enumerate() { if d.mask >> g & 1 == 1 && (lay == 0 || lay >> g & 1 == 1) { let s = e.st[c][l * n + k]; if s == FREE || s == id { v.push((l * n + k) as u32) } } } } } } if !v.is_empty() { break } } v };
     let mut blind = 0;
-    for i in 0..nn { let net = &q.nets[i]; if role[i] == b'F' { continue } if matches!(role[i], b'0' | b'G' | b'P') { for &p in &net.pads { let d = &q.pads[p]; if d.hole > 0. && d.spoke > -1.5 { let at = |p: P2| ((((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1)) * nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(nx - 1); let (k, id, solid) = (at(d.c), (i + 1) as u16, d.spoke < 0. || joint(i) == 1);
+    // a net of kind E asks for nothing but a way out: a short track from each of its pads to any place where a via may stand, so that
+    // what is laid with it leaves the pad reachable
+    for i in (0..nn).filter(|&i| role[i] == b'E') { for &p in &q.nets[i].pads { let v = nodes(p, pt[i]); let d = &q.pads[p]; if d.hole > 0. || v.is_empty() { continue }
+        us.push(Unit { net: i, cls: pt[i], terms: vec![v], plane: true, any: true, len: 1., label: format!("{}.{}", d.part, d.num), ..Default::default() }) } }
+    for i in 0..nn { let net = &q.nets[i]; if role[i] == b'F' || role[i] == b'E' { continue } if matches!(role[i], b'0' | b'G' | b'P') { for &p in &net.pads { let d = &q.pads[p]; if d.hole > 0. && d.spoke > -1.5 { let at = |p: P2| ((((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1)) * nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(nx - 1); let (k, id, solid) = (at(d.c), (i + 1) as u16, d.spoke < 0. || joint(i) == 1);
                     // on its area: the copper is under the pad and, where spokes join it, at the far end of the two that are kept free
                     if e.land.iter().any(|m| m[k] == id && (solid || (!spare[p].is_empty() && spare[p].iter().all(|s| m[at(s.1)] == id)))) { continue } }
                 let m = (d.bb[2] - d.bb[0]).min(d.bb[3] - d.bb[1]); let mut c = if m >= 0.29 { pw[i] } else { pt[i] }; let mut v = nodes(p, c); if v.is_empty() { c = pt[i]; v = nodes(p, c) } if v.is_empty() { blind += 1; println!("no grid point on {}.{} {}", d.part, d.num, net.name); continue } us.push(Unit { net: i, cls: c, alt: if c != pt[i] { Some(pt[i]) } else { None }, terms: vec![v], plane: true, len: 1., label: format!("{}.{}", d.part, d.num), loose: loose(i), ..Default::default() }) } }
@@ -1766,5 +1856,5 @@ fn check(q: &Input, segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], 
     let at = |p: P2| (((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1) * e.nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(e.nx - 1);
     for i in ns..tot { let m = net(i); if m == usize::MAX { continue } if let Some(h) = hole(i) { if matches!(role[m], b'0' | b'G' | b'P') { for l in 0..pcs.len() { let z = pcs[l][at(h.0)]; if z > 0 && pnet[z as usize] == (m + 1) as u16 && !(i >= ns + nv && bare.contains(&(i - ns - nv, lay[l]))) { let (a, b) = (find(&mut up, i), find(&mut up, tot + z as usize)); up[a] = b } } } } }
     for (k, d) in q.pads.iter().enumerate() { let (a, b) = (find(&mut up, ns + nv + k), find(&mut up, ns + nv + d.grp)); up[a] = b }
-    let mut open = 0; for t in q.nets.iter().filter(|t| t.kind != b'F') { let mut r: Vec<usize> = t.pads.iter().map(|&p| find(&mut up, ns + nv + p)).collect(); r.sort(); r.dedup(); if r.len() > 1 { open += r.len() - 1; if open < 40 { println!("open {} {} pieces", t.name, r.len()) } } }
+    let mut open = 0; for t in q.nets.iter().filter(|t| t.kind != b'F' && t.kind != b'E') { let mut r: Vec<usize> = t.pads.iter().map(|&p| find(&mut up, ns + nv + p)).collect(); r.sort(); r.dedup(); if r.len() > 1 { open += r.len() - 1; if open < 40 { println!("open {} {} pieces", t.name, r.len()) } } }
     println!("check {kinds:?}"); (errs, open) }

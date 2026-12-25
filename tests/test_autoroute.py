@@ -1793,3 +1793,17 @@ def test_a_declared_pair_without_an_underscore_is_laid_as_a_pair(tmp_path):
     for c, mate in ((cons(), "-"), (dict(cons(), pairs={"LINK_": {"gap_mm": 0.25}}), "LINK_RXN")):
         _, rows = lines(b, tmp_path, c, "NET")
         assert next(w[6] for w in rows if w[1] == "LINK_RXP") == mate
+
+
+@needs_rust
+@needs_cli
+def test_the_last_jams_are_undone_one_by_one_and_the_search_ends_by_its_own_count(tmp_path):
+    """Fourteen lanes between two fine rows, shuffled: the last ones in conflict are taken up in a square and laid again. A guard: the
+    engine before this step ends clean here too, but not on a full board."""
+    n, o = 14, list(range(14))
+    random.Random(1).shuffle(o)
+    rows = "".join(PG.fp(ref, x, 1.5, [PG.pad(str(i + 1), 0, i * 0.5, f"N{k}", 0.6, 0.25) for i, k in enumerate(nets)])
+                   for ref, x, nets in (("U1", 2, range(n)), ("U2", 10, o)))
+    r, out, log = run(rules(make(tmp_path, rows, (12, 9.5), layers=2)), tmp_path, cons())
+    assert any("mend: 0 units in conflict" in line for line in log), log[-6:]
+    assert r["status"] == "ran" and violations(out) == ({}, 0)

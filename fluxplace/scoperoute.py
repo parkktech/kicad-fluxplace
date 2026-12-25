@@ -77,8 +77,9 @@ def _asking(rows, free, box):
     return {k for k, v in n.items() if v > 1}
 
 
-def narrow(rows, free, signal, box=None):
+def narrow(rows, free, signal, box=None, leave=()):
     """The engine's input for the whole board -> the input of a scoped run (lists of text rows).
+    leave: pins ("REF.PIN") of other nets that must keep a way out: each is laid a short way to any free via place, beside the free nets.
     free: net names as the rows spell them.  signal: layers that may carry new tracks.  -> (rows, why not)."""
     rule = next(r for r in rows if r.startswith("RULE ")).split()
     grid, via, edge = float(rule[1]), float(rule[2]), float(rule[6])
@@ -88,11 +89,14 @@ def narrow(rows, free, signal, box=None):
         m = edge + max(0.5, via / 2) + 2 * grid                         # the grid's own edge must not reach into the area
         grown = (box[0] - m, box[1] - m, box[2] + m, box[3] + m)
     free = _asking(rows, free, box)
+    kept = {w[3] for w in (r.split(" ") for r in rows if r.startswith("PAD ")) if f"{w[1]}.{w[2]}" in leave} - free - {"-"}
     out, first = [], True
     for r in _ordered(rows):
         w = r.split(" ")
         if w[0] == "LAYER":
             w[2] = "S" if w[1] in signal else "X"
+        elif w[0] == "NET" and w[1] in kept:
+            w[2:] = ["E", *w[3:5], "0", "-", "0", "0"]
         elif w[0] == "NET" and w[1] not in free:
             continue
         elif w[0] == "LOOP" and first and box:
@@ -108,6 +112,8 @@ def narrow(rows, free, signal, box=None):
                 w[3] = "-"
                 if _apart(bb, grown, FAR_MM):
                     continue
+            if w[3] in kept and f"{w[1]}.{w[2]}" not in leave:
+                w[3] = "-"
             if w[3] in free and w[1].startswith("@"):
                 w[1] = HEAD + w[1][1:]
         elif w[0] == "AREA" and box and _apart(_rowbox(w, 4), grown):
@@ -175,13 +181,13 @@ def prepare(board, cons, work, free=None, area=None, rip=False, log=None):
         rows = f.read().splitlines()
     return {"rows": rows, "free": want - set(skipped), "ripped": ripped, "signal": signal, "skipped": skipped, "word": r["word"]}
 
-def solve(scene, work, cfg, area=None, layers=None, budget_s=None, log=None, tag="scope"):
+def solve(scene, work, cfg, area=None, layers=None, budget_s=None, log=None, tag="scope", leave=()):
     """One engine run on the prepared scene. -> the engine's numbers with "items" (the new copper), {"refuse": why}, or None without
     a compiler."""
     txt, sol = os.path.join(work, tag + ".txt"), os.path.join(work, tag + ".sol")
     signal = [n for n in scene["signal"] if layers is None or n in layers]
     names = {scene["word"][n]: n for n in scene["free"]}                # the export's own words: "A B" beside "A_B" are two nets
-    rows, why = narrow(scene["rows"], set(names), signal, area)
+    rows, why = narrow(scene["rows"], set(names), signal, area, leave)
     if why:
         return {"refuse": why}
     with open(txt, "w") as f:
@@ -195,6 +201,8 @@ def items(sol, names):
     out = []
     with open(sol) as f:
         for w in (ln.split() for ln in f):
+            if len(w) > 1 and w[1] not in names:                          # the way out of a pin is a question, no copper to write
+                continue
             if w[:1] == ["SEG"]:
                 x0, y0, x1, y1, wd = (float(v) for v in w[3:8])
                 out.append({"kind": "seg", "net": names[w[1]], "layer": w[2], "pts": [(x0, y0), (x1, y1)], "w": wd})
@@ -204,7 +212,7 @@ def items(sol, names):
     return out
 
 
-def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None, keep=False):
+def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None, keep=False, leave=()):
     """The scope of `board` (read only) laid by the engine.
     -> {"status": "ran" (every connection of the scope made) | "partial" | "not clean" (the engine's own check found a rule error:
         no items; with `keep` they are given all the same, for a caller that uses a part of them and checks it itself) | "off" | "not applicable" | "no Rust compiler", the engine's numbers, items, ripped, free, skipped}."""
@@ -216,7 +224,7 @@ def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, bu
         return {"status": "no Rust compiler"}
     with tempfile.TemporaryDirectory(prefix="scoperoute-", dir=work) as wd:
         sc = prepare(board, cons, wd, nets, area, rip, log)
-        s = sc if sc.get("refuse") else solve(sc, wd, cfg, area, layers, budget_s, log)
+        s = sc if sc.get("refuse") else solve(sc, wd, cfg, area, layers, budget_s, log, leave=leave)
     if s is None:
         return {"status": "no Rust compiler"}
     if s.get("refuse"):

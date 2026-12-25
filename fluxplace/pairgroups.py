@@ -7,6 +7,7 @@ several starts at once, each result is graded by the pair audit, the best is kep
 A pair may be perfect and still close the way out of a pin beside it, which no router can cure while the pair stays.  So a start is
 also graded by the connections it leaves no way (autoroute.walled), and the next starts lay the group together with those nets: they
 take their share of the room.  Only the pairs are written; the others are laid later, and are asked for again after every group.
+"Together" means: every pin near a pair pin, and every pin of a net shut in before, is laid a short way to any free via place.
 
 `[flow.pairs] together = true` lays pairs and all other nets at once first, from `starts_together` (2) starts of
 `seconds_together` (900) s, and keeps the pairs alone: they have made room for every other net, so no pin is shut in.  `vias` (4) is
@@ -22,6 +23,8 @@ import time
 
 COPPER = ("clearance", "shorting_items", "tracks_crossing", "hole_clearance", "hole_to_hole", "copper_edge_clearance")
 OVER = 4                                # one pair over its limit weighs as much as so many connections left no way
+NEAR_MM = 1.5                           # a pin this near to a pin of a pair is asked to keep a way out
+SAME_MM = 1.2                           # pins of one net this near to each other leave by one via
 GROUP_MAX = 12                          # pairs of one group: more in one lay makes one start slower than it is worth
 
 
@@ -71,6 +74,24 @@ def _faults(board):
     return sum(v.get("severity") == "error" and v.get("type") in COPPER for v in DG.drc_json(board).get("violations") or [])
 
 
+def pins_near(B, ends, more=(), near=NEAR_MM):
+    """"REF.PIN" of the other nets' pins that pair copper may shut in: within `near` of a pin of the nets `ends`, and every pin of
+    the nets `more` that were shut in before.  Of pins of one net side by side one is asked: one via serves both."""
+    size, out, taken = {}, set(), {}
+    for q in B["pads"]:
+        size[q["net"]] = size.get(q["net"], 0) + 1
+    at = [(q["x"], q["y"]) for q in B["pads"] if q["net"] in ends]
+    for q in sorted((q for q in B["pads"] if q["net"] and q["net"] not in ends and size[q["net"]] > 1 and not q.get("drill")), key=lambda q: (q["ref"], q["num"])):
+        x, y, n = q["x"], q["y"], q["net"]
+        if not ((n in more and size[n] <= 12) or any(abs(x - a) < near and abs(y - b) < near for a, b in at)):
+            continue
+        if any(abs(x - a) < SAME_MM and abs(y - b) < SAME_MM for a, b in taken.get(n, ())):
+            continue
+        taken.setdefault(n, []).append((x, y))
+        out.add(f"{q['ref']}.{q['num']}")
+    return out
+
+
 def one(job):
     """One start of one group: laid, written locked and graded -> the record (also in job["rec"])."""
     from . import autoroute as AR, constraints as C, pairaudit as PA, routediag as RD, scoperoute as SR
@@ -79,10 +100,11 @@ def one(job):
     flow["autoroute"] = dict(flow.get("autoroute") or {}, seed=job["seed"], grid_mm=job["grid"], threads=job["threads"], seconds=job["seconds"], supplies=False)
     pairs = [tuple(p) for p in job["pairs"]]
     cons, own, along = dict(cons, flow=flow), {n for p in pairs for n in p}, set(job.get("along") or ())
-    r = SR.lay(job["board"], cons, nets=sorted(own | along), budget_s=job["seconds"], keep=bool(along))
+    leave = pins_near(RD.load(job["board"]), {n for p in job.get("ends") or pairs for n in p}, along)
+    r = SR.lay(job["board"], cons, nets=sorted(own), budget_s=job["seconds"], keep=True, leave=leave)
     rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why") or (f"{r['conflicts']:.0f} places in conflict after {r['time']:.0f} s" if r.get("conflicts") else None), "time": r.get("time")}
     good = r["status"] == "ran"
-    if good or (along and r["status"] in ("partial", "not clean")):          # what is open or in conflict may be one laid along, which is not written
+    if good or r["status"] in ("partial", "not clean"):          # what is open or in conflict may be the way out of a pin, which is not written
         SR.write(job["board"], job["out"], [i for i in r["items"] if i["net"] in own], r["ripped"], lock=True)
         good = good or _faults(job["out"]) <= _faults(job["board"])
     if good:
@@ -175,7 +197,7 @@ def _run_jobs(jobs):
         yield job, rec
 
 
-def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), along=None):
+def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), along=None, ends=()):
     """The starts of group `k`, at_once at a time, until one is even, within its limits and leaves every other net a way -> the best
     (score, start, board) or None.  later: the nets of pairs not laid yet, known: what had no way before any pair was laid.
     along: the nets laid with the group; those a start left no way join them, for this group's next starts and for the next groups."""
@@ -188,7 +210,7 @@ def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), alon
     for i in range(0, n, at_once):
         jobs = [{"board": board, "out": os.path.join(wd, f"g{k}-s{s}.kicad_pcb"), "rec": os.path.join(wd, f"g{k}-s{s}.rec"), "pairs": g, "seed": s,
                  "grid": float(grids[(s - 1) % len(grids)]), "threads": threads, "seconds": float(cfg.get("seconds", 120)), "constraints": cons_path,
-                 "cons": None if cons_path else cons, "later": sorted(later), "known": sorted(known), "along": sorted(along)}
+                 "cons": None if cons_path else cons, "later": sorted(later), "known": sorted(known), "along": sorted(along), "ends": ends}
                 for s in range(i + 1, min(i + at_once, n) + 1)]
         shut = []
         for job, rec in _run_jobs(jobs):
@@ -224,7 +246,7 @@ def run(board, cons, out, cons_path=None, only=None, log=lambda m: None):
             todo = groups(again, parts, cfg.get("groups"))
             rows.append({"group": "all at once", "kept": len(pairs) - len(again), "again": ["/".join(p) for p in again]})
         for k, g in enumerate(todo, 1):
-            best = _starts(cur, g, k, cfg, cons, cons_path, wd, log, {n for p in todo[k:] for q in p for n in q}, known, along)
+            best = _starts(cur, g, k, cfg, cons, cons_path, wd, log, {n for p in todo[k:] for q in p for n in q}, known, along, pairs)
             rows.append({"group": ["/".join(p) for p in g], "start": best and best[1], "score": best and list(best[0])})
             state.update({p: best is not None for p in g})
             cur = best[2] if best else cur
