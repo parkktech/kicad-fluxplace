@@ -2,6 +2,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as G
@@ -133,3 +135,54 @@ def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):
     # one window for two pins stays a fault, and the pin that has it keeps it
     r = ER.plan(_walled(tmp_path, [(51.4, 40.8)], "one.kicad_pcb"), cons, None)
     assert [x["ref"] for x in r["reserved"]] == ["C1"] and [x["ref"] for x in r["unreserved"]] == ["C2"]
+
+
+def test_reserved_via_uses_the_configured_gap_to_its_own_pad(tmp_path):
+    """the check and the fan-out solver read the same `[escape] via_pad_gap_mm`: a multi-row part with a narrow window is not called sealed."""
+    from fluxplace import escres as ER
+    B = load(tmp_path, G.two("C1", 50, 40, "VX", "VX"))
+    mm = {g: ER.plan(B, {"power": {"VX": {}}, "escape": {} if g is None else {"via_pad_gap_mm": g}}, None)["reserved"][0]["mm"]
+          for g in (None, 0.1, 0.4)}
+    assert mm[0.1] < mm[None] < mm[0.4]
+
+
+def test_two_pins_of_one_net_may_leave_by_one_via(tmp_path):
+    """a row whose only via windows are too few for every pin: same-net neighbours share a site, and the shared via is written once."""
+    from fluxplace import escres as ER
+    r = {"net": "VX", "layer": "F.Cu", "pad_xy": [0, 0], "lane": [[0.5, 0]], "site": [0.5, 0], "width": 0.15, "via": 0.46}
+    txt, n = ER.claim_text("(kicad_pcb\n)\n", [r, dict(r, pad_xy=[1.0, 0], shared="1")])
+    assert n == 2 and txt.count("(via") == 1 and txt.count("(segment") == 2
+    pads = [G.pad("1", 0, 0, "VX", 0.25, 0.25), G.pad("2", 1.0, 0, "VX", 0.25, 0.25), G.pad("3", 0.5, 0.6, "S1", 1.6, 0.25), G.pad("4", 0.5, -0.6, "S2", 1.6, 0.25),
+            G.pad("5", -0.6, 0, "S3", 0.25, 1.4), G.pad("6", 1.6, 0, "S4", 0.25, 1.4)]
+    B = load(tmp_path, G.fp("U1", 50, 50, pads, court=(-1, -1, 2, 1)))
+    p = ER.plan(B, {"power": {"VX": {}}, "escape": {"via_pad_gap_mm": 0.127}}, None)
+    assert not p["unreserved"] and len({tuple(x["site"]) for x in p["reserved"]}) == 1
+
+
+def test_a_stuck_pin_is_placed_before_the_neighbour_that_took_its_site(tmp_path):
+    """pin 1 has two via windows, pin 2 one of the same two: pin 1 is reserved first, and gives way."""
+    from fluxplace import escres as ER
+    pads = [G.pad("1", 1.1, 0, "VY", 0.25, 0.25), G.pad("2", 0, 0, "VX", 0.25, 0.25), G.pad("3", 0.55, 0.6, "S1", 1.7, 0.25), G.pad("4", 0.55, -0.6, "S2", 1.7, 0.25),
+            G.pad("5", -0.6, 0, "S3", 0.25, 1.4), G.pad("6", 2.2, 0, "S4", 0.5, 0.25)]
+    B = load(tmp_path, G.fp("U1", 50, 50, pads, court=(-1, -1, 2, 1)))
+    cons = {"power": {"VX": {}, "VY": {}}, "escape": {"via_pad_gap_mm": 0.127}}
+    r = ER.plan(B, cons, None)
+    assert not r["unreserved"] and {x["pin"] for x in r["reserved"]} == {"1", "2"}
+
+
+@pytest.mark.parametrize("second", ["2", "1"])
+def test_pins_that_share_a_via_give_way_together(tmp_path, second):
+    """C1's two pads leave by one via in the only window C2 can reach: both move to the other window, also when they carry one pad number."""
+    from fluxplace import escres as ER
+    h, windows = 0.5, [(49.7, 40.8), (50.9, 40.8)]
+    xs = sorted({44.0, 56.0, *(x + s for x, _y in windows for s in (-h, h))})
+    wall = [G.pad(f"{a}{b}", round((x0 + x1) / 2 - 50, 4), round((y0 + y1) / 2 - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4))
+            for a, (x0, x1) in enumerate(zip(xs, xs[1:])) for b, (y0, y1) in enumerate(((34.0, 40.3), (40.3, 41.3), (41.3, 46.0)))
+            if not (b == 1 and any(abs((x0 + x1) / 2 - x) < h for x, _y in windows))]
+    body = (G.fp("C1", 50, 40, [G.pad("1", 0, 0, "VA", 0.4, 0.4), G.pad(second, 0.45, 0, "VA", 0.4, 0.4)])
+            + G.fp("C2", 47.7, 40, [G.pad("1", 0, 0, "VB", 0.4, 0.4)]) + G.fp("W1", 50, 40, wall, side="B"))
+    r = ER.plan(load(tmp_path, body), {"power": {"VA": {}, "VB": {}}}, None)
+    assert not r["unreserved"] and len(r["reserved"]) == r["needy"] == 3
+    a = {tuple(x["site"]) for x in r["reserved"] if x["ref"] == "C1"}
+    assert len(a) == 1 and abs(min(a)[0] - 50.9) < 0.3
+    assert [abs(x["site"][0] - 49.7) < 0.3 for x in r["reserved"] if x["ref"] == "C2"] == [True]

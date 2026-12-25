@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `[intent.connectors] opening`, `[placement.connectors] opening` and `[[intent.edge]] front` are read as the footprint is drawn in the library,
+  like `[intent.mate]`: for a part on the BACK `+y` and `-y` are now turned over. Results change for back-side parts that declare one of them.
+- Escape reservation: uses `[escape] via_pad_gap_mm` like the fan-out solver, and two pins of one net on one part may share a via.
+- A locked part beside the outline is named as a warning; a loose one still fails the floorplan.
 - A bypass capacitor is seated and graded at the chip's supply pin, not at an input tied to the same rail (needs pin names in the spec's
   `pinmap` and a pad named as a supply; everything else as before). Boards may show capacitors as too far that passed beside a tied input.
 - Escape reservation (`route-ready`, fan-out claims): a pin that finds no via site because a neighbour's reservation took it gets one when the
