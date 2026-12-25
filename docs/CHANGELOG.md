@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `[[intent.near]]` between parts that share only a supply is measured on that supply however many pads it has (before: rails of more than
+  12 pads fell back to any two pads, so a capacitor turned the wrong way could pass). Boards may show new misses. See docs/INTENT.md.
 - `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement
   stages repair their result until every check passes. Each round the worst finding gets the cheapest repair; a step stays only when no
   hard fault is new and the total is better. `PASSED` (exit 0) only when every check ran and passed and KiCad is clean; else the best
