@@ -288,23 +288,28 @@ def measured(r, work=None):
     """The numbers of one run of the router (the result of its `solve` or of its `repair`) as the ranking reads them: `faults`
     (hard: its own count, and every reason a plan of the supplies fails), `widths` (supplies narrower than their current needs:
     the router's own count `width_short`, and each supply a plan laid that does not measure as met), `lacks` (how much each is
-    short: {supply: the share of its width it lacks}, see `lack`; with the measurement in `work` from its numbers), `worst` and
-    `lack` (the largest of them and their sum; with the count alone a supply that got narrower would look the same), `stopped` (its own words when the time limit ended it: the numbers are then what stood, not
+    short: {supply: the share of its width it lacks}, see `lack`; with the measurement in `work` from its numbers), `branches`
+    (the same for every short track of a supply, most first: the router writes one line per track and a supply can have several),
+    `worst` and `lack` (the largest of the branches and the sum of all; with the count alone a supply that got narrower would look
+    the same, with the worst branch alone the others could), `stopped` (its own words when the time limit ended it: the numbers are then what stood, not
     what it reaches), and with a plan of the supplies the router's `status` and what it says of each supply."""
     said, fail = dict(r.get("supplies") or {}), list(r.get("supply_fail") or [])
     unmet = sorted(n for n, v in said.items() if not str(v).startswith("met"))
     lines = [n for n in r.get("notes") or [] if n.startswith("width ") and "SHORT" in n]
     own = int(r.get("width_short") or 0)
-    exact, lacks = records(r, work), {}
+    exact, branches = records(r, work), {}
     for n in sorted(lines, key=lack, reverse=True)[:own]:
-        name = (n.split() + ["", ""])[1]
-        lacks[name] = max(lacks.get(name, 0.0), lack(n))
-    if own > len(lines):
+        branches.setdefault((n.split() + ["", ""])[1], []).append(lack(n))
+    lacks = {n: v[0] for n, v in branches.items()}
+    if own > len(lines):                                               # several without a name are one entry, a whole each
+        branches[UNNAMED] = [1.0] * (own - len(lines))
         lacks[UNNAMED] = float(own - len(lines))
-    lacks.update({n: lack(said[n], exact.get(n)) for n in unmet})
+    for n in unmet:                                                    # the plan's word on a supply stands for it; its short tracks count too
+        lacks[n] = lack(said[n], exact.get(n))
+        branches[n] = sorted(branches.get(n, []) + [lacks[n]], reverse=True)
     out = dict({k: int(r.get(k) or 0) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length") or 0.0, seconds=r.get("time") or 0.0,
-               faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=own + len(unmet), lacks=lacks,
-               worst=min(1.0, max(lacks.values(), default=0.0)), lack=round(sum(lacks.values()), 4))   # several without a name are one entry
+               faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=own + len(unmet), lacks=lacks, branches=branches,
+               worst=max((v[0] for v in branches.values()), default=0.0), lack=round(sum(map(sum, branches.values())), 4))
     if r.get("stopped"):
         out["stopped"] = next((n for n in r.get("notes") or [] if n.startswith("stopped ")), "stopped on the time limit")
     if said or fail:
@@ -528,9 +533,22 @@ def key(c):
 
 def shorter(c, ref):
     """["NET lacks A of its width against B"] for every supply that is shorter on the candidate `c` than on `ref`: each supply
-    for itself, one that got worse is not paid for by another that got better."""
-    mine, theirs = c["routed"].get("lacks") or {}, ref["routed"].get("lacks") or {}
-    return [f"{n} lacks {v:g} of its width against {theirs.get(n, 0.0):g}" for n, v in sorted(mine.items()) if v > theirs.get(n, 0.0)]
+    for itself, one that got worse is not paid for by another that got better.  A supply with several short tracks is shorter
+    when the worst of them is, and when they lack more together: a worst one that stays hides nothing.  More short widths than
+    on `ref` are a reason of their own, whatever they lack."""
+    a, b, out = c["routed"], ref["routed"], []
+    mine, theirs = a.get("lacks") or {}, b.get("lacks") or {}
+    for n, v in sorted(mine.items()):
+        p, q = ((r.get("branches") or {}).get(n) or [r["lacks"][n]] if n in (r.get("lacks") or {}) else [0.0] for r in (a, b))
+        if v > theirs.get(n, 0.0):
+            out.append(f"{n} lacks {v:g} of its width against {theirs.get(n, 0.0):g}")
+        elif p[0] > q[0]:
+            out.append(f"{n} lacks {p[0]:g} of its width on its worst track against {q[0]:g}")
+        elif round(sum(p), 4) > round(sum(q), 4):                      # rounded as `lack` is: the order of adding is no difference
+            out.append(f"{n} lacks {round(sum(p), 4):g} widths over {len(p)} short track(s) against {round(sum(q), 4):g} over {len(q)}")
+    if a.get("widths", 0) > b.get("widths", 0):
+        out.append(f"{a['widths']} short supply width(s) against {b['widths']}")
+    return out
 
 
 def numbers(c):
@@ -695,7 +713,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         shutil.copyfile(board, own)
         alone = dict(cons, flow=dict(cons.get("flow") or {}, fastplace=dict({k: v for k, v in cfg.items() if k not in ("tournament", "smallest")}, judged=True)))
         try:
-            step = F.place(own, alone, spec, fixed, check, refuse, None, pro, taken=took)
+            step = F.place(own, alone, spec, fixed, check, refuse, lambda m: log("tournament: the plain step: " + m), pro, taken=took)
         except Exception as e:                                         # the contest goes on without it; the record says so
             step, took = {"status": f"failed ({str(e)[:120]})"}, {}
         plain = here

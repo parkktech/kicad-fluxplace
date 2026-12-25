@@ -234,6 +234,75 @@ def test_one_supply_that_gets_much_shorter_is_not_paid_for_by_another(tmp_path, 
     assert not any("VIO lacks" in x["reason"] for x in small) and tn["shrink"].startswith("no smaller outline")
 
 
+def tracks(r, *lacks):
+    """The result `r` of a router that laid the supply VDD as several tracks, each lacking the given share of its 1.00 mm: one
+    line per short track, all with the name of the supply, as the engine writes them."""
+    lines = [f"width VDD 3.0 A: needs 1.00 mm, reaches {1.0 - v:.2f} mm as a track: SHORT" for v in lacks]
+    return dict(r, status="ran", supplies={}, width_short=len(lacks), notes=lines)
+
+
+@needs_rust
+@needs_pcbnew
+def test_every_short_track_of_a_supply_counts_not_only_its_worst(tmp_path, monkeypatch):
+    """One supply is laid as three short tracks: they lack 0.8, 0.3 and 0.3 of their width in the outline as it came, 0.8 each in
+    every smaller one.  The count and the worst track are the same.  Kept by its worst track alone the supply looked the same
+    on both and the smaller outline won: all its tracks are compared, the outline stays, and the reason says so."""
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: tracks(r, 0.8, 0.8, 0.8), lambda r, work: tracks(r, 0.3, 0.8, 0.3))
+    tn = rec["tournament"]
+    w = tn["winner"]
+    assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"], rec
+    assert (w["routed"]["widths"], w["routed"]["branches"], w["routed"]["worst"], w["routed"]["lack"]) == (3, {"VDD": [0.8, 0.3, 0.3]}, 0.8, 1.4)
+    small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
+    assert small and all((x["routed"]["widths"], x["routed"]["worst"], x["routed"]["lack"]) == (3, 0.8, 2.4) for x in small)
+    assert any("shorter there: VDD lacks 2.4 widths over 3 short track(s) against 1.4 over 3" in x["reason"] for x in small), [x["reason"] for x in small]
+    assert len(tn["sizes"]) > 1 and not any(s["routed_clean"] for s in tn["sizes"][1:]) and tn["shrink"].startswith("no smaller outline")
+
+
+@needs_rust
+@needs_pcbnew
+def test_a_smaller_outline_with_more_short_tracks_is_not_routed_clean(tmp_path, monkeypatch):
+    """One supply has one short track in the outline as it came and three in every smaller one, each lacking the same 0.3.  A
+    smaller outline was called routed clean and the search went on to shrink from it: with more short widths than the best
+    clean board it is refused, and the search looks for a larger one."""
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: tracks(r, 0.3, 0.3, 0.3), lambda r, work: tracks(r, 0.3))
+    tn = rec["tournament"]
+    w = tn["winner"]
+    assert rec["status"] == "placed" and w["outline_mm"] == tn["sizes"][0]["outline_mm"] and w["routed"]["widths"] == 1, rec
+    sizes = [s["outline_mm"][0] for s in tn["sizes"]]
+    assert len(sizes) == 3 and not any(s["routed_clean"] for s in tn["sizes"][1:]) and sizes[1] < sizes[2] < sizes[0], tn["sizes"]
+    small = [x for x in tn["losers"] if x["outline_mm"] != w["outline_mm"] and x.get("routed")]
+    assert any("3 short supply width(s) against 1" in x["reason"] for x in small), [x["reason"] for x in small]
+
+
+def test_the_short_tracks_of_a_supply_are_compared_one_supply_at_a_time():
+    """What `shorter` says of supplies with several short tracks: a worse worst one, more lacking together, more of them although
+    they lack less together; nothing for the same tracks in another order, or for fewer.  A supply the plan judged keeps the
+    plan's word, and its short tracks are compared as well."""
+    run = lambda *v, **k: {"routed": T.measured(dict(tracks(dict(CLEAN), *v), **k))}                # noqa: E731
+    a = run(0.8, 0.3, 0.3)
+    assert T.shorter(run(0.3, 0.3, 0.8), a) == [] and T.shorter(run(0.8, 0.3), a) == []
+    assert T.shorter(run(0.9, 0.1, 0.1), a) == ["VDD lacks 0.9 of its width against 0.8"]
+    assert T.shorter(run(0.2, 0.2), run(0.5)) == ["2 short supply width(s) against 1"]
+    plan = lambda v, mm: run(v, supplies={"VDD": NECK.format(mm)})                                 # noqa: E731
+    assert (plan(0.9, 3.0)["routed"]["widths"], plan(0.9, 3.0)["routed"]["lacks"], plan(0.9, 3.0)["routed"]["branches"]) == (2, {"VDD": 0.25}, {"VDD": [0.9, 0.25]})
+    assert T.shorter(plan(0.5, 2.0), plan(0.9, 3.0)) == ["VDD lacks 0.5 of its width against 0.25"]
+    assert T.shorter(plan(0.9, 3.0), plan(0.5, 3.0)) == ["VDD lacks 0.9 of its width on its worst track against 0.5"]
+
+
+@needs_rust
+@needs_pcbnew
+def test_what_the_plain_step_says_reaches_the_log_of_the_tournament(tmp_path, monkeypatch, capsys):
+    """The plain step inside the tournament judges its placements in copies too.  When the copies give no answer it says so and
+    works one after the other; it was started without a log, so nobody heard it."""
+    def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, *a, real=F.place, **k):
+        if log:
+            log("fastplace: judged here, one after the other")
+        return real(board, cons, spec, fixed, check, refuse, log, *a, **k)
+    monkeypatch.setattr(F, "place", place)
+    rec = whole_step(tmp_path, monkeypatch, lambda r, work: r)
+    assert "tournament" in rec and "tournament: the plain step: fastplace: judged here, one after the other" in capsys.readouterr().out
+
+
 def test_how_much_a_supply_is_short_comes_from_its_measurement(tmp_path):
     """`lack` is the share of its width a short supply lacks.  The router's words are rounded to a tenth of a millimetre; with
     the measurement they were made from, the numbers are the measurement's.  Words alone (a run without that file) count as

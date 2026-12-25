@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Judged step (`tournament`): every short track of a supply counts, not only its worst. A candidate carries them as `branches`, and `lack` is
+  the sum over all of them. A smaller outline is refused when the tracks of a supply lack more together, or when it has more short widths
+  than the best clean board. What the plain step inside the tournament logs is no longer dropped.
 - Judged step (`tournament`): how much a short supply lacks is taken from the measurement of the laid board, not from the router's words.
   The words print a tenth of a millimetre while "met" is decided far finer: a supply that reached 3.97 of 4.00 mm printed as "needs 4.0 mm,
   4.0 mm measured", counted as wholly missing, and a smaller outline with half the width won. A candidate now carries `lacks` (by supply),
