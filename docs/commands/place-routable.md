@@ -39,11 +39,30 @@ then measures the laid traces and vias as copper against pads, holes, each other
 only `clean` when that check finds nothing. Figures per start (`judged[].plan` of the record, `engine.plan` of every candidate of a
 tournament): `jammed` (cells two nets take), `open` (pads not reached), `close` (vias of one net too near each other), `exact`, `vias`,
 `length_mm`, `rounds`, `work`, `stop`, `hot` (x, y, weight: where the faults are). The same input gives the same plan with any number of
-threads. The plan changes no placement and does not decide a tournament. Measured on 96 placements of 64 and 150 synthetic parts, each also
+threads. The plan changes no placement (unless `jam` is set, below) and does not decide a tournament. The time limit of a run, which only
+guards against an overloaded machine, ends its plans too; `stop` then says `the time limit of the run struck`. Measured on 96 placements of 64 and 150 synthetic parts, each also
 routed: its length follows the routed length as well as the wire estimate does, its vias are about 1.3 times the router's, and as the rank
 for the finalists it found the best routed placement less often than wire length and crossings do (2 of 6 groups against 4 of 6 with four
 finalists). 6 of the 96 plans had a fault where the router had none: the plan lays traces only on its grid, so a fault in it is a place to
 look at, not a verdict.
+
+**Jam loop: `[flow.fastplace] jam = 8`** (rounds; needs `plan`; without the key nothing changes). Where the plan of a start that breaks no
+rule has faults, the cells there are counted as full, a little more every round; the parts that stand there are searched again with cool,
+short moves, and the traces are laid again from the old ones, so only what the move disturbed is laid anew. A round is kept when it leaves
+fewer faults and breaks no rule, otherwise the parts go back. It ends when the plan is clean, after `jam` rounds, when it has done as much
+work again as the plan may do, or at the time limit. A start whose plan is clean is not touched. `plan.loops` and `plan.faults_before` say
+what it did. Measured on the 36-part test circuit, 13 starts with faults in 8 runs: all 13 clean after 1 to 4 rounds, price of the
+placement up 3.9 % on average. Measured against the router in outlines made smaller until plans jam (64 synthetic parts, six seeds; 150
+parts, two seeds): 12 starts broke no rule, had plan faults and came clean. Routed before and after, by the tournament's order (faults,
+vias, length): 5 better (router faults 14 to 0 and 5 to 0, three with a few vias or mm less) and 7 worse (router faults 0 to 3, 0 to 8 and
+3 to 15, four with 1 to 5 vias more); all three at 150 parts were worse. So it is off unless asked for: a clean plan is not yet a board
+the router finishes, and the loop is not a gain a tournament can count on.
+
+**Saved traces.** With `plan`, every result of `fastplace.solve` carries `laid`: its traces as corners (net, a tap to a plane, layer x y
+...). Given to `fastplace.export(..., laid=)` for the same or a slightly moved placement, the next plan begins from them: a trace is kept
+when its pads are where they were and its cells are still free, the others are laid again. The same placement: no work, the same traces.
+One two-pad part moved 3 mm on the test circuit: its two nets and at most four others laid again, under a third of the work. No stage
+writes them to a file yet.
 
 **Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
 whole-board router (`[flow.autoroute]`) is the judge. Candidates = weights (`plain`, `uncrossed` = crossed connections cost wire, `open` = more channel

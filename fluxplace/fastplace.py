@@ -101,9 +101,10 @@ def _forbidden(B, cons, L, ref):
     return out
 
 
-def export(B, cons, spec=None, fixed=None, box=None, starts=None):
+def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
     """The engine's input for the board model `B`. -> (text, [ref of part 0, 1, ...]).  `box` = a smaller outline to try;
-    `starts` = [(kind, crowd, cross, allow)] of a tournament: where each start begins (0 the board, 1 warm, 2 scattered) and its weights."""
+    `starts` = [(kind, crowd, cross, allow)] of a tournament: where each start begins (0 the board, 1 warm, 2 scattered, 3 spring) and its weights;
+    `laid` = the traces of an earlier plan (`solve`), which a plan of this board begins from."""
     from . import clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, netclass as NC, power as PW, preroute as PR
     cons, P = cons or {}, B["parts"]
     refs = sorted(P)
@@ -179,6 +180,7 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None):
     X, pr = _file(B), EP.plan_params(cons)                              # what the trace planner lays by: the board's own rules
     out.append(f"PLAN {f(track, clr, X['via'] or pr['via_mm'], X['drill'] or pr['drill_mm'], X['holes'] or 0.0, L.cem)}")
     out += [f"TAP {k}" for k in sorted({num(r, q) for r, q in taps} - {None})]
+    out += [f"LAID {net} {int(tap)} " + " ".join(f"{layer} {x:.4f} {y:.4f}" for layer, x, y in pts) for net, tap, pts in laid or []]
     out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
     for a in IT.items(B, cons)["away"]:
         if a["a"] and a["b"]:
@@ -542,9 +544,9 @@ def narrowed(B, cons, rows=None):
 
 # ---------------------------------------------------------------- solve
 PLAN_WORK = 30_000                                                     # cells the trace planner may look at for each part: its whole budget
-PLAN = ("jammed", "open", "close", "exact", "vias", "length_mm", "rounds", "work")        # the figures of a plan of traces, see `solve`
+PLAN = ("jammed", "open", "close", "exact", "vias", "length_mm", "rounds", "work", "loops", "faults_before")        # the figures of a plan of traces, see `solve`
 STOPS = ("clean", "no fewer faults for the rounds it may wait", "the work it may do is used", "no trace collides, but a pad is not reached",
-         "clean on the grid, but the exact check faults a trace or a via")
+         "clean on the grid, but the exact check faults a trace or a via", "the time limit of the run struck")
 
 
 def threads(cfg):
@@ -560,7 +562,9 @@ def plan_work(cfg, parts):
 def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     """Runs the engine. -> ([{start, hard, cost, at: {ref: (x, y, quarter turns, flipped)}}] cheapest first, {the engine's totals}).
     With `plan` every start also carries `plan`: the figures of the traces laid over its placement (PLAN), why the planner stopped and
-    where the faults are (`hot`: x, y, weight)."""
+    where the faults are (`hot`: x, y, weight), and `laid`: its traces, [(net number, a tap to a plane, [(layer, x, y), ...])].  Given
+    to `export` with the same or a slightly moved placement (`laid=`), the next plan begins from them.  With `jam` (rounds) the
+    parts where a plan has faults are moved apart and the plan is laid again, as long as that leaves fewer faults."""
     exe = binary()
     if exe is None:
         raise RuntimeError("no Rust compiler")
@@ -571,7 +575,7 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     secs = float(cfg.get("seconds", 20))
     cap = 60 + 6 * secs * -(-starts // n)                              # only for a machine that is badly overloaded
     p = subprocess.Popen([exe, txt, sol, f"starts={starts}", f"threads={n}", f"moves={int(secs * MOVES_PER_S)}", f"seed={int(cfg.get('seed', 1))}", f"cap={cap:g}",
-                          f"plan={plan_work(cfg, len(refs))}"],
+                          f"plan={plan_work(cfg, len(refs))}", f"jam={int(cfg.get('jam', 0))}"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=lambda: os.nice(19))
     stop = threading.Timer(cap + 60, p.kill)
     stop.start()
@@ -599,6 +603,8 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
                 sols[-1]["plan"] = dict(zip(PLAN, (float(v) if "." in v else int(v) for v in w[2:])), stop=STOPS[int(w[-1])], hot=[])
             elif w[0] == "HOT":
                 sols[-1]["plan"]["hot"].append(tuple(float(v) for v in w[1:]))
+            elif w[0] == "LAID":
+                sols[-1].setdefault("laid", []).append((int(w[1]), w[2] == "1", [(int(a), float(x), float(y)) for a, x, y in zip(w[3::3], w[4::3], w[5::3])]))
             else:
                 sols[-1]["at"][refs[int(w[1])]] = (float(w[2]), float(w[3]), int(w[4]), w[5] == "1")
     return sols, res

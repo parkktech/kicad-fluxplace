@@ -1,6 +1,6 @@
 // fastplace: simulated annealing of a whole placement (position, 90 degree turns, side) on both faces of a board.
 //
-// usage: fastplace IN OUT starts=8 threads=4 moves=4000000 seed=1 cap=120 plan=0
+// usage: fastplace IN OUT starts=8 threads=4 moves=4000000 seed=1 cap=120 plan=0 jam=0
 // IN is a text file written by fluxplace/fastplace.py (one record per line, see `read`); OUT lists every start, cheapest first.
 //
 // Overlaps are priced, not forbidden, while the search is warm: on a full board two parts can only trade places through each other.
@@ -153,6 +153,7 @@ struct Board {
     movable: Vec<usize>,
     wire: Option<Wire>,  // PLAN record: the rules the trace planner lays by
     taps: Vec<usize>,    // TAP records: pads that reach their net through a via
+    laid: Vec<Drawn>,    // LAID records: the traces of an earlier plan, to begin the next one from
     starts: Vec<(u8, Tune)>, // START records: 0 = improve the input, 1 = warm, 2 = scattered, 3 = spring
     edges: Vec<(usize, usize, usize)>, // the straight connections of the small signal nets: pad, pad, net
     bin: f64,
@@ -343,6 +344,8 @@ struct State<'a> {
     pad: Vec<(f64, f64)>,
     boxes: Vec<Rect>,
     demand: Vec<[f64; 2]>, // per cell: mm of track pitch wanted along x and along y
+    heat: Vec<f64>,        // per cell: demand added where a plan of traces jammed (empty: none)
+    focus: Vec<usize>,     // the parts a step is proposed for (empty: every part that may move)
     seen_net: Vec<u32>,
     seen_link: Vec<u32>,
     seen_away: Vec<u32>,
@@ -388,6 +391,8 @@ impl<'a> State<'a> {
             pad: vec![(0.0, 0.0); b.pads.len()],
             boxes: vec![[0.0; 4]; b.nets.len()],
             demand: vec![[0.0; 2]; b.nx * b.ny],
+            heat: vec![],
+            focus: vec![],
             seen_net: vec![0; b.nets.len()],
             seen_link: vec![0; b.links.len()],
             seen_away: vec![0; b.aways.len()],
@@ -1230,6 +1235,9 @@ impl<'a> State<'a> {
     /// Price of the whole board from scratch.
     fn full(&mut self) -> Cost {
         self.demand.iter_mut().for_each(|d| *d = [0.0; 2]);
+        for (d, h) in self.demand.iter_mut().zip(&self.heat) {
+            *d = [*h; 2];
+        }
         let mut c = Cost::default();
         if self.tune.cross > 0.0 {
             c.soft += self.tune.cross * self.crossings() as f64;
@@ -1265,11 +1273,12 @@ impl<'a> State<'a> {
     fn propose(&self, rng: &mut Rng, span: f64, moves: &mut Vec<(usize, Pose)>) {
         let b = self.b;
         moves.clear();
-        let i = b.movable[rng.below(b.movable.len())];
+        let pool = if self.focus.is_empty() { &b.movable } else { &self.focus };
+        let i = pool[rng.below(pool.len())];
         let (p, kind) = (self.pose[i], rng.below(100));
         if kind < 10 {
             // two parts trade places
-            let j = b.movable[rng.below(b.movable.len())];
+            let j = pool[rng.below(pool.len())];
             if i != j {
                 let mid = |k: usize| ((self.court[k][0] + self.court[k][2]) / 2.0, (self.court[k][1] + self.court[k][3]) / 2.0);
                 let ((ax, ay), (bx, by), q) = (mid(i), mid(j), self.pose[j]);
@@ -1317,6 +1326,28 @@ impl<'a> State<'a> {
             let q = Pose { x: p.x + rng.spread(span), y: p.y + rng.spread(span), ..p };
             moves.push((i, self.snap(q)));
         }
+    }
+
+    /// Where a plan of traces jammed (`hot`: x, y, weight) the cell is counted as full and `push` of its room more for each
+    /// weight, on top of what earlier calls added: what asks for tracks there (pads, connections) pays, so the search moves
+    /// parts out of it.  -> the parts that may move and stand there
+    fn warm(&mut self, hot: &[(f64, f64, f64)], push: f64) -> Vec<usize> {
+        let b = self.b;
+        if self.heat.is_empty() {
+            self.heat = vec![0.0; b.nx * b.ny];
+        }
+        let mut weight = vec![0f64; b.nx * b.ny];
+        for &(x, y, w) in hot {
+            let (cx, cy) = self.cell_at(x, y);
+            weight[cy * b.nx + cx] += w;
+        }
+        let room = b.share * b.cell * b.layers;
+        for (c, &w) in weight.iter().enumerate().filter(|(_, &w)| w > 0.0) {
+            let d = self.demand[c];
+            self.heat[c] += (0.9 * room - d[0].max(d[1])).max(0.0) + push * room * w.min(4.0);
+        }
+        let near = |r: &Rect| hot.iter().any(|&(x, y, _)| x > r[0] - b.cell && x < r[2] + b.cell && y > r[1] - b.cell && y < r[3] + b.cell);
+        b.movable.iter().copied().filter(|&i| near(&self.court[i])).collect()
     }
 
     /// The pose moved so that the courtyard keeps its middle.
@@ -1669,7 +1700,14 @@ const STALE: u8 = 1; // no fewer shared cells for `patience` rounds
 const SPENT: u8 = 2; // the work it may do is used
 const WALLED: u8 = 3; // no trace collides with another, but a pad cannot be reached or a via stands too close
 const REFUTED: u8 = 4; // nothing collides on the grid, but the exact check faults a trace or a via
+const STRUCK: u8 = 5; // the hard stop of the whole run (`cap`) struck
 const ROUNDS: usize = 400;
+const PUSH: f64 = 0.05; // of a cell's room: what a jam adds to its demand in the first round of the jam loop, twice that in the second, ...
+const LOCAL: usize = 3000; // moves of the search of one jam round, for each part that stands where it jams
+
+/// A laid trace as a line: its net, whether it only reaches a via, and its corners (layer, x, y).  A change of layer is a via, as
+/// is the end of a trace that only reaches one.
+type Drawn = (usize, bool, Vec<(usize, f64, f64)>);
 
 /// The board's rules for copper (PLAN record).
 #[derive(Clone, Copy, Default)]
@@ -1714,6 +1752,9 @@ struct Figures {
     work: usize,
     stop: u8,
     hot: Vec<(f64, f64, f64)>, // where it jams: x, y, weight
+    loops: usize, // rounds of the jam loop that were run
+    first: usize, // the faults before the jam loop
+    laid: Vec<Drawn>,
 }
 
 impl Figures {
@@ -2116,19 +2157,91 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+        out.cells = self.cells(j, &out.runs, &out.vias);
+        self.take(j, out);
+    }
+
+    /// Every cell the traces `runs` and the vias `vias` of job `j` take, once.
+    fn cells(&self, j: usize, runs: &[Vec<u32>], vias: &[u32]) -> Vec<u32> {
+        let (net, brush) = (self.jobs[j].net as i32, self.jobs[j].brush);
         let mut cells: Vec<u32> = vec![];
-        for run in &out.runs {
+        for run in runs {
             for &n in run {
                 self.brushed(net, brush, n, |m| cells.push(m));
             }
         }
-        for &v in &out.vias {
+        for &v in vias {
             self.block(v as usize, |m| cells.extend(m));
         }
         cells.sort();
         cells.dedup();
-        out.cells = cells;
-        self.take(j, out);
+        cells
+    }
+
+    /// The laid traces as lines, to draw them and to begin a later plan from them.
+    fn drawn(&self) -> Vec<Drawn> {
+        let mid = |n: u32| {
+            let (l, x, y) = self.at(n);
+            (l, self.b.bbox[0] + (x as f64 + 0.5) * self.p, self.b.bbox[1] + (y as f64 + 0.5) * self.p)
+        };
+        let mut out = vec![];
+        for (j, t) in self.laid.iter().enumerate() {
+            for run in &t.runs {
+                let step = |k: usize| run[k] as i64 - run[k - 1] as i64;
+                let mut pts = vec![mid(run[0])];
+                pts.extend((1..run.len()).filter(|&k| k + 1 == run.len() || step(k) != step(k + 1)).map(|k| mid(run[k])));
+                out.push((self.jobs[j].net, self.jobs[j].tap, pts));
+            }
+        }
+        out
+    }
+
+    /// The traces the input brings along (LAID records) on this grid, for the jobs whose every pad they still reach; the other
+    /// jobs come back empty and are laid.  After `field`: the pads lie where the parts stand now.
+    fn saved(&self) -> Vec<Laid> {
+        let per = self.gx * self.gy;
+        let mut out: Vec<Laid> = (0..self.jobs.len()).map(|_| Laid::default()).collect();
+        let mut dead = vec![false; self.jobs.len()];
+        let cell = |v: f64, o: f64, n: usize| (((v - o) / self.p).floor().max(0.0) as usize).min(n - 1);
+        for (net, tap, pts) in &self.b.laid {
+            let Some(j) = self.jobs.iter().position(|j| j.net == *net && j.tap == *tap) else { continue };
+            let at: Vec<[usize; 3]> = pts.iter().map(|&(l, x, y)| [l.min(self.nl - 1), cell(x, self.b.bbox[0], self.gx), cell(y, self.b.bbox[1], self.gy)]).collect();
+            if at.is_empty() || at.windows(2).any(|w| (0..3).filter(|&k| w[0][k] != w[1][k]).count() > 1) {
+                dead[j] = true; // not a line along the grid: it was laid on another one
+                continue;
+            }
+            let mut run = vec![self.node(at[0][0], at[0][1], at[0][2])];
+            for w in at.windows(2) {
+                let (mut a, b) = (w[0], w[1]);
+                while let Some(k) = (0..3).find(|&k| a[k] != b[k]) {
+                    a[k] = if a[k] < b[k] { a[k] + 1 } else { a[k] - 1 };
+                    run.push(self.node(a[0], a[1], a[2]));
+                }
+            }
+            out[j].runs.push(run);
+        }
+        for (j, t) in out.iter_mut().enumerate() {
+            let job = &self.jobs[j];
+            let reached = job.pads.iter().all(|&k| self.spots[k].iter().any(|n| t.runs.iter().any(|r| r.contains(n))));
+            if dead[j] || !reached {
+                *t = Laid::default();
+                continue;
+            }
+            let mut vias: Vec<u32> = vec![];
+            for run in &t.runs {
+                let cell = |n: u32| (n as usize % per) as u32;
+                let ends = run.last().map(|&n| cell(n)).filter(|_| job.tap);
+                for v in run.windows(2).filter(|w| cell(w[0]) == cell(w[1])).map(|w| cell(w[0])).chain(ends) {
+                    if !vias.contains(&v) {
+                        vias.push(v);
+                    }
+                }
+            }
+            t.cells = self.cells(j, &t.runs, &vias);
+            t.vias = vias;
+            t.ends = job.pads.iter().flat_map(|&k| self.spots[k].iter().copied()).collect();
+        }
+        out
     }
 
     fn take(&mut self, j: usize, laid: Laid) {
@@ -2168,6 +2281,9 @@ impl<'a> Planner<'a> {
             rounds,
             work: self.work,
             stop,
+            loops: 0,
+            first: 0,
+            laid: vec![],
             hot: {
                 let mut hot: Vec<(f64, f64, f64)> = vec![];
                 let spot = |c: usize| (self.b.bbox[0] + (c % self.gx) as f64 * self.p + self.p / 2.0, self.b.bbox[1] + (c / self.gx) as f64 * self.p + self.p / 2.0);
@@ -2183,7 +2299,7 @@ impl<'a> Planner<'a> {
 
     /// Plans the placement `s`.  `old`: the traces of an earlier plan of nearly the same placement; what still ends on its pads
     /// and lies on free cells is kept, and only the rest is laid new.  The traces of the best round stay in `self.laid`.
-    fn lay(&mut self, s: &State, old: Option<Vec<Laid>>, budget: usize, patience: usize) -> Figures {
+    fn lay(&mut self, s: &State, old: Option<Vec<Laid>>, budget: usize, patience: usize, end: Instant) -> Figures {
         self.field(s);
         self.work = 0;
         self.pf = if old.is_some() { 3.0 } else { 0.5 };
@@ -2248,6 +2364,9 @@ impl<'a> Planner<'a> {
             }
             if self.work > budget {
                 break SPENT;
+            }
+            if Instant::now() > end {
+                break STRUCK;
             }
         };
         self.laid = best.1;
@@ -2456,7 +2575,68 @@ struct Result {
 
 /// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even); a START record
 /// names its own beginning, the spring start among them.
-fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: usize) -> Result {
+/// A short, cool search over the parts in `s.focus`; then every part is seated. -> the price from scratch
+fn local(s: &mut State, rng: &mut Rng, moves: usize, price: f64, span: f64) -> Cost {
+    let (mut plan, mut back): (Vec<(usize, Pose)>, Vec<(usize, Pose)>) = (vec![], vec![]);
+    for m in 0..moves {
+        let heat = 0.05f64.powf(m as f64 / moves as f64);
+        s.propose(rng, span, &mut plan);
+        if plan.is_empty() {
+            continue;
+        }
+        back.clear();
+        back.extend(plan.iter().map(|m| (m.0, s.pose[m.0])));
+        let d = s.step(&plan).total(price);
+        if d > 0.0 && rng.unit() >= (-d / heat).exp() {
+            s.step(&back);
+        }
+    }
+    s.settle(price);
+    s.full()
+}
+
+/// The jam loop: while the plan of traces `fig` of the placement `s` has faults, the cells where it jams are counted as full, the
+/// parts there are searched again (cool, short moves), and the traces are laid again from the old ones.  A round is kept only when
+/// it has fewer faults and breaks no rule more; the cells stay full either way and each round adds more, so the push begins
+/// gently (the parts move as little as clears the jam) and grows.  Only for a placement that breaks no rule: one that does is no
+/// candidate, and its jams are those of parts that lie in each other.  The loop may do as much work again as the plan was given
+/// (`work`) and ends at the hard stop of the run.
+/// -> the figures of the placement it leaves in `s`
+#[allow(clippy::too_many_arguments)]
+fn unjam<'a>(b: &'a Board, mut s: State<'a>, p: &mut Planner, mut fig: Figures, rng: &mut Rng, jams: usize, work: usize, price: f64, end: Instant) -> (State<'a>, Figures) {
+    let (first, before, tune) = (fig.faults(), fig.work, s.tune);
+    let (mut used, mut loops, legal) = (0, 0, s.full().hard);
+    let mut kept = (s.pose.clone(), p.laid.clone());
+    while loops < jams && fig.faults() > 0 && used < work && legal <= 1e-9 && Instant::now() < end {
+        loops += 1;
+        s.focus = s.warm(&fig.hot, PUSH * loops as f64);
+        if s.focus.is_empty() {
+            break;
+        }
+        s.full();
+        let moves = LOCAL * s.focus.len();
+        let c = local(&mut s, rng, moves, price, b.cell);
+        let mut better = c.hard <= legal + 1e-9;
+        if better {
+            let next = p.lay(&s, Some(kept.1.clone()), work - used, 30, end);
+            used += next.work;
+            better = next.faults() < fig.faults();
+            if better {
+                fig = next;
+                kept = (s.pose.clone(), p.laid.clone());
+            }
+        }
+        if !better {
+            let back: Vec<(usize, Pose)> = b.movable.iter().filter(|&&i| s.pose[i] != kept.0[i]).map(|&i| (i, kept.0[i])).collect();
+            s.step(&back);
+        }
+    }
+    p.laid = kept.1;
+    (fig.work, fig.loops, fig.first) = (before + used, loops, first);
+    (State::new(b, kept.0, tune), fig)
+}
+
+fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: usize, jams: usize) -> Result {
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
     let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
     let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
@@ -2522,9 +2702,19 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: 
     }
     let mut s = State::new(b, best.1, tune);
     s.settle(last);
+    let mut plan = None;
+    if let Some(mut p) = if work > 0 { Planner::new(b) } else { None } {
+        let old = (!b.laid.is_empty()).then(|| {
+            p.field(&s);
+            p.saved()
+        });
+        let fig = p.lay(&s, old, work, 100, end);
+        let mut rng = Rng::new(seed.wrapping_mul(7_368_787).wrapping_add(start as u64)); // its own stream: the search before it is the same with and without
+        let (left, fig) = unjam(b, s, &mut p, fig, &mut rng, jams, work, last, end);
+        (s, plan) = (left, Some(Figures { laid: p.drawn(), ..fig }));
+    }
     let cost = s.full();
     let wire = (0..b.nets.len()).filter(|&k| b.nets[k].weight > 0.0).map(|k| s.length(k)).sum();
-    let plan = if work > 0 { Planner::new(b).map(|mut p| p.lay(&s, None, work, 100)) } else { None };
     Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift, plan }
 }
 
@@ -2595,6 +2785,7 @@ fn read(path: &str) -> Board {
             }
             "PLAN" => b.wire = Some(Wire { track: v[0], gap: v[1], via: v[2], drill: v[3], holes: v[4], edge: v[5], keep: *v.get(6).unwrap_or(&1.0) }),
             "TAP" => b.taps.push(n(0)),
+            "LAID" => b.laid.push((n(0), n(1) == 1, v[2..].chunks_exact(3).map(|c| (c[0] as usize, c[1], c[2])).collect())),
             "START" => b.starts.push((v[0] as u8, Tune { crowd: v[1], cross: v[2], allow: v[3] })),
             "PAD" | "HOLE" => {
                 let p = Pad { part: n(0), x: v[1], y: v[2], ex: v[3], ey: v[4], layers: v[5] as u8, net: v[6] as i64 };
@@ -2709,7 +2900,7 @@ fn main() {
         std::fs::write(&args[2], "").expect("output file");
         return;
     }
-    let (moves, seed, work) = (opt("moves", 4e6) as usize, opt("seed", 1.0) as u64, opt("plan", 0.0) as usize);
+    let (moves, seed, work, jams) = (opt("moves", 4e6) as usize, opt("seed", 1.0) as u64, opt("plan", 0.0) as usize, opt("jam", 0.0) as usize);
     let starts = if b.starts.is_empty() { opt("starts", 8.0) as usize } else { b.starts.len() };
     let end = begin + Duration::from_secs_f64(opt("cap", 120.0));
     let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<Result>::new()));
@@ -2720,7 +2911,7 @@ fn main() {
                 if k >= starts {
                     break;
                 }
-                let r = anneal(&b, k, moves, seed, end, work);
+                let r = anneal(&b, k, moves, seed, end, work, jams);
                 println!("start {k}: cost {:.1}, rule violations {:.3}, {:.1} s", r.cost.soft, r.cost.hard, begin.elapsed().as_secs_f64());
                 done.lock().unwrap().push(r);
             });
@@ -2732,9 +2923,14 @@ fn main() {
     for r in &all {
         out += &format!("SOL {} {:.4} {:.4} {} {:.2}\n", r.start, r.cost.hard, r.cost.soft, r.crossings, r.wire);
         if let Some(f) = &r.plan {
-            out += &format!("PLAN {} {} {} {} {} {} {:.2} {} {} {}\n", r.start, f.jam, f.open, f.close, f.exact, f.vias, f.length, f.rounds, f.work, f.stop);
+            out += &format!("PLAN {} {} {} {} {} {} {:.2} {} {} {} {} {}\n", r.start, f.jam, f.open, f.close, f.exact, f.vias, f.length, f.rounds, f.work, f.loops, f.first, f.stop);
             for h in &f.hot {
                 out += &format!("HOT {:.3} {:.3} {}\n", h.0, h.1, h.2);
+            }
+            for (net, tap, pts) in &f.laid {
+                out += &format!("LAID {net} {}", *tap as u8);
+                pts.iter().for_each(|p| out += &format!(" {} {:.4} {:.4}", p.0, p.1, p.2));
+                out += "\n";
             }
         }
         for &i in &b.movable {
