@@ -52,7 +52,7 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "SUPPORT_MAP", "SUPPLY_NO_CAP", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
-         "COLLISION"]
+         "COLLISION", "AREA_NOT_LAID", "PAIR_ORDER_CROSSED"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -295,6 +295,51 @@ def pin_escape_blocked(B, only_nets=None, partners=None, skip_escaped=False):
             f["pins"] = sorted(f"{ref}.{x}" for v in hits.values() for x in v)     # PHASE3I F6: "REF.pad" of the blocked pins
             out.append(f)
     return out
+
+
+ROW_MM = 0.3       # pads whose middles lie this near to one line are a row
+
+
+def pair_order_crossed(B, cons=None):
+    """Pairs that run from a row of pads of one part to a row of pads of another and stand in another order there, so that they cross:
+    [{"parts": (a, b), "orders": (pairs as they stand at a, at b), "cross": {(pair, pair), ...}, "nets": every leg}].  Neighbours on
+    one layer keep their order: only other pins, another side or turn of a part, or a change of layer uncrosses them.  Pads in more
+    than one row (ball grids) and pairs with a part between are not judged."""
+    from . import constraints as C, graph as G
+    pads = defaultdict(lambda: defaultdict(list))                      # net -> part -> pads
+    for p in B["pads"]:
+        if p["net"]:
+            pads[p["net"]][p["ref"]].append((p["x"], p["y"]))
+    mid = lambda v: (sum(x for x, _ in v) / len(v), sum(y for _, y in v) / len(v))                # noqa: E731
+    links = defaultdict(list)                                          # (part, part) -> [(name, legs, end, end)]
+    for n, p in G.diff_pairs(pads, C.not_pairs(cons or {})).items():
+        ends = sorted(r for r in pads[p] if len(pads[p][r]) == 1 and len(pads[n].get(r, ())) == 1)
+        if len(ends) == 2 and len(pads[p]) == len(pads[n]) == 2:
+            links[tuple(ends)].append((f"{p}/{n}", (p, n), *[pads[p][r] + pads[n][r] for r in ends]))
+    side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])          # noqa: E731
+    out = []
+    for parts, ls in sorted(links.items()):
+        cross = set()
+        for i, u in enumerate(ls):
+            for v in ls[i + 1:]:
+                rows = [any(max(abs(q[k] - w[0][k]) for q in w) <= ROW_MM for k in (0, 1)) for w in (u[2] + v[2], u[3] + v[3])]
+                a, b, c, d = mid(u[2]), mid(u[3]), mid(v[2]), mid(v[3])
+                if all(rows) and side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+                    cross.add((u[0], v[0]))
+        if cross:
+            orders = []
+            for e in (2, 3):
+                at = {x[0]: mid(x[e]) for x in ls}
+                k = max((0, 1), key=lambda k: max(q[k] for q in at.values()) - min(q[k] for q in at.values()))
+                orders.append(sorted(at, key=lambda n: at[n][k]))
+            out.append({"parts": parts, "orders": tuple(orders), "cross": cross, "nets": sorted({n for x in ls for n in x[1]})})
+    return out
+
+
+def pair_order_text(x):
+    """One finding of pair_order_crossed in words, with the order of the pairs at both ends."""
+    return (f"pairs between {x['parts'][0]} and {x['parts'][1]} cross: at {x['parts'][0]} they stand {', '.join(x['orders'][0])}; at {x['parts'][1]} "
+            f"{', '.join(x['orders'][1])} (each left to right or top to bottom); moving copper on one layer cannot uncross them")
 
 
 def pair_escape_blocked(B, cls, cons=None):
@@ -680,6 +725,8 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
         f += AN.findings(B, cons, spec, cls)
     f += pin_escape_blocked(B, skip_escaped=True)        # a pad its own copper already leaves needs no escape lane (routed boards)
     f += pair_escape_blocked(B, cls, cons)
+    f += [_f(WARN, "PAIR_ORDER_CROSSED", pair_order_text(x) + ": swap pairs where the part allows it, turn the part or plan a layer change",
+             refs=x["parts"], value=len(x["cross"]), limit=0) for x in pair_order_crossed(B, cons)]
     f += pour_tie_blocked(B, cons)
     f += keepout_trapped(B)
     f += waived_pin_findings(B, cons)
@@ -728,6 +775,8 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     if board_path:
         f += FC.check_board(board_path, cons)
     f += FC.refused_waivers(waivers)
+    from . import autoroute as AR                   # a waiver does not make the engine take the board
+    f += [_f(FAIL, "AREA_NOT_LAID", f"{n} has a filled area the routing engine would not lay again, so it refuses the board: {cure}") for n, cure in AR.area_findings(B, cons)]
     pads = NC.net_pads(B)
     weighted = sum(info["weight"] * NC.mst_length([NC.pad_xy(p) for p in pads[n]])
                    for n, info in cls.items())
