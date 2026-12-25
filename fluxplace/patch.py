@@ -26,7 +26,8 @@ import heapq
 import math
 import os
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 from . import drcguard as DG
 
 

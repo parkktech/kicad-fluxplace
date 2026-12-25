@@ -9,7 +9,8 @@ import os
 import re
 import xml.etree.ElementTree as ET
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 
 KEEP = re.compile(r"^(MH|MK|FID|H|TP|LOGO|REF\*\*)\d*$")
 

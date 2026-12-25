@@ -20,6 +20,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from .hostlane import lane as _lane
 from .redact import urlopen as _redact_urlopen, redact as _redact
 
 __all__ = ["available", "token", "search", "datasheet_url", "part_data"]
@@ -76,12 +77,13 @@ def search(mpn, creds, limit=3):
     if mpn in _CACHE:
         return _CACHE[mpn]
     try:
-        tok = token(creds)
-        body = json.dumps({"query": _QUERY, "variables": {"q": mpn, "limit": limit}}).encode()
-        req = urllib.request.Request(_GQL, data=body, headers={
-            "Content-Type": "application/json", "Authorization": "Bearer " + tok})
-        with _redact_urlopen(req, timeout=40) as r:
-            d = json.load(r)
+        with _lane(_GQL):
+            tok = token(creds)
+            body = json.dumps({"query": _QUERY, "variables": {"q": mpn, "limit": limit}}).encode()
+            req = urllib.request.Request(_GQL, data=body, headers={
+                "Content-Type": "application/json", "Authorization": "Bearer " + tok})
+            with _redact_urlopen(req, timeout=40) as r:
+                d = json.load(r)
     except Exception:
         return []
     parts = []

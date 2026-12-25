@@ -635,15 +635,3 @@ def cmd(a):
           (f"pour-island: via placed on {a.net} at {result['at']} -> {out}" if result["accepted"] else
            f"pour-island: no guarded repair for {a.net}: {result['reason']}"))
     return 0 if result["accepted"] else 1
-
-
-def add_parser(sub):
-    p = sub.add_parser("pour-island", help="join a same-net pour island with one guarded stitching via")
-    p.add_argument("board")
-    p.add_argument("--net", required=True)
-    p.add_argument("--out", default=None)
-    p.add_argument("--at", default=None, help="optional island-centre hint X,Y mm")
-    p.add_argument("--constraints", default=None)
-    p.add_argument("--report", default=None)
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(fn=cmd)

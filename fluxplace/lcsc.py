@@ -22,6 +22,7 @@ import os
 import re
 import time
 
+from .hostlane import lane as _lane
 from .sourcing import _same_part
 
 __all__ = ["lookup", "grade", "check"]
@@ -39,6 +40,11 @@ def lookup(mpn, timeout=30, by_code=False):
     (measured 2026-09-03). 'JLCPCB Assembly' pseudo-listings (0 stock,
     minimum-buy placeholders) are skipped when a real listing exists.
     Raises on transport error."""
+    with _lane(_API):
+        return _lookup(mpn, timeout, by_code)
+
+
+def _lookup(mpn, timeout, by_code):
     from curl_cffi import requests as cffi
     wait = _MIN_INTERVAL - (time.time() - _last[0])
     if wait > 0:

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.31.0 - 2026-12-24
+
+- `route --board B --out O` and `[flow.autoroute] enable = true`: a native engine (needs `rustc`) lays all nets and supply areas of a board in
+  one run: supply widths from the current, ground vias, +/- pairs, net ties and each net's own class, clearance and via. KiCad judges the file;
+  exit 0 only when every connection is made and KiCad reports no error. Off unless it is asked for.
+- Supply widths are measured as the narrowest cut of the real copper and reported as needed / reached per supply; what is short is named.
+- `route-ready` grades support parts, power tabs and congestion by the rule that fits them.
+- `silk` measures texts and outlines as KiCad draws them.
+- Searches of `plan-route`, `floorplan`, `suggest` and `route-ready` run in Rust with the same answers; without a compiler Python does the work.
+- `negotiate`: a net that no route can reach is given up at once, also on a slow machine.
+- A check that did not run is never a pass.
+- `parts-fetch --json` / `--verbose`: `tried` lists the sources that were reached. A source is asked only when the ones before it did not
+  serve the part, so a missing element14 key is no longer reported for a part DigiKey or Mouser served.
+- `parts-fetch`: a block, a throttle, a server error or a timeout is no longer remembered for 24 h as "nobody has it"; the outcome names it.
+  Nexar's lookups are metered: its own answer is kept for 24 h in any case.
+- `datasheets`, `parts-fetch`: several parts at once; every host gets one request at a time and at most 2 a second (element14 and
+  jlcsearch 1, DigiKey 4, Mouser one per 2.1 s).
+- `route-ready`: an escape check that could not run is a FAIL that no waiver covers (was a WARN, exit 0).
+- A numpy that is installed but does not load stops every board command with exit 1, and `doctor` names it.
+
 ## 0.30.0 - 2026-12-23
 
 - `floorplan`, `intent --apply` and `clusters --apply` apply `[lock.at]` first, on a copy, also to parts that stand off the board.

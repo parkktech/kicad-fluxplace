@@ -268,7 +268,7 @@ def cmd_parts_fetch(a):
         ok, level, why = D.adopt_file(mpns[0], ds, a.file)
         print(f"{mpns[0]}: " + (f"adopted {a.file} [{level}] {why}" if ok else f"REJECTED {a.file}: {why}"))
         raise SystemExit(0 if ok else 1)
-    res = [D.fetch_datasheet(m, ds, refresh=a.refresh) for m in sorted(set(mpns))]
+    res = D.fetch_all(sorted(set(mpns)), ds, refresh=a.refresh)
     if a.json:
         print(json.dumps(res, indent=1))
     else:

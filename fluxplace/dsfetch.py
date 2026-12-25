@@ -2,7 +2,8 @@
 
 Order (each step is recorded with its URL and outcome, so a failure names what was tried):
   1. distributor APIs     DigiKey / Mouser / Nexar datasheet URL fields (sourcing.datasheet_urls_by_source)
-  2. element14 / Farnell  the free product API (needs ELEMENT14_API_KEY; recorded as skipped without one), PDFs from its CDN
+  2. element14 / Farnell  the free product API (needs ELEMENT14_API_KEY; without one it is recorded as skipped when its turn comes),
+                          PDFs from its CDN
   3. LCSC / JLCPCB        jlcsearch (community) gives the LCSC code, JLCPCB's part-detail endpoint gives the PDF link
   4. manufacturer         URL templates for manufacturers that publish stable, programmatic PDF links (MFR_TEMPLATES)
   5. series               any candidate that carries only the series/base code is kept as a last resort and flagged "series"
@@ -13,25 +14,31 @@ chain for PUBLIC datasheet/document PDFs only: a browser-fingerprinted client, n
 
 Validation (validate_pdf): `%PDF` header, a minimum size, pdftotext text, and the part number (or its base code with the
 packaging suffix removed) in the text -> "part"; only the series prefix -> "series"; neither -> rejected with the reason.
-Results are cached in the datasheet manifest (and a 24 h negative cache); a valid file on disk is never fetched again.
+Results are cached in the datasheet manifest; a valid file on disk is never fetched again. A part nobody has is not asked for again for
+24 h, but only when every source gave a real answer: a block, a throttle or a timeout says nothing about the part (hostlane.passing).
+The answer of a metered source is kept for 24 h in any case, so a maker host that always blocks does not cost a lookup in every run.
+A source is asked only when the ones before it did not serve the part; a source that was not reached is not in `tried`.
 """
 import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
 from fluxplace import procs as _procs
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from .hostlane import each, lane as _lane, passing, watch
 from .redact import urlopen as _urlopen, redact
 
 CLIENT_UA = "fluxplace-parts/1.0 (datasheet fetch for a PCB build; honest client)"
 MIN_BYTES = 8 * 1024
 NEG_TTL = 24 * 3600
 ATTEMPTS = ".fetch_attempts.json"
+METERED = ("nexar",)                            # sources that count every lookup
 
 # (mpn regex, [url templates]); {mpn} = full MPN, {base} = packaging suffix dropped, {lc} = lower-case MPN without a trailing
 # packaging/grade suffix.  Only hosts that serve plain clients belong here.
@@ -113,7 +120,7 @@ def get(url, timeout=30, headers=None):
         req = urllib.request.Request(url, headers={"User-Agent": CLIENT_UA, "Accept": "application/pdf,application/json,*/*",
                                                    **(headers or {})})
         try:
-            with _urlopen(req, timeout=timeout) as r:
+            with _lane(url), _urlopen(req, timeout=timeout) as r:
                 data, ct, st = r.read(), r.headers.get("Content-Type", ""), r.status
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", "") if e.headers else "", b""
@@ -146,15 +153,14 @@ def packaging_variants(mpn):
 
 
 def src_distributors(mpn, creds):
+    """Yields its candidates, so a later variant or distributor is asked only when the earlier URLs did not serve the part."""
     from . import sourcing as S
-    out = []
     for v in packaging_variants(mpn):
-        for src, u in S.datasheet_urls_by_source(v, {k: x for k, x in creds.items() if not k.startswith("NEXAR")}):
-            out.append((src if v == mpn else src + "-pkgvariant", u))
+        for src, u in S.offered_datasheets(v, {k: x for k, x in creds.items() if not k.startswith("NEXAR")}):
+            yield (src if v == mpn else src + "-pkgvariant", u)
             m = re.search(r"gotoUrl=([^&]+)", u or "")
             if m and "ti.com" in u:                  # TI wraps its own PDF link in a distributor redirect page
-                out.append((src + "-unwrapped", urllib.parse.unquote(m.group(1))))
-    return out
+                yield (src + "-unwrapped", urllib.parse.unquote(m.group(1)))
 
 
 def src_nexar(mpn, creds):
@@ -209,7 +215,7 @@ def _lcsc_codes(mpn):
         req = urllib.request.Request("https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList",
                                      data=body, headers={"User-Agent": CLIENT_UA, "Content-Type": "application/json"})
         try:
-            with _urlopen(req, timeout=30) as r:
+            with _lane(req.full_url), _urlopen(req, timeout=30) as r:
                 lst = (((json.load(r).get("data") or {}).get("componentPageInfo") or {}).get("list")) or []
         except Exception:                                              # noqa: BLE001
             continue
@@ -280,7 +286,10 @@ def _safe(mpn):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", mpn).strip("_") or "part"
 
 
-def local_match(mpn, ds_dir, man, min_prefix=3):
+LOCAL_PREFIX = 3
+
+
+def local_match(mpn, ds_dir, man, min_prefix=LOCAL_PREFIX):
     """A datasheet already in the manifest (same manufacturer prefix) whose text carries `mpn`: catalogs and family sheets cover many
     parts, so the file on disk is reused instead of downloaded again.  -> filename | None."""
     part, _ = part_tokens(mpn)
@@ -301,48 +310,80 @@ def local_match(mpn, ds_dir, man, min_prefix=3):
     return None
 
 
+def _candidates(mpn, creds, given, sources, notes, trouble):
+    """Yield (source, url), asking each source only when the URLs before it did not serve the part; a source without an offer
+    leaves its reason in `notes`, one that failed also in `trouble`. trouble: the list of hostlane.watch."""
+    yield from (("given", u) for u in given)
+    for name, ask in sources:
+        offered, faults = False, len(trouble)
+        try:
+            for cand in ask(mpn, creds):
+                offered = True
+                yield cand
+        except LookupError as e:
+            notes.append({"source": name, "url": None, "outcome": str(e)})
+            continue
+        except Exception as e:                                         # noqa: BLE001 - a source failing is an outcome
+            trouble.append(e)
+            notes.append({"source": name, "url": None, "outcome": redact(f"{type(e).__name__}: {e}")[:160]})
+            continue
+        if not offered:
+            why = "".join(f"; {type(e).__name__}: {e}" for e in trouble[faults:][:1])
+            notes.append({"source": name, "url": None, "outcome": redact("no datasheet URL offered" + why)[:160]})
+
+
+def _asked_once_a_day(name, ask, kept, now, trouble):
+    """`ask`, or its answer of the last 24 h. kept: {source: {"at", "offers"}}; an answer goes in unless the lookup itself failed."""
+    def answer(mpn, creds):
+        if name in kept:
+            if not kept[name]["offers"]:
+                raise LookupError("no datasheet URL offered (answer of the last 24 h, not asked again)")
+            return [tuple(o) for o in kept[name]["offers"]]
+        faults = len(trouble)
+        offers = list(ask(mpn, creds))
+        if len(trouble) == faults:
+            kept[name] = {"at": now(), "offers": [[n, redact(u)] for n, u in offers]}
+        return offers
+    return answer
+
+
 def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, extra_urls=(), sources=None, now=time.time):
     """Run the chain for one MPN.  -> {"mpn", "ok", "level" ('part'|'series'|None), "file", "source", "url", "cached", "tried": [...]}.
     `tried` entries: {"source", "url", "outcome"}.  The manifest entry gets `level` and the successful URL; failures are written
-    to ds_dir/.fetch_attempts.json (24 h negative cache) with everything that was tried."""
+    to ds_dir/.fetch_attempts.json with everything that was tried, and hold for 24 h unless one of them was a passing one; then
+    only the answers of the METERED sources hold."""
+    with watch() as trouble:
+        return _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now, trouble)
+
+
+def _fetch_datasheet(mpn, ds_dir, creds, refresh, log, extra_urls, sources, now, trouble):
     from .models import credentials
     creds = creds if creds is not None else credentials()
     os.makedirs(ds_dir, exist_ok=True)
-    mpath, man = _manifest(ds_dir)
+    _mpath, man = _manifest(ds_dir)
     ent = man.get(mpn)
     if ent and not refresh:
         f = os.path.join(ds_dir, ent.get("file", ""))
         if os.path.exists(f) and ent.get("sha256") == _sha(f):
             return {"mpn": mpn, "ok": True, "level": ent.get("level") or "part", "file": ent["file"], "source": ent.get("source"),
                     "url": ent.get("source"), "cached": True, "tried": []}
-    apath, att = _attempts(ds_dir)
+    _apath, att = _attempts(ds_dir)
     old = att.get(mpn)
-    if old and not refresh and now() - old.get("at", 0) < NEG_TTL:
+    if old and not refresh and not old.get("passing") and now() - old.get("at", 0) < NEG_TTL:
         return {**old["result"], "cached": True}
+    kept = {n: k for n, k in (old or {}).get("metered", {}).items() if not refresh and now() - k["at"] < NEG_TTL}
+    asks = [(n, _asked_once_a_day(n, ask, kept, now, trouble) if n in METERED else ask)
+            for n, ask in (SOURCES if sources is None else sources)]
     tried, series_hit = [], None
     dest = os.path.join(ds_dir, _safe(mpn) + ".pdf")
     hit = local_match(mpn, ds_dir, man)
     if hit:                                   # a catalog / family sheet already on disk carries this part: no download
         tried.append({"source": "local", "url": hit, "outcome": f"accepted: {hit} on disk carries the part number [part]"})
         ent = dict(man[next(k for k, v in man.items() if v.get("file") == hit)])
-        man[mpn] = {**ent, "via": "local", "level": "part", "fetched": time.strftime("%Y-%m-%d")}
-        json.dump(man, open(mpath, "w"), indent=1, sort_keys=True)
+        _record(ds_dir, mpn, {**ent, "via": "local", "level": "part", "fetched": time.strftime("%Y-%m-%d")})
         return {"mpn": mpn, "ok": True, "level": "part", "file": hit, "source": "local", "url": hit, "cached": False, "tried": tried}
-    cands = [("given", u) for u in extra_urls]
-    for name, fn in (SOURCES if sources is None else sources):
-        try:
-            got = fn(mpn, creds)
-        except LookupError as e:
-            tried.append({"source": name, "url": None, "outcome": str(e)})
-            continue
-        except Exception as e:                                         # noqa: BLE001 - a source failing is an outcome
-            tried.append({"source": name, "url": None, "outcome": redact(f"{type(e).__name__}: {e}")[:160]})
-            continue
-        if not got:
-            tried.append({"source": name, "url": None, "outcome": "no datasheet URL offered"})
-        cands += got
-    seen = set()
-    for name, url in cands:
+    notes, seen = [], set()
+    for name, url in _candidates(mpn, creds, extra_urls, asks, notes, trouble):
         if url in seen:
             continue
         seen.add(url)
@@ -350,9 +391,12 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
         try:
             st, ct, data = get(url)
         except Exception as e:                                         # noqa: BLE001
+            trouble.append(e)
             tried.append({"source": name, "url": redact(url), "outcome": redact(f"{type(e).__name__}: {e}")[:120]})
             continue
         if st != 200:
+            if passing(st):
+                trouble.append(st)
             tried.append({"source": name, "url": redact(url), "outcome": f"HTTP {st}"})
             continue
         with open(tmp, "wb") as fh:
@@ -362,7 +406,7 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
                       (f" [{level}]" if level else "")})
         if level == "part":
             os.replace(tmp, dest)
-            return _finish(mpn, ds_dir, dest, name, url, "part", tried, man, mpath, att, apath)
+            return _finish(mpn, ds_dir, dest, name, url, "part", notes + tried)
         if level == "series" and series_hit is None:
             keep = dest + ".series"
             os.replace(tmp, keep)
@@ -372,23 +416,49 @@ def fetch_datasheet(mpn, ds_dir, creds=None, refresh=False, log=lambda m: None, 
     if series_hit:
         name, url, keep = series_hit
         os.replace(keep, dest)
-        return _finish(mpn, ds_dir, dest, name, url, "series", tried, man, mpath, att, apath)
+        return _finish(mpn, ds_dir, dest, name, url, "series", notes + tried)
+    tried = notes + tried
     res = {"mpn": mpn, "ok": False, "level": None, "file": None, "source": None, "url": None, "cached": False, "tried": tried}
-    att[mpn] = {"at": now(), "result": res}
-    json.dump(att, open(apath, "w"), indent=1)
+    _record(ds_dir, mpn, attempt={"at": now(), "result": res, **({"passing": True} if trouble else {}), **({"metered": kept} if kept else {})})
     if os.path.exists(dest + ".series"):
         os.remove(dest + ".series")
     log(f"    {mpn}: not fetched; tried " + "; ".join(f"{t['source']}: {t['outcome']}" for t in tried))
     return res
 
 
-def _finish(mpn, ds_dir, dest, name, url, level, tried, man, mpath, att, apath):
+_RECORDING = threading.Lock()
+
+
+def _record(ds_dir, mpn, ent=None, attempt=None):
+    """Write one part's outcome into the files as they are now: other parts may have been recorded since this one started."""
+    with _RECORDING:
+        if ent:
+            path, man = _manifest(ds_dir)
+            man[mpn] = ent
+            _write(path, man)
+        path, att = _attempts(ds_dir)
+        had = att.pop(mpn, None)
+        if attempt:
+            att[mpn] = attempt
+        if had or attempt or not os.path.exists(path):
+            _write(path, att)
+
+
+def _write(path, data):
+    _procs.write_json(path, data, indent=1, sort_keys=True)         # other parts read these files while this one is recorded
+
+
+def fetch_all(mpns, ds_dir, refresh=False):
+    """fetch_datasheet for every part, results in the order given. Parts that could share a catalog already on disk (local_match:
+    same manufacturer prefix) stay one after the other."""
+    got = each(mpns, lambda m, _log: fetch_datasheet(m, ds_dir, refresh=refresh), key=lambda m: _norm(m)[:LOCAL_PREFIX])
+    return [got[m] for m in mpns]
+
+
+def _finish(mpn, ds_dir, dest, name, url, level, tried):
     ent = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": redact(url), "fetched": time.strftime("%Y-%m-%d"), "level": level,
            "via": name}
-    man[mpn] = ent
-    json.dump(man, open(mpath, "w"), indent=1, sort_keys=True)
-    att.pop(mpn, None)
-    json.dump(att, open(apath, "w"), indent=1)
+    _record(ds_dir, mpn, ent)
     return {"mpn": mpn, "ok": True, "level": level, "file": ent["file"], "source": name, "url": redact(url), "cached": False, "tried": tried}
 
 
@@ -401,7 +471,9 @@ def adopt_file(mpn, ds_dir, path, source="manual", log=lambda m: None):
     if os.path.abspath(path) != os.path.abspath(dest):
         with open(path, "rb") as a, open(dest, "wb") as b:
             b.write(a.read())
-    mpath, man = _manifest(ds_dir)
-    man[mpn] = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": source, "fetched": time.strftime("%Y-%m-%d"), "level": level}
-    json.dump(man, open(mpath, "w"), indent=1, sort_keys=True)
+    ent = {"file": os.path.basename(dest), "sha256": _sha(dest), "source": source, "fetched": time.strftime("%Y-%m-%d"), "level": level}
+    with _RECORDING:
+        mpath, man = _manifest(ds_dir)
+        man[mpn] = ent
+        _write(mpath, man)
     return True, level, why
