@@ -13,7 +13,8 @@ Every number comes from the board file and the constraints:
                                               layers, at the width of its impedance, with at most that many vias, or it is left open
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
-  [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default
+  [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
+                                              Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
 
 Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
@@ -525,14 +526,15 @@ def apply(board, sol, out, keep=()):
 
 def _supplies(base, txt, cons, work, log):
     """`[flow.autoroute] supplies = true`: the heavy supplies of `[power]` planned from the engine's input `txt`, laid on a copy of
-    `base` and measured there, before any signal is routed.  -> the plan (supplyplan.fit); None when switched off, when there is
-    nothing heavy or no compiler, and in a tree without the planner."""
+    `base` and measured there, before any signal is routed.  -> the plan (supplyplan.fit); None when switched off and when there
+    is nothing heavy or no compiler; {"refuse": why} in a tree without the planner: an option that is asked for is never dropped."""
     if not config(cons).get("supplies"):
         return None
     try:
         from . import supplyplan as SP
     except ImportError:
-        return None
+        return {"refuse": "[flow.autoroute] supplies = true, but this FluxPlace has no supply planner (fluxplace/supplyplan.py): "
+                          "nothing was laid; switch the option off to lay the supplies without a plan"}
     return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log)
 
 
@@ -605,7 +607,9 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
     plan = _supplies(base, txt, cons, work, log)
-    if plan and plan["fail"]:                                          # copper that harms the ground is not routed around
+    if plan and plan.get("refuse"):
+        return {"status": "not applicable", "why": plan["refuse"]}
+    if plan and plan["fail"]:                                         # copper that harms the ground is not routed around
         from . import supplyplan as SP
         return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
     if plan:

@@ -1250,6 +1250,17 @@ def test_the_supply_plan_is_off_unless_asked_for(tmp_path, monkeypatch):
     assert AR._supplies("b", "t", cons(supplies=False), str(tmp_path), None) is None
 
 
+def test_supplies_asked_for_without_the_planner_in_the_tree_are_refused(tmp_path, monkeypatch):
+    """The option was dropped without a word and the board laid as if it were off."""
+    import fluxplace
+    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", None)                     # the import fails, as in a tree without the file
+    monkeypatch.delattr(fluxplace, "supplyplan", raising=False)
+    b = rules(make(tmp_path, PG.two("R1", 3, 5, "A", "B") + PG.two("R2", 10, 5, "A", "B"), (14, 10)))
+    r, out, _ = run(b, tmp_path, cons(supplies=True))
+    assert r["status"] == "not applicable" and "supplies = true" in r["why"] and "supplyplan.py" in r["why"] and not os.path.exists(out), r
+    assert AR._supplies(b, "t", cons(), str(tmp_path), None) is None                   # not asked for: nothing to refuse
+
+
 def dense(n, size, seed, apart=()):
     """n nets of two pads each on the front of a square two-layer board, on seats 2 mm apart that `seed` picks; the nets `apart`
     have their second pad on a net of its own, so nothing is laid for them. -> the input, the seats (two per net, in order)."""

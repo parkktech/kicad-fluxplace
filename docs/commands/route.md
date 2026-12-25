@@ -228,6 +228,9 @@ needed ones, the engine reports what does not fit.
 areas and vias go to the engine as fixed copper, on signal and plane layers alike, and are measured on the finished board. Only that
 measurement says a supply is met: `"supplies"` in the route line carries one verdict per supply with its numbers, `supplies short` as status
 means one of them measures narrower than its current needs, `supplies failed` that the plan would harm the ground and no board was written.
+In a FluxPlace without `fluxplace/supplyplan.py` the option is refused (`not applicable`, the reason says so) and nothing is laid: it is
+never dropped silently. With the option on or off, copper without a hole on an inner plane layer (a locked track, a pad or planned
+copper there) is a wall for the areas of every other net on that layer, and on that layer only.
 
 `fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
