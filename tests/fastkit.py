@@ -50,6 +50,31 @@ def circuit(chips=36, size=(50, 40), seed=1, locked=True):
     return body + "".join(chip(r, *spots.pop(), a, b) for r, a, b in refs)
 
 
+AREA = ('(zone (net "GND") (net_name "GND") (layer "F.Cu") (connect_pads{} (clearance 0.2)) (min_thickness 0.2) '
+        '(fill (thermal_gap {}) (thermal_bridge_width 0.3)) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20))))\n')
+ROOM = {"flow": {"fastplace": dict(FAST, seconds=1)}}
+
+
+def grid(mid, **kw):
+    """Nine small parts side by side and courtyard to courtyard; the one in the middle carries the nets `mid`."""
+    return "".join(chip(f"C{i}{j}", 10 + 1.9 * i, 5 + 1.0 * j, *(mid if (i, j) == (1, 1) else (f"S{i}{j}", f"T{i}{j}")), **kw) for i in range(3) for j in range(3))
+
+
+def big(ref, x, y, net):
+    return g.fp(ref, x, y, [g.pad("1", 0, 0, net, 2, 2), g.pad("2", 0, 3, "GND", 2, 2)], locked=True, court=(-1.3, -1.3, 1.3, 4.3))
+
+
+def corridor(locked=False):
+    """A supply from J1 to U2 straight across the board, and seven small parts that stand in a column across its way: each joins a pin
+    of U3 above to a pin of U4 below, so the wiring alone has no reason to move them."""
+    body = big("J1", 5, 15, "VBUS") + big("U2", 35, 15, "VBUS")
+    body += quad("U3", 20, 4, [f"A{k}" for k in range(7)] + [""], locked=True) + quad("U4", 20, 26, [f"B{k}" for k in range(7)] + [""], locked=True)
+    return body + "".join(chip(f"R{k}", 20, 12 + k, f"A{k}", f"B{k}", locked=locked) for k in range(7))
+
+
+SUPPLY = dict(ROOM, power={"VBUS": {"current_a": 6, "source": "J1", "pour": True}}, dcdrop=[{"net": "VBUS", "from": "J1", "to": "U2", "current_a": 6}])
+
+
 def cons_of(**kw):
     return dict({"flow": {"fastplace": dict(FAST, **kw.pop("fast", {}))}}, **kw)
 

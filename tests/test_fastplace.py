@@ -1,20 +1,18 @@
 """The native annealing placer (fastplace.py, native/fastplace.rs) on synthetic boards: what may not move does not move, no rule is
-broken, intent and decoupling are honoured, and the old placement stays unless the flow's own score and rules prefer the new one."""
+broken, and intent and decoupling are honoured.  The other files of the placer: test_fastfaces.py (two faces), test_faststep.py (the
+step and its judge), test_fastresult.py (what a result is), test_fastroom.py (room for spokes, vias and supplies), test_fastrepair.py
+(repair and hard distances), test_fastplan.py (fan-out plan and exact check), test_fastneat.py (neatness)."""
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import cli
 import pcbgen as g
 from fluxplace import fastplace as F, geom as GM, intent as IT, legality as LGL, routediag as RD
-from fastkit import FAST, broken, chip, circuit, cons_of, dist, needs_pcbnew, needs_rust, one_engine, quad, solved   # noqa: F401  (one_engine: a fixture)
+from fastkit import FAST, broken, circuit, cons_of, dist, needs_rust, one_engine, solved   # noqa: F401  (one_engine: a fixture)
 
 
 @needs_rust
@@ -58,9 +56,12 @@ def test_nothing_in_a_keepout_or_a_cut_out(tmp_path):
     body = circuit(24, locked=False)
     p = g.board(tmp_path, body, outline=(0, 0, 50, 40), edge=edge)
     B, cons = RD.load(p), cons_of(keepout=[{"rect": [0, 0, 12, 40], "side": "both", "name": "strip"}])
-    for k in range(FAST["starts"]):
-        N, sols, _r = solved(B, cons, tmp_path, k)
-        assert sols[k]["hard"] == 0 and not broken(N, cons)
+    text, refs = F.export(B, cons)
+    sols = F.solve(text, refs, F.config(cons), str(tmp_path))[0]
+    assert len(sols) == FAST["starts"]
+    for s in sols:                                                          # every start, from one run
+        N = F.moved_board(B, F.poses(B, s["at"]))
+        assert s["hard"] == 0 and not broken(N, cons)
         for r, q in N["parts"].items():
             assert q["court"][0] >= 12 - 1e-3, r
             assert not GM.overlap(q["court"], (20, 15, 30, 25), -0.001), r
@@ -99,196 +100,6 @@ def test_a_capacitor_ends_beside_its_pin(tmp_path):
         assert best < 3.0, (k, best)
 
 
-def crowded():
-    """Parts whose courtyards need 89 % of one face of a 14 x 9 mm board."""
-    return "".join(quad(f"U{k + 1}", 60 + 8 * k, 6, [f"N{k}_{j}" for j in range(8)]) for k in range(4)) + "".join(
-        chip(f"R{k + 1}", 60 + 3 * k, 20, f"N{k % 4}_{k // 4}", f"N{(k + 1) % 4}_{4 + k // 4}") for k in range(16))
-
-
-@needs_rust
-def test_two_faces_only_where_the_constraints_allow_it(tmp_path):
-    B = RD.load(g.board(tmp_path, crowded(), outline=(0, 0, 14, 9)))
-    one = cons_of()
-    N, sols, _r = solved(B, one, tmp_path)
-    assert sols[0]["hard"] > 0 and {p["side"] for p in N["parts"].values()} == {"F.Cu"}           # one face is too small
-    two = cons_of(placement={"side": {"flip_cost": 0.0, "override": {"U1": "F"}}})
-    N, sols, _r = solved(B, two, tmp_path)
-    assert sols[0]["hard"] == 0 and not broken(N, two), broken(N, two)
-    assert {p["side"] for p in N["parts"].values()} == {"F.Cu", "B.Cu"} and N["parts"]["U1"]["side"] == "F.Cu"
-    parts = list(N["parts"].values())
-    assert any(GM.overlap(a["court"], b["court"], -0.1) for a in parts for b in parts if a["side"] < b["side"])     # nested on the two faces
-
-
-@needs_rust
-def test_a_through_hole_part_keeps_both_faces_free(tmp_path):
-    post = g.fp("J1", 15, 12, [g.pad(str(k), 2.54 * k - 3.81, 0, f"N{k}_0", 1.7, 1.7, typ="thru_hole").replace('(layers "F.Cu")', '(drill 1.0) (layers "*.Cu")')
-                               for k in range(4)], name="Header", locked=True, court=(-5.5, -1.5, 5.5, 1.5))
-    B = RD.load(g.board(tmp_path, crowded() + post, outline=(0, 0, 30, 24)))
-    cons = cons_of(placement={"side": {"flip_cost": 0.0}})
-    N, sols, _r = solved(B, cons, tmp_path)
-    assert B["parts"]["J1"]["tht"] and sols[0]["hard"] == 0 and not broken(N, cons)
-    assert not [r for r, p in N["parts"].items() if r != "J1" and GM.overlap(p["court"], N["parts"]["J1"]["court"], -0.001)]
-
-
-@needs_rust
-def test_no_room_is_reported_and_not_written(tmp_path, capsys):
-    body = "".join(quad(f"U{k + 1}", 4, 3 + 9 * k, [f"N{j}" for j in range(8)]) for k in range(2))
-    p = g.board(tmp_path, body, outline=(0, 0, 8, 20))
-    cons = cons_of(keepout=[{"rect": [0, 4.5, 8, 20], "side": "both", "name": "taken"}])
-    txt = open(p).read()
-    rec = F.stage_step(p, cons)
-    assert rec["status"] == "no room" and rec["moved"] == 0 and open(p).read() == txt
-    assert "no room" in capsys.readouterr().out
-
-
-@needs_rust
-def test_a_limit_nobody_can_meet_is_not_a_lack_of_room(tmp_path):
-    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
-    rec = F.stage_step(p, cons_of(intent={"away": [{"name": "a", "a": ["U2"], "b": ["U3"], "min_mm": 200.0, "hard": True}]}))
-    assert rec["status"] == "placed", rec["line"]
-
-
-@needs_rust
-def test_the_old_placement_stays_when_the_score_is_no_better(tmp_path, monkeypatch):
-    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
-    txt = open(p).read()
-    real = F.grade
-    monkeypatch.setattr(F, "grade", lambda B, c, s=None, quick=False: dict(real(B, c, s, quick), score=7.0))
-    rec = F.stage_step(p, cons_of())
-    assert rec["status"] == "kept the old placement" and "PLAN_SCORE" in rec["why"] and open(p).read() == txt
-    monkeypatch.setattr(F, "grade", real)
-    rec = F.stage_step(p, cons_of(), check=lambda path: 0 if path == p else 2)          # the stage's own fan-out test has the last word
-    assert "fan-out blocks 2" in rec["why"] and open(p).read() == txt
-
-
-@needs_rust
-def test_same_seed_same_result_with_any_number_of_threads(tmp_path):
-    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
-    a = solved(B, cons_of(fast={"threads": 1, "seconds": 0.5}), tmp_path)[1]
-    b = solved(B, cons_of(fast={"threads": 4, "seconds": 0.5}), tmp_path)[1]
-    c = solved(B, cons_of(fast={"threads": 4, "seconds": 0.5, "seed": 6}), tmp_path)[1]
-    assert a == b and a != c
-
-
-@needs_rust
-def test_a_spring_start_lays_the_parts_out_by_their_nets(tmp_path):
-    """Three scattered starts and three spring starts without one move of the search: only the engine's seating follows."""
-    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
-    cons = cons_of(fast={"seconds": 0, "threads": 3})
-    text, refs = F.export(B, cons, starts=[(k, 1.0, 0.0, 1.0) for k in (2, 2, 2, 3, 3, 3)])
-    sols, _ = F.solve(text, refs, F.config(cons), str(tmp_path))
-    wire = {s["start"]: s["wire_mm"] for s in sols}
-    assert all(s["hard"] == 0 for s in sols if s["start"] >= 3)                         # seated: no rule is broken
-    assert max(wire[k] for k in (3, 4, 5)) < 0.5 * min(wire[k] for k in (0, 1, 2))
-    assert len({tuple(sorted(s["at"].items())) for s in sols if s["start"] >= 3}) == 3   # each start its own layout
-    again, _ = F.solve(text, refs, dict(F.config(cons), threads=1), str(tmp_path), tag="again")
-    assert again == sols                                                                 # and the same one every time
-    held = [r for r in refs if r not in sols[0]["at"]]
-    assert held and all(r not in s["at"] for s in sols for r in held)                    # what is held stays where it is
-
-
-@needs_rust
-def test_a_spring_start_turns_a_part_to_face_its_nets(tmp_path):
-    """Six resistors between a chip on the left and one on the right, each drawn with its left pad on the net of the right chip.
-    The spring start, without one move of the search, turns them: no resistor is left with its pads crossed (the seating that
-    follows only moves a part that breaks a rule, so a part that lies free between the chips keeps the turn the spring gave it)."""
-    body = quad("U1", 10, 10, [""] * 6 + [f"A{k}" for k in range(6)], locked=True) + quad("U2", 30, 10, [f"B{k}" for k in range(6)] + [""] * 6, locked=True)
-    body += "".join(chip(f"R{k + 1}", 5 + 6 * k, 2, f"B{k}", f"A{k}") for k in range(6))
-    B = RD.load(g.board(tmp_path, body, outline=(0, 0, 40, 20)))
-    assert {q["net"][0]: q["x"] for r in ("U1", "U2") for q in B["parts"][r]["pads"] if q["net"]} == {"A": 12.0, "B": 28.0}
-    cons = cons_of(fast={"seconds": 0, "threads": 1, "tidy": False}, lock={"refs": ["U1", "U2"]})
-    text, refs = F.export(B, cons, starts=[(3, 1.0, 0.0, 1.0)])
-    sols, _ = F.solve(text, refs, F.config(cons), str(tmp_path))
-    after = F.moved_board(B, F.poses(B, sols[0]["at"]))
-    x = [{q["net"][0]: q["x"] for q in after["parts"][f"R{k + 1}"]["pads"]} for k in range(6)]
-    assert sols[0]["hard"] == 0 and all(12 < q["A"] <= q["B"] < 28 for q in x), (x, sols[0]["at"])
-    assert sum(q["A"] < q["B"] for q in x) >= 3                                         # turned round, not only set upright
-
-
-@needs_rust
-def test_the_smallest_outline_is_reported_and_the_outline_stays(tmp_path):
-    p = g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40))
-    rec = F.stage_step(p, cons_of(fast={"smallest": True, "seconds": 1}))
-    w, h = rec["smallest_mm"]
-    assert 0 < w * h < 0.5 * 50 * 40 and "outline not changed" in rec["line"]
-    assert RD.load(p)["bbox"] == (0, 0, 50, 40)
-
-
-@needs_rust
-def test_a_routed_board_is_left_alone(tmp_path):
-    seg = '(segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net "A0"))\n'
-    p = g.board(tmp_path, circuit(12) + seg, outline=(0, 0, 50, 40))
-    assert F.stage_step(p, cons_of())["status"] == "not applicable"
-
-
-@needs_rust
-def test_place_runs_it_after_the_old_placer(tmp_path, capsys):
-    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
-    c = tmp_path / "c.toml"
-    c.write_text("[flow.fastplace]\nenable = true\nseconds = 1\nstarts = 4\nthreads = 4\n")
-    out = str(tmp_path / "out.kicad_pcb")
-    cli.main(["place", "--board", p, "--strategy", "routable", "--constraints", str(c), "--out", out])
-    assert "fastplace: " in capsys.readouterr().out and os.path.exists(str(tmp_path / "out.fastplace.json"))
-    assert not broken(RD.load(out), {})
-
-
-@needs_rust
-@needs_pcbnew
-def test_flipped_parts_are_written_as_the_model_has_them(tmp_path):
-    p = g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40))
-    src = str(tmp_path / "even.kicad_pcb")
-    shutil.copyfile(g.four_layers(p), src)
-    B = RD.load(src)
-    cons = cons_of(placement={"side": {"flip_cost": 0.0}})
-    N, sols, _r = solved(B, cons, tmp_path, 1)
-    mv = F.poses(B, sols[1]["at"])
-    assert any(m[3] for m in mv.values())
-    F.write(src, str(tmp_path / "out.kicad_pcb"), mv)
-    W = RD.load(str(tmp_path / "out.kicad_pcb"))
-    for r, q in N["parts"].items():
-        w = W["parts"][r]
-        assert w["side"] == q["side"], r
-        assert all(abs(x["x"] - y["x"]) < 2e-3 and abs(x["y"] - y["y"]) < 2e-3 for x, y in zip(w["pads"], q["pads"])), r
-
-
-@needs_rust
-def test_the_result_does_not_crowd_the_cells_of_the_congestion_check(tmp_path):
-    """The engine prices channels as the check counts them; with area smeared over the net boxes it packed tighter than the check allows."""
-    from fluxplace import preroute as PR
-    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
-    N, _s, _r = solved(B, cons_of(), tmp_path)
-    assert not [x for x in PR.run(N, cons_of(), None)[0] if x["code"] == "CONGESTION"]
-
-
-@needs_rust
-@needs_pcbnew
-def test_both_placements_are_judged_by_the_rules_of_the_source_project(tmp_path, monkeypatch):
-    """`place --out` runs before the project file lies beside the output, and pcbnew saves a default one with a flipped part."""
-    src = g.four_layers(g.board(tmp_path, circuit(20), outline=(0, 0, 50, 40)))
-    pro = str(tmp_path / "rules.kicad_pro")
-    with open(pro, "w") as f:
-        json.dump({"net_settings": {"classes": [{"name": "Default", "track_width": 0.21, "clearance": 0.17}]}}, f)
-    out = str(tmp_path / "elsewhere.kicad_pcb")
-    shutil.copyfile(src, out)
-    seen, real = [], F.grade
-    monkeypatch.setattr(F, "grade", lambda B, c, s=None, quick=False: seen.append((B["track"], B["clearance"])) or real(B, c, s, quick))
-    rec = F.stage_step(out, cons_of(placement={"side": {"flip_cost": 0.0}}), project=pro)
-    assert rec["status"] == "placed" and rec["flipped"] and set(seen) == {(0.21, 0.17)}
-
-
-@needs_rust
-def test_floorplan_runs_it_with_its_own_checks(tmp_path, monkeypatch, capsys):
-    from test_floorplan import _fake_stage
-    board, c, out = _fake_stage(monkeypatch, tmp_path, extra="[flow.fastplace]\nenable = true\nseconds = 1\nstarts = 2\nthreads = 2\n")
-    given, real = {}, F.stage_step
-    monkeypatch.setattr(F, "stage_step", lambda *a, **k: given.update(k) or real(*a, **k))
-    cli.main(["floorplan", board, "--out", out, "--constraints", c, "--assume-defaults"])
-    assert callable(given["check"]) and callable(given["refuse"]) and callable(given["fixed"])
-    rec = json.load(open(out[:-len(".kicad_pcb")] + ".fastplace.json"))
-    assert "fastplace: " in capsys.readouterr().out and rec["status"] in ("placed", "kept the old placement"), rec
-    assert not F.worse(rec["after"], rec["before"])
-
-
 @needs_rust
 def test_a_separation_from_a_named_keepout_is_kept(tmp_path):
     from fluxplace import budget as BG
@@ -298,210 +109,6 @@ def test_a_separation_from_a_named_keepout_is_kept(tmp_path):
     N, _s, _r = solved(B, cons, tmp_path)
     assert [r["verdict"] for r in BG.separation_rows(N, cons)] == ["ok"], BG.separation_rows(N, cons)
     assert "separation" in F.grade(B, cons)["rules"] and "separation" not in F.grade(N, cons)["rules"]
-
-
-# ---------------------------------------------------------------- room a placement must leave for spokes and vias
-AREA = ('(zone (net "GND") (net_name "GND") (layer "F.Cu") (connect_pads{} (clearance 0.2)) (min_thickness 0.2) '
-        '(fill (thermal_gap {}) (thermal_bridge_width 0.3)) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20))))\n')
-ROOM = {"flow": {"fastplace": dict(FAST, seconds=1)}}
-
-
-def grid(mid, **kw):
-    """Nine small parts side by side and courtyard to courtyard; the one in the middle carries the nets `mid`."""
-    return "".join(chip(f"C{i}{j}", 10 + 1.9 * i, 5 + 1.0 * j, *(mid if (i, j) == (1, 1) else (f"S{i}{j}", f"T{i}{j}")), **kw) for i in range(3) for j in range(3))
-
-
-def without_needs(B, cons, tmp_path):
-    """The engine's result when the room is not asked for: what the rule is for."""
-    text, refs = F.export(B, cons)
-    sols, _res = F.solve("".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("NEED")), refs, F.config(cons), str(tmp_path))
-    return F.moved_board(B, F.poses(B, sols[0]["at"]))
-
-
-@needs_rust
-def test_a_pad_in_a_copper_area_keeps_two_sides_free_for_its_spokes(tmp_path):
-    """A pad joined to a copper area by spokes with pads of other nets on three sides gets one spoke, which KiCad reports as a starved
-    thermal.  The sizes are the area's own; an area that joins its pads without spokes asks for nothing."""
-    row = "".join(chip(f"C{k}", 10, 5 + k * 1.0, f"S{k}", "GND" if k == 2 else f"T{k}") for k in range(5))
-    B = RD.load(g.board(tmp_path, AREA.format("", 0.3) + row, outline=(0, 0, 30, 20)))
-    (nd,) = F.needs(B, ROOM)
-    assert (nd["ref"], nd["pad"], nd["kind"], nd["need"], nd["layers"]) == ("C2", "2", "relief", 2, 1)
-    assert len(nd["rects"]) == 3                                         # the fourth side is the part's own other pad: no placement changes it
-    right = max(nd["rects"], key=lambda r: r[0])
-    assert right[2] - right[0] == pytest.approx(0.3 + 0.2 + 0.2)         # the area's gap, its least width and its clearance
-    wide = RD.load(g.board(tmp_path, AREA.format("", 0.5) + row, name="wide.kicad_pcb", outline=(0, 0, 30, 20)))
-    assert max(r[2] - r[0] for r in F.needs(wide, ROOM)[0]["rects"]) == pytest.approx(0.5 + 0.2 + 0.2)
-    solid = RD.load(g.board(tmp_path, AREA.format(" yes", 0.3) + row, name="solid.kicad_pcb", outline=(0, 0, 30, 20)))
-    assert F.needs(solid, ROOM) == []
-    name = F.ROOM["relief"]
-    assert F.lacking(B, ROOM, [nd]) == {name: 1} and F.grade(B, ROOM, quick=True)["rules"] == {name: 1}
-    N, sols, res = solved(B, ROOM, tmp_path)
-    assert sols[0]["hard"] == 0 and res["drift"] < 1e-6
-    assert F.grade(N, ROOM, quick=True)["rules"] == {} and not broken(N, ROOM)
-    assert F.worse(F.grade(B, ROOM, quick=True), F.grade(N, ROOM, quick=True))        # a placement that takes the room away is refused
-
-
-@needs_rust
-def test_a_pad_whose_net_lies_on_another_layer_keeps_room_for_its_via(tmp_path):
-    """A small pad of a supply that is laid as an area on another layer needs a via of the board's own size beside it."""
-    cons = dict(ROOM, power={"VCC": {"pour": True}})
-    body = grid(("X", "VCC")) + chip("C9", 25, 15, "VCC", "Y")
-    B = RD.load(g.board(tmp_path, body, outline=(0, 0, 30, 20)))
-    nd = F.needs(B, cons)
-    assert [(n["ref"], n["pad"], n["kind"], n["need"], n["layers"]) for n in nd] == [("C11", "2", "via", 1, 3), ("C9", "1", "via", 1, 3)]
-    side = nd[0]["rects"][0][2] - nd[0]["rects"][0][0]
-    assert side == pytest.approx(0.45 + 2 * B["clearance"])              # the least via of the plan and the board's clearance
-    pad = next(q for q in B["parts"]["C11"]["pads"] if q["num"] == "2")    # no via touches a pad, its own neither: the escape plan sets none there
-    assert all(max(abs((r[0] + r[2]) / 2 - pad["x"]) - pad["ex"], abs((r[1] + r[3]) / 2 - pad["y"]) - pad["ey"]) >= side / 2 - 1e-9 for r in nd[0]["rects"])
-    name = F.ROOM["via"]
-    assert F.lacking(B, cons, nd) == {name: 1}
-    N, sols, res = solved(B, cons, tmp_path)
-    assert sols[0]["hard"] == 0 and res["drift"] < 1e-6 and F.lacking(N, cons, F.needs(N, cons)) == {} and not broken(N, cons)
-    W = without_needs(B, cons, tmp_path)
-    assert F.lacking(W, cons, F.needs(W, cons)) == {name: 1}
-    # what parts that cannot move take from each other is counted by the judge but is nothing the search can be blamed for
-    L = RD.load(g.board(tmp_path, grid(("X", "VCC"), locked=True) + chip("C9", 25, 15, "VCC", "Y"), name="locked.kicad_pcb", outline=(0, 0, 30, 20)))
-    M, sols, _res = solved(L, cons, tmp_path)
-    assert sols[0]["hard"] == 0 and F.lacking(M, cons, F.needs(M, cons)) == {name: 1}
-    assert not F.worse(F.grade(M, cons, quick=True), F.grade(L, cons, quick=True))
-
-
-@needs_rust
-def test_a_net_tie_keeps_room_for_a_via_of_each_of_its_nets(tmp_path):
-    """Both pads of a net tie get a via whose hole keeps the hole clearance to the bar between them."""
-    body = grid(("GND", "AGND")).replace('(property "Reference" "C11"', '(net_tie_pad_groups "1, 2") (property "Reference" "C11"')
-    B = RD.load(g.board(tmp_path, body + chip("C9", 25, 15, "GND", "AGND"), outline=(0, 0, 30, 20)))
-    nd = [n for n in F.needs(B, ROOM) if n["kind"] == "tie"]
-    assert [(n["ref"], n["pad"], n["need"], n["layers"]) for n in nd] == [("C11", "1", 1, 3), ("C11", "2", 1, 3)]
-    keep = B["hole_clearance"] + 0.2 / 2                                 # the project's hole clearance and half its via drill
-    bar = (11.9 - 0.75, 6.0 - 0.25, 11.9 + 0.75, 6.0 + 0.25)            # between the two pads, their copper included
-    for n in nd:
-        for r in n["rects"]:
-            cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
-            assert not (bar[0] - keep < cx < bar[2] + keep and bar[1] - keep < cy < bar[3] + keep), r
-    name = F.ROOM["tie"]
-    assert F.lacking(B, ROOM, F.needs(B, ROOM)) == {name: 2}
-    N, sols, _res = solved(B, ROOM, tmp_path)
-    assert sols[0]["hard"] == 0 and F.lacking(N, ROOM, F.needs(N, ROOM)) == {} and not broken(N, ROOM)
-    W = without_needs(B, ROOM, tmp_path)
-    assert F.lacking(W, ROOM, F.needs(W, ROOM)) == {name: 2}
-
-
-# ---------------------------------------------------------------- the width of a heavy supply between its source and its load
-def big(ref, x, y, net):
-    return g.fp(ref, x, y, [g.pad("1", 0, 0, net, 2, 2), g.pad("2", 0, 3, "GND", 2, 2)], locked=True, court=(-1.3, -1.3, 1.3, 4.3))
-
-
-def corridor(locked=False):
-    """A supply from J1 to U2 straight across the board, and seven small parts that stand in a column across its way: each joins a pin
-    of U3 above to a pin of U4 below, so the wiring alone has no reason to move them."""
-    body = big("J1", 5, 15, "VBUS") + big("U2", 35, 15, "VBUS")
-    body += quad("U3", 20, 4, [f"A{k}" for k in range(7)] + [""], locked=True) + quad("U4", 20, 26, [f"B{k}" for k in range(7)] + [""], locked=True)
-    return body + "".join(chip(f"R{k}", 20, 12 + k, f"A{k}", f"B{k}", locked=locked) for k in range(7))
-
-
-SUPPLY = dict(ROOM, power={"VBUS": {"current_a": 6, "source": "J1", "pour": True}}, dcdrop=[{"net": "VBUS", "from": "J1", "to": "U2", "current_a": 6}])
-
-
-@needs_rust
-def test_parts_leave_the_way_of_a_heavy_supply(tmp_path):
-    """The copper of a supply needs its width from the source to the load.  Parts that stand in it are moved out; the wiring cost alone
-    leaves them there.  The width comes from the supply's declared current."""
-    from fluxplace import power as PW
-    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
-    (w,) = F.ways(B, SUPPLY)
-    r = PW.rail(SUPPLY, "VBUS", layers=2)
-    assert (w["a"], w["b"], w["pa"], w["pb"], w["la"] & w["lb"]) == ("J1", "U2", (5.0, 15.0), (35.0, 15.0), 1)
-    assert w["width"] == pytest.approx(PW._ceil05(PW.ipc2221_width_mm(6, r["rise_c"], r["oz_outer"], False))) and w["width"] > 2
-    ((_w, free),) = F.narrowed(B, SUPPLY)
-    assert free < w["width"] and F.grade(B, SUPPLY, quick=True)["rules"][F.WAY] == 1
-    for seed in range(1, 6):
-        cons = dict(SUPPLY, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
-        N, sols, res = solved(B, cons, tmp_path)
-        assert sols[0]["hard"] == 0 and res["drift"] < 1e-6, seed
-        assert F.narrowed(N, cons) == [] and F.WAY not in F.grade(N, cons, quick=True)["rules"] and not broken(N, cons), seed
-    text, refs = F.export(B, SUPPLY)
-    sols, _res = F.solve("".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("WAY")), refs, F.config(SUPPLY), str(tmp_path))
-    assert F.narrowed(F.moved_board(B, F.poses(B, sols[0]["at"])), SUPPLY)                 # without the rule they stay in the way
-    assert F.worse(F.grade(B, SUPPLY, quick=True), F.grade(N, SUPPLY, quick=True))         # and a placement that narrows a supply is refused
-    # parts that cannot move: counted by the judge, not held against the search
-    L = RD.load(g.board(tmp_path, corridor(locked=True) + chip("R9", 30, 5, "X1", "X2"), name="locked.kicad_pcb", outline=(0, 0, 40, 30)))
-    M, sols, _res = solved(L, SUPPLY, tmp_path)
-    assert sols[0]["hard"] == 0 and len(F.narrowed(M, SUPPLY)) == 1
-    assert not F.worse(F.grade(M, SUPPLY, quick=True), F.grade(L, SUPPLY, quick=True))
-
-
-def test_the_ends_of_a_supply_come_from_what_is_declared(tmp_path, monkeypatch):
-    """No current, no way: a load without a declared current is left out, not guessed.  The supply planner's list is used when it is there."""
-    import types
-    B = RD.load(g.board(tmp_path, corridor(), outline=(0, 0, 40, 30)))
-    assert F.ways(B, dict(SUPPLY, dcdrop=[])) == [] and F.ways(B, dict(SUPPLY, power={"VBUS": {"source": "J1", "pour": True}})) == []
-    seen = []
-    stub = types.SimpleNamespace(terminals=lambda board, cons, layers=None: seen.append(board) or ["SRC VBUS J1", "LOAD VBUS U2 6.0000", "LOAD VBUS R0 ?"])
-    monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", stub)
-    assert [(w["a"], w["b"], w["amps"]) for w in F.ways(B, dict(SUPPLY, dcdrop=[]))] == [("J1", "U2", 6.0)] and seen == [B["file"]]
-
-
-def switch(ref, x, y, **kw):
-    """A power switch: two heavy supplies leave on one edge with the small boost pin between them, an exposed pad lies under the body."""
-    nets = ["VIN", "VIN", "BOOT", "SW", "SW", "GND", "EN", "FB", "PG", "GND"]
-    pads = [g.pad(str(i + 1), -2.0 if i < 5 else 2.0, ((i if i < 5 else 9 - i) - 2) * 0.5, n, 0.8, 0.3) for i, n in enumerate(nets)]
-    return g.fp(ref, x, y, pads + [g.pad("11", 0, 0, "GND", 2.4, 2.0)], court=(-2.7, -1.6, 2.7, 1.6), **kw)
-
-
-def boost(side="B", **cap):
-    """The switch between its source J1 and its load U5, and the boost capacitor straight behind the boost pin."""
-    return big("J1", 5, 6, "VIN") + big("U5", 5, 14, "SW") + switch("U1", 20, 10, locked=True) + chip("C1", 18.5, 10.25, "BOOT", "SW", side=side, **cap)
-
-
-HEAVY = dict(ROOM, power={"VIN": {"current_a": 9, "source": "J1", "pour": True}, "SW": {"current_a": 9, "source": "U1", "pour": True}},
-             dcdrop=[{"net": "VIN", "from": "J1", "to": "U1", "current_a": 9}, {"net": "SW", "from": "U1", "to": "U5", "current_a": 9}])
-
-
-@needs_rust
-def test_a_small_net_on_both_faces_keeps_a_via_place_outside_the_heavy_supplies(tmp_path):
-    """A pin between two heavy supplies, its capacitor behind it on the other face: every place for the one via the net needs lies in the
-    width one of the supplies needs.  That is a fault of the placement, seen before any routing, and the capacitor is moved."""
-    B = RD.load(g.board(tmp_path, boost(), outline=(0, 0, 30, 20)))
-    assert sorted((w["net"], w["a"], w["b"]) for w in F.ways(B, HEAVY)) == [("SW", "U1", "U5"), ("VIN", "J1", "U1")]
-    nd = F.needs(B, HEAVY)
-    assert [(n["ref"], n["pad"], n["side"], n["group"], n["need"]) for n in nd if n["kind"] == "hop"] == [("C1", "1", 2, "BOOT", 1), ("U1", "3", 1, "BOOT", 1)]
-    assert all(n["rects"] for n in nd if n["kind"] == "hop")             # the part's own copper leaves places: it is the supplies that take them
-    name = F.ROOM["hop"]
-    assert F.lacking(B, HEAVY, nd) == {name: 1} and F.grade(B, HEAVY, quick=True)["rules"][name] == 1
-    assert F.lacking(B, dict(HEAVY, dcdrop=[]), F.needs(B, dict(HEAVY, dcdrop=[]))) == {}          # no declared current, no width, no fault
-    for seed in range(1, 6):
-        cons = dict(HEAVY, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
-        N, sols, res = solved(B, cons, tmp_path)
-        assert sols[0]["hard"] == 0 and res["drift"] < 1e-6, seed
-        assert F.lacking(N, cons, F.needs(N, cons)) == {} and F.narrowed(N, cons) == [] and not broken(N, cons), seed
-    W = without_needs(B, HEAVY, tmp_path)
-    assert name in F.lacking(W, HEAVY, F.needs(W, HEAVY))                # without the record the capacitor stays where no via can stand
-    assert F.worse(F.grade(B, HEAVY, quick=True), F.grade(N, HEAVY, quick=True))
-    # a capacitor that cannot move: counted by the judge, not held against the search
-    L = RD.load(g.board(tmp_path, boost(locked=True) + chip("R9", 25, 4, "EN", "PG"), name="locked.kicad_pcb", outline=(0, 0, 30, 20)))
-    M, sols, _res = solved(L, HEAVY, tmp_path)
-    assert sols[0]["hard"] == 0 and F.lacking(M, HEAVY, F.needs(M, HEAVY)) == {name: 1}
-    assert not F.worse(F.grade(M, HEAVY, quick=True), F.grade(L, HEAVY, quick=True))
-
-
-@needs_rust
-def test_a_part_that_may_turn_over_is_asked_for_the_via_only_on_the_other_face(tmp_path):
-    """On the face of its pin the capacitor needs no via: the judge asks for none.  The search knows the need for the case that it turns
-    the part over, and whether it moves or turns it, the result has a place for every via it needs."""
-    turn = dict(HEAVY, placement={"side": {"flip_cost": 0.0}})
-    for side in "FB":
-        B = RD.load(g.board(tmp_path, boost(side=side), name=side + ".kicad_pcb", outline=(0, 0, 30, 20)))
-        hop = [n for n in F.needs(B, turn) if n["kind"] == "hop"]
-        assert bool(hop) == (side == "B")                                 # what the judge counts: the faces as they are
-        text, _refs = F.export(B, turn)
-        groups = {ln.split()[5] for ln in text.splitlines() if ln.startswith("NEED")}
-        assert groups == {"-1", "0"}                                     # what the search is told: the net's via, whichever face the part ends on
-        assert {ln.split()[5] for ln in F.export(B, HEAVY)[0].splitlines() if ln.startswith("NEED")} == ({"-1", "0"} if side == "B" else {"-1"})
-        for seed in (1, 2, 3):
-            cons = dict(turn, flow={"fastplace": dict(FAST, seconds=1, seed=seed)})
-            N, sols, res = solved(B, cons, tmp_path)
-            assert sols[0]["hard"] == 0 and res["drift"] < 1e-6 and F.lacking(N, cons, F.needs(N, cons)) == {} and not broken(N, cons), (side, seed)
 
 
 @needs_rust
