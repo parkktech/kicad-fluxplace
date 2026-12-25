@@ -242,9 +242,12 @@ with fewer vias and still passes.
 
 A part that is locked or held by the constraints (`[lock.at]`, `[placement] fixed`, mounting hardware) is never moved by a repair; a
 fault that stays because of it names the held parts. With an `[intent]` table its rules are one more check: a part move that breaks a
-hard rule is undone. Copper areas on the input board stay; nets with areas keep their copper when a part of theirs is moved.
+hard rule is undone, and so is a step that breaks a hard rule further that the input already broke (with `enabled = false` in
+`[intent]` no rule is judged). Copper areas on the input board stay; nets with areas keep their copper when a part of theirs is moved.
 
 The result, record and review request of an earlier run are removed when the command starts: what lies there afterwards is this run's.
+The result carries the project and rules files of the input (`.kicad_pro`, `.kicad_dru`); one beside `O` that the input does not have is
+removed, since it would judge a board it was not written for. The engine is built before the time of the first step starts.
 End states (last line and `O.route.json`): `PASSED` (exit 0) = every check ran and passed and KiCad is clean. Exit 1 with the best board
 written, what is left and the repair it would try next: `BUDGET` (time over), `NOT_CHECKED` (a check could not run; the line names the
 input it needs, for example `[flow.signoff] enable`), `IMPOSSIBLE` (every fault left carries a proof), `EXHAUSTED` (no piece has anything

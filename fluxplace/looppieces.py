@@ -86,6 +86,7 @@ class Files:
             self.n += 1
             p = os.path.join(self.work, f"c{self.n}.kicad_pcb")
             if not os.path.exists(p):
+                _unlink(os.path.splitext(p)[0] + ext for ext in SIDECARS)       # rules another board left under this name
                 return p
 
     def digest(self, path):
@@ -122,11 +123,20 @@ class Files:
         put(path, out)
 
 
+def _unlink(paths):
+    for p in paths:
+        if os.path.exists(p):
+            os.remove(p)
+
+
 def put(src, dst, sidecars=None):
     """The board `src` and the project and rules files beside it (or beside `sidecars`) -> `dst`, each written beside its place
-    and moved in whole: a run ended in the middle never leaves half a board."""
+    and moved in whole: a run ended in the middle never leaves half a board.  A project or rules file the source does not have
+    does not stay beside `dst` either: it would judge a board it was not made for."""
     s, d = os.path.splitext(sidecars or src)[0], os.path.splitext(dst)[0]
     pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS if os.path.exists(s + ext)]
+    if os.path.abspath(s) != os.path.abspath(d):
+        _unlink(d + ext for ext in SIDECARS if not os.path.exists(s + ext))
     for a, b in pairs:
         if os.path.abspath(a) == os.path.abspath(b):
             continue
@@ -326,7 +336,7 @@ def _intent_finding(r, parts):
     at = next((list(parts[x]["pos"][:2]) for x in r["refs"] if x in parts), None)
     num = all(isinstance(r[k], (int, float)) and not isinstance(r[k], bool) for k in ("value", "limit")) and r["limit"]
     return L.finding("place", f"intent_{r['kind']}:{r['name']}", hard=r["hard"], at=at, refs=r["refs"], limit=r["limit"], value=r["value"],
-                     missing=min(1.0, abs(r["value"] - r["limit"]) / abs(r["limit"])) if num else 1.0, action="parts")
+                     missing=abs(r["value"] - r["limit"]) / abs(r["limit"]) if num else 1.0, action="parts")      # not capped: further off is worse
 
 
 def intent_check(cons, files):
@@ -379,6 +389,7 @@ def _scoped(files, cons, seed, budget, board, **scope):
     """A scoped lay of `board` into a new file. -> (path, record) or (None, record)."""
     from . import scoperoute as SR
     out, c = files.new(), _seeded(cons, seed)
+    _built()
     with budget.limit(_given(c, budget)):
         r = SR.run(board, out, c, rip=True, work=files.work, budget_s=budget.left(), **scope)
     if r["status"] not in ("ran", "partial") or not os.path.exists(out):
@@ -445,9 +456,26 @@ def lay_area(files, cons, seed, budget):
     return L.Repair("area", "scoperoute-area", run, kinds=COPPER)
 
 
+def _built():
+    """The engine compiled before a step's timer starts: a first build can take longer than a short step is given, and the timer
+    would end the compiler with the step."""
+    from . import autoroute as AR
+    AR.binary()
+
+
+def _ready(log):
+    """The engine built before the loop's time starts: a first short run is not spent on the compiler.  Without a compiler the
+    step that needs the engine says so."""
+    try:
+        _built()
+    except L.FAILS as e:
+        log(f"loop: the engine is not built: {e}")
+
+
 def _whole(files, cons, seed, budget, board):
     from . import autoroute as AR
     out, c = files.new(), _seeded(cons, seed)
+    _built()
     with budget.limit(_given(c, budget)):
         r = AR.repair(board, out, c, files.work, budget_s=budget.left())
     return (out, r) if os.path.exists(out) else (None, r)
@@ -953,9 +981,8 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
     if os.path.abspath(out) == os.path.abspath(board):
         print("route: --out must be another file than --board")
         return 1
-    for old in (out, stem + ".route.json", stem + ".review-request.md"):      # what an earlier run left is not this run's result
-        if os.path.exists(old):
-            os.remove(old)
+    _unlink((out, stem + ".route.json", stem + ".review-request.md"))         # what an earlier run left is not this run's result
+    _ready(log)
     files, budget = Files(stem + ".loop", spec), Budget(cfg.get("seconds", 600))
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)

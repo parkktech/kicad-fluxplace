@@ -53,6 +53,7 @@ FAILS = (RuntimeError, OSError, subprocess.SubprocessError)      # how a piece s
 MADE_MAX = 4                # so many faults of refused tries are handed on with one finding
 STATE = 7                   # layout of the stored state: a state of another layout is not continued
 CELL_MM = 5.0               # grid of the history cost
+NEVER_FURTHER = ("place",)   # a hard rule of these kinds that is broken already is never broken further for a gain elsewhere
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
 Check = collections.namedtuple("Check", "name run final", defaults=(False,))
@@ -177,7 +178,21 @@ def refusal(old, new):
         collections.Counter(json.dumps(u, sort_keys=True) for u in unchecked(old))
     if lost:
         return "a check lost its input: " + sorted(lost)[0]
+    if _further(old, new):
+        return "hard rule broken further: " + _further(old, new)
     return None if rank(new) < rank(old) else "not better"
+
+
+def _further(old, new):
+    """The first hard rule of a kind in NEVER_FURTHER that both boards break and `new` breaks by more, or None."""
+    def far(view):
+        out = {}
+        for f in findings(view):
+            if f["hard"] and f["kind"] in NEVER_FURTHER:
+                out[key(f)] = max(out.get(key(f), 0.0), f["missing"])
+        return out
+    was, now = far(old), far(new)
+    return next((k for k in sorted(was) if now.get(k, 0.0) > was[k] + 1e-9), None)
 
 
 class FileStore:

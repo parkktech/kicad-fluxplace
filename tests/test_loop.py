@@ -462,3 +462,14 @@ def test_the_board_handed_out_is_the_best_as_the_final_judge_ranks_it():
     fs = [T.fault("kicad", "drc", f"r{i}", "net" if i < 2 else "nobody", nets=[f"N{i}"], at=[10 * i, 5]) for i in range(3)]
     rec = L.Loop(T.pieces(), seconds=1e9).run(T.board(fs))
     assert rec["state"] == L.EXHAUSTED and sorted(rec["board"]["faults"]) == ["r2"] and [f["rule"] for f in rec["left"]] == ["r2"]
+
+
+def test_a_hard_placement_rule_that_is_broken_already_is_never_broken_further_for_a_gain_elsewhere():
+    view = lambda *fs: {"k": {"findings": list(fs), "not_checked": [], "cost": 0}}                  # noqa: E731
+    rule = lambda far, hard=True: L.finding("place", "intent_near:n", hard, at=(1, 1), refs=["C1"], missing=far)      # noqa: E731
+    gap = L.finding("drc", "clearance", True, at=(3, 2), nets=["A", "B"], missing=0.5)
+    assert L.refusal(view(rule(1.9), gap), view(rule(3.2))) == "hard rule broken further: place|intent_near:n||C1"
+    assert L.refusal(view(rule(1.9), gap), view(rule(1.9))) is None and L.refusal(view(rule(1.9), gap), view(rule(1.2))) is None
+    assert L.refusal(view(rule(1.9, False), gap), view(rule(3.2, False))) is None                   # a soft rule is weighed by the rank
+    wide = L.finding("drc", "clearance", True, at=(3, 2), nets=["A", "B"], missing=0.9)
+    assert L.refusal(view(gap, rule(1.9)), view(wide, rule(1.9))) == "not better" and L.refusal(view(wide), view(gap)) is None    # other kinds: the rank

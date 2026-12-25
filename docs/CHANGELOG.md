@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement
+  stages repair their result until every check passes. Each round the worst finding gets the cheapest repair; a step stays only when no
+  hard fault is new and the total is better. `PASSED` (exit 0) only when every check ran and passed and KiCad is clean; else the best
+  board, what is left and exit 1 (`BUDGET`, `NOT_CHECKED`, `IMPOSSIBLE`, `EXHAUSTED`). Held parts never move, a hard `[intent]` rule is
+  never broken or broken further by a repair, the user's copper areas stay. Off unless it is asked for (docs/commands/route.md).
 - `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
   written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
   distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.

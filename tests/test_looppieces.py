@@ -428,6 +428,7 @@ def test_an_engine_that_does_not_end_is_ended_at_the_loops_time(tmp_path, monkey
     from fluxplace import scoperoute as SR
     monkeypatch.setattr(LP, "KILL_AFTER_S", 0.2)
     monkeypatch.setattr(SR, "run", lambda *a, **k: subprocess.run(["sleep", "60"], check=True))
+    AR.binary()                                                                      # the build is no part of a step's time
     t0 = time.monotonic()
     with pytest.raises(L.FAILS):                                                     # the loop counts such a step as one that offered nothing
         LP._scoped(LP.Files(str(tmp_path)), cons(), 1, LP.Budget(0.5), "b.kicad_pcb", nets=["A"])
@@ -683,3 +684,140 @@ def test_another_spec_starts_the_run_again_in_both_flows(tmp_path):
         return any("continuing" in ln for ln in log)
     assert [placed({"blocks": 1}), placed({"blocks": 1}), placed({"blocks": 2})] == [False, True, False]
     assert LP._input(b, c, spec={"blocks": 1}) == LP._input(b, c, spec={"blocks": 1}) != LP._input(b, c, spec={"blocks": 2}) != LP._input(b, c)
+
+
+def test_a_hard_rule_broken_at_the_start_is_not_broken_further_by_a_shift(tmp_path):
+    from fluxplace import intent as IT, routediag as RD
+    b, c = boxed(tmp_path), cons(60)
+    c["flow"]["autoroute"]["seconds"] = 3
+    c["intent"] = {"near": [{"name": "decap", "refs": ["C1"], "to": "C2", "max_mm": 0.3, "hard": True}]}
+    have = [r for r in IT.check(RD.load(b), c) if r["kind"] == "near"][0]
+    assert have["met"] is False and have["value"] > 0.6                              # more than the limit again beyond it: far off
+    work = tmp_path / "w"
+    work.mkdir()
+    p = without_signoff(c, LP.Files(str(work)), b, LP.Budget(60))
+    rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=60).run(b)
+    tried = [h for h in rec["history"] if h["step"].startswith("parts:make-room")]
+    assert tried and not any(h["kept"] for h in tried) and any(h["why"].startswith("hard rule broken further: place|intent_near:decap") for h in tried)
+    assert (at(rec["board"], "C1"), at(rec["board"], "C2")) == ((6.7, 5.58), (6.7, 6.45)) and rec["state"] != L.PASSED
+    left = [f for f in rec["left"] if f["rule"].startswith("intent_near:decap")]
+    assert len(left) == 1 and left[0]["hard"] and left[0]["missing"] == pytest.approx((have["value"] - 0.3) / 0.3, abs=1e-6)
+
+
+def test_rules_no_longer_beside_the_input_do_not_stay_beside_the_result_to_judge_it(tmp_path):
+    b, stale = TA.crossing(tmp_path), tmp_path / "out.kicad_dru"
+    stale.write_text('(version 1)\n(rule wide (constraint track_width (min 2mm)))\n')
+    code, rec, out, _ = loop(tmp_path, b, cons(60))
+    assert code == 0 and rec["state"] == L.PASSED and not stale.exists() and faults(out) == []
+    work = tmp_path / "w"
+    work.mkdir()
+    (work / "c1.kicad_dru").write_text(stale.name)
+    assert LP.Files(str(work)).new() == str(work / "c1.kicad_pcb") and not (work / "c1.kicad_dru").exists()
+
+
+def test_the_engine_is_built_before_the_timer_of_a_step_starts(tmp_path, monkeypatch):
+    import contextlib
+    calls, inside, real, limit = [], [0], AR.binary, LP.Budget.limit
+
+    @contextlib.contextmanager
+    def timed(self, secs, grace=None):
+        with limit(self, secs, grace):
+            inside[0] += 1
+            try:
+                yield
+            finally:
+                inside[0] -= 1
+    monkeypatch.setattr(LP.Budget, "limit", timed)
+    monkeypatch.setattr(AR, "binary", lambda *a, **k: (calls.append(inside[0]), real(*a, **k))[1])
+    b, work = TA.crossing(tmp_path), tmp_path / "w"
+    work.mkdir()
+    files, c = LP.Files(str(work)), cons()
+    out, _ = LP._whole(files, c, 1, LP.Budget(60), b)
+    assert out and calls[0] == 0 and 1 in calls                                      # asked for outside the timer first, then by the engine's run
+    del calls[:]
+    LP._scoped(files, c, 1, LP.Budget(60), out, nets=["A"])
+    assert calls and calls[0] == 0
+
+
+def test_the_engine_is_built_before_the_time_of_the_loop_starts_and_a_missing_compiler_does_not_end_the_command(tmp_path, monkeypatch):
+    class Stop(Exception):
+        pass
+
+    def stop(*a):
+        raise Stop
+    seen, clock, built, said = [], LP.Budget.__init__, AR.binary, []
+    monkeypatch.setattr(LP.Budget, "__init__", lambda self, s: (seen.append("clock"), clock(self, s))[1])
+    monkeypatch.setattr(AR, "binary", lambda *a, **k: (seen.append("built"), built(*a, **k))[1])
+    b = TA.crossing(tmp_path)
+    with pytest.raises(Stop):
+        LP.command(b, str(tmp_path / "out.kicad_pcb"), cons(), pieces=stop, log=said.append)
+    assert seen == ["built", "clock"] and said == []
+
+    def none(*a, **k):
+        raise RuntimeError("no compiler")
+    monkeypatch.setattr(AR, "binary", none)
+    with pytest.raises(Stop):
+        LP.command(b, str(tmp_path / "out.kicad_pcb"), cons(), pieces=stop, log=said.append)
+    assert said == ["loop: the engine is not built: no compiler"]
+
+
+def test_a_pushed_part_takes_its_feed_to_the_area_along(tmp_path):
+    body = PG.two("C1", 5, 5, "GND", "A", court=COURT) + PG.two("R2", 7.5, 5, "A", "B", court=COURT)
+    b = TA.make(tmp_path, body, (30, 20), layers=2)
+
+    def lay(bd):
+        track(bd, "GND", (4.5, 5), (4.5, 3.8))
+        via(bd, "GND", (4.5, 3.8))
+        via(bd, "GND", (20, 15))
+        pour(bd, "GND", (1, 1, 29, 19), layer="B.Cu")
+    edit(b, lay)
+
+    def holes(path):
+        return sorted((round(pcbnew.ToMM(t.GetPosition().x), 3), round(pcbnew.ToMM(t.GetPosition().y), 3))
+                      for t in pcbnew.LoadBoard(path).GetTracks() if t.GetClass() == "PCB_VIA")
+    work = tmp_path / "w"
+    work.mkdir()
+    f = L.finding("drc", "courtyards_overlap", at=(6.2, 5), refs=["C1", "R2"])
+    r = LP.push_parts(LP.Files(str(work)), cons(), 1, LP.Budget(60), lay=False).run(b, f, 0, [])
+    dx, dy = at(r["board"], "C1")[0] - 5.0, at(r["board"], "C1")[1] - 5.0
+    assert (dx, dy) != (0.0, 0.0) and r["changed"]["refs"] == ["C1"]
+    assert holes(b) == [(4.5, 3.8), (20.0, 15.0)] and holes(r["board"]) == [(round(4.5 + dx, 3), round(3.8 + dy, 3)), (20.0, 15.0)]
+    ends = sorted((round(pcbnew.ToMM(p.x), 3), round(pcbnew.ToMM(p.y), 3)) for t in pcbnew.LoadBoard(r["board"]).GetTracks()
+                  if t.GetClass() == "PCB_TRACK" for p in (t.GetStart(), t.GetEnd()))
+    assert ends == sorted([(round(4.5 + dx, 3), round(5 + dy, 3)), (round(4.5 + dx, 3), round(3.8 + dy, 3))])
+
+
+def test_the_intent_check_is_off_when_the_table_is_and_says_nothing_on_rows_it_cannot_judge(tmp_path, monkeypatch):
+    from fluxplace import intent as IT
+    b, files = close_parts(tmp_path), LP.Files(str(tmp_path / "w"))
+    rule = {"near": [{"name": "n", "refs": ["R1"], "to": "R2", "max_mm": 1.0, "hard": True}]}
+    assert LP.intent_check(dict(cons(), intent=dict(rule, enabled=False)), files) is None
+    assert [k.name for k in LP.placing(dict(cons(), intent=dict(rule, enabled=False)), files, b, LP.Budget(5)).checks] == ["kicad"]
+    row = lambda name, hard, met, value: {"kind": "near", "name": name, "hard": hard, "met": met, "value": value, "limit": 1.0, "detail": "", "refs": ["R1"]}   # noqa: E731
+    rows = [row("a", True, None, None), row("b", True, True, 0.5), row("c", True, False, 4.0), row("d", False, False, 2.0)]
+    monkeypatch.setattr(IT, "check", lambda B, cons, spec=None, **kw: rows)
+    fs = LP.intent_check(dict(cons(), intent=rule), files).run(b, None)["findings"]
+    assert [(f["rule"], f["hard"], f["missing"], f["at"]) for f in fs] == [("intent_near:c", True, 3.0, [4.0, 3.0]), ("intent_near:d", False, 1.0, [4.0, 3.0])]
+
+
+def test_the_place_flow_judges_with_the_rules_beside_the_project(tmp_path):
+    b, c = close_parts(tmp_path), dict(cons(), placement={"fixed": ["R1", "R2"]})
+    (tmp_path / "proj").mkdir()
+    pro = str(tmp_path / "proj" / "other.kicad_pro")
+
+    def least(mm):
+        doc = json.load(open(b[:-len("kicad_pcb")] + "kicad_pro"))
+        doc.setdefault("board", {}).setdefault("design_settings", {}).setdefault("rules", {})["min_track_width"] = mm
+        json.dump(doc, open(pro, "w"))
+
+    def placed():
+        log = []
+        LP.stage_step(b, c, project=pro, log=log.append)
+        return any("continuing" in ln for ln in log)
+    least(0.9)
+    assert placed() is False
+    first = json.load(open(b[:-len(".kicad_pcb")] + ".loop/c1.kicad_pro"))
+    assert first["board"]["design_settings"]["rules"]["min_track_width"] == 0.9      # the start board carries the project's rules
+    assert placed() is True
+    least(0.8)
+    assert placed() is False                                                         # other rules beside the project: another run
