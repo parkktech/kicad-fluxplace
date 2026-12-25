@@ -1,10 +1,12 @@
 """layerplan: what each copper layer is for, whether the layer count is enough, and the question when it is not.
 
-A table of structures per layer count (STRUCTURES) says which layer carries signals, ground or supply areas, and when a structure
-applies.  Rules every structure follows; one that breaks a rule names it in `gives_up`, and violations() finds exactly those:
+A table of published structures per layer count (layerstacks.STRUCTURES, with sources) says which layer carries signals, ground or supply
+areas, and when a structure applies.  Rules (layerstacks.RULES); a structure that breaks one names it in `gives_up`, and violations()
+finds exactly those:
   * every signal layer lies next to a ground layer, so every track has its return path beside it;
   * a supply layer lies next to ground;
-  * planes lie in mirrored places, so the board does not warp.
+  * planes lie in mirrored places, so the board does not warp;
+  * at most two signal layers lie between two planes.
 Controlled pairs and RF go on layers next to a ground layer (controlled_layers), those that touch no supply layer first.
 
 Roles written in the constraints always win: `[preroute] signal_layers / plane_layers`, `[stackup] planes` (preroute.layer_split).  Where
@@ -18,32 +20,9 @@ import math
 import re
 
 from . import netclass as NC, power as PW, preroute as PR
+from .layerstacks import SOURCES, STRUCTURES
 
 FAIL, WARN = "FAIL", "WARN"
-ALTIUM4 = "Altium, PCB Stackup Basics (resources.altium.com/p/pcb-stackup-basics)"
-ICD = "ICD application note AN2011_2, Multilayer PCB Stackup Planning (B. Olney)"
-RULES = "derived from the three rules above, no published structure cited"
-
-# one letter per copper layer from the front to the back: S signals, G ground, P supply areas.  Per count: the lightest first, the
-# first one with enough P layers is taken.
-STRUCTURES = {
-    2: [{"stack": "SS", "when": "no controlled pair or RF net; ground is a pour on both sides, supplies are tracks or local pours",
-         "gives_up": ["signal without ground"], "source": RULES}],
-    4: [{"stack": "SGGS", "when": "no supply needs an area: supplies are tracks on the signal layers", "gives_up": [], "source": ALTIUM4},
-        {"stack": "SGPS", "when": "supplies need areas; controlled pairs only on the front, the back refers to the supply layer",
-         "gives_up": ["signal without ground"], "source": ICD + ": planes in the centre, each signal layer close to its plane"}],
-    6: [{"stack": "SGSSGS", "when": "no supply needs an area; most signal layers", "gives_up": [],
-         "source": ICD + ": two signal layers between the planes of a four-layer board"},
-        {"stack": "SGSPGS", "when": "supplies need areas", "gives_up": ["planes not mirrored"], "source": ALTIUM4}],
-    8: [{"stack": "SGSGGSGS", "when": "no supply needs an area", "gives_up": [],
-         "source": ICD + ": two planes added in the centre of the six-layer board"},
-        {"stack": "SGSPGSGS", "when": "supplies need one layer of areas", "gives_up": [], "source": ALTIUM4},
-        {"stack": "SGPGSPGS", "when": "supplies need two layers of areas", "gives_up": ["planes not mirrored"], "source": RULES}],
-    10: [{"stack": "SGSSGGSSGS", "when": "no supply needs an area; six signal layers", "gives_up": [],
-          "source": ICD + ": six routing layers and four planes"},
-         {"stack": "SGSSGPGSGS", "when": "supplies need one layer of areas", "gives_up": ["planes not mirrored"], "source": RULES},
-         {"stack": "SGSPGGPSGS", "when": "supplies need two layers of areas", "gives_up": [], "source": RULES}],
-}
 COUNTS = tuple(sorted(STRUCTURES))
 WORD = {"S": "Sig", "G": "GND", "P": "PWR"}
 
@@ -63,6 +42,8 @@ def violations(stack):
         out.append("supply without ground")
     if any((a == "S") != (b == "S") for a, b in zip(stack, reversed(stack))):
         out.append("planes not mirrored")
+    if "SSS" in stack:
+        out.append("three signal layers together")
     return out
 
 
@@ -179,11 +160,11 @@ def conflict(B, cons, rails=None):
 # key: (value, calibrated, reason).  Overridable: `[layer_plan] <key>`.  A number that is not calibrated may say TIGHT, never NOT ENOUGH.
 # Calibration: docs/LAYERS.md.
 THRESHOLDS = {
-    "wire_tight": (0.15, True, "24 synthetic boards laid by the whole-board engine on 2 and 4 signal layers: all up to 0.157 came out clean, "
+    "wire_tight": (0.15, True, "our own measurement: 24 synthetic boards laid by the whole-board engine on 2 and 4 signal layers: all up to 0.157 came out clean, "
                    "0.159 to 0.189 was mixed"),
-    "wire_short": (0.21, True, "same boards: none of the three from 0.214 on came out clean, the last that did had 0.189"),
-    "supply_tight": (0.5, False, "areas follow the parts, not a straight line, and keep gaps to each other and to every via; half the layer is an estimate"),
-    "pins_tight": (23.0, False, "the densest of the finished public boards looked at has 22.6"),
+    "wire_short": (0.21, True, "our own measurement, same boards: none of the three from 0.214 on came out clean, the last that did had 0.189"),
+    "supply_tight": (0.5, False, "our own estimate: areas follow the parts, not a straight line, and keep gaps to each other and to every via"),
+    "pins_tight": (23.0, False, "our own estimate: the densest of the finished public boards looked at has 22.6"),
 }
 OK, TIGHT, SHORT = "OK", "TIGHT", "NOT ENOUGH"
 _ORDER = (OK, TIGHT, SHORT)
@@ -312,10 +293,10 @@ def summary(v):
 # ------------------------------------------------------------------ has the search stalled
 # Counted in rounds and in work, never in time: a busy machine makes a round slower, not less useful.
 PLATEAU = {
-    "plateau_rounds": (120, "runs that ended clean went at most 54 rounds without fewer conflicts; the engine starts anew after 60, so 120 leaves the "
+    "plateau_rounds": (120, "our own measurement: runs that ended clean went at most 54 rounds without fewer conflicts; the engine starts anew after 60, so 120 leaves the "
                             "new order the same time"),
-    "plateau_work": (30.0, "the most a run that ended clean had spent since its last best: 28.7 layings of all connections"),
-    "plateau_local": (0.03, "not calibrated: up to 3 % of the connections is a few places, not a lack of room"),
+    "plateau_work": (30.0, "our own measurement: the most a run that ended clean had spent since its last best: 28.7 layings of all connections"),
+    "plateau_local": (0.03, "our own estimate: up to 3 % of the connections is a few places, not a lack of room"),
 }
 
 
@@ -435,7 +416,7 @@ def options(B, cons, spec, v, cls=None, stall=None):
     for row in STRUCTURES.get(n, ()):
         j = judge(m, row["stack"], cons)
         if row["stack"] != now and better(j):
-            out["roles-" + row["stack"]] = f"other roles, {spell(row['stack'])} ({row['when']}): {say(j)}; cost x1.00. " + " ".join(lines_for(m["copper"], row["stack"])[1:])
+            out["roles-" + row["stack"]] = f"other roles, {spell(row['stack'])} ({row['when']}; after {SOURCES[row['cites'][0][0]][0]}): {say(j)}; cost x1.00. " + " ".join(lines_for(m["copper"], row["stack"])[1:])
     if cls is not None:
         refs, share = crowders(B, cons, cls)
         few = bool(stall) and stall["best"] <= max(1.0, _plateau(cons, "plateau_local") * stall.get("connections", 0))

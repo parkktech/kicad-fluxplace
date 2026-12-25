@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `ready` line `layers`: the role of each copper layer, and `LAYER_ROLES_NO_AREA` when a supply needs an area and no layer may carry one. See docs/LAYERS.md.
+- The layer orders and stack-up rules come from published guides (Altium, TI, Microchip, ICD, JLCPCB, PCBWay and others), each with link, trade-off and the
+  opposite view where sources disagree; what has no source is marked as our own estimate.
 - The layer count is judged before routing (wire length, supply areas, rings, pins; OK / TIGHT / NOT ENOUGH), the whole-board engine is stopped when its
   search has stalled (`[layer_plan] plateau_stop = false` turns that off), and both ask: other roles, move parts, grow, two more layers. Layers are never added
   without an answer. `ready` and the route stage can stop at exit 3 on boards that passed before; `route` takes `--answer` and `--assume-defaults`.

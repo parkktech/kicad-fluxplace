@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as PG
-from fluxplace import layerplan as LY, routediag as RD
+from fluxplace import layerplan as LY, layerstacks as ST, routediag as RD
 
 
 def grid(tmp_path, layers, nx=4, ny=4, links=2, pitch=8.0, supply="VA"):
@@ -45,7 +45,7 @@ def test_every_structure_keeps_the_rules_or_names_the_one_it_breaks():
         for r in rows:
             assert len(r["stack"]) == n and set(r["stack"]) <= set("SGP") and r["stack"][0] == r["stack"][-1] == "S"
             assert LY.violations(r["stack"]) == r["gives_up"], r["stack"]
-            assert r["source"] and r["when"]
+            assert r["when"]
         supply = [r["stack"].count("P") for r in rows]
         assert supply == sorted(supply)                              # the lightest first: structure() takes the first that will do
 
@@ -54,12 +54,37 @@ def test_the_rules_find_a_bad_structure():
     assert "signal without ground" in LY.violations("SPSSGS")
     assert "supply without ground" in LY.violations("SGSPSS")
     assert "planes not mirrored" in LY.violations("SGSSSS")
+    assert LY.violations("SGSSSGS") == ["signal without ground", "three signal layers together"]
+
+
+def test_structures_and_rules_rest_on_a_source_or_say_they_do_not():
+    """A layer order of our own once stood in the table beside published ones."""
+    rows = [r for rows in ST.STRUCTURES.values() for r in rows]
+    for r in rows + list(ST.RULES.values()):
+        assert r["costs"]
+        assert r["cites"] or r["basis"] == ST.OWN
+        for key, says in r["cites"] + r["against"]:
+            assert says and ST.SOURCES[key][0] and ST.SOURCES[key][1].startswith("https://")
+        assert bool(r["against"]) == bool(r["choose"]), r            # sources that disagree: both, and what decides
+    assert all(r["basis"] != ST.OWN for r in rows)
+    assert {g for r in rows for g in r["gives_up"]} <= set(ST.RULES)
+    used = {k for r in rows + list(ST.RULES.values()) for k, _ in r["cites"] + r["against"]}
+    assert set(ST.SOURCES) - used <= {"amd"}                         # amd: the ring estimate, docs/LAYERS.md
+    for table in (LY.THRESHOLDS, LY.PLATEAU):
+        assert all(v[-1].startswith(("our own measurement", "our own estimate")) for v in table.values())
+
+
+def test_the_doc_shows_every_structure_and_source():
+    t = open(os.path.join(os.path.dirname(__file__), "..", "docs", "LAYERS.md")).read()
+    assert not [r["stack"] for rows in ST.STRUCTURES.values() for r in rows if f"| {LY.spell(r['stack'])} |" not in t]
+    assert not [u for _, u in ST.SOURCES.values() if u not in t]
 
 
 def test_structure_follows_the_supplies():
     assert LY.spell(LY.structure(6, 0)["stack"]) == "Sig/GND/Sig/Sig/GND/Sig"
     assert LY.spell(LY.structure(6, 1)["stack"]) == "Sig/GND/Sig/PWR/GND/Sig"
-    assert LY.structure(6, 2)["stack"] == "SGSPGS"                   # the most this count offers
+    assert LY.structure(6, 2)["stack"] == "SGPPGS"
+    assert LY.structure(4, 2)["stack"] == "SGPS"                     # the most this count offers
     assert LY.structure(5) is None
 
 
