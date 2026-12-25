@@ -461,16 +461,25 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         return dict(rec, status="not applicable", why="the board already carries tracks")
     if F.binary() is None:
         return dict(rec, status="not applicable", why="no Rust compiler (rustc)")
+    B, back = F.seated(board, B, cons, pro, log)                       # a locked part is on its row before any start is made or judged
+    if back:
+        rec["seated"] = back
     if fixed is not None and callable(fixed):
         fixed = fixed(B, cons)
     held = F.held_parts(B, cons, fixed)
     if len(held) == len(B["parts"]):
         return dict(rec, status="not applicable", why="no part may move")
+    bad = F.stuck(B, cons, held)
+    if bad:                                                            # the gate refuses every candidate: said before the search, by name
+        log("fastplace: " + F._stuck_why(bad))
+        old = F.grade(B, cons, spec)
+        return dict(rec, before=old, after=old, stuck=bad, why=F._stuck_why(bad))
     n = F.threads(cfg)
     with tempfile.TemporaryDirectory(prefix="tournament-") as wd:
         judge = Judge(board, cons, B, held, wd, pro)
         if judge.why:                                                  # no judge, no tournament: the plain step with its own gate
             rec = F.place(board, cons, spec, fixed, check, refuse, log, project)
+            rec.update({"seated": back} if back else {})
             rec["why"] = (rec.get("why") + "; " if rec.get("why") else "") + f"no tournament: the router cannot judge this board ({judge.why})"
             return rec
         old = F.grade(B, cons, spec)

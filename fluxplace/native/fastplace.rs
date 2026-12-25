@@ -35,6 +35,8 @@ const ALLOWANCE: f64 = 1.0; // price of 1 mm2 of another part in the escape room
 const FAR: f64 = 40.0; // price per mm beyond a hard limit
 const LATE: f64 = 4.0; // the same for a soft limit
 const SPRUNG: (f64, f64) = (4.0, 0.03); // after a spring start: how warm the search begins, and its longest move as a part of the board
+const IMPROVE: (f64, f64) = (2.0, 0.5); // the same for a board that is improved: the input, or a result searched on with tied circuits
+const TIED: usize = 4; // the search with the circuits that repeat as one moves one part for this many moves of the free search
 const CROWD: f64 = 10.0; // price per mm of track pitch above what a cell can carry in one direction
 
 /// A pad (or a drilled hole, with `ex` = radius) relative to the origin of its part, as the part stands on the input board.
@@ -175,6 +177,7 @@ struct Link {
 struct Away {
     min: f64,
     hard: bool,
+    grow: f64, // ROOM: the courtyards of `b` grown by this much (a keep-out round a part that may move goes with it)
     a: Vec<usize>,
     b: Vec<usize>,
 }
@@ -679,35 +682,11 @@ impl<'a> State<'a> {
         if layers == 0 || len < 1e-6 {
             return 0.0; // the two are not on one layer, or on each other: nothing a lane could say
         }
-        let (dx, dy) = ((cx - ax) / len, (cy - ay) / len);
         let mut shade = std::mem::take(&mut self.shade);
         shade.clear();
-        let mut cast = |r: &Rect, g: f64| {
-            let (mut u, mut v) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
-            for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
-                let (pu, pv) = ((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy);
-                (u, v) = ((u.0.min(pu), u.1.max(pu)), (v.0.min(pv), v.1.max(pv)));
-            }
-            if u.1 + g > 0.0 && u.0 - g < len && v.1 + g > -q.width && v.0 - g < q.width {
-                shade.push(((v.0 - g).max(-q.width), (v.1 + g).min(q.width)));
-            }
-        };
         for j in 0..b.parts.len() {
-            if j == q.ends[0].0 || j == q.ends[1].0 || (fixed && !b.parts[j].fixed) || !meet(&self.span[j], &wb) {
-                continue;
-            }
-            for &p in &b.parts[j].pads {
-                let c = &b.pads[p];
-                if layers & swapped(c.layers, self.pose[j].flip) != 0 && (c.net < 0 || c.net != q.net) {
-                    cast(&self.copper(p), b.pad_gap);
-                }
-            }
-            for h in &b.parts[j].holes {
-                if h.net < 0 || h.net != q.net {
-                    let (x, y) = turned(h.x, h.y, self.pose[j]);
-                    let (x, y) = (self.pose[j].x + x, self.pose[j].y + y);
-                    cast(&[x - h.ex, y - h.ex, x + h.ex, y + h.ex], b.hole_gap);
-                }
+            if !(fixed && !b.parts[j].fixed) {
+                self.shadow(w, j, |lo, hi| shade.push((lo, hi)));
             }
         }
         shade.sort_by(|a, c| a.0.total_cmp(&c.0));
@@ -719,6 +698,45 @@ impl<'a> State<'a> {
         free += (q.width - at).max(0.0);
         self.shade = shade;
         ((q.width - free) / q.width).max(0.0)
+    }
+
+    /// What part `j` takes from the width of way `w`, as it is measured now (`wbox`): `f` gets every stretch across the way, from
+    /// `-width` to `width`, that copper or a hole of the part closes.  Nothing for the two ends of the way.
+    fn shadow(&self, w: usize, j: usize, mut f: impl FnMut(f64, f64)) {
+        let b = self.b;
+        let q = &b.ways[w];
+        if j == q.ends[0].0 || j == q.ends[1].0 || !meet(&self.span[j], &self.wbox[w]) {
+            return;
+        }
+        let ((ax, ay), (cx, cy), layers) = self.run(w);
+        let len = (cx - ax).hypot(cy - ay);
+        if layers == 0 || len < 1e-6 {
+            return;
+        }
+        let (dx, dy) = ((cx - ax) / len, (cy - ay) / len);
+        let mut cast = |r: &Rect, g: f64| {
+            let (mut u, mut v) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+            for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+                let (pu, pv) = ((x - ax) * dx + (y - ay) * dy, (y - ay) * dx - (x - ax) * dy);
+                (u, v) = ((u.0.min(pu), u.1.max(pu)), (v.0.min(pv), v.1.max(pv)));
+            }
+            if u.1 + g > 0.0 && u.0 - g < len && v.1 + g > -q.width && v.0 - g < q.width {
+                f((v.0 - g).max(-q.width), (v.1 + g).min(q.width));
+            }
+        };
+        for &p in &b.parts[j].pads {
+            let c = &b.pads[p];
+            if layers & swapped(c.layers, self.pose[j].flip) != 0 && (c.net < 0 || c.net != q.net) {
+                cast(&self.copper(p), b.pad_gap);
+            }
+        }
+        for h in &b.parts[j].holes {
+            if h.net < 0 || h.net != q.net {
+                let (x, y) = turned(h.x, h.y, self.pose[j]);
+                let (x, y) = (self.pose[j].x + x, self.pose[j].y + y);
+                cast(&[x - h.ex, y - h.ex, x + h.ex, y + h.ex], b.hole_gap);
+            }
+        }
     }
 
     /// Notes in `self.ways` the ways the parts of a move end, or stand in where they are now.
@@ -1190,8 +1208,13 @@ impl<'a> State<'a> {
             }
         }
         let over = (d - limit).max(0.0);
-        let step = if over > 1e-6 { 1.0 } else { 0.0 };
-        Cost { hard: 0.0, soft: l.weight * d + if l.hard { FAR * (step + over) } else { LATE * (step + over) } }
+        let miss = if over > 1e-6 { 1.0 + over } else { 0.0 };
+        // a hard limit that is missed is a broken rule from the first move, as an overlap is; its pull stays what it was
+        if l.hard {
+            Cost { hard: miss, soft: l.weight * d + FAR * miss }
+        } else {
+            Cost { hard: 0.0, soft: l.weight * d + LATE * miss }
+        }
     }
 
     fn away_cost(&self, k: usize) -> Cost {
@@ -1200,7 +1223,9 @@ impl<'a> State<'a> {
         for &i in &w.a {
             for &j in &w.b {
                 if i != j && !(self.b.parts[i].fixed && self.b.parts[j].fixed) {
-                    let d = w.min - gap(&self.court[i], &self.court[j]);
+                    let (x, y) = reach(&self.court[i], &self.court[j]);
+                    let (x, y) = ((-x - w.grow).max(0.0), (-y - w.grow).max(0.0));
+                    let d = w.min - (x * x + y * y).sqrt();
                     if d > 1e-6 {
                         c += 0.5 + d;
                     }
@@ -1550,9 +1575,19 @@ impl<'a> State<'a> {
         (self.b.pads[other].part != i).then_some((mine, other))
     }
 
-    /// Seats every part that still breaks a rule at the cheapest legal place around it.
+    /// Seats every part that still breaks a rule.  First, each round, the parts that miss a hard distance are seated at their
+    /// partner, the tightest limit first (`dock`); then every part that breaks a rule or stands in one goes to the cheapest legal
+    /// place around it, the smallest first, and a part with a hard distance looks for that place at its partner.
     fn settle(&mut self, price: f64) {
+        let mut held = vec![0u8; self.b.parts.len()];
         for _ in 0..6 {
+            let mut far: Vec<usize> = (0..self.b.links.len()).filter(|&k| self.b.links[k].hard && self.link_cost(k).hard > 0.0).collect();
+            far.sort_by(|&j, &k| self.b.links[j].limit.total_cmp(&self.b.links[k].limit));
+            for k in far {
+                if self.link_cost(k).hard > 0.0 {
+                    self.seat(k, None, price, &mut held);
+                }
+            }
             let mut bad: Vec<usize> = self.b.movable.iter().copied().filter(|&i| self.breaks(i)).collect();
             if bad.is_empty() {
                 return;
@@ -1562,35 +1597,161 @@ impl<'a> State<'a> {
                 if !self.breaks(i) {
                     continue;
                 }
-                let (home, mut best, mut found) = (self.pose[i], 0.0, None);
-                for ring in 0..60i32 {
-                    for (u, v) in around(ring) {
-                        for turn in 0..4u8 {
-                            let r = ring as f64 * 0.4;
-                            let q = self.centred(i, Pose { turn, ..home });
-                            let q = self.snap(Pose { x: q.x + u * r, y: q.y + v * r, ..q });
-                            let d = self.step(&[(i, q)]).total(price);
-                            self.step(&[(i, home)]);
-                            if d < best - 1e-9 {
-                                (best, found) = (d, Some(q));
-                            }
-                        }
-                    }
-                    if ring > 4 && found.is_some_and(|q| self.fits(i, home, q)) {
-                        break;
-                    }
-                }
-                if let Some(q) = found {
-                    self.step(&[(i, q)]);
+                let k = self.tightest(i).filter(|_| held[i] == 0 && self.alone(i, &[]).hard > 0.0);
+                if !k.is_some_and(|k| self.seat(k, Some(i), price, &mut held)) {
+                    self.reseat(i, price);
                 }
             }
         }
     }
 
-    /// True when a part breaks a rule where it stands.
+    /// Moves part `i` to the cheapest place around it, in any quarter turn, when one is better than where it stands.  A place
+    /// where the part lies inside the outline and on nothing is better than any where it does not, whatever else it costs: a
+    /// distance or the room of a pad is never mended with a fault that cannot be built.  A part that lies on something looks as
+    /// far as the rings go; one that stands free gives up after `STALE` rings without a better place.
+    fn reseat(&mut self, i: usize, price: f64) {
+        const STALE: i32 = 12;
+        let home = self.pose[i];
+        let (mut best, mut found, mut last) = ((self.alone(i, &[]).hard > 0.0, 0.0), None, 0);
+        let free = !best.0;
+        for ring in 0..60i32 {
+            for (u, v) in around(ring) {
+                for turn in 0..4u8 {
+                    let r = ring as f64 * 0.4;
+                    let q = self.centred(i, Pose { turn, ..home });
+                    let q = self.snap(Pose { x: q.x + u * r, y: q.y + v * r, ..q });
+                    let d = self.step(&[(i, q)]).total(price);
+                    let on = self.alone(i, &[]).hard > 0.0;
+                    self.step(&[(i, home)]);
+                    if (on, d + 1e-9) < best {
+                        (best, found, last) = ((on, d), Some(q), ring);
+                    }
+                }
+            }
+            if ring > 4 && (found.is_some_and(|q| self.fits(i, home, q)) || (free || found.is_some()) && ring - last > STALE) {
+                break;
+            }
+        }
+        if let Some(q) = found {
+            self.step(&[(i, q)]);
+        }
+    }
+
+    /// The tightest hard distance of a part (none: no limit at all).
+    fn tight(&self, i: usize) -> f64 {
+        self.tightest(i).map_or(f64::MAX, |k| self.b.links[k].limit)
+    }
+
+    /// The hard distance of a part with the smallest limit.
+    fn tightest(&self, i: usize) -> Option<usize> {
+        let b = self.b;
+        b.parts[i].links.iter().copied().filter(|&k| b.links[k].hard).min_by(|&j, &k| b.links[j].limit.total_cmp(&b.links[k].limit).then(j.cmp(&k)))
+    }
+
+    /// Seats a part of hard distance `k` at its partner: first among the parts that may be pushed aside, then, when that leaves
+    /// no place, with the parts of the same limit making room too.  The marks of one such chain (2) become "seated" (1) at its end.
+    fn seat(&mut self, k: usize, only: Option<usize>, price: f64, held: &mut [u8]) -> bool {
+        let done = self.dock(k, only, false, price, held) || self.dock(k, only, true, price, held);
+        held.iter_mut().for_each(|h| *h = (*h).min(1));
+        done
+    }
+
+    /// A hard distance that is missed gets a move of its own: the smaller part of link `k` that may move (or `only`) is seated at
+    /// its partner, its pad within the limit of the other's, where it breaks no rule against anything that stays; the parts in
+    /// its way are pushed aside: one with a hard distance of its own is seated at its partner in turn, the others go to the
+    /// cheapest place around them.  What stays: a part that cannot move, one that was seated before (the tighter limits come
+    /// first), and one whose own hard distance is as tight or tighter, so the room round a chip goes to the tightest limit first.
+    /// With `alike` the parts of the same limit make room too (they move along the chip, each once); a part with a tighter limit
+    /// never does.  Without a place nothing moves, and the answer is false.
+    fn dock(&mut self, k: usize, only: Option<usize>, alike: bool, price: f64, held: &mut [u8]) -> bool {
+        const FINE: i32 = 10; // places tried across the limit, each way
+        let b = self.b;
+        let l = &b.links[k];
+        let mut ends: Vec<(usize, usize, usize)> = vec![]; // part to move, its pad, the pad to reach
+        for &(p, q) in l.steps.iter().flatten() {
+            for (p, q) in [(p, q), (q, p)] {
+                let i = b.pads[p].part;
+                if !b.parts[i].fixed && held[i] < 2 && (alike || held[i] == 0) && b.pads[q].part != i && only.map_or(true, |o| o == i) {
+                    ends.push((i, p, q));
+                }
+            }
+        }
+        ends.sort_by(|a, c| area(&self.court[a.0]).total_cmp(&area(&self.court[c.0])).then(a.cmp(c)));
+        let stays = |s: &State, held: &[u8], j: usize| {
+            b.parts[j].fixed || if alike { held[j] == 2 || s.tight(j) < l.limit - 1e-9 } else { held[j] > 0 || s.tight(j) <= l.limit + 1e-9 }
+        };
+        for (i, p, q) in ends {
+            let (home, goal) = (self.pose[i], self.pad[q]);
+            let mut best: Option<((f64, f64), Pose)> = None;
+            for turn in 0..4u8 {
+                let t = Pose { turn, ..home };
+                let (px, py) = turned(b.pads[p].x, b.pads[p].y, t);
+                for (u, v) in (-FINE..=FINE).flat_map(|u| (-FINE..=FINE).map(move |v| (u, v))) {
+                    let r = l.limit / FINE as f64;
+                    let at = self.snap(Pose { x: goal.0 - px + u as f64 * r, y: goal.1 - py + v as f64 * r, ..t });
+                    let d = self.step(&[(i, at)]).total(price);
+                    let mut hard = b.parts[i].links.iter().filter(|&&j| b.links[j].hard).map(|&j| self.link_cost(j).hard).sum::<f64>();
+                    hard += b.parts[i].aways.iter().map(|&a| self.away_cost(a).hard).sum::<f64>();
+                    let (mut push, me) = (0.0, self.all[i]);
+                    if hard == 0.0 {
+                        hard += b.outside(&placed(&b.parts[i].edge, at));
+                        hard += b.parts[i].forbid[at.flip as usize].iter().map(|r| clash(&self.court[i], r)).sum::<f64>();
+                        for j in 0..b.parts.len() {
+                            if j != i && meet(&me, &self.all[j]) {
+                                let h = self.pair(i, j).hard;
+                                if stays(self, held, j) {
+                                    hard += h;
+                                } else {
+                                    push += h;
+                                }
+                            }
+                        }
+                    }
+                    self.step(&[(i, home)]);
+                    if hard == 0.0 && best.map_or(true, |o| (push, d) < o.0) {
+                        best = Some(((push, d), at));
+                    }
+                }
+            }
+            let Some((_, at)) = best else { continue };
+            self.step(&[(i, at)]);
+            held[i] = 2;
+            let me = self.all[i];
+            let mut aside: Vec<usize> = (0..b.parts.len())
+                .filter(|&j| j != i && !stays(self, held, j) && meet(&me, &self.all[j]) && self.pair(i, j).hard > 0.0)
+                .collect();
+            aside.sort_by(|&x, &y| self.tight(x).total_cmp(&self.tight(y)).then(area(&self.court[x]).total_cmp(&area(&self.court[y]))).then(x.cmp(&y)));
+            for j in aside {
+                if !self.tightest(j).is_some_and(|n| self.dock(n, Some(j), alike, price, held)) {
+                    self.reseat(j, price);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// True when a part breaks a rule where it stands, or stands in a rule that another part breaks: every kind of fault the price
+    /// counts as hard names its parts here (the outline, a forbidden area, another part, a distance to keep or to stay within, room
+    /// a pad needs and the part that takes it, a way that must stay wide and the part that stands in it).
     fn breaks(&self, i: usize) -> bool {
-        self.alone(i, &[]).hard + self.b.parts[i].aways.iter().map(|&k| self.away_cost(k).hard).sum::<f64>() > 0.0
-            || self.b.parts[i].needs.iter().any(|&k| self.lack(self.b.needs[k].group) > 0.0)
+        let (b, q) = (self.b, &self.b.parts[i]);
+        self.alone(i, &[]).hard + q.aways.iter().map(|&k| self.away_cost(k).hard).sum::<f64>() > 0.0
+            || q.needs.iter().any(|&k| self.lack(b.needs[k].group) > 0.0)
+            || q.links.iter().any(|&k| self.link_cost(k).hard > 0.0)
+            || (0..b.ways.len()).any(|w| {
+                self.way[w] > 0.0 && (b.ways[w].ends.iter().any(|e| e.0 == i) || {
+                    let mut shut = false;
+                    self.shadow(w, i, |_, _| shut = true);
+                    shut
+                })
+            })
+            || b.needy.iter().filter(|&&o| o != i && meet(&self.watch[o], &self.span[i])).any(|&o| {
+                b.parts[o].needs.iter().any(|&k| {
+                    let d = &b.needs[k];
+                    self.lack(d.group) > 0.0 && (0..d.rects.len()).any(|s| self.blocks(k, &self.spot[d.at + s], i))
+                })
+            })
     }
 
     /// True when a part would break no rule at `q`; it stays at `home`.
@@ -3334,6 +3495,7 @@ struct Result {
     neat: [usize; 5],
     moved: usize, // parts the pass for neatness moved
     tied: Option<(f64, f64, bool)>, // the price without and with the circuits that repeat as one arrangement, and whether that was kept
+    moves: usize, // moves the searches of this start tried: its work, whatever the clock says
 }
 
 impl Result {
@@ -3359,6 +3521,7 @@ struct Search {
     stride: f64,
     size: f64,
     moves: usize,
+    parts: bool, // `moves` counts the parts moved, not the moves tried
     rounds: usize,
     end: Instant,
 }
@@ -3369,6 +3532,7 @@ struct Track {
     best: (f64, Vec<Pose>),
     run: Cost,
     drift: f64,
+    moves: usize,
 }
 
 /// One search from warm to cool, the price of a rule violation rising with it. -> true when its hard stop struck
@@ -3379,8 +3543,11 @@ fn cool(s: &mut State, rng: &mut Rng, a: &Search, t: &mut Track) -> bool {
         let f = round as f64 / (a.rounds - 1) as f64;
         let (heat, now) = (a.warm * (0.05f64 / a.warm).powf(f), fine(f));
         let span = (a.size * a.stride * (1.0 - f).powi(2)).max(0.4);
-        for _ in 0..a.moves / a.rounds {
+        let mut left = a.moves / a.rounds;
+        while left > 0 {
+            t.moves += 1;
             s.propose(rng, span, &mut plan);
+            left -= if a.parts { plan.len().clamp(1, left) } else { 1 };
             if plan.is_empty() {
                 continue;
             }
@@ -3480,7 +3647,7 @@ fn anneal<'a>(b: &'a Board, start: usize, moves: usize, seed: u64, end: Instant,
         Some(&(k, t)) => (k as usize, t),
         None => (if start == 0 { 0 } else { 2 - start % 2 }, PLAIN),
     };
-    let (warm, stride) = [(2.0, 0.5), (12.0, 0.5), (40.0, 0.5), SPRUNG][kind.min(3)];
+    let (warm, stride) = [IMPROVE, (12.0, 0.5), (40.0, 0.5), SPRUNG][kind.min(3)];
     if kind == 3 {
         pose = spring(b, &mut rng, tune.crowd);
     }
@@ -3493,27 +3660,31 @@ fn anneal<'a>(b: &'a Board, start: usize, moves: usize, seed: u64, end: Instant,
     }
     let mut s = State::new(b, pose, tune);
     let (last, rounds) = (fine(1.0), 200);
-    let search = Search { warm, stride, size: w.max(h), moves, rounds, end };
+    let search = Search { warm, stride, size: w.max(h), moves, parts: false, rounds, end };
     // the input itself is the result to beat
-    let mut t = Track { best: (f64::MAX, s.pose.clone()), run: s.full(), drift: 0.0 };
+    let mut t = Track { best: (f64::MAX, s.pose.clone()), run: s.full(), drift: 0.0, moves: 0 };
     if kind == 0 {
         t.best.0 = t.run.total(last);
     }
-    // with neatness a board of circuits that repeat is searched twice: as without it (the same search, move for move), and with
-    // those circuits as one arrangement from the first move; which of the two is kept is decided below
-    let mut o = (give >= 0.0 && !b.families.is_empty()).then(|| State::new(b, s.pose.clone(), tune));
+    // with neatness a board of circuits that repeat is searched twice: as without it (the same search, move for move), and then
+    // from what that found with those circuits as one arrangement, as a board that is improved and with a share of the same
+    // work (`TIED`): a board that gains nothing by it loses that share and no more.  Work is parts moved, counted as they are
+    // moved: a tied move moves a small part in every block, or a chip with its block, or a part with what serves it in every
+    // block, and takes that much of the share.  Which of the two is kept is decided below
     let mut cut = cool(&mut s, &mut rng, &search, &mut t);
     let mut bound = None;
-    if let Some(o) = o.as_mut().filter(|_| !cut) {
-        if bind(o, fine(0.0)) {
+    if give >= 0.0 && !b.families.is_empty() && !cut {
+        let mut o = State::new(b, t.best.1.clone(), tune);
+        if bind(&mut o, fine(0.0)) {
             let mut rng = Rng::new(seed.wrapping_mul(15_485_863).wrapping_add(start as u64)); // its own stream
-            let mut u = Track { best: (f64::MAX, o.pose.clone()), run: o.full(), drift: 0.0 };
-            cut = cool(o, &mut rng, &search, &mut u);
-            t.drift = t.drift.max(u.drift);
+            let mut u = Track { best: (f64::MAX, o.pose.clone()), run: o.full(), drift: 0.0, moves: 0 };
+            let (warm, stride) = IMPROVE;
+            cut = cool(&mut o, &mut rng, &Search { warm, stride, moves: moves / TIED, parts: true, ..search }, &mut u);
+            (t.drift, t.moves) = (t.drift.max(u.drift), t.moves + u.moves);
             bound = (!cut).then(|| (u.best.1, o.ties.clone()));       // a search the time limit ended is no result to choose
         }
     }
-    let (best, drift) = (t.best, t.drift);
+    let (best, drift, tried) = (t.best, t.drift, t.moves);
     let mut s = State::new(b, best.1, tune);
     s.settle(last);
     let mut tied = None;
@@ -3530,7 +3701,7 @@ fn anneal<'a>(b: &'a Board, start: usize, moves: usize, seed: u64, end: Instant,
         }
     }
     let moved = if give >= 0.0 { tidy(&mut s, give) } else { 0 };
-    let mut r = Result { start, cost: s.full(), pose: vec![], cut, crossings: 0, wire: 0.0, drift, plan: None, neat: [0; 5], moved, tied };
+    let mut r = Result { start, cost: s.full(), pose: vec![], cut, crossings: 0, wire: 0.0, drift, plan: None, neat: [0; 5], moved, tied, moves: tried };
     r.read(&mut s);
     (r, s)
 }
@@ -3563,7 +3734,7 @@ fn check(b: &Board, path: &str) {
     p.laid = p.given(false);
     let (exact, at) = p.exact(&s);
     let fig = p.figures(&p.laid, 0, if exact > 0 { REFUTED } else { CLEAN });
-    let mut r = Result { start: 0, cost: s.full(), pose: vec![], cut: false, crossings: 0, wire: 0.0, drift: 0.0, plan: None, neat: [0; 5], moved: 0, tied: None };
+    let mut r = Result { start: 0, cost: s.full(), pose: vec![], cut: false, crossings: 0, wire: 0.0, drift: 0.0, plan: None, neat: [0; 5], moved: 0, tied: None, moves: 0 };
     r.read(&mut s);
     r.plan = Some(Figures { exact, hot: at.iter().map(|&(x, y)| (x, y, 1.0)).collect(), laid: p.drawn(), ..fig });
     write(path, b, &mut [(r, s)]);
@@ -3598,7 +3769,7 @@ fn write(path: &str, b: &Board, all: &mut [(Result, State)]) {
     std::fs::rename(&part, path).expect("output file");
 }
 
-/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, NEED, WAY, START,
+/// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, ROOM, CLUSTER, FREE, NEED, WAY, START,
 /// PLAN (what the trace planner lays by: track, clearance, via, drill, hole to hole, copper to edge) and TAP (a pad that needs a via).
 fn read(path: &str) -> Board {
     let text = std::fs::read_to_string(path).expect("input file");
@@ -3692,7 +3863,11 @@ fn read(path: &str) -> Board {
             }
             "AWAY" => {
                 let a = list(2);
-                b.aways.push(Away { min: v[0], hard: v[1] > 0.0, b: list(3 + a.len()), a });
+                b.aways.push(Away { min: v[0], hard: v[1] > 0.0, grow: 0.0, b: list(3 + a.len()), a });
+            }
+            "ROOM" => {
+                let a = list(2);
+                b.aways.push(Away { min: v[0], hard: true, grow: v[1], b: list(3 + a.len()), a });
             }
             "CLUSTER" => b.clusters.push(list(0)),
             "FREE" => {
@@ -3815,7 +3990,8 @@ fn main() {
     let total = |all: &[(Result, State)], word: &str| {
         let cut = all.iter().filter(|(r, _)| r.cut).count();
         let drift = all.iter().fold(0f64, |m, (r, _)| m.max(r.drift));
-        println!("{word} movable {} starts {} cut {cut} hard {:.4} cost {:.2} drift {drift:.6}", b.movable.len(), all.len(), all[0].0.cost.hard, all[0].0.cost.soft);
+        let moves: usize = all.iter().map(|(r, _)| r.moves).sum();
+        println!("{word} movable {} starts {} cut {cut} hard {:.4} cost {:.2} drift {drift:.6} moves {moves}", b.movable.len(), all.len(), all[0].0.cost.hard, all[0].0.cost.soft);
     };
     if let (true, Some(w)) = (work > 0, b.wire) {
         total(&all, "placed");

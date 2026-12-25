@@ -394,11 +394,16 @@ def test_a_wide_net_is_laid_at_its_width(tmp_path):
 @needs_rust
 def test_a_pad_that_only_needs_a_via_gets_one(tmp_path):
     """TAP records: the supply pads of the circuit reach their net through a via each (their net is a copper area on another
-    layer).  Every such pad has a trace of its own that ends in a via of its own, and the plan is clean."""
+    layer).  Every such pad has a trace of its own that ends in a via, and the plan is clean.  Two pads of one net that stand side by
+    side may end in the same via (the planner's rule); pads of two nets never do."""
     B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
     cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": 3_000_000})
     taps = rules(F.export(B, cons)[0])[1]("TAP")
     s = planned(B, cons, tmp_path, (3,))[0]
-    own = [pts for _net, tap, pts in s["laid"] if tap]
+    own = [(net, pts) for net, tap, pts in s["laid"] if tap]
     assert len(taps) > 10 and len(own) == len(taps) and clean(s), (len(taps), len(own), s["plan"])
-    assert len({pts[-1][1:] for pts in own}) == len(taps) <= s["plan"]["vias"]
+    ends = {}
+    for net, pts in own:
+        assert len(pts) >= 2, pts
+        ends.setdefault(pts[-1][1:], set()).add(net)
+    assert all(len(v) == 1 for v in ends.values()) and len(taps) / 2 <= len(ends) <= s["plan"]["vias"], ends

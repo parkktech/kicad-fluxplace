@@ -77,8 +77,125 @@ def held_parts(B, cons, fixed=None):
     return {r for r in held if r in P}
 
 
-def _forbidden(B, cons, L, ref):
-    """rectangles `ref` must stay out of on the side it is on now."""
+def seats(B, cons):
+    """{ref: (x, y, angle, flipped)} of the parts that do not stand on their `[lock.at]` row (place, face or angle; `lock.tol_mm`):
+    the moves that put them there, as `write` and `moved_board` take them.  A row is [x, y, "F"|"B"?, angle?], as lockat reads it."""
+    lock = (cons or {}).get("lock") or {}
+    tol, out = float(lock.get("tol_mm", 0.01)), {}
+    for r, v in sorted((lock.get("at") or {}).items()):
+        p = B["parts"].get(r)
+        if p is None:
+            continue
+        side = next((str(s).upper()[:1] for s in v[2:] if isinstance(s, str)), None)
+        ang = next((float(a) for a in v[2:] if not isinstance(a, str)), None)
+        flip = side is not None and side != p["side"][0]
+        now = (180.0 - p["angle"]) % 360.0 if flip else p["angle"] % 360.0            # what the flip alone leaves
+        ang = now if ang is None else ang % 360.0
+        off = abs((ang - now + 180.0) % 360.0 - 180.0) > 1e-3
+        if flip or off or abs(p["pos"][0] - float(v[0])) > tol or abs(p["pos"][1] - float(v[1])) > tol:
+            out[r] = (float(v[0]), float(v[1]), ang, flip)
+    return out
+
+
+def seated(board, B, cons, project, log=None):
+    """`board` with every `[lock.at]` part on its row, before anything is judged or searched: a board that comes from an older layout
+    does not hand the old place of a locked part to the search (the start from the board and the warm starts begin from the file), and
+    the parts that belong to it are judged against the row.  -> (the model to go on with, [{"ref", "from", "to"}] of the parts moved back;
+    places as [x, y, angle, side])."""
+    from . import routediag as RD
+    mv = seats(B, cons)
+    if not mv:
+        return B, []
+    with tempfile.TemporaryDirectory(prefix="fastplace-") as wd:
+        tmp = os.path.join(wd, "seated.kicad_pcb")
+        write(board, tmp, mv)
+        shutil.copyfile(tmp, board)
+    was = {r: [*B["parts"][r]["pos"], B["parts"][r]["angle"] % 360.0, B["parts"][r]["side"][0]] for r in mv}
+    B = RD.load(board, project=project)
+    B["project"] = project
+    left = seats(B, cons)
+    if left:
+        raise RuntimeError("the written board does not have " + ", ".join(sorted(left)) + " on the [lock.at] row")
+    back = [{"ref": r, "from": [round(v, 4) if isinstance(v, float) else v for v in was[r]],
+             "to": [x, y, ang, B["parts"][r]["side"][0]]} for r, (x, y, ang, _flip) in sorted(mv.items())]
+    place_ = lambda v: f"({v[0]:.2f},{v[1]:.2f} {v[3]} {v[2]:g})"                                 # noqa: E731
+    if log:
+        log("fastplace: [lock.at] moved back " + ", ".join(f"{b['ref']} {place_(b['from'])} -> {place_(b['to'])}" for b in back[:12])
+            + (f" and {len(back) - 12} more" if len(back) > 12 else ""))
+    return B, back
+
+
+def seats_of(back):
+    """the moves of `seated`'s list, as `write` takes them."""
+    return {b["ref"]: (b["to"][0], b["to"][1], b["to"][2], b["from"][3] != b["to"][3]) for b in back}
+
+
+ALONE = ("forbidden", "no_tht", "outside", "hardware")                 # what a part breaks by where it stands, whatever the others do
+
+
+def stuck(B, cons, held):
+    """[{"ref", "fault"}]: the held parts that stand where no part may (in a keep-out or a rule area of the board or of another part,
+    outside the outline), and the held parts that stand nearer than a hard `[[separation]]` allows to another held part or to a
+    keep-out that cannot move either (one of the board, or the room that goes with a held part).  The engine does not move a held
+    part and does not count it, the gate counts every part: with one of these no result can pass, so it is said before the search,
+    with the part's name."""
+    from . import budget as BG, geom as GM, intent as IT, legality as LGL
+    L, P = LGL.Legal(B, cons, ()), B["parts"]
+    said = {"forbidden": "stands in {}", "no_tht": "has a through-hole pad in {}", "outside": "stands outside the outline {}", "hardware": "stands on {}"}
+    out = [{"ref": r, "fault": said[kind].format(d).strip()} for r in sorted(held) for kind, d in L.part_issues(r) if kind in ALONE]
+    ko = {BG.KO + k["name"]: k for k in BG.keepouts(B, cons)}
+
+    def group(items):                                                  # as budget.separation_rows reads a group; only what cannot move
+        items = [items] if isinstance(items, str) else list(items or [])
+        rects = {x: ko[x]["rect"] for x in items if x in ko and (not ko[x]["owner"] or ko[x]["owner"] in held)}
+        rects.update({r: P[r]["court"] for r in IT.match(P, [x for x in items if not str(x).startswith(BG.KO)]) if r in held})
+        return rects
+    for i, e in enumerate((cons or {}).get("separation") or []):
+        if e.get("enabled", True) is False or e.get("min_mm") is None or not e.get("hard", True):
+            continue
+        ga, gb = group(e.get("a")), group(e.get("b"))
+        for x in sorted(ga):
+            for y in sorted(k for k in gb if k not in ga):
+                gap = round(GM.rect_gap(ga[x], gb[y]), 2)
+                if gap >= float(e["min_mm"]) or any(p in ko and ko[p]["owner"] == q for p, q in ((x, y), (y, x))):
+                    continue
+                for r, other in ((x, y), (y, x)):
+                    if r in P:
+                        whose = f" (it goes with {ko[other]['owner']})" if other in ko and ko[other]["owner"] else ""
+                        out.append({"ref": r, "fault": f"stands {gap:g} mm from {other}{whose}, which cannot move either: "
+                                                       f"{BG.sep_name(e, i)} asks {float(e['min_mm']):g} mm"})
+    return out
+
+
+def _stuck_why(bad):
+    return ("held in place and " + "; ".join(f"{b['ref']} {b['fault']}" for b in bad[:6]) + (f" and {len(bad) - 6} more" if len(bad) > 6 else "")
+            + ": no placement of the other parts can pass, move or free the part")
+
+
+def _rooms(B, cons, held, idx, f):
+    """ROOM records: a least distance to a keep-out that lies under a part the engine may move (`[placement.keepout.N] under`).  The
+    keep-out goes with its part, so the distance is one between parts: to the owner's courtyard grown by the keep-out's margin."""
+    from . import budget as BG, intent as IT
+    P = B["parts"]
+    ko = {BG.KO + k["name"]: k for k in BG.keepouts(B, cons) if k["owner"] in P and k["owner"] not in held}
+    as_list = lambda v: [v] if isinstance(v, str) else list(v or [])                              # noqa: E731
+    out = []
+    for e in cons.get("separation") or []:
+        if e.get("enabled", True) is False or e.get("min_mm") is None:
+            continue
+        for mine, other in ((as_list(e.get("a")), as_list(e.get("b"))), (as_list(e.get("b")), as_list(e.get("a")))):
+            refs = IT.match(P, [x for x in mine if not str(x).startswith(BG.KO)])
+            for x in other:
+                a = sorted(idx[r] for r in refs if x in ko and r != ko[x]["owner"])
+                if a:
+                    own = ko[x]["owner"]
+                    out.append(f"ROOM {f(float(e['min_mm']), P[own]['court'][0] - ko[x]['rect'][0])} {len(a)} {' '.join(map(str, a))} 1 {idx[own]}")
+    return out
+
+
+def _forbidden(B, cons, L, ref, held=None):
+    """rectangles `ref` must stay out of on the side it is on now.  `held` = the parts the engine does not move: a keep-out under a
+    part that may move is no rectangle (`_rooms`)."""
     from . import budget as BG, intent as IT
     L.M.intent._for.pop(ref, None)
     part = B["parts"][ref]
@@ -97,7 +214,8 @@ def _forbidden(B, cons, L, ref):
             continue
         for mine, other in ((as_list(e.get("a")), as_list(e.get("b"))), (as_list(e.get("b")), as_list(e.get("a")))):
             if ref in IT.match(B["parts"], [x for x in mine if not str(x).startswith(BG.KO)]):
-                out += [tuple(v + d * float(e["min_mm"]) for v, d in zip(ko[x]["rect"], (-1, -1, 1, 1))) for x in other if x in ko and ko[x]["owner"] != ref]
+                out += [tuple(v + d * float(e["min_mm"]) for v, d in zip(ko[x]["rect"], (-1, -1, 1, 1))) for x in other
+                        if x in ko and ko[x]["owner"] != ref and (held is None or not ko[x]["owner"] or ko[x]["owner"] in held)]
     return out
 
 
@@ -160,11 +278,11 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
         for h in GM.holes_of(p):
             pads.append(f"HOLE {i} {f(h['x'] - px, h['y'] - py, h['drill'] / 2, h['drill'] / 2)} 3 {nid.get(h.get('net'), -1)}")
         if free:
-            forbid += [f"FORBID {i} 0 {f(*z)}" for z in _forbidden(B, cons, L, r)]
+            forbid += [f"FORBID {i} 0 {f(*z)}" for z in _forbidden(B, cons, L, r, held)]
             if flips:
                 turn.add(r)
                 GM.flip(p)
-                forbid += [f"FORBID {i} 1 {f(*z)}" for z in _forbidden(B, cons, L, r)]
+                forbid += [f"FORBID {i} 1 {f(*z)}" for z in _forbidden(B, cons, L, r, held)]
                 GM.flip(p)
                 L.M.intent._for.pop(r, None)
     out += pads + forbid
@@ -188,6 +306,7 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
     for a in IT.items(B, cons)["away"]:
         if a["a"] and a["b"]:
             out.append(f"AWAY {f(a['min'])} {int(a['hard'])} " + " ".join(f"{len(v)} " + " ".join(str(idx[r]) for r in v) for v in (a["a"], a["b"])))
+    out += _rooms(B, cons, held, idx, f)
     for c in CL.build(B, cons, spec)[0]:
         own = sorted({s["ref"] for s in c["supports"]} - held - {c["ic"]})
         if own and c["ic"] not in held:
@@ -680,6 +799,55 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     return sols, res
 
 
+def short_room(text, refs):
+    """Hard distances that cannot all be met, read from the engine's own input: for every part that others must stand near and
+    every limit, the courtyards of the parts that must stand within it against the room there is round its pads (the box of those
+    pads, wider by the limit and the longest reach of such a part, inside the outline when it is held, less its own courtyard, on
+    both faces when a part may turn over).  Area alone is counted, and generously: a row is a contradiction for certain, no row is
+    no promise.  -> [{"to", "limit_mm", "parts", "need_mm2", "room_mm2"}], the tightest limit of each part first."""
+    parts, pads, links, outline = [], [], [], None
+    for w in (ln.split() for ln in text.splitlines()):
+        v = [float(x) for x in w[1:]] if w and w[0] in ("OUTLINE", "PART", "PAD", "LINK") else []
+        if w and w[0] == "OUTLINE":
+            outline = v[:4]
+        elif w and w[0] == "PART":
+            parts.append({"fixed": v[0] > 0, "flips": v[1] > 0, "at": v[2:4], "court": v[4:8]})
+        elif w and w[0] == "PAD":
+            pads.append((int(v[0]), v[1], v[2]))
+        elif w and w[0] == "LINK" and v[2] > 0 and v[4] == 1:          # hard, and one step: a chain shares its limit out itself
+            links.append((v[0], v[3] > 0, [(int(a), int(b)) for a, b in zip(v[6::2], v[7::2])]))
+    area = lambda r: max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])                              # noqa: E731
+    cut = lambda a, b: [max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])]      # noqa: E731
+    near = {}                                                          # partner -> [(limit, part, its pads, the partner's pads, one face)]
+    for limit, same, pairs in links:
+        a, b = pads[pairs[0][0]][0], pads[pairs[0][1]][0]
+        if a == b:
+            continue
+        me, to = sorted((a, b), key=lambda i: (parts[i]["fixed"], area(parts[i]["court"]), i))  # the one that moves to the other
+        mine = {q for pr in pairs for q in pr if pads[q][0] == me}
+        near.setdefault(to, []).append((limit, me, mine, {q for pr in pairs for q in pr if pads[q][0] == to}, same or not parts[me]["flips"]))
+    rows = []
+    for to, rs in sorted(near.items()):
+        T = parts[to]
+        for limit in sorted({r[0] for r in rs}):
+            inside = {}
+            for r in rs:
+                if r[0] <= limit + 1e-9:
+                    inside[r[1]] = r if r[1] not in inside else (min(r[0], inside[r[1]][0]), r[1], r[2] | inside[r[1]][2], r[3] | inside[r[1]][3], r[4] or inside[r[1]][4])
+            reach = max(math.hypot(max(abs(c[0] - pads[q][1]), abs(c[2] - pads[q][1])), max(abs(c[1] - pads[q][2]), abs(c[3] - pads[q][2])))
+                        for _l, i, mine, _t, _s in inside.values() for q in mine for c in [parts[i]["court"]])
+            xs, ys = zip(*[(pads[q][1], pads[q][2]) for r in inside.values() for q in r[3]])
+            box = [min(xs) - limit - reach, min(ys) - limit - reach, max(xs) + limit + reach, max(ys) + limit + reach]   # round the partner, at its place
+            if T["fixed"] and outline:
+                box = cut(box, [outline[0] - T["at"][0], outline[1] - T["at"][1], outline[2] - T["at"][0], outline[3] - T["at"][1]])
+            faces = 1 if all(r[4] for r in inside.values()) else 2
+            room = faces * area(box) - area(cut(box, T["court"]))
+            need = sum(area(parts[i]["court"]) for i in inside)
+            if need > room + 1e-6:
+                rows.append({"to": refs[to], "limit_mm": round(limit, 3), "parts": len(inside), "need_mm2": round(need, 2), "room_mm2": round(room, 2)})
+    return rows
+
+
 def smallest(B, cons, spec, fixed, cfg, workdir):
     """The smallest rectangle around the held parts in which the engine still seats every part without breaking a rule. -> (w, h) mm.
     A report for the owner of the outline: nothing is written.  Short searches, so a longer one may do better."""
@@ -887,12 +1055,27 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         return dict(rec, status="not applicable", why="the board already carries tracks")
     if binary() is None:
         return dict(rec, status="not applicable", why="no Rust compiler (rustc)")
+    B, back = seated(board, B, cons, pro, log)
+    if back:                                                           # the locks are the owner's: they stand whatever this step then does
+        rec["seated"] = back
+        if taken is not None:
+            taken.update(seats_of(back))
     if fixed is not None and callable(fixed):
         fixed = fixed(B, cons)
     old = grade(B, cons, spec)
     rec.update(before=old, after=old)
+    bad = stuck(B, cons, held_parts(B, cons, fixed))
+    if bad:
+        log("fastplace: " + _stuck_why(bad))
+        return dict(rec, stuck=bad, why=_stuck_why(bad))
     with tempfile.TemporaryDirectory(prefix="fastplace-") as wd:
         text, refs = export(B, cons, spec, fixed)
+        short = short_room(text, refs)                                 # said before the search: no run can meet these
+        for r in short:
+            log(f"fastplace: {r['parts']} part(s) must stand within {r['limit_mm']:g} mm of {r['to']}: their courtyards take "
+                f"{r['need_mm2']:g} mm2, there are {r['room_mm2']:g} mm2 there")
+        if short:
+            rec["short_room"] = short
         sols, res = solve(text, refs, cfg, wd, log)
         rec.update(movable=int(res["movable"]), search_s=round(time.time() - t0, 1), repeatable=not res.get("cut"))
         rec.update({k: res[k] for k in ("unplanned", "no_plan") if res.get(k)})
@@ -977,6 +1160,8 @@ def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, proj
                        f"{len(rec['flipped'])} to the other side, start {rec['start']}, {rec['total_s']:g} s")
     else:
         rec["line"] = f"fastplace: {rec['status']} ({rec['why']}); the placement is unchanged, {rec['total_s']:g} s"
+    if rec.get("seated"):
+        rec["line"] += "; moved back to the [lock.at] row first: " + ", ".join(b["ref"] for b in rec["seated"])
     if rec.get("tournament"):
         rec["line"] += "; " + rec["tournament"]["line"]
     if rec.get("smallest_mm"):
