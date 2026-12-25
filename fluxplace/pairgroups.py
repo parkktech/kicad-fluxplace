@@ -7,6 +7,10 @@ several starts at once, each result is graded by the pair audit, the best is kep
 A pair may be perfect and still close the way out of a pin beside it, which no router can cure while the pair stays.  So a start is
 also graded by the connections it leaves no way (autoroute.walled), and the next starts lay the group together with those nets: they
 take their share of the room.  Only the pairs are written; the others are laid later, and are asked for again after every group.
+
+`[flow.pairs] together = true` lays pairs and all other nets at once first, from `starts_together` (2) starts of
+`seconds_together` (900) s, and keeps the pairs alone: they have made room for every other net, so no pin is shut in.  `vias` (4) is
+the most vias of one leg there.  Pairs that come out open, over their limit or in conflict are taken out and laid again by group.
 Keys of [flow.pairs]: groups = [["PREFIX", ..], ..] (laid first, in this order; the other pairs follow by part), starts (8),
 at_once (4), seconds (120, one start), grid_mm ([0.1, 0.05], taken in turn), threads (of one start)."""
 import json
@@ -89,6 +93,88 @@ def one(job):
     return rec
 
 
+def together(job):
+    """One start of the lay of everything at once: the pairs of it, locked, on job["out"] -> the record (also in job["rec"])."""
+    from . import autoroute as AR, constraints as C, pairaudit as PA, routediag as RD
+    cons = C.load(job["constraints"]) if job.get("constraints") else dict(job["cons"])
+    flow = dict(cons.get("flow") or {})
+    flow["autoroute"] = dict(flow.get("autoroute") or {}, seed=job["seed"], threads=job["threads"], seconds=job["seconds"])
+    cons, pairs = dict(cons, flow=flow), [tuple(p) for p in job["pairs"]]
+    own = {n for p in pairs for n in p}
+    with tempfile.TemporaryDirectory(prefix="together-", dir=os.path.dirname(job["out"])) as wd:
+        r = AR.repair(job["board"], job["out"], cons, wd, budget_s=job["seconds"], only=own, caps={n: job["vias"] for n in own})
+    rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why"), "conflicts": r.get("conflicts"), "time": r.get("time")}
+    if r["status"] == "part":
+        bad = _touching(job["out"], own)
+        audit = PA.audit(RD.load(job["out"]), pairs, cons, {})
+        again = [p for p in pairs if set(p) & bad or audit[p]["status"] in ("unknown", "open")
+                 or (audit[p].get("skew") or 0) > (audit[p].get("limit") or float("inf"))]
+        shut = AR.walled(job["out"], cons) - set(job.get("known") or ())
+        rec.update(again=again, shut=sorted(shut), score=(OVER * len(again) + len(shut), *score(audit)[2:]))
+    with open(job["rec"], "w") as f:
+        json.dump(rec, f)
+    return rec
+
+
+def _touching(board, nets):
+    """The nets of `nets` whose copper breaks a rule of KiCad's own check."""
+    import re
+    from . import drcguard as DG
+    said = " ".join(i.get("description", "") for v in DG.drc_json(board).get("violations") or []
+                    if v.get("severity") == "error" and v.get("type") in COPPER for i in v.get("items") or [])
+    return set(re.findall(r"\[([^\]]+)\]", said)) & set(nets)
+
+
+def _together(board, pairs, cfg, cons, cons_path, wd, known, log):
+    """The best start of the common lay -> (the board with its good pairs, the pairs to lay again), or None."""
+    from . import gaps as GP
+    n = int(cfg.get("starts_together", 2))
+    jobs = [{"together": True, "board": board, "out": os.path.join(wd, f"all-s{s}.kicad_pcb"), "rec": os.path.join(wd, f"all-s{s}.rec"), "pairs": pairs, "seed": s,
+             "threads": max(1, (os.cpu_count() or 4) * 7 // (8 * n)), "seconds": float(cfg.get("seconds_together", 900)), "vias": int(cfg.get("vias", 4)),
+             "constraints": cons_path, "cons": None if cons_path else cons, "known": sorted(known)} for s in range(1, n + 1)]
+    best = None
+    for job, rec in _run_jobs(jobs):
+        log(f"pairs together with every other net, start {job['seed']}: {rec['status']} {rec.get('score') or rec.get('why') or ''}"
+            + (f", {len(rec['shut'])} connections shut in, {len(rec['again'])} pairs to lay again" if rec.get("score") else ""))
+        if rec.get("score") and (best is None or (tuple(rec["score"]), job["seed"]) < best[:2]):
+            best = (tuple(rec["score"]), job["seed"], job["out"], [tuple(p) for p in rec["again"]])
+    if best is None:
+        return None
+    cut = os.path.join(wd, "all.kicad_pcb")
+    _without(best[2], cut, {n for p in best[3] for n in p})
+    GP._sidecars(board, cut)
+    return cut, best[3]
+
+
+def _without(board, out, nets):
+    """`board` without the tracks and vias of `nets` -> `out`."""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    for t in [t for t in b.GetTracks() if t.GetNetname() in nets]:
+        b.Delete(t)
+    b.Save(out)
+
+
+def _run_jobs(jobs):
+    """Every job in a process of its own, all at once -> [(job, record)]."""
+    run = []
+    for job in jobs:
+        stem = os.path.splitext(job["out"])[0]
+        with open(stem + ".job", "w") as f:
+            json.dump(job, f)
+        with open(stem + ".log", "w") as f:
+            run.append((job, stem, subprocess.Popen([sys.executable, "-m", "fluxplace.pairgroups", stem + ".job"], stdout=f, stderr=f,
+                                                    cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+    for job, stem, p in run:
+        p.wait()
+        with open(stem + ".log") as f:
+            rec = {"status": "failed", "why": (f.read().strip().splitlines() or [f"exit {p.returncode}"])[-1][:200]}
+        if os.path.exists(job["rec"]):
+            with open(job["rec"]) as f:
+                rec = json.load(f)
+        yield job, rec
+
+
 def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), along=None):
     """The starts of group `k`, at_once at a time, until one is even, within its limits and leaves every other net a way -> the best
     (score, start, board) or None.  later: the nets of pairs not laid yet, known: what had no way before any pair was laid.
@@ -100,25 +186,12 @@ def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), alon
     threads = int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // (2 * at_once)))
     best = None
     for i in range(0, n, at_once):
-        run = []
-        for s in range(i + 1, min(i + at_once, n) + 1):
-            stem = os.path.join(wd, f"g{k}-s{s}")
-            job = {"board": board, "out": stem + ".kicad_pcb", "rec": stem + ".rec", "pairs": g, "seed": s, "grid": float(grids[(s - 1) % len(grids)]),
-                   "threads": threads, "seconds": float(cfg.get("seconds", 120)), "constraints": cons_path, "cons": None if cons_path else cons,
-                   "later": sorted(later), "known": sorted(known), "along": sorted(along)}
-            with open(stem + ".job", "w") as f:
-                json.dump(job, f)
-            with open(stem + ".log", "w") as f:
-                run.append((job, stem, subprocess.Popen([sys.executable, "-m", "fluxplace.pairgroups", stem + ".job"], stdout=f, stderr=f,
-                                                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+        jobs = [{"board": board, "out": os.path.join(wd, f"g{k}-s{s}.kicad_pcb"), "rec": os.path.join(wd, f"g{k}-s{s}.rec"), "pairs": g, "seed": s,
+                 "grid": float(grids[(s - 1) % len(grids)]), "threads": threads, "seconds": float(cfg.get("seconds", 120)), "constraints": cons_path,
+                 "cons": None if cons_path else cons, "later": sorted(later), "known": sorted(known), "along": sorted(along)}
+                for s in range(i + 1, min(i + at_once, n) + 1)]
         shut = []
-        for job, stem, p in run:
-            p.wait()
-            with open(stem + ".log") as f:
-                rec = {"status": "failed", "why": (f.read().strip().splitlines() or [f"exit {p.returncode}"])[-1][:200]}
-            if os.path.exists(job["rec"]):
-                with open(job["rec"]) as f:
-                    rec = json.load(f)
+        for job, rec in _run_jobs(jobs):
             log(f"pair group {k}, start {job['seed']}: {rec['status']} {rec.get('score') or rec.get('why') or ''}")
             shut.append(rec.get("shut"))
             if rec.get("score") and (best is None or (tuple(rec["score"]), job["seed"]) < best[:2]):
@@ -144,6 +217,12 @@ def run(board, cons, out, cons_path=None, only=None, log=lambda m: None):
     if known:
         log(f"pairs: {len(known)} connections have no way before any pair is laid: {', '.join(sorted(known))}")
     with tempfile.TemporaryDirectory(prefix="pairgroups-", dir=os.path.dirname(out)) as wd:
+        got = _together(board, pairs, cfg, cons, cons_path, wd, known, log) if cfg.get("together") and not only else None
+        if got:
+            cur, again = got
+            state.update({p: True for p in pairs if p not in again})
+            todo = groups(again, parts, cfg.get("groups"))
+            rows.append({"group": "all at once", "kept": len(pairs) - len(again), "again": ["/".join(p) for p in again]})
         for k, g in enumerate(todo, 1):
             best = _starts(cur, g, k, cfg, cons, cons_path, wd, log, {n for p in todo[k:] for q in p for n in q}, known, along)
             rows.append({"group": ["/".join(p) for p in g], "start": best and best[1], "score": best and list(best[0])})
@@ -190,4 +269,5 @@ def format_text(rep, top=None):
 
 if __name__ == "__main__":
     with open(sys.argv[1]) as _f:
-        one(json.load(_f))
+        _job = json.load(_f)
+    (together if _job.get("together") else one)(_job)

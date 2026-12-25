@@ -585,6 +585,17 @@ def _supplies(base, txt, cons, work, log):
                   **({"cell": float(config(cons)["supply_cell_mm"])} if config(cons).get("supply_cell_mm") else {}))
 
 
+def _capped(txt, caps):
+    """The most vias of a net, written into its NET row; a net that has a limit already keeps it."""
+    with open(txt) as f:
+        rows = [ln.split() for ln in f if ln.strip()]
+    for w in rows:
+        if w[0] == "NET" and w[1] in caps and len(w) < 12:
+            w[9:] = ["0", "0", str(caps[w[1]]), "0"]
+    with open(txt, "w") as f:
+        f.write("\n".join(" ".join(w) for w in rows) + "\n")
+
+
 def _supply_input(txt, plan, share=False):
     """Put the plan into the engine's input `txt` as rows it knows.  The plan's copper is fixed copper of its net, as a locked track
     is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A supply the plan
@@ -646,10 +657,12 @@ def _supply_verdict(r, out, cons, work, plan):
     return r
 
 
-def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
+def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=None, caps=None):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
     some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
-    them; without them every net is searched from nothing."""
+    them; without them every net is searched from nothing.  `only`: every net is laid, so that all make room for each other, but
+    `out` gets the copper of these nets alone, locked; the others may be in conflict ("part"; the caller judges what was written).
+    `caps`: {net: the most vias it may have}."""
     from . import gaps as GP
     cfg = config(cons)
     if not cfg.get("enable"):
@@ -658,6 +671,8 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
+    if caps:
+        _capped(txt, {r["word"][n]: v for n, v in caps.items() if n in r["word"]})
     plan = _supplies(base, txt, cons, work, log)
     if plan and plan.get("refuse"):
         return {"status": "not applicable", "why": plan["refuse"]}
@@ -672,6 +687,11 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
+    if only:
+        from . import scoperoute as SR
+        names = {w: n for n, w in r["word"].items()}
+        SR.write(base, out, [i for i in SR.items(sol, names) if i["net"] in only], (), lock=True)
+        return dict(s, status="part")
     if s["conflicts"] or s["rule_errors"]:
         return dict(s, status="not clean")
     GP._sidecars(base, out)

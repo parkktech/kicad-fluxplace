@@ -106,3 +106,26 @@ def test_the_next_starts_lay_the_nets_that_were_left_no_way_along(monkeypatch, t
     along = set()
     best = GR._starts("b", [("A_P", "A_N")], 1, {"starts": 6, "at_once": 2, "threads": 1}, {}, None, str(tmp_path), lambda m: None, along=along)
     assert seen == [[], [], ["XTAL"], ["XTAL"]] and best[:2] == ((0, 0, 0, 0.1), 3) and along == {"XTAL"}
+
+
+@needs_rust
+def test_pairs_laid_together_with_every_other_net_are_written_alone(tmp_path):
+    """The common lay gives the board its pairs only, locked; the other nets keep a way and stay to be laid."""
+    import pcbnew
+    from fluxplace import autoroute as AR
+    c, out = cons(), str(tmp_path / "out.kicad_pcb")
+    c["flow"]["pairs"] = dict(engine="native", starts=2, at_once=2, seconds=20, threads=1, together=True, starts_together=1, seconds_together=20, vias=2)
+    rep = PR.run(board(tmp_path), c, None, out)
+    assert rep["complete"] == rep["total"] and rep["groups"][0]["group"] == "all at once" and rep["no_way"] == []
+    own = {n for r in rep["pairs"] for n in r["pair"]}
+    laid = list(pcbnew.LoadBoard(out).GetTracks())
+    assert laid and all(t.IsLocked() and t.GetNetname() in own for t in laid)
+    assert AR.walled(out, c) == set()
+
+
+def test_a_cap_is_written_once_and_an_own_limit_stays(tmp_path):
+    from fluxplace import autoroute as AR
+    p = tmp_path / "in.txt"
+    p.write_text("NET A S 0.15 0.12 0.0 B 0.25 2\nNET RF S 0.178 0.12 0.0 - 0.0 0 0 0 1 33\nNET C S 0.15 0.12 0.0 - 0.0 0\n")
+    AR._capped(str(p), {"A": 4, "RF": 4})
+    assert [ln.split()[9:] for ln in p.read_text().splitlines()] == [["0", "0", "4", "0"], ["0", "0", "1", "33"], []]
