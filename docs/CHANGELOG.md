@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A bypass capacitor is seated and graded at the chip's supply pin, not at an input tied to the same rail (needs pin names in the spec's
+  `pinmap` and a pad named as a supply; everything else as before). Boards may show capacitors as too far that passed beside a tied input.
 - Escape reservation (`route-ready`, fan-out claims): a pin that finds no via site because a neighbour's reservation took it gets one when the
   neighbour can take another. Fewer `PLACE_ESCAPE_UNRESERVED`; the sites of the neighbours concerned can differ from before.
 - `[[intent.near]]` between parts that share only a supply is measured on that supply however many pads it has (before: rails of more than

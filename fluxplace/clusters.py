@@ -202,14 +202,38 @@ def _interchange(B, cons, own):
 COVER_DECADE = 10.0         # a pin's bypass is replaced only by a capacitor within this factor of its value (INF, first guess)
 
 
+# pin names that are a supply for certain, and names that are a control or logic input for certain (tied off when they sit on a rail)
+_SUPPLY_NAME = re.compile(r"^(?:[APD]?V(?:CC|DD|IN|BUS|BATT?|S)?(?:[A-D]|IO|\d{1,2})?|V\+)(?:_\d+)?$", re.I)
+_INPUT_NAME = re.compile(r"^(?:[1-8]?[A-DGJKST][1-8]?|IN[1-8]?[+-]|IN[1-8][+-]?|IN[PN]|"
+                         r"(?:[1-8]|N|~)?(?:EN|UVLO|OVLO|MR|SET|OE|PRE|CLR|CLK|LE|RST|RESET|SHDN|STBY|CE|CS|SEL|MODE|DIR|ADDR|A[0-3])[1-8]?(?:N|_N|\+|-)?)$", re.I)
+
+
+def fed_pads(pins, names):
+    """The pads of one IC on one rail without its tied-off inputs: an input tied high shares the net but draws no supply current, so
+    a bypass capacitor beside it serves nothing. Only pads whose name says "input" are left out, and only while a pad with a
+    supply's name stays; an unknown name stays a possible supply pin."""
+    name = lambda q: str(names.get(str(q["num"])) or "")          # noqa: E731
+    if not any(_SUPPLY_NAME.match(name(q)) for q in pins):
+        return pins
+    tied = lambda n: bool(n.strip("/")) and all(_INPUT_NAME.match(x) for x in n.strip("/").split("/"))      # noqa: E731  EN/UVLO, /OE; not VIN/EN
+    return [q for q in pins if not tied(name(q))]
+
+
+def _is_bypass(part):
+    return part["n_pads"] == 2 and cap_uf(part.get("value")) is not None and any(NC.is_ground(q["net"] or "") for q in part["pads"])
+
+
 def _supply_pads(ic, pins, spec, facts, mpn_map):
     """(pads, kind): the IC's pads on a rail that its `supply_pins` fact names -> kind "supply". No fact, or none of
-    these pads is named (an unlisted supply pin stays graded) -> every pad, kind "unlisted"."""
+    these pads is named (an unlisted supply pin stays graded) -> every pad that is not a tied-off input by its name
+    (fed_pads), kind "unlisted"."""
     from . import elec as EL
     comp = next((c for c in (spec or {}).get("components", []) or [] if isinstance(c, dict) and c.get("ref") == ic), None)
     sp = set(((facts or {}).get(EL._mpn(comp, mpn_map)) or {}).get("supply_pins") or []) if comp else set()
     keep = [q for q in pins if sp & set(EL._names(comp, q["num"]))] if sp else []
-    return (keep, "supply") if keep else (pins, "unlisted")
+    if keep:
+        return keep, "supply"
+    return fed_pads(pins, NC.pin_names({"components": [comp]}).get(ic, {}) if comp else {}), "unlisted"
 
 
 def pin_demand(B, cons=None, spec=None, own=None, facts=None, mpn_map=None):
@@ -553,9 +577,16 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
     if facts is None:
         facts, mpn_map = PB.facts_for(cons, spec)          # once per build (cached per manifest), never per part
     by, pads = defaultdict(list), NC.net_pads(B)
+    names = NC.pin_names(spec)
+    fed = lambda ic, net: fed_pads([q for q in pads[net] if q["ref"] == ic], names.get(ic, {}))       # noqa: E731
     for ref, o in own.items():
         part = parts[ref]
         sp = next(p for p in part["pads"] if p["num"] == o["via"])
+        bypass = ref.startswith("C") and _is_bypass(part)
+        if bypass and o["how"] != "explicit":
+            live = fed(o["ic"], o["net"])
+            if live and o["pad"] not in {q["num"] for q in live}:           # the nearest pad was a tied-off input
+                o["pad"] = min(live, key=lambda q: math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]))["num"]
         pin = next(p for p in parts[o["ic"]]["pads"] if p["num"] == o["pad"])
         info = cls.get(o["net"])
         row = PB.support_row(B, cons, spec, ref, o["net"], info, facts=facts, mpn_map=mpn_map)    # default limit (no served pin yet)
@@ -570,7 +601,8 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             # part with a decided owner: storage belongs to the regulator or load it was sized for, wherever it sits (a bulk part
             # parked at another IC's pin is a far part, not a served pin; identical bulk parts are re-dealt in _interchange).
             best = min(((math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]), q) for q in pads[o["net"]]
-                        if NC.is_ic(q["ref"], parts[q["ref"]])), key=lambda t: t[0], default=None)
+                        if NC.is_ic(q["ref"], parts[q["ref"]]) and (not bypass or q["num"] in {z["num"] for z in fed(q["ref"], o["net"])})),
+                       key=lambda t: t[0], default=None)
             if best and best[0] <= lim:
                 ic_, pad_, dist, sure, how = best[1]["ref"], best[1]["num"], best[0], True, "near"
             elif (cap_uf(part["value"]) or 0) > BULK_UF and (guess or not planned_bulk):
@@ -588,7 +620,6 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             "source": row["source"], "klass": row["klass"], "edge": bool(row.get("edge")),
             "derived": row.get("derived", "")})
     out = []
-    names = NC.pin_names(spec)
     for ic in sorted(by):
         reg = any(s["cls"] == "switch_node" for s in by[ic])
         for s in by[ic]:
