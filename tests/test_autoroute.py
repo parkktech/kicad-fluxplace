@@ -1769,3 +1769,14 @@ def test_an_rf_net_is_laid_at_its_very_width(tmp_path):
     AR.solve(txt, sol, AR.config(c))
     with open(sol) as f:
         assert {w[7] for w in map(str.split, f) if w[:2] == ["SEG", "A"]} == {"0.2780"}
+
+
+@needs_rust
+def test_twins_with_the_same_ends_do_not_take_the_same_way_for_ever(tmp_path):
+    """Two nets between the same two rows, laid at the same moment by two threads, each took the best way without seeing the other,
+    round after round: on a real board 27 nets stayed in conflict that had all the room they wanted."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    body = "".join(one(f"L{i}", 3, 3 + 0.6 * i, f"N{i}") + one(f"R{i}", 57, 3 + 0.6 * i, f"N{i}") for i in range(40))
+    b = make(tmp_path, body, (60, 30), layers=2)
+    r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 60}}))
+    assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 60
