@@ -760,6 +760,20 @@ def test_a_net_of_kind_f_is_not_laid_and_stands_in_the_way_with_its_own_clearanc
 
 
 @needs_rust
+def test_a_via_keeps_the_clearance_of_a_net_of_kind_f(tmp_path):
+    """The via of another net beside copper of a net of kind F: the clearance that net asks for holds for the via as for the
+    track. A front wall and a back wall of kind F with a slot between them, where the layer must change: 1.2 mm wide on the short
+    way, where a via only fits at its own 0.15 mm, and 2 mm wide further up, where it has the 0.6 mm of the walls on both
+    sides."""
+    walls = [("K1", "H", 10.8, 2.5, 0.4, 5), ("K2", "H", 11.2, 7.5, 0.4, 5), ("K3", "H", 9.2, 2.5, 0.4, 5, "B"), ("K4", "H", 8.8, 7.5, 0.4, 5, "B")]
+    text = two((20, 10), {"A": (0.15, 0.15, 0), "H": (0.3, 0.6, 0)}, [("J1", "A", 4, 2, 1, 1), ("J2", "A", 16, 2, 1, 1, "B")] + walls)
+    r, _, vias = engine(tmp_path, text.replace("NET H S ", "NET H F "))
+    at = [[float(v) for v in ln.split()[2:5]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA A ")]
+    gap = [min(x - (9.4 if y < 5 else 9.0), (10.6 if y < 5 else 11.0) - x) - d / 2 for x, y, d in at]
+    assert clean(r) and vias["A"] == len(at) >= 1 and min(gap) > 0.6 - 1e-4 and all(y > 5 for _, y, _ in at), (r, at, gap)
+
+
+@needs_rust
 def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
     pads = [("J1", "A", 6, 6, 1, 1), ("J2", "A", 34, 6, 1, 1), ("J3", "B", 8, 9, 1, 1), ("J4", "B", 32, 9, 1, 1)]
     r, _, _ = engine(tmp_path, two((40, 30), {"A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads, outline="4 0 0 20 10 40 0 20 30"))

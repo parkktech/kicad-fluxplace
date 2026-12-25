@@ -315,7 +315,7 @@ def export(board, txt, cons):
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
-            "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1)}
+            "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1), "word": word}
 
 
 def _stays(b, z, kept):

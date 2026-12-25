@@ -25,6 +25,12 @@ def _bbox(pts):
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _rowbox(w, at):
+    """The box of the outline in a row; its point count stands at w[at]. A PAD row may go on behind its outline (the angle of
+    its spokes), and that is no coordinate."""
+    return _bbox([float(v) for v in w[at + 1:at + 1 + 2 * int(w[at])]])
+
+
 def _apart(a, b, by=0.0):
     return a[0] > b[2] + by or b[0] > a[2] + by or a[1] > b[3] + by or b[1] > a[3] + by
 
@@ -66,7 +72,7 @@ def _asking(rows, free, box):
     """The free nets with at least two pads or pieces of copper in the box: one alone asks for nothing."""
     n = {}
     for w in (r.split(" ") for r in rows if r.startswith("PAD ")):
-        if w[3] in free and not (box and _apart(_bbox([float(v) for v in w[10:]]), box)):
+        if w[3] in free and not (box and _apart(_rowbox(w, 9), box)):
             n[w[3]] = n.get(w[3], 0) + 1
     return {k for k, v in n.items() if v > 1}
 
@@ -97,14 +103,14 @@ def narrow(rows, free, signal, box=None):
                 return [], "the area lies outside the board"
             w = ["LOOP", AR._poly(cut)]
         elif w[0] == "PAD":
-            bb = _bbox([float(v) for v in w[10:]])
+            bb = _rowbox(w, 9)
             if box and (w[3] not in free or _apart(bb, box)):
                 w[3] = "-"
                 if _apart(bb, grown, FAR_MM):
                     continue
             if w[3] in free and w[1].startswith("@"):
                 w[1] = HEAD + w[1][1:]
-        elif w[0] == "AREA" and box and _apart(_bbox([float(v) for v in w[5:]]), grown):
+        elif w[0] == "AREA" and box and _apart(_rowbox(w, 4), grown):
             continue
         out.append(" ".join(w))
     if box:
@@ -135,7 +141,8 @@ def within(area, pts):
 
 def prepare(board, cons, work, free=None, area=None, rip=False, log=None):
     """Export `board` (read only) for a scoped run: the copper to lay again is left out, every other track and via is copper that
-    stays.  -> {"rows", "free", "ripped": keys, "signal", "skipped": {net: why}} or {"refuse": why}."""
+    stays.  -> {"rows", "free", "ripped": keys, "signal", "skipped": {net: why}, "word": {net: its word in the rows}} or
+    {"refuse": why}."""
     import pcbnew
     from . import gaps as GP, preroute as PR, routediag as RD
     b = pcbnew.LoadBoard(board)
@@ -166,14 +173,14 @@ def prepare(board, cons, work, free=None, area=None, rip=False, log=None):
     skipped.update({n: "hard-locked copper" for n in want & set(r["kept"])})
     with open(txt) as f:
         rows = f.read().splitlines()
-    return {"rows": rows, "free": want - set(skipped), "ripped": ripped, "signal": signal, "skipped": skipped}
+    return {"rows": rows, "free": want - set(skipped), "ripped": ripped, "signal": signal, "skipped": skipped, "word": r["word"]}
 
 def solve(scene, work, cfg, area=None, layers=None, budget_s=None, log=None, tag="scope"):
     """One engine run on the prepared scene. -> the engine's numbers with "items" (the new copper), {"refuse": why}, or None without
     a compiler."""
     txt, sol = os.path.join(work, tag + ".txt"), os.path.join(work, tag + ".sol")
     signal = [n for n in scene["signal"] if layers is None or n in layers]
-    names = {n.replace(" ", "_"): n for n in scene["free"]}
+    names = {scene["word"][n]: n for n in scene["free"]}                # the export's own words: "A B" beside "A_B" are two nets
     rows, why = narrow(scene["rows"], set(names), signal, area)
     if why:
         return {"refuse": why}
