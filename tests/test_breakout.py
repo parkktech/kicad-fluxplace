@@ -315,3 +315,26 @@ def test_a_pin_whose_net_has_no_other_pad_gets_no_lane(tmp_path):
     FO.run(path, {}, None, out, a, None)
     B = RD.load(out)
     assert {s["net"] for s in B["segs"]} and not [q for q in B["segs"] + B["vias"] if q["net"].startswith("B")]
+
+
+def test_claims_that_wait_for_a_question_answer_like_claims_laid_at_every_move(tmp_path):
+    import random
+    cons = {"placement": {"fixed": ["J1"]}}
+    body = conn("J1", 30, 40, locked=True) + conn("J2", 35.5, 40) + _ic("C1", 52.6, 37.5) + _ic("C2", 60, 37.5)
+    B, M, P = _plan(tmp_path, body, cons)
+    P.set_claims({i: list(P.claims_rel.get(i, ())) + [((-1.5, -0.2, 1.5, 0.2), ["F", "B"])] for i in range(P.n)})
+    P.set_keepouts({P.idx[M["of"]["C2"]]: [(-3, -3, 3, 3)]})
+    rng, seen = random.Random(2), set()
+    for _ in range(300):
+        i = rng.choice([i for i in range(P.n) if not P.fixed[i]])
+        if rng.random() < 0.1:
+            P.unplace(i)
+            continue
+        old = P.apply(i, rng.uniform(28, 48), rng.uniform(30, 46), rng.choice((0, 90, 180, 270)))
+        if rng.random() < 0.5:
+            P.restore(i, old)
+        late = [P.claims_ok(j) for j in range(P.n)]
+        P._moved = set(range(P.n))
+        assert late == [P.claims_ok(j) for j in range(P.n)]
+        seen.update(late)
+    assert seen == {True, False}

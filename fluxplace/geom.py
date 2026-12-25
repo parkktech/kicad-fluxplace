@@ -1,5 +1,6 @@
 """Rigid-body geometry on the routediag board model: move/rotate a part (its pads
 and courtyard move with it), rectangle tests, a small spatial hash."""
+import functools
 import math
 from collections import defaultdict
 
@@ -10,6 +11,7 @@ def rot(x, y, deg):
     return BF._rot(x, y, deg)
 
 
+@functools.lru_cache(maxsize=65536)
 def pad_extent(w, h, ang):
     r = math.radians(ang)
     return (abs(w * math.cos(r)) / 2 + abs(h * math.sin(r)) / 2,
@@ -29,11 +31,12 @@ def moved(part, x, y, ang):
     angle `ang`. Pads are copies; the original part is untouched."""
     px, py = part["pos"]
     d = ang - part["angle"]
+    c, s = math.cos(math.radians(d)), math.sin(math.radians(d))         # rot() of every pad, the angle taken once
     pads = []
     for p in part["pads"]:
-        rx, ry = rot(p["x"] - px, p["y"] - py, d)
+        dx, dy = p["x"] - px, p["y"] - py
         q = dict(p)
-        q["x"], q["y"] = x + rx, y + ry
+        q["x"], q["y"] = x + (dx * c + dy * s), y + (-dx * s + dy * c)
         q["angle"] = p.get("angle", 0.0) + d
         q["ex"], q["ey"] = pad_extent(*pad_size(q), q["angle"])
         pads.append(q)
@@ -126,6 +129,7 @@ class Hash:
 
     def __init__(self, cell=5.0):
         self.cell, self.g, self.r = cell, defaultdict(set), {}
+        self.at = {}                                  # key -> the cells it is listed in
 
     def _cells(self, r):
         c = self.cell
@@ -136,12 +140,13 @@ class Hash:
     def add(self, key, rect, side="F"):
         self.remove(key)
         self.r[key] = (rect, side)
-        for c in self._cells(rect):
+        self.at[key] = cells = list(self._cells(rect))
+        for c in cells:
             self.g[c].add(key)
 
     def remove(self, key):
         if key in self.r:
-            for c in self._cells(self.r[key][0]):
+            for c in self.at.pop(key):
                 self.g[c].discard(key)
             del self.r[key]
 
@@ -149,13 +154,12 @@ class Hash:
         g = (rect[0] - gap, rect[1] - gap, rect[2] + gap, rect[3] + gap)
         seen = set()
         for c in self._cells(g):
-            for k in sorted(self.g.get(c, ()), key=str):      # deterministic: no set-order dependence
-                if k in seen or k in ignore:
-                    continue
+            got = [k for k in self.g.get(c, ()) if k not in seen and self.r[k][1] == side and overlap(self.r[k][0], rect, gap) and k not in ignore]
+            if len(got) > 1:
+                got.sort(key=str)                     # deterministic: no set-order dependence
+            for k in got:
                 seen.add(k)
-                r, s = self.r[k]
-                if s == side and overlap(r, rect, gap):
-                    yield k
+                yield k
 
 
 # ---- board outline (Edge.Cuts segments, arcs flattened; even-odd region) -----------------

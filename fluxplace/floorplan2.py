@@ -21,6 +21,7 @@ highest band utilisation per mm of edge), up to `--max-grow` per edge; edge-hugg
 zones grow with the board. Reports the minimal passing size and the first failing reason at every smaller size.
 """
 import argparse
+import functools
 import json
 import math
 import os
@@ -30,15 +31,21 @@ import sys
 import time
 from collections import Counter, defaultdict
 
-import numpy as np
+from . import lazy
+np = lazy.module("numpy", globals(), "np")
 
 from . import geom as GM
 from . import modules as MD
 from . import ratsnest as RN
 from . import blockdef as _BD
 THETA = (0, 90, 180, 270)
-COS4, SIN4 = np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
 CS = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}      # (cos, sin) of KiCad rotation
+
+
+@functools.lru_cache(maxsize=None)
+def quarter_turns():
+    """(cos, sin) of 0, 90, 180, 270 as arrays; a call, not a constant, so that importing this module does not import numpy."""
+    return np.array([1.0, 0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0, -1.0])
 
 
 # ---------------------------------------------------------------- model
@@ -119,6 +126,7 @@ class Plan:
         self.chash = GM.Hash(3.0)
         self.ko_rel, self.khash = {}, GM.Hash(3.0)             # --- module keep-outs (datasheet layout template): rects rel. to the anchor, all layers
         self.bo_rel, self.bhash = {}, GM.Hash(3.0)             # --- breakout (breakout.py): lane regions per module, hashed in world coordinates
+        self._moved, self._laid = set(), {}                    # modules whose claims have to follow; what stands in the three hashes per module
         self.bo_reg = []
         self.bo_w = float((cons.get("floorplan") or {}).get("breakout_weight", 6.0))
         self.bo_apron = float((cons.get("floorplan") or {}).get("breakout_apron_mm", 2.0))
@@ -249,7 +257,8 @@ class Plan:
     def world(self, m, x, y):
         """world coords of rel points (arrays) of module indices m."""
         q = (self.T[m] // 90) % 4
-        c, s = COS4[q], SIN4[q]
+        cos4, sin4 = quarter_turns()
+        c, s = cos4[q], sin4[q]
         return self.X[m] + x * c + y * s, self.Y[m] + (-x * s + y * c)
 
     def cost_parts(self, w_cross=4.0):
@@ -297,8 +306,9 @@ class Plan:
         self.court = None
         if rows and both:                                       # the box of every courtyard at each of the four turns: [part, turn]
             m, x0, y0, x1, y1, f, k = (np.array(v) for v in zip(*rows))
-            ax, ay = np.outer(x0, COS4) + np.outer(y0, SIN4), -np.outer(x0, SIN4) + np.outer(y0, COS4)
-            bx, by = np.outer(x1, COS4) + np.outer(y1, SIN4), -np.outer(x1, SIN4) + np.outer(y1, COS4)
+            cos4, sin4 = quarter_turns()
+            ax, ay = np.outer(x0, cos4) + np.outer(y0, sin4), -np.outer(x0, sin4) + np.outer(y0, cos4)
+            bx, by = np.outer(x1, cos4) + np.outer(y1, sin4), -np.outer(x1, sin4) + np.outer(y1, cos4)
             self.court = (m, np.minimum(ax, bx), np.minimum(ay, by), np.maximum(ax, bx), np.maximum(ay, by), f, k)
 
     def twists(self, nets=None):
@@ -575,16 +585,18 @@ class Plan:
         ax1 = np.where(nx > 0.5, x1 + A, x1)
         ay0 = np.where(ny < -0.5, y0 - A, y0)
         ay1 = np.where(ny > 0.5, y1 + A, y1)
-        pen = 0.0
-        for k in range(len(x0)):
-            arr = self.base[self.bo_sd[k]]
-            i0 = int(math.floor((ax0[k] - self.r0[0]) / self.RES))
-            i1 = int(math.ceil((ax1[k] - self.r0[0]) / self.RES))
-            j0 = int(math.floor((ay0[k] - self.r0[1]) / self.RES))
-            j1 = int(math.ceil((ay1[k] - self.r0[1]) / self.RES))
-            tot = max(1, (i1 - i0) * (j1 - j0))
-            sub = arr[max(0, j0):max(0, min(self.ny, j1)), max(0, i0):max(0, min(self.nx, i1))]
-            pen += 1.0 - (sub.size - float(sub.sum())) / tot
+        cells = lambda v, o, end: (end((v - o) / self.RES)).astype(int)                              # noqa: E731
+        i0, i1 = cells(ax0, self.r0[0], np.floor), cells(ax1, self.r0[0], np.ceil)
+        j0, j1 = cells(ay0, self.r0[1], np.floor), cells(ay1, self.r0[1], np.ceil)
+        tot = np.maximum(1, (i1 - i0) * (j1 - j0))
+        i0, i1, j0, j1 = np.clip(i0, 0, self.nx), np.clip(i1, 0, self.nx), np.clip(j0, 0, self.ny), np.clip(j1, 0, self.ny)
+        i1, j1 = np.maximum(i0, i1), np.maximum(j0, j1)
+        free = (i1 - i0) * (j1 - j0)
+        for sd in set(self.bo_sd):
+            k = np.array([s == sd for s in self.bo_sd])
+            I = self._integral(self.base[sd])
+            free[k] -= (I[j1, i1] - I[j0, i1] - I[j1, i0] + I[j0, i0])[k]
+        pen = sum((1.0 - free / tot).tolist())
         ox = np.maximum(0.0, np.minimum(ax1[:, None], x1[None, :]) - np.maximum(ax0[:, None], x0[None, :]))
         oy = np.maximum(0.0, np.minimum(ay1[:, None], y1[None, :]) - np.maximum(ay0[:, None], y0[None, :]))
         ov = (ox * oy > 1e-9) & (self.bo_m[:, None] != self.bo_m[None, :])
@@ -600,26 +612,24 @@ class Plan:
         return out
 
     def _claims(self, i):
-        for k in range(len(self.claims_rel.get(i, ())) + 8):
-            for sd in ("F", "B"):
-                self.chash.remove((i, k, sd))
-        for k, (rect, sides) in enumerate(self.claims_world(i)):
-            for sd in sides:
-                self.chash.add((i, k, sd), rect, sd)
-        for k in range(len(self.ko_rel.get(i, ())) + 8):
-            self.khash.remove((i, k))
-        for k, rect in enumerate(self.keepouts_world(i)):
-            self.khash.add((i, k), rect, "x")
-        for k in range(len(self.bo_rel.get(i, ())) + 8):
-            for sd in ("F", "B"):
-                self.bhash.remove((i, k, sd))
-        X, Y, th = self.cur[i]
-        for k, (rect, sides) in enumerate(self.bo_rel.get(i, ())):
-            ax, ay = GM.rot(rect[0], rect[1], th)
-            bx, by = GM.rot(rect[2], rect[3], th)
-            w = (X + min(ax, bx), Y + min(ay, by), X + max(ax, bx), Y + max(ay, by))
-            for sd in sides:
-                self.bhash.add((i, k, sd), w, sd)
+        """module i has moved: its claims, keep-outs and breakouts follow when another module next asks for them (most tried poses are
+        given up before that)."""
+        self._moved.add(i)
+
+    def _lay(self, but):
+        """bring the claim hashes to the present poses; those of module `but` are not looked at and can wait."""
+        for i in sorted(self._moved - {but}):
+            self._moved.discard(i)
+            for h, k in self._laid.pop(i, ()):
+                h.remove(k)
+            if self.unplaced(i):
+                continue
+            new = [(self.chash, (i, k, sd), rect, sd) for k, (rect, sides) in enumerate(self.claims_world(i)) for sd in sides]
+            new += [(self.khash, (i, k), rect, "x") for k, rect in enumerate(self.keepouts_world(i))]
+            new += [(self.bhash, (i, k, sd), rect_w(self, i, rect), sd) for k, (rect, sides) in enumerate(self.bo_rel.get(i, ())) for sd in sides]
+            for h, k, rect, sd in new:
+                h.add(k, rect, sd)
+            self._laid[i] = [(h, k) for h, k, _rect, _sd in new]
 
     def legal(self, i):
         """members of module i legal at their current pose (new violations only)."""
@@ -646,6 +656,7 @@ class Plan:
 
     def claims_ok(self, i):
         """module i's fan-out copper (claims) clear of every other module's PADS, and its pads clear of their claims."""
+        self._lay(but=i)
         mem = set(self.mods[i]["members"])
         P = self.B["parts"]
         mine = {(i, k, sd) for k in range(len(self.claims_rel.get(i, ())) + 8) for sd in ("F", "B")}
@@ -779,13 +790,7 @@ class Plan:
         self.L.refresh(r)
 
     def unplace(self, i):
-        old = self.apply(i, 1e5 + 50.0 * i, 1e5, 0)
-        for k in range(len(self.claims_rel.get(i, ())) + 8):
-            for sd in ("F", "B"):
-                self.chash.remove((i, k, sd))
-        for k in range(len(self.ko_rel.get(i, ())) + 8):
-            self.khash.remove((i, k))
-        return old
+        return self.apply(i, 1e5 + 50.0 * i, 1e5, 0)
 
 
 # ---------------------------------------------------------------- constructive + annealing

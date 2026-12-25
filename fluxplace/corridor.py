@@ -11,6 +11,8 @@ plane of its own is not.  `[floorplan] corridor_weight` (default 1.0; 0 = off), 
 those of the pre-route congestion check (`[preroute] signal_layers`, `utilisation`)."""
 import numpy as np
 
+from . import nativeplan as NP
+
 CELL = 2.0
 UTIL = 0.7
 
@@ -82,8 +84,9 @@ class Corridor:
                 xo.append(q - (r - 1) // 2)
                 xw.append(w / r)
         self.xe, self.xo, self.xw = np.array(xe, int), np.array(xo, int), np.array(xw, float)
-        self.bb, self.bx, self.by, self.ba = (np.array(v) for v in blocks) if len(blocks[0]) else (np.zeros(0, int), np.zeros(0), np.zeros(0), np.zeros(0))
+        self.bb, self.bx, self.by, self.ba = (np.array(v, t) for v, t in zip(blocks, (int, float, float, float)))
         self.of = [np.where(self.bb == k)[0] for k in range(net.nbody)]
+        self.of0, self.of_all = np.concatenate([[0], np.cumsum([len(v) for v in self.of], dtype=int)]).astype(int), np.concatenate(self.of + [np.zeros(0, int)])
         self.restart()
 
     def restart(self):
@@ -135,6 +138,10 @@ class Corridor:
 
     def short(self):
         """mm of lane width x cells that does not fit, for the state `net` stands at."""
+        L = NP.lib()
+        if L:
+            self.val = round(NP.corridor(L, self), 6)
+            return self.val
         N = self.net
         rows = self._rows()
         if self.cells is None:

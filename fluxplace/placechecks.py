@@ -3,6 +3,7 @@ Pure text (routediag model). Findings use preroute's shape."""
 import fnmatch
 import math
 import re
+from collections import Counter
 
 from . import geom as GM
 from . import netclass as NC
@@ -41,8 +42,11 @@ def _loose(B, pads, sdead, vdead):
     for i, v in enumerate(vias):
         if i not in vdead:
             by_v.setdefault(v["net"], []).append(i)
+    ends_at = Counter((s["net"], *p) for i, s in enumerate(segs) if i not in sdead for p in {tuple(s["a"][:2]), tuple(s["b"][:2])})
 
     def anchored(net, x, y, w, skip_seg=None, skip_via=None):
+        if ends_at[(net, x, y)] > (skip_seg is not None):            # another track of the net ends exactly here: most ends stop at this
+            return True
         tol = w / 2 + 0.02
         if any(_pad_hit(p, x, y, tol) for p in pads.get(net, ())):
             return True

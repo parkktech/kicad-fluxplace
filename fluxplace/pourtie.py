@@ -14,11 +14,12 @@ import json
 import math
 import os
 
-import pcbnew
+from . import lazy
+pcbnew = lazy.module("pcbnew", globals())
 
 from . import planes as PL
 
-TOL = pcbnew.FromMM(0.02)
+TOL = 20_000         # 0.02 mm in board units; a literal so that importing this module does not import pcbnew
 
 
 try:

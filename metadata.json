@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.31.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "A whole board is routed in memory by a native engine and judged by KiCad; supply widths follow the current and are measured on the real copper; planning searches run in Rust."
+    },
+    {
       "version": "0.30.0",
       "status": "development",
       "kicad_version": "10.0",

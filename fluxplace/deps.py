@@ -18,12 +18,15 @@ subprocess.
 """
 
 import glob
+import hashlib
+import importlib
 import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 # --------------------------------------------------------------------------
 # The registry.
@@ -73,7 +76,7 @@ REQUIREMENTS = [
          hint="Ships WITH KiCad %d.%d — it is not on PyPI. Install KiCad, then run "
               "fluxplace with the interpreter that can see it (on Linux that is "
               "usually /usr/bin/python3, NOT a conda or pyenv python)." % KICAD_MIN),
-    dict(key="numpy", kind="python", module="numpy", tier="core",
+    dict(key="numpy", kind="python", module="numpy", tier="core", load=True,
          label="numpy", why="quadratic placement solve and geometry",
          pip="numpy", apt="python3-numpy"),
     dict(key="kicad-cli", kind="binary", binary="kicad-cli", tier="core",
@@ -175,6 +178,15 @@ def _has_module(name):
         return False
 
 
+def _load_fault(name):
+    """Why an installed module does not load, or None. For modules cheap enough to load."""
+    try:
+        importlib.import_module(name)
+    except Exception as e:                                          # noqa: BLE001 - whatever a broken install raises
+        return "%s: %s" % (type(e).__name__, (str(e).strip().splitlines() or [""])[0][:200])
+    return None
+
+
 def find_freerouting():
     """Return the explicitly selected jar, else the highest installed version."""
     for key in ("FLUXPLACE_FREEROUTING_JAR", "FREEROUTING_JAR"):
@@ -192,6 +204,53 @@ def find_freerouting():
     return max(candidates, key=version) if candidates else None
 
 
+def _is_the_program(exe):
+    """This file is kicad-cli itself. A wrapper script, or the launcher a snap links every command to, stays the same file when the
+    KiCad behind it changes."""
+    if not os.path.basename(os.path.realpath(exe)).startswith("kicad-cli"):
+        return False
+    with open(exe, "rb") as fh:
+        return fh.read(4) == b"\x7fELF"
+
+
+def _version_note(exe):
+    """Where the version of this exact kicad-cli file is remembered."""
+    st = os.stat(exe)
+    base = os.environ.get("FLUXPLACE_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "fluxplace")
+    key = hashlib.sha1(repr((os.path.realpath(exe), st.st_mtime_ns, st.st_ctime_ns, st.st_size)).encode()).hexdigest()[:12]
+    return os.path.join(base, f"kicad-cli-{key}.version")
+
+
+def known_kicad_cli_version(binary="kicad-cli"):
+    """kicad_cli_version(), asked once per installed file: starting kicad-cli costs more than the rest of an MCP start."""
+    exe = shutil.which(binary)
+    try:
+        if not exe or not _is_the_program(exe):
+            return kicad_cli_version(binary)
+        note = _version_note(exe)
+    except OSError:
+        return kicad_cli_version(binary)
+    try:
+        with open(note) as fh:
+            major, minor = fh.read().split()
+        return int(major), int(minor)
+    except (OSError, ValueError):
+        pass
+    ver = kicad_cli_version(binary)
+    st = os.stat(exe)
+    settled = time.time() - max(st.st_mtime, st.st_ctime) > 2      # a file written this moment may change again within the clock's tick
+    if ver and settled and _version_note(exe) == note:             # still the file that answered
+        try:
+            os.makedirs(os.path.dirname(note), exist_ok=True)
+            tmp = f"{note}.{os.getpid()}"
+            with open(tmp, "w") as fh:
+                fh.write("%d %d" % ver)
+            os.replace(tmp, note)
+        except OSError:
+            pass
+    return ver
+
+
 def kicad_cli_version(binary="kicad-cli"):
     """(major, minor) of the kicad-cli on PATH, or None."""
     exe = shutil.which(binary)
@@ -207,7 +266,7 @@ def kicad_cli_version(binary="kicad-cli"):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def check_one(req):
+def check_one(req, cli_version=None):
     """-> dict(key, label, tier, ok, detail, fixable)."""
     kind, ok, detail = req["kind"], False, ""
 
@@ -215,13 +274,16 @@ def check_one(req):
         ok = _has_module(req["module"])
         detail = "" if ok else "module %r not importable by %s" % (
             req["module"], sys.executable)
+        fault = _load_fault(req["module"]) if ok and req.get("load") else None
+        if fault:
+            ok, detail = False, "installed but does not load in %s: %s" % (sys.executable, fault)
 
     elif kind == "binary":
         path = shutil.which(req["binary"])
         ok = path is not None
         detail = path or "not on PATH"
         if ok and req["key"] == "kicad-cli":
-            ver = kicad_cli_version(req["binary"])
+            ver = (cli_version or kicad_cli_version)(req["binary"])
             if ver:
                 detail += "  (v%d.%d)" % ver
                 if ver < KICAD_MIN:
@@ -288,7 +350,9 @@ def pip_installable(results=None):
 
 
 def blocking(results=None):
-    """Core misses — the suite genuinely cannot run."""
+    """Core misses — the suite genuinely cannot run. Without results only the core rows are checked."""
+    if results is None:
+        results = [check_one(r, known_kicad_cli_version) for r in REQUIREMENTS if r["tier"] == "core"]
     return missing(results, tiers=("core",))
 
 

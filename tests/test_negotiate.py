@@ -145,8 +145,11 @@ def test_no_part_may_move_but_time_to_move_parts_is_given(tmp_path, wall, left):
     body = PG.two("R1", 3, 5, "A", "", court=COURT, locked=True) + PG.two("R2", 11, 5, "A", "", court=COURT, locked=True)
     body += "".join(wall.format(y) for y in ("F.Cu", "B.Cu"))
     t = time.monotonic()
-    r, _ = run(make(tmp_path, body), tmp_path, cfg(move=["*"], route_s=2, move_s=60, polish_s=60))
+    said = []
+    r = NG.repair(make(tmp_path, body), str(tmp_path / "out.kicad_pcb"), cfg(move=["*"], route_s=2, move_s=60, polish_s=60), str(tmp_path), log=said.append)
     assert r["status"] == ("conflicts left" if left else "ran") and time.monotonic() - t < 40
+    tries = [int(ln.split(" evals ")[1].split()[0]) for ln in said if ln.startswith("negotiate: move ")]
+    assert not left or tries == [0]                             # walled in on every layer: given up at once, however slow the machine
 
 
 @needs_cxx

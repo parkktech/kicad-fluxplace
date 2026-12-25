@@ -28,6 +28,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import procs as _procs
+from .hostlane import lane as _lane
 from .redact import urlopen as _redact_urlopen, redact as _redact, setting as _redact_setting, asks as _asks, HostSkipped
 
 from .models import credentials
@@ -405,12 +407,9 @@ def cache_home(cache_dir=None):
 
 
 def write_json(path, obj, indent=None):
-    """Atomic: a temp file in the same directory, then os.replace; a failure is silent (a cache is never worth a crash)."""
+    """procs.write_json, but a failure is silent (a cache is never worth a crash)."""
     try:
-        tmp = f"{path}.tmp{os.getpid()}"
-        with open(tmp, "w") as fh:
-            json.dump(obj, fh, indent=indent)
-        os.replace(tmp, path)
+        _procs.write_json(path, obj, indent=indent)
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -800,73 +799,74 @@ def preflight(board_path, mpn_map=None, need=10, strict=False, refresh=False,
 _DS_TIMEOUT = 20
 
 
-def datasheet_urls_by_source(mpn, creds):
-    """[(source, url)] every datasheet URL the distributor APIs offer for an MPN, DigiKey first
-    then Mouser (they often point at different hosts, and one host's bot
-    wall is the other's plain PDF)."""
-    import json as _json
-    import urllib.request
-    out = []
-    if "DIGIKEY_CLIENT_ID" in creds:
-        try:
-            tok = _dk_token(creds)
-            body = _json.dumps({"Keywords": _search_term(mpn), "Limit": 5}).encode()
-            req = urllib.request.Request(
-                "https://api.digikey.com/products/v4/search/keyword", data=body,
-                headers={"Authorization": "Bearer " + tok,
-                         "X-DIGIKEY-Client-Id": creds["DIGIKEY_CLIENT_ID"],
-                         "Content-Type": "application/json"})
-            with _urlopen(req, timeout=30) as r:
-                data = _json.load(r)
-            for p in data.get("Products", []) or []:
-                if _same_part(p.get("ManufacturerProductNumber") or "", mpn)[0] and p.get("DatasheetUrl"):
-                    out.append(("digikey", p["DatasheetUrl"]))
-        except Exception:
-            pass
-    if "MOUSER_API_KEY" in creds:
-        try:
-            body = _json.dumps({"SearchByPartRequest": {
-                "mouserPartNumber": mpn, "partSearchOptions": "Exact"}}).encode()
-            req = urllib.request.Request(
-                "https://api.mouser.com/api/v1/search/partnumber?apiKey="
-                + creds["MOUSER_API_KEY"], data=body,
-                headers={"Content-Type": "application/json"})
-            with _urlopen(req, timeout=30) as r:
-                data = _json.load(r)
-            for p in ((data.get("SearchResults") or {}).get("Parts") or []):
-                if _same_part(p.get("ManufacturerPartNumber") or "", mpn)[0] and p.get("DataSheetUrl"):
-                    out.append(("mouser", p["DataSheetUrl"]))
-        except Exception:
-            pass
+def _dk_datasheets(mpn, creds):
+    body = json.dumps({"Keywords": _search_term(mpn), "Limit": 5}).encode()
+    with _lane("https://api.digikey.com", _DK_MIN_INTERVAL, _last_dk):
+        req = urllib.request.Request(
+            "https://api.digikey.com/products/v4/search/keyword", data=body,
+            headers={"Authorization": "Bearer " + _dk_token(creds),
+                     "X-DIGIKEY-Client-Id": creds["DIGIKEY_CLIENT_ID"],
+                     "Content-Type": "application/json"})
+        with _urlopen(req, timeout=30) as r:
+            data = json.load(r)
+    return [p["DatasheetUrl"] for p in data.get("Products", []) or []
+            if _same_part(p.get("ManufacturerProductNumber") or "", mpn)[0] and p.get("DatasheetUrl")]
+
+
+def _mouser_datasheets(mpn, creds):
+    body = json.dumps({"SearchByPartRequest": {
+        "mouserPartNumber": mpn, "partSearchOptions": "Exact"}}).encode()
+    req = urllib.request.Request(
+        "https://api.mouser.com/api/v1/search/partnumber?apiKey="
+        + creds["MOUSER_API_KEY"], data=body,
+        headers={"Content-Type": "application/json"})
+    with _lane("https://api.mouser.com", _MOUSER_MIN_INTERVAL, _last_mouser), _urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    return [p["DataSheetUrl"] for p in ((data.get("SearchResults") or {}).get("Parts") or [])
+            if _same_part(p.get("ManufacturerPartNumber") or "", mpn)[0] and p.get("DataSheetUrl")]
+
+
+def _nexar_datasheets(mpn, creds):
+    from . import nexar as NX
+    return [u for u in [NX.datasheet_url(mpn, creds) if NX.available(creds) else None] if u]
+
+
+def _lcsc_datasheets(mpn, creds):
+    from . import lcsc as L
+    row = L.lookup(mpn)
+    return [row["datasheet"]] if row and row.get("datasheet") else []
+
+
+def offered_datasheets(mpn, creds):
+    """Yield (source, url) for every datasheet URL the distributor APIs offer for an MPN, DigiKey first then Mouser (they often
+    point at different hosts, and one host's bot wall is the other's plain PDF). A distributor is asked when the caller comes to
+    it: whose first URL serves the document never waits for the next one."""
+    asked = [("digikey", _dk_datasheets)] * ("DIGIKEY_CLIENT_ID" in creds) + [("mouser", _mouser_datasheets)] * ("MOUSER_API_KEY" in creds)
     # Nexar only when the two distributors offer nothing: the evaluation plan
-    # meters PART LOOKUPS (10/day measured), so every call must earn its keep
-    if not out:
+    # meters PART LOOKUPS (10/day measured), so every call must earn its keep.
+    # LCSC's copy (JLCPCB parts API) last.
+    seen = set()
+    for src, ask, last_resort in [(*x, False) for x in asked] + [("nexar", _nexar_datasheets, True), ("lcsc", _lcsc_datasheets, True)]:
+        if last_resort and seen:
+            return
         try:
-            from . import nexar as NX
-            if NX.available(creds):
-                u = NX.datasheet_url(mpn, creds)
-                if u:
-                    out.append(("nexar", u))
-        except Exception:
-            pass
-    if not out:                 # LCSC's copy (JLCPCB parts API), last
-        try:
-            from . import lcsc as L
-            row = L.lookup(mpn)
-            if row and row.get("datasheet"):
-                out.append(("lcsc", row["datasheet"]))
-        except Exception:
-            pass
-    seen, uniq = set(), []
-    for src, u in out:
-        if u not in seen:
-            seen.add(u); uniq.append((src, u))
-    return uniq
+            urls = ask(mpn, creds)
+        except Exception:                       # noqa: BLE001 - a distributor that fails offers nothing
+            continue
+        for u in urls:
+            if u not in seen:
+                seen.add(u)
+                yield src, u
+
+
+def datasheet_urls_by_source(mpn, creds):
+    """[(source, url)]: all of offered_datasheets, every distributor asked."""
+    return list(offered_datasheets(mpn, creds))
 
 
 def datasheet_urls(mpn, creds):
-    """The URLs of datasheet_urls_by_source, without the source names."""
-    return [u for _s, u in datasheet_urls_by_source(mpn, creds)]
+    """The URLs of offered_datasheets, without the source names; asked for one by one."""
+    return (u for _s, u in offered_datasheets(mpn, creds))
 
 
 def datasheet_url(mpn, creds):
