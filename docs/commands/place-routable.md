@@ -40,7 +40,11 @@ only `clean` when that check finds nothing. Figures per start (`judged[].plan` o
 tournament): `jammed` (cells two nets take), `open` (pads not reached), `close` (vias of one net too near each other), `exact`, `vias`,
 `length_mm`, `rounds`, `work`, `stop`, `hot` (x, y, weight: where the faults are). The same input gives the same plan with any number of
 threads. The plan changes no placement (unless `jam` is set, below) and does not decide a tournament. The time limit of a run, which only
-guards against an overloaded machine, ends its plans too; `stop` then says `the time limit of the run struck`. Measured on 96 placements of 64 and 150 synthetic parts, each also
+guards against an overloaded machine, ends its plans too; `stop` then says `the time limit of the run struck`. Both limits are read cell by
+cell inside the search for a trace, so no plan does more work than it may, however large the board. The engine writes every start's
+placement before it lays the first trace: when it is ended during the plan (killed, out of memory), `solve` returns the placements without
+`plan`, and the record carries `unplanned` with the reason. A board whose grid would have more than 12 million cells is not planned;
+the record then carries `no_plan`. `plan = "yes"` counts as `true`; any other word is refused by name. Measured on 96 placements of 64 and 150 synthetic parts, each also
 routed: its length follows the routed length as well as the wire estimate does, its vias are about 1.3 times the router's, and as the rank
 for the finalists it found the best routed placement less often than wire length and crossings do (2 of 6 groups against 4 of 6 with four
 finalists). 6 of the 96 plans had a fault where the router had none: the plan lays traces only on its grid, so a fault in it is a place to

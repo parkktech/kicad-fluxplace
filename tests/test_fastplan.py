@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
@@ -140,3 +142,60 @@ def test_the_hard_stop_of_a_run_also_ends_its_plan_and_says_so(tmp_path):
     assert run.returncode == 0 and " cut 1 " in run.stdout and len(plan) == 1, run.stdout
     fig = dict(zip(F.PLAN, plan[0][2:]))
     assert F.STOPS[int(plan[0][-1])] == "the time limit of the run struck" and int(fig["rounds"]) <= 1 and int(fig["loops"]) == 0, fig
+
+
+@needs_rust
+def test_the_work_a_plan_may_do_is_counted_inside_a_round(tmp_path):
+    """The limit was read after a whole round over every net: on a large board one round was many times the budget, and a run
+    with `plan = 1` laid traces for a minute.  It is read cell by cell: no plan does more work than it may."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    for work in (1, 5000):
+        cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": work})
+        s = planned(B, cons, tmp_path, (2,), tag=f"w{work}")[0]
+        assert s["plan"]["work"] <= work and s["plan"]["stop"] == "the work it may do is used" and s["plan"]["open"] > 0, s["plan"]
+        assert len(s["at"]) == 39                                       # every part that may move: 40 less the locked U1
+
+
+@needs_rust
+def test_a_plan_that_is_ended_from_outside_does_not_take_the_placements_with_it(tmp_path, monkeypatch):
+    """The engine wrote its file once, after the last trace: killed in the plan (time, memory), the whole search was lost and the
+    step kept the old board.  Every start is on file before the first trace is laid; `solve` returns them and says what happened."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    cons = cons_of(fast={"seconds": 0.2, "threads": 2, "plan": 2_000_000_000, "jam": 50})
+    whole = planned(B, cons_of(fast={"seconds": 0.2, "threads": 2}), tmp_path, (2, 2, 3), tag="whole")
+
+    class Killed(subprocess.Popen):
+        """The engine, killed as soon as it says that the placements are written."""
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            pipe = self.stdout
+
+            def lines():
+                for line in pipe:
+                    if line.startswith("placed "):
+                        self.kill()
+                    yield line
+            self.stdout = lines()
+
+    monkeypatch.setattr(F.subprocess, "Popen", Killed)
+    said = []
+    t, refs = F.export(B, cons, starts=[(k, 1.0, 0.0, 1.0) for k in (2, 2, 3)])
+    sols, res = F.solve(t, refs, F.config(cons), str(tmp_path), log=said.append, tag="killed")
+    assert "ended while it laid the traces" in res["unplanned"] and any("ended while it laid" in ln for ln in said), (res, said)
+    assert all("plan" not in s for s in sols) and [s["at"] for s in sols] == [s["at"] for s in whole]
+
+
+def test_plan_takes_a_word_for_true_and_names_a_wrong_one():
+    assert (F.plan_work({"plan": "yes"}, 10), F.plan_work({"plan": "off"}, 10), F.plan_work({"plan": "700"}, 10)) == (10 * F.PLAN_WORK, 0, 700)
+    with pytest.raises(ValueError, match=r"\[flow.fastplace\] plan"):
+        F.plan_work({"plan": "maybe"}, 10)
+
+
+@needs_rust
+def test_a_board_too_large_for_the_planner_says_so(tmp_path):
+    """Above 12 million cells the planner laid nothing and said nothing."""
+    B = RD.load(g.board(tmp_path, chip("R1", 5, 5, "A", "B") + chip("R2", 9, 5, "A", "B"), outline=(0, 0, 1500, 1500)))
+    cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": 1000})
+    t, refs = F.export(B, cons, starts=[(0, 1.0, 0.0, 1.0)])
+    sols, res = F.solve(t, refs, F.config(cons), str(tmp_path))
+    assert "plan" not in sols[0] and res["no_plan"].startswith("no plan: a grid of one track pitch has") and "more than the 12000000" in res["no_plan"], res

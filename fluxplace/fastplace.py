@@ -549,6 +549,8 @@ STOPS = ("clean", "no fewer faults for the rounds it may wait", "the work it may
          "clean on the grid, but the exact check faults a trace or a via", "the time limit of the run struck")
 
 
+WORDS = {"yes": True, "true": True, "on": True, "no": False, "false": False, "off": False, "": False}
+
 NEAT = ("parts", "on_a_line", "in_a_row", "blocks", "alike", "moved")                # the figures of neatness of a start, see `solve`
 
 
@@ -566,6 +568,11 @@ def threads(cfg):
 def plan_work(cfg, parts):
     """`plan` of `[flow.fastplace]`: true = the usual budget for this many parts, a number = that many cells, nothing = no plan."""
     v = cfg.get("plan")
+    if isinstance(v, str):                                              # "yes" for true is a slip of the pen, not a reason to lose a run
+        word = v.strip().lower()
+        if word not in WORDS and not word.isdigit():
+            raise ValueError(f'[flow.fastplace] plan = "{v}": true, false or a number of cells')
+        v = WORDS.get(word, word)
     return PLAN_WORK * parts if v is True else max(0, int(v or 0))
 
 
@@ -583,13 +590,17 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
     to `export` with the same or a slightly moved placement (`laid=`), the next plan begins from them.  With `jam` (rounds) the
     parts where a plan has faults are moved apart and the plan is laid again, as long as that leaves fewer faults.
     Every start carries `neat` (NEAT): of its `parts`, how many stand `on_a_line` with a neighbour and `in_a_row` of like parts, of the
-    `blocks` of circuits that repeat how many are placed `alike`, and how many parts the pass for neatness `moved` (`tidy`)."""
+    `blocks` of circuits that repeat how many are placed `alike`, and how many parts the pass for neatness `moved` (`tidy`).
+    The engine writes every start's placement before it lays a trace.  When it ends during the plan (killed, out of memory), the
+    placements are returned without `plan` and the totals carry `unplanned`: why; `no_plan` when the planner could not take the board."""
     exe = binary()
     if exe is None:
         raise RuntimeError("no Rust compiler")
     txt, sol = os.path.join(workdir, tag + ".txt"), os.path.join(workdir, tag + ".sol")
     with open(txt, "w") as fh:
         fh.write(text)
+    if os.path.exists(sol):
+        os.remove(sol)                                                 # what is read below is this run's file
     starts, n = text.count("\nSTART ") or max(1, int(cfg.get("starts", 8))), threads(cfg)
     secs = float(cfg.get("seconds", 20))
     cap = (60 + 6 * secs * -(-starts // n)) * (2 if tidy(cfg) >= 0 else 1)   # only for a machine that is badly overloaded; neatness may search twice
@@ -598,20 +609,30 @@ def solve(text, refs, cfg, workdir, log=None, tag="fastplace"):
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=lambda: os.nice(19))
     stop = threading.Timer(cap + 60, p.kill)
     stop.start()
-    res, last = {}, ""
+    res, last, placed, none = {}, "", {}, None
     try:
         for line in p.stdout:
             last = line.strip() or last
-            if line.startswith("result "):
+            if line.startswith(("result ", "placed ")):
                 w = line.split()[1:]
-                res = {k: float(v) for k, v in zip(w[::2], w[1::2])}
-            elif log:
+                got = {k: float(v) for k, v in zip(w[::2], w[1::2])}
+                res, placed = (got, placed) if line.startswith("result ") else (res, got)
+                continue
+            if line.startswith("no plan:"):
+                none = line.strip()
+            if log:
                 log("fastplace: " + line.rstrip())
         code = p.wait()
     finally:
         stop.cancel()
-    if code or not res:
+    if (code or not res) and placed and os.path.exists(sol):            # ended while it laid traces: the search is on file
+        res = dict(placed, unplanned=f"the engine ended while it laid the traces (exit {code}): the placements are kept without a plan")
+        if log:
+            log("fastplace: " + res["unplanned"])
+    elif code or not res:
         raise RuntimeError(f"the engine stopped (exit {code}): {last[:200]}")
+    if none:
+        res["no_plan"] = none
     sols = []
     with open(sol) as fh:
         for line in fh:
@@ -846,6 +867,7 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         text, refs = export(B, cons, spec, fixed)
         sols, res = solve(text, refs, cfg, wd, log)
         rec.update(movable=int(res["movable"]), search_s=round(time.time() - t0, 1), repeatable=not res.get("cut"))
+        rec.update({k: res[k] for k in ("unplanned", "no_plan") if res.get(k)})
         if not sols:
             return dict(rec, status="not applicable", why="no part may move")
         if cfg.get("smallest"):

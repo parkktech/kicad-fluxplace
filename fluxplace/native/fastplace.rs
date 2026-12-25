@@ -1883,6 +1883,17 @@ impl Figures {
     }
 }
 
+const GRID_MAX: usize = 12_000_000; // cells of the grid on all layers: above it the planner lays nothing (and `main` says so)
+
+/// The planner's grid on a board: its pitch (one track and one clearance) and its cells along x, along y and its layers.
+fn grid(b: &Board, w: &Wire) -> (f64, usize, usize, usize) {
+    let p = w.track + w.gap;
+    if p <= 0.0 {
+        return (p, 0, 0, 0);
+    }
+    (p, ((b.bbox[2] - b.bbox[0]) / p).ceil().max(1.0) as usize, ((b.bbox[3] - b.bbox[1]) / p).ceil().max(1.0) as usize, (b.layers as usize).max(1))
+}
+
 struct Planner<'a> {
     b: &'a Board,
     w: Wire,
@@ -1909,6 +1920,9 @@ struct Planner<'a> {
     heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, u32)>,
     jam: usize,
     work: usize,
+    limit: usize, // the work this plan may do; a search that reaches it ends without a trace
+    end: Instant, // the hard stop of the whole run
+    out: u8,      // 0, or why the searches have ended: SPENT or STRUCK
     pf: f32,
 }
 
@@ -1916,10 +1930,8 @@ impl<'a> Planner<'a> {
     /// None when the input has no PLAN record or the board is too large for a grid of one track pitch.
     fn new(b: &'a Board) -> Option<Planner<'a>> {
         let w = b.wire?;
-        let p = w.track + w.gap;
-        let (gx, gy) = (((b.bbox[2] - b.bbox[0]) / p).ceil().max(1.0) as usize, ((b.bbox[3] - b.bbox[1]) / p).ceil().max(1.0) as usize);
-        let nl = (b.layers as usize).max(1);
-        if p <= 0.0 || gx * gy * nl > 12_000_000 {
+        let (p, gx, gy, nl) = grid(b, &w);
+        if p <= 0.0 || gx * gy * nl > GRID_MAX {
             return None;
         }
         let cells = |width: f64| ((width / 2.0 + w.gap + w.track / 2.0) / p - 1e-9).ceil() as i32 - 1;
@@ -1963,6 +1975,9 @@ impl<'a> Planner<'a> {
             heap: Default::default(),
             jam: 0,
             work: 0,
+            limit: usize::MAX,
+            end: Instant::now(),
+            out: 0,
             pf: 0.5,
         })
     }
@@ -2169,6 +2184,16 @@ impl<'a> Planner<'a> {
             if n == sink || (goal.is_some() && self.aim[n as usize] == self.aims) {
                 end = Some(n);
                 break;
+            }
+            // the limits are read here, cell by cell: one round over all nets of a large board is more than a whole budget
+            if self.out == 0 && self.work >= self.limit {
+                self.out = SPENT;
+            }
+            if self.out == 0 && self.work % 4096 == 0 && Instant::now() > self.end {
+                self.out = STRUCK;
+            }
+            if self.out != 0 {
+                return None;
             }
             self.work += 1;
             let (l, x, y) = self.at(n);
@@ -2421,7 +2446,7 @@ impl<'a> Planner<'a> {
     /// and lies on free cells is kept, and only the rest is laid new.  The traces of the best round stay in `self.laid`.
     fn lay(&mut self, s: &State, old: Option<Vec<Laid>>, budget: usize, patience: usize, end: Instant) -> Figures {
         self.field(s);
-        self.work = 0;
+        (self.work, self.limit, self.end, self.out) = (0, budget, end, 0);
         self.pf = if old.is_some() { 3.0 } else { 0.5 };
         let span = |j: &Job| {
             let r = j.pads.iter().map(|&k| s.pad[k]).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, (x, y)| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]);
@@ -2452,6 +2477,9 @@ impl<'a> Planner<'a> {
         let stop = loop {
             let shared = |t: &Laid| t.cells.iter().any(|&n| self.occ[n as usize] > 1);
             let mut bad: Vec<usize> = order.iter().copied().filter(|&j| shared(&self.laid[j]) || (round % 8 == 7 && !self.laid[j].missed.is_empty())).collect();
+            if self.out != 0 {
+                break self.out; // a limit struck while the traces were laid: the best round so far is the plan
+            }
             if bad.is_empty() || best.0.faults() == 0 {
                 break if best.0.faults() == 0 { CLEAN } else { WALLED };
             }
@@ -2479,14 +2507,11 @@ impl<'a> Planner<'a> {
             if now.faults() < best.0.faults() {
                 (best, last) = ((now, self.laid.clone()), round);
             }
+            if self.out != 0 {
+                break self.out;
+            }
             if round - last >= patience || round >= ROUNDS {
                 break STALE;
-            }
-            if self.work > budget {
-                break SPENT;
-            }
-            if Instant::now() > end {
-                break STRUCK;
             }
         };
         self.laid = best.1;
@@ -3212,6 +3237,18 @@ struct Result {
     tied: Option<(f64, f64, bool)>, // the price without and with the circuits that repeat as one arrangement, and whether that was kept
 }
 
+impl Result {
+    /// Takes the figures of the placement `s`.
+    fn read(&mut self, s: &mut State) {
+        let b = s.b;
+        self.cost = s.full();
+        self.pose = s.pose.clone();
+        self.crossings = s.crossings();
+        self.wire = (0..b.nets.len()).filter(|&k| b.nets[k].weight > 0.0).map(|k| s.length(k)).sum();
+        self.neat = neat(s);
+    }
+}
+
 /// The price of a rule violation at the part `f` of a search.
 fn fine(f: f64) -> f64 {
     4.0 * 20f64.powf(f)
@@ -3336,7 +3373,7 @@ fn unjam<'a>(b: &'a Board, mut s: State<'a>, p: &mut Planner, mut fig: Figures, 
 /// One start: start 0 improves the input, the others leave it warm (odd) or scattered over the board (even); a START record
 /// names its own beginning, the spring start among them.
 #[allow(clippy::too_many_arguments)]
-fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: usize, jams: usize, give: f64) -> Result {
+fn anneal<'a>(b: &'a Board, start: usize, moves: usize, seed: u64, end: Instant, give: f64) -> (Result, State<'a>) {
     let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(start as u64));
     let mut pose: Vec<Pose> = b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect();
     let (w, h) = (b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
@@ -3394,20 +3431,53 @@ fn anneal(b: &Board, start: usize, moves: usize, seed: u64, end: Instant, work: 
         }
     }
     let moved = if give >= 0.0 { tidy(&mut s, give) } else { 0 };
-    let mut plan = None;
-    if let Some(mut p) = if work > 0 { Planner::new(b) } else { None } {
-        let old = (!b.laid.is_empty()).then(|| {
-            p.field(&s);
-            p.saved()
-        });
-        let fig = p.lay(&s, old, work, 100, end);
-        let mut rng = Rng::new(seed.wrapping_mul(7_368_787).wrapping_add(start as u64)); // its own stream: the search before it is the same with and without
-        let (left, fig) = unjam(b, s, &mut p, fig, &mut rng, jams, work, last, end);
-        (s, plan) = (left, Some(Figures { laid: p.drawn(), ..fig }));
+    let mut r = Result { start, cost: s.full(), pose: vec![], cut, crossings: 0, wire: 0.0, drift, plan: None, neat: [0; 5], moved, tied };
+    r.read(&mut s);
+    (r, s)
+}
+
+/// The traces of the placement a start ended with (`r`, `s`), and with `jams` the jam loop.  A step of its own after every start
+/// has ended and been written: a plan that is stopped from outside does not take the placements with it.
+fn planned<'a>(b: &'a Board, r: &mut Result, s: State<'a>, seed: u64, end: Instant, work: usize, jams: usize) -> State<'a> {
+    let Some(mut p) = Planner::new(b) else { return s };
+    let old = (!b.laid.is_empty()).then(|| {
+        p.field(&s);
+        p.saved()
+    });
+    let fig = p.lay(&s, old, work, 100, end);
+    let mut rng = Rng::new(seed.wrapping_mul(7_368_787).wrapping_add(r.start as u64)); // its own stream: the search before it is the same with and without
+    let (mut left, fig) = unjam(b, s, &mut p, fig, &mut rng, jams, work, fine(1.0), end);
+    r.plan = Some(Figures { laid: p.drawn(), ..fig });
+    r.read(&mut left);
+    left
+}
+
+/// The engine's output file: every start, best first.  Written beside it and then renamed, so a reader never finds half a file.
+fn write(path: &str, b: &Board, all: &mut [(Result, State)]) {
+    all.sort_by(|(p, _), (q, _)| (p.cost.hard > 1e-6).cmp(&(q.cost.hard > 1e-6)).then(p.cost.total(80.0).total_cmp(&q.cost.total(80.0))).then(p.start.cmp(&q.start)));
+    let mut out = String::new();
+    for (r, _) in all.iter() {
+        out += &format!("SOL {} {:.4} {:.4} {} {:.2}\n", r.start, r.cost.hard, r.cost.soft, r.crossings, r.wire);
+        out += &format!("NEAT {} {} {} {} {} {} {}\n", r.start, r.neat[0], r.neat[1], r.neat[2], r.neat[3], r.neat[4], r.moved);
+        if let Some(f) = &r.plan {
+            out += &format!("PLAN {} {} {} {} {} {} {:.2} {} {} {} {} {}\n", r.start, f.jam, f.open, f.close, f.exact, f.vias, f.length, f.rounds, f.work, f.loops, f.first, f.stop);
+            for h in &f.hot {
+                out += &format!("HOT {:.3} {:.3} {}\n", h.0, h.1, h.2);
+            }
+            for (net, tap, pts) in &f.laid {
+                out += &format!("LAID {net} {}", *tap as u8);
+                pts.iter().for_each(|p| out += &format!(" {} {:.4} {:.4}", p.0, p.1, p.2));
+                out += "\n";
+            }
+        }
+        for &i in &b.movable {
+            let p = &r.pose[i];
+            out += &format!("AT {i} {:.4} {:.4} {} {}\n", p.x, p.y, p.turn, p.flip as u8);
+        }
     }
-    let cost = s.full();
-    let wire = (0..b.nets.len()).filter(|&k| b.nets[k].weight > 0.0).map(|k| s.length(k)).sum();
-    Result { start, cost, pose: s.pose.clone(), cut, crossings: s.crossings(), wire, drift, plan, neat: neat(&s), moved, tied }
+    let part = format!("{path}.part");
+    std::fs::write(&part, out).expect("output file");
+    std::fs::rename(&part, path).expect("output file");
 }
 
 /// Reads the input file.  Records: RULE, OUTLINE, SEG, NET, PART, PAD, HOLE, FORBID, LINK, AWAY, CLUSTER, FREE, NEED, WAY, START,
@@ -3597,49 +3667,59 @@ fn main() {
     let give = opt("tidy", -1.0);
     let starts = if b.starts.is_empty() { opt("starts", 8.0) as usize } else { b.starts.len() };
     let end = begin + Duration::from_secs_f64(opt("cap", 120.0));
-    let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<Result>::new()));
+    let (next, done) = (AtomicUsize::new(0), Mutex::new(Vec::<(Result, State)>::new()));
+    let workers = opt("threads", 1.0) as usize;
     std::thread::scope(|scope| {
-        for _ in 0..(opt("threads", 1.0) as usize).clamp(1, starts) {
+        for _ in 0..workers.clamp(1, starts) {
             scope.spawn(|| loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= starts {
                     break;
                 }
-                let r = anneal(&b, k, moves, seed, end, work, jams, give);
+                let (r, s) = anneal(&b, k, moves, seed, end, give);
                 println!("start {k}: cost {:.1}, rule violations {:.3}, {:.1} s", r.cost.soft, r.cost.hard, begin.elapsed().as_secs_f64());
                 if let Some((free, with, kept)) = r.tied {
                     println!("start {k}: the circuits that repeat as one arrangement: price {with:.1} against {free:.1} without, {}", if kept { "kept" } else { "not kept" });
                 }
                 let [n, lined, row, blocks, same] = r.neat;
                 println!("start {k}: {lined} of {n} parts on a line with a neighbour, {row} in a row of like parts, {same} of {blocks} repeated circuits placed alike, {} parts moved for it", r.moved);
-                done.lock().unwrap().push(r);
+                done.lock().unwrap().push((r, s));
             });
         }
     });
     let mut all = done.into_inner().unwrap();
-    all.sort_by(|p, q| (p.cost.hard > 1e-6).cmp(&(q.cost.hard > 1e-6)).then(p.cost.total(80.0).total_cmp(&q.cost.total(80.0))).then(p.start.cmp(&q.start)));
-    let mut out = String::new();
-    for r in &all {
-        out += &format!("SOL {} {:.4} {:.4} {} {:.2}\n", r.start, r.cost.hard, r.cost.soft, r.crossings, r.wire);
-        out += &format!("NEAT {} {} {} {} {} {} {}\n", r.start, r.neat[0], r.neat[1], r.neat[2], r.neat[3], r.neat[4], r.moved);
-        if let Some(f) = &r.plan {
-            out += &format!("PLAN {} {} {} {} {} {} {:.2} {} {} {} {} {}\n", r.start, f.jam, f.open, f.close, f.exact, f.vias, f.length, f.rounds, f.work, f.loops, f.first, f.stop);
-            for h in &f.hot {
-                out += &format!("HOT {:.3} {:.3} {}\n", h.0, h.1, h.2);
-            }
-            for (net, tap, pts) in &f.laid {
-                out += &format!("LAID {net} {}", *tap as u8);
-                pts.iter().for_each(|p| out += &format!(" {} {:.4} {:.4}", p.0, p.1, p.2));
-                out += "\n";
-            }
+    // every placement is on file before a trace is laid: whatever ends the plan, the search is not lost
+    write(&args[2], &b, &mut all);
+    let total = |all: &[(Result, State)], word: &str| {
+        let cut = all.iter().filter(|(r, _)| r.cut).count();
+        let drift = all.iter().fold(0f64, |m, (r, _)| m.max(r.drift));
+        println!("{word} movable {} starts {} cut {cut} hard {:.4} cost {:.2} drift {drift:.6}", b.movable.len(), all.len(), all[0].0.cost.hard, all[0].0.cost.soft);
+    };
+    if let (true, Some(w)) = (work > 0, b.wire) {
+        total(&all, "placed");
+        let (_, gx, gy, nl) = grid(&b, &w);
+        if gx * gy * nl > GRID_MAX {
+            println!("no plan: a grid of one track pitch has {} cells on this board, more than the {GRID_MAX} the planner takes", gx * gy * nl);
         }
-        for &i in &b.movable {
-            let p = &r.pose[i];
-            out += &format!("AT {i} {:.4} {:.4} {} {}\n", p.x, p.y, p.turn, p.flip as u8);
-        }
+        let (next, seats): (AtomicUsize, Vec<Mutex<Option<(Result, State)>>>) = (AtomicUsize::new(0), all.into_iter().map(|a| Mutex::new(Some(a))).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers.clamp(1, starts) {
+                scope.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= seats.len() {
+                        break;
+                    }
+                    let (mut r, s) = seats[k].lock().unwrap().take().unwrap();
+                    let s = planned(&b, &mut r, s, seed, end, work, jams);
+                    if let Some(f) = &r.plan {
+                        println!("start {}: plan: {} cells shared, {} pads open, {} exact faults, work {}, {:.1} s", r.start, f.jam, f.open, f.exact, f.work, begin.elapsed().as_secs_f64());
+                    }
+                    *seats[k].lock().unwrap() = Some((r, s));
+                });
+            }
+        });
+        all = seats.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+        write(&args[2], &b, &mut all);
     }
-    std::fs::write(&args[2], out).expect("output file");
-    let cut = all.iter().filter(|r| r.cut).count();
-    let drift = all.iter().fold(0f64, |m, r| m.max(r.drift));
-    println!("result movable {} starts {} cut {cut} hard {:.4} cost {:.2} drift {drift:.6}", b.movable.len(), all.len(), all[0].cost.hard, all[0].cost.soft);
+    total(&all, "result");
 }
