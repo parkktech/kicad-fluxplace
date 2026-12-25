@@ -10,6 +10,19 @@
   jlcsearch 1, DigiKey 4, Mouser one per 2.1 s).
 - `route-ready`: an escape check that could not run is a FAIL that no waiver covers (was a WARN, exit 0).
 - A numpy that is installed but does not load stops every board command with exit 1, and `doctor` names it.
+- `place-routable` (whole-board placer, `fastplace`): what changes a placement with every option off. (1) Always on since they were
+  added: room for spokes, vias and net-tie vias at pads (NEED), parts leaving the way of a heavy supply (WAY), a via place for a small net
+  on both faces, and the gate that refuses a candidate that breaks them: the plain step places differently than before them. (2) A hard
+  distance limit (the support of a pin, `[[intent.near]]` with `hard`) is a broken rule from the first step, and the seating picks the
+  parts it moves from every kind of fault: placements and the `hard` figure of a result change. (3) A part with a `[lock.at]` row that
+  stands elsewhere is moved to its row before anything is measured; the record (`seated`) and the result line name it. (4) A held part
+  in a keep-out, over the outline, on fixed hardware, or nearer than a hard `[[separation]]` allows to something else that cannot move,
+  ends the step before the search, named (`stuck`). (5) A distance to a keep-out
+  under a part that may move is measured where that part stands in each candidate (record `ROOM`): changes placements where such a
+  `[[separation]]` exists. Options only: the trace plan (`plan`) changes plans, never placements; the neatness rule's search of
+  repeated circuits may move a quarter as many parts as the free search has moves, and changes results only on boards with repeated circuits.
+- Placer tests: `tests/test_fastplace.py` is five files by theme, plus `test_fastrepair.py`, `test_fastheld.py`, `test_fastneat.py`,
+  `test_fastplan.py`; one engine build for a session (`tests/fastkit.py`).
 
 ## 0.30.0 - 2026-12-23
 

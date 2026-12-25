@@ -29,6 +29,36 @@ and the line `fastplace: ...` says why. Optional: `seconds` (20, search effort p
 (at most 8, a quarter of the cores), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
 Held in place: fixed and locked parts, edge connectors, rigid groups, parts that carry a rule area. Record: `<board>.fastplace.json`.
 
+**Held parts before the search.** A part with a `[lock.at]` row that stands elsewhere in the board given (another place, face or angle: a
+board that starts from an older layout) is moved to its row before anything is measured, so every start, the support parts judged against
+it and the before/after figures see it on its row; the record lists the parts moved back with both poses (`seated`) and the result line
+names them. A held part that stands in a keep-out, over the outline or on fixed hardware cannot be repaired by a search that may not move
+it: the step ends before the search, names each such part with its fault (`stuck`, `why`) and leaves the board as it is. The same
+holds for a held part nearer than a hard `[[separation]]` allows to another held part, to a keep-out of the board, or to the keep-out
+that goes with a held part. A part that
+owns a keep-out is judged like any other part where it stands in another keep-out. A keep-out under a part that may move goes with that
+part: a distance that other parts must keep to it (`keepout:NAME` in `[[separation]]`) is measured from where the owner stands in each
+candidate (record `ROOM`), not from where it stood in the board given.
+
+**Hard distances and the repair.** A distance limit that is hard (the support of a pin, `[[intent.near]]` with `hard`) is a rule of the engine
+from its first step: a part beyond it is a broken rule like an overlap (`hard` of the result; such a placement is not legal), in the seating
+before the search and in the search. The seating has its own move for it: the part is seated at its partner, tightest limit first and smallest
+part first, on the places inside the limit round the partner's pad (a tenth of the limit apart, four turns), and what stands there is pushed
+aside: to its own partner when it has a hard distance too, else to the nearest free place. A part with a looser limit gives way to one with a
+tighter limit and never the other way; parts with the same limit make room for each other only in a second pass. A place that cannot be built
+(off the board, in a keep-out, on another part) never mends a distance: a part that cannot stand within its limit stands free and counts as
+missed. Before the run the step adds up, for each partner and limit, the courtyards of the parts that must stand within it and the room there
+(the box of the partner's pads grown by the limit and the longest reach of those parts, inside the outline when the partner is held, less the
+partner itself; both faces where the parts may turn over): when the parts need more, the line `fastplace: N part(s) must stand within L mm of
+REF: their courtyards take A mm2, there are R mm2 there` says so and the record carries the rows as `short_room`. The sum is a necessary
+condition only: room that passes it can still be too small.
+The repair (the seating before and after the search) picks the parts it moves from every fault the result counts: off the board, in a keep-out,
+on another part, a hard `away`, a missed hard distance, room for spokes or a via that a pad of the part lacks or that the part takes from a
+pad of another part, and the way of a heavy supply that it narrows or ends. With `seconds = 0` and the board as its only beginning the step
+is this repair alone. The jam step of the trace plan takes its places from every fault of the plan (cells shared, pads not reached, every
+fault of the exact check). Since this rule the results of the plain step differ from before wherever a hard distance was missed or a part
+stood in another part's room: such results now count as not legal and are repaired first.
+
 **Trace plan: `[flow.fastplace] plan = true`** (or a number: the cells the planner may look at; `true` = 30 000 per part; without the key
 nothing is planned and nothing changes). After its search the engine lays the traces of every start's placement: a grid of one track pitch
 (track + clearance of the board's rules) on every signal layer, each pad with its clearance, vias with the board's via size, drill and
@@ -92,9 +122,12 @@ Measured with `tidy = 0` against off, same seeds and moves, 8 starts each, every
 after): mesh of 64 synthetic parts: in a row 8 to 27 -> 17 to 35 parts, price never higher, vias 453 -> 439, routed length 3309 -> 3321 mm;
 150 parts: in a row 11 to 44 -> 30 to 82, vias 1138 -> 1125, length 8597 -> 8592 mm; one circuit 8 times (57 parts): the tied result taken
 in 2 of 8 starts (price 2 and 10 % lower there), 6 of 6 blocks alike in those, vias 379 -> 355, length 2295 -> 2277 mm. `tidy = 0.5`
-bought a few more rows for up to 5.5 % price and 4 % routed length in single starts, which is why the default gives nothing. Limits: the
-tied search needs as many moves as the free one and every move of a small part is a move in each block, so a board with repeated circuits
-is searched about four times as long (8 blocks: 49 -> 208 s for 8 starts on a loaded machine; without repeated circuits only the row pass, 112 -> 119 s at 150 parts); of 8 equal chips 6 were one family because the
+bought a few more rows for up to 5.5 % price and 4 % routed length in single starts, which is why the default gives nothing. Work: the
+tied search starts from the result of the free one and may move a quarter as many parts as the free search has moves, counted as they
+are moved (a tied move moves a small part in every block, a chip with its block, or a part with what serves it in every block; work,
+not time: the free result is the same move for move with and without the rule, and the result line counts the moves tried as `moves`).
+Measured on a loaded machine, 8 starts, rule off -> on: one circuit 8 times (49 parts) 19.9 -> 29.0 s, 4 % more moves tried; 150 parts
+(no tied result taken) 55.8 -> 56.8 s, 2.4 % more moves tried. Limits: of 8 equal chips 6 were one family because the
 support export had given two capacitors to one chip; rows are only straightened, never formed from scattered parts.
 
 **Tournament: `[flow.fastplace] tournament = true`** (`fluxplace/placejudge.py`; without the key nothing changes). Several placements compete and the
