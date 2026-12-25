@@ -9,14 +9,26 @@ Every number comes from the board file and the constraints:
   [stackup]  layers[].weight_oz               copper weight, for the width a current needs
   [power."NET"]                               current, width and pour as power.rail() reads them; a pour gets an area
   not_pairs, [route] controlled, [rf], ...     pairs and hard-locked nets as the rest of the flow reads them
+  [rf] nets / max_vias / target_z, [nets."NET"] max_vias   an RF net that comes without copper is laid first and stays: on the outer
+                                              layers, at the width of its impedance, with at most that many vias, or it is left open
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
+  [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
+                                              Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
+  least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
 Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
 result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
+
+Planned ways (repair(..., traces=...), TRACE rows of the input) are a start, never a lock: a net whose plan joins all its pads over
+free ground is laid as planned and is from then on a track like any other, searched anew where it lies across another net; a plan
+that does not leads the first search of its net.  Ends of a plan that reach no pad are cut off before it is laid; a plan with a
+loop, or one narrower than its net's class asks for now, only leads.  `planned N nets: ...` says how many of each.  Without
+them nothing changes.
 """
+import collections
 import hashlib
 import math
 import os
@@ -179,8 +191,27 @@ def unread_rules(board, least):
     return names
 
 
-def export(board, txt, cons):
-    """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}."""
+def rf_rules(board, cons, nets, outer, home):
+    """{net: (width mm or None, most vias, layers)} for the RF nets among `nets`, which the engine lays itself: outer layers only, the
+    width that gives the impedance there (rfroute.widths), the via limit of the constraints. The engine lays a net at one width: a
+    layer whose width differs from that of the layer with most of the net's pads (`home`) is left out."""
+    from . import qualaudit as QA, review as RV, rfroute as RFR
+    listed = set((cons.get("rf") or {}).get("nets") or [])
+    nets = [n for n in nets if n in listed or RV.is_rf(n)]
+    if not nets or not outer:
+        return {}
+    tol = float((cons.get("rf") or {}).get("width_tol_mm", 0.02))
+    out = {}
+    for n, r in RFR.widths(board, cons, nets, outer).items():
+        per = {k: v["w"] for k, v in r["layers"].items()}
+        w = per.get(home.get(n), next(iter(per.values()), None))
+        out[n] = (w, QA.via_limit(cons, n)[0], [k for k in outer if not per or abs(per.get(k, 1e9) - w) <= tol])
+    return out
+
+
+def export(board, txt, cons, traces=None):
+    """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}.  `traces`: planned ways to start from,
+    [(net, width mm, [(layer, x mm, y mm), ...]), ...] in the board's own coordinates."""
     import pcbnew
     cfg, mm = config(cons), pcbnew.ToMM
     b = pcbnew.LoadBoard(board)
@@ -196,7 +227,8 @@ def export(board, txt, cons):
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
     lines = [f"RULE {cfg.get('grid_mm', 0.1)} {mm(vd):.4f} {mm(vh):.4f} {mm(ds.m_HoleClearance):.4f} {mm(ds.m_HoleToHoleMin):.4f} "
-             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g}"]
+             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g} "
+             f"{ds.m_MinResolvedSpokes}"]
     for i, n in enumerate(names):
         lines.append(f"LAYER {n} {'P' if n in planes else 'S' if n in signal else 'X'} {oz.get(n, 1)}")
     out = pcbnew.SHAPE_POLY_SET()
@@ -236,6 +268,12 @@ def export(board, txt, cons):
     nets = sorted(n for n in count if n and n not in fixed)
     least = min([mm(max(b.FindNet(n).GetNetClassSlow().GetClearance(), ds.m_MinClearance)) for n in nets] or [0])
     back = RP.controlled_nets({"net_pads": dict.fromkeys(nets)}, cons)   # these want a ground via beside every change of reference plane
+    outer = [n for n in names if n in signal and n in ("F.Cu", "B.Cu")]
+    on = {n: collections.Counter() for n in nets if n in hard}
+    for _, p in pads:
+        if p.GetNetname() in on:
+            on[p.GetNetname()].update(k for k, i in zip(names, ids) if k in outer and p.IsOnLayer(i))
+    rf = rf_rules(board, cons, sorted(on), outer, {n: c.most_common(1)[0][0] for n, c in on.items() if c})
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
         w, cl = mm(max(c.GetTrackWidth(), ds.m_TrackMinWidth)), mm(max(c.GetClearance(), ds.m_MinClearance))
@@ -249,9 +287,12 @@ def export(board, txt, cons):
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
         # the via of the net's own class, where it is another than the board's: two more words at the end of the row
         own = max(c.GetViaDiameter(), ds.m_ViasMinSize), max(c.GetViaDrill(), ds.m_MinThroughDrill)
+        via = f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""
+        if n in rf and kind == "S":                                  # an RF net without copper: its width, its vias, its layers
+            w = max(rf[n][0] or w, mm(ds.m_TrackMinWidth))
+            via = f"{via or ' 0 0'} {rf[n][1]} {sum(1 << names.index(k) for k in rf[n][2])}"
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
-                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}"
-                     + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
+                     f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}" + via)
     big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
@@ -312,6 +353,9 @@ def export(board, txt, cons):
     # the same board gives the same input: KiCad hands out parts, tracks and shapes in an order that a mere save can change, and
     # the engine's result follows the order of its rows
     lines[first:] = sorted(lines[first:])
+    # a planned way of a net that is laid here, in the order given; a net that keeps its copper or is not on the board has none
+    lines += [f"TRACE {word[n]} {w:.4f} " + " ".join(f"{layer} {x:.4f} {y:.4f}" for layer, x, y in pts)
+              for n, w, pts in traces or () if n in word and n not in fixed and len(pts) > 1]
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
@@ -395,7 +439,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped"):
+        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned"):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -406,6 +450,10 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     return dict(res, notes=notes)
 
 
+# The areas apply() draws, in mm: the gap of a thermal relief round a pad, the width of one spoke, the narrowest copper an area
+# keeps; and how the ground joins its pads. The engine counts spokes with the same numbers (RELIEF, SPOKE, THIN in autoroute.rs).
+# A placer reads them here to keep sides of a pad free for its spokes.
+POUR = {"gap": 0.2, "spoke": 0.3, "min": 0.2, "connect": "thermal"}
 NOFILL = "fluxplace-no-area"      # the rule areas apply() draws round pads that would get too few spokes; each apply() makes them anew
 
 
@@ -457,9 +505,9 @@ def apply(board, sol, out, keep=()):
         elif w[0] == "ZONE":
             z = pcbnew.ZONE(b)
             z.SetLayer(layer[w[2]]); z.SetNet(nets[w[1]]); z.SetAssignedPriority(int(w[3]))                  # noqa: E702
-            z.SetLocalClearance(pcbnew.FromMM(float(w[4]))); z.SetMinThickness(pcbnew.FromMM(0.2))           # noqa: E702
+            z.SetLocalClearance(pcbnew.FromMM(float(w[4]))); z.SetMinThickness(pcbnew.FromMM(POUR["min"]))   # noqa: E702
             z.SetPadConnection({"1": pcbnew.ZONE_CONNECTION_FULL, "2": pcbnew.ZONE_CONNECTION_THT_THERMAL}.get(w[5], pcbnew.ZONE_CONNECTION_THERMAL))
-            z.SetThermalReliefGap(pcbnew.FromMM(0.2)); z.SetThermalReliefSpokeWidth(pcbnew.FromMM(0.3))      # noqa: E702
+            z.SetThermalReliefGap(pcbnew.FromMM(POUR["gap"])); z.SetThermalReliefSpokeWidth(pcbnew.FromMM(POUR["spoke"]))      # noqa: E702
             z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
             z.Outline().NewOutline()
             for x, y in zip(w[7::2], w[8::2]):
@@ -482,17 +530,97 @@ def apply(board, sol, out, keep=()):
     return n
 
 
-def repair(base, out, cons, work, budget_s=None, log=None):
+def _supplies(base, txt, cons, work, log):
+    """`[flow.autoroute] supplies = true`: the heavy supplies of `[power]` planned from the engine's input `txt`, laid on a copy of
+    `base` and measured there, before any signal is routed.  -> the plan (supplyplan.fit); None when switched off and when there
+    is nothing heavy or no compiler; {"refuse": why} in a tree without the planner: an option that is asked for is never dropped."""
+    if not config(cons).get("supplies"):
+        return None
+    try:
+        from . import supplyplan as SP
+    except ImportError:
+        return {"refuse": "[flow.autoroute] supplies = true, but this FluxPlace has no supply planner (fluxplace/supplyplan.py): "
+                          "nothing was laid; switch the option off to lay the supplies without a plan"}
+    return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log)
+
+
+def _supply_input(txt, plan):
+    """Put the plan into the engine's input `txt` as rows it knows.  The plan's copper is fixed copper of its net, as a locked track
+    is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A supply the plan
+    laid is a net of tracks without a current from here on: the plan's copper carries the current, the pads it left get a
+    track.  A ground the plan gave barrels stays the ground the engine lays on its planes."""
+    from . import supplyplan as SP
+    with open(txt) as f:
+        rows = [ln.split() for ln in f if ln.strip()]
+    rule = next(w for w in rows if w[0] == "RULE")
+    laid = {net for net, _, _ in plan["areas"]} & set(plan["nets"])
+    for w in rows:
+        if w[0] == "NET" and w[1] in laid:
+            w[2], w[5] = "S", "0"
+    layers = [w[1] for w in rows if w[0] == "LAYER"]
+    lines = [" ".join(w) for w in rows]
+    box = lambda x0, y0, x1, y1: _poly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])                   # noqa: E731
+    for net, layer, x0, y0, x1, y1 in SP.rects(plan):
+        lines.append(f"PAD @supply _ {net} {1 << layers.index(layer)} 0 0 {(x0 + x1) / 2:.4f} {(y0 + y1) / 2:.4f} {box(x0, y0, x1, y1)}")
+    r = float(rule[2]) / 2
+    for net, x, y in plan["vias"]:
+        ring = [(x + r * math.cos(a * math.pi / 12), y + r * math.sin(a * math.pi / 12)) for a in range(24)]
+        lines.append(f"PAD @supply _ {net} {(1 << len(layers)) - 1} {rule[3]} 0 {x:.4f} {y:.4f} {_poly(ring)}")
+    with open(txt, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _supply_output(txt, sol, plan):
+    """Put the plan into the engine's solution `sol`: its areas, filled before every area of the engine and joined solid to the
+    pads, and its vias."""
+    from . import supplyplan as SP
+    with open(txt) as f:
+        rows = [ln.split() for ln in f if ln.startswith(("RULE ", "NET "))]
+    rule = next(w for w in rows if w[0] == "RULE")
+    clear = {w[1]: w[4] for w in rows if w[0] == "NET"}
+    with open(sol) as f:
+        top = sum(ln.startswith("ZONE ") for ln in f) + 1
+    rank = SP.ranks(plan["areas"])
+    lines = [f"ZONE {net} {layer} {top + rank[i]} {clear[net]} 1 {_poly(pts)}" for i, (net, layer, pts) in enumerate(plan["areas"])]
+    lines += [f"VIA {net} {x:.4f} {y:.4f} {rule[2]} {rule[3]}" for net, x, y in plan["vias"]]
+    with open(sol, "a") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _supply_verdict(r, out, cons, work, plan):
+    """The result `r` of a board laid with the plan, judged on the copper of `out`: only a supply that measures as wide as its
+    current needs is met, whatever the plan reached.  A plan that fails (ground cut, a pair without its reference) fails the
+    route; a supply that measures short leaves it "supplies short".  Both carry the numbers."""
+    from . import supplyplan as SP
+    SP.final(out, cons, work, plan)
+    r["supplies"], r["supply_fail"] = SP.verdicts(plan), [d["text"] for d in plan["fail"]]
+    if r["supply_fail"]:
+        r["status"] = "supplies failed"
+    elif r["status"] == "ran" and not all(m["met"] for m in plan["measured"].values()):
+        r["status"] = "supplies short"
+    return r
+
+
+def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
-    some are left (the numbers say how many) for the rungs that follow."""
+    some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
+    them; without them every net is searched from nothing."""
     from . import gaps as GP
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
-    r = export(base, txt, cons)
+    r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
+    plan = _supplies(base, txt, cons, work, log)
+    if plan and plan.get("refuse"):
+        return {"status": "not applicable", "why": plan["refuse"]}
+    if plan and plan["fail"]:                                         # copper that harms the ground is not routed around
+        from . import supplyplan as SP
+        return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
+    if plan:
+        _supply_input(txt, plan)
     s = solve(txt, sol, cfg, budget_s, log)
     if s is None:
         return {"status": "no Rust compiler"}
@@ -502,7 +630,10 @@ def repair(base, out, cons, work, budget_s=None, log=None):
     if s["conflicts"] or s["rule_errors"]:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
-    return dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    if plan:
+        _supply_output(txt, sol, plan)
+    done = dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    return _supply_verdict(done, out, cons, work, plan) if plan else done
 
 
 def command(board, out, cons):
@@ -536,6 +667,10 @@ def command(board, out, cons):
         for ln in r.get("notes") or []:
             if ln.startswith("width ") and "SHORT" in ln:
                 print("  " + ln)
+    for net, said in (r.get("supplies") or {}).items():
+        print(f"route: supply {net}: {said}")
+    for said in r.get("supply_fail") or []:
+        print("route: supplies FAILED: " + said)
     if r.get("stopped"):
         print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
     print(f"route: engine {json.dumps(r, default=str)}")

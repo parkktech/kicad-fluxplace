@@ -85,6 +85,22 @@ def test_crossing_nets_are_laid_without_an_open(tmp_path):
 
 
 @needs_cxx
+def test_two_nets_whose_names_differ_by_a_blank_only_stay_two_nets(tmp_path):
+    """The search reads a net by one word: "A B" and "A_B" became the same word, were laid as one net, and all the copper was
+    written to one of the two."""
+    parts = [("R1", 3, 2, "A B", "A_B"), ("R2", 3, 8, "A_B", "A B"), ("R3", 10, 5, "A B", "A_B")]
+    p = make(tmp_path, "".join(PG.two(*v, court=COURT) for v in parts))
+    r, out = run(p, tmp_path, ON)
+    assert r["status"] == "ran" and opens(out) == 0
+    b = pcbnew.LoadBoard(out)
+    assert {t.GetNetname() for t in b.GetTracks()} == {"A B", "A_B"}
+    b.BuildConnectivity()
+    for t in b.GetTracks():             # no track of one net ends on a pad of the other
+        assert not [q for f in b.GetFootprints() for q in f.Pads() if q.GetNetname() != t.GetNetname() and q.IsOnLayer(t.GetLayer())
+                    and (q.HitTest(t.GetStart()) or q.HitTest(t.GetEnd()))], t.GetNetname()
+
+
+@needs_cxx
 def test_no_via_area_and_crossing_direction(tmp_path):
     area = {"rect": [5.0, 0.0, 8.0, 10.0], "cross": "x", "track_mm": 0.4, "no_vias": True}
     r, out = run(crossing(tmp_path), tmp_path, cfg(area=[area]))
