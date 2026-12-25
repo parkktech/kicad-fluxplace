@@ -5,6 +5,7 @@
 - `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
   written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
   distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.
+- `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
 
 ## 0.31.0 - 2026-12-24
 

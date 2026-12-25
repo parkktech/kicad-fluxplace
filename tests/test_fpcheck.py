@@ -282,3 +282,40 @@ def test_waiver_guard_is_geometry_only():
     from fluxplace import fpcheck as FC
     assert FC.is_geometry("FP_PAD_CLEARANCE") and FC.is_geometry("LANDPATTERN_PAD_MISMATCH") and FC.is_geometry("LANDPATTERN_MISMATCH")
     assert not FC.is_geometry("LANDPATTERN_PAGE_UNREADABLE") and not FC.is_geometry("LANDPATTERN_UNCITED")
+
+
+def _dual(name, mirror=False, flip=False, zigzag=False, n=6, desc=""):
+    fp = _fp()
+    fp.SetFPID(pcbnew.LIB_ID("", name))
+    fp.SetLibDescription(desc)
+    for i in range(2 * n):
+        if zigzag:
+            x, y = (-2.0 if i % 2 == 0 else 2.0), (i // 2) * 0.65
+        else:
+            x, y = (-2.0, i * 0.65) if i < n else (2.0, (2 * n - 1 - i) * 0.65)
+        _pad(fp, str(i + 1), -x if mirror else x, y, 1.0, 0.3)
+    _pad(fp, str(2 * n + 1), 0.0, (n - 1) * 0.325, 1.5, 2.0)      # thermal pad
+    if flip:
+        fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+    return fp
+
+
+def _turned(fp, ref="U1"):
+    return [f["level"] for f in FC.check_footprint(pcbnew, fp, ref) if f["code"] == "FP_PINS_CLOCKWISE"]
+
+
+def test_mirrored_chip_is_refused_on_either_side_of_the_board():
+    assert _turned(_dual("HVSSOP-12_3x4mm", mirror=True)) == ["FAIL"]
+    assert _turned(_dual("HVSSOP-12_3x4mm", mirror=True), "") == ["FAIL"]          # in a library, without a reference
+    assert _turned(_dual("HVSSOP-12_3x4mm", mirror=True, flip=True)) == ["FAIL"]
+    assert _turned(_dual("HVSSOP-12_3x4mm")) == [] and _turned(_dual("HVSSOP-12_3x4mm", flip=True)) == []
+
+
+def test_pin_direction_only_judges_chips():
+    assert _turned(_dual("Special_Body", mirror=True)) == ["WARN"]                 # a U part of an unknown family
+    assert _turned(_dual("Header_2x06", mirror=True), "J1") == []                  # a plug has its own numbering
+    assert _turned(_dual("SOIC-12", mirror=True, zigzag=True)) == []               # odd/even rows go round nothing
+    assert _turned(_dual("LGA-12_ClockwisePinNumbering", mirror=True)) == []       # says so itself
+    assert _turned(_dual("SOIC-12", mirror=True, desc="reverse bend leads")) == []
+    assert _turned(_dual("LGA-12", mirror=True, desc="counterclockwise pins")) == ["FAIL"]
+    assert "FP_PINS_CLOCKWISE" not in FC.ALLOWABLE and FC.is_geometry("FP_PINS_CLOCKWISE")
