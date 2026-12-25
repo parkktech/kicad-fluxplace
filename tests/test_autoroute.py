@@ -620,8 +620,11 @@ def test_large_pads_side_by_side_keep_their_copper_under_a_heavier_supply(tmp_pa
 
 
 def test_the_plating_goes_to_the_engine(tmp_path):
-    _, rows = lines(crossing(tmp_path), tmp_path, cons(), "RULE")
-    assert len(rows[0]) == 10 and float(rows[0][9]) == PW._plating_um() / 1000
+    """The plating is the tenth word of RULE; the board's least number of spokes follows it as the eleventh and last."""
+    board = crossing(tmp_path)
+    _, rows = lines(board, tmp_path, cons(), "RULE")
+    spokes = pcbnew.LoadBoard(board).GetDesignSettings().m_MinResolvedSpokes
+    assert len(rows[0]) == 11 and float(rows[0][9]) == PW._plating_um() / 1000 and rows[0][10] == str(spokes) == "2"
 
 
 # ---------------------------------------------------------------- tracks on a board of two layers, input written directly
