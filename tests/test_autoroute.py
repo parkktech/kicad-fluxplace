@@ -1736,3 +1736,36 @@ def test_a_pad_on_an_outer_layer_only_shuts_a_spoke_at_the_clearance_of_that_lay
     assert clean(r) and no_fill(tmp_path, "F.Cu") == [] and vias["GND"] == 2, (r, vias)
     r, _, vias = engine(tmp_path, beside(0.15))
     assert clean(r) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)] and vias["GND"] == 3, (r, vias)
+
+
+@needs_rust
+def test_a_pin_the_fixed_copper_shuts_in_is_said_and_a_movable_one_is_not(tmp_path):
+    """walled() asks what no router can make: a pin inside a ring of locked copper, not one inside a ring that is laid again."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    ring = [(4.2, 4.2), (5.8, 4.2), (5.8, 5.8), (4.2, 5.8), (4.2, 4.2)]
+    body = one("R1", 5, 5, "SIG") + one("R2", 12, 5, "SIG") + one("R3", 5, 4.2, "W") + one("R4", 12, 8, "W")
+    for lock in ("(locked yes) ", ""):
+        wall = "".join(f'(segment (start {a} {b}) (end {c} {d}) (width 0.2) {lock}(layer "{la}") (net "W"))\n'
+                       for (a, b), (c, d) in zip(ring, ring[1:]) for la in ("F.Cu", "B.Cu"))
+        b = make(tmp_path, body + wall, (16, 10), layers=2)
+        assert AR.walled(b, cons()) == ({"SIG"} if lock else set())
+        assert AR.walled(b, cons(), out=["SIG"]) == set()
+
+
+@needs_rust
+def test_an_rf_net_is_laid_at_its_very_width(tmp_path):
+    """0.178 mm for 50 ohm was laid as 0.2 mm, the next step of the width ladder, and no longer fitted between its neighbours."""
+    c = cons()
+    b = crossing(tmp_path)
+    txt, sol = str(tmp_path / "in.txt"), str(tmp_path / "out.sol")
+    AR.export(b, txt, c)
+    with open(txt) as f:
+        rows = [ln.split() for ln in f]
+    for w in rows:
+        if w[:2] == ["NET", "A"]:
+            w[3:] = ["0.2780", *w[4:9], "0", "0", "2", "3"]                              # at most 2 vias, on both layers
+    with open(txt, "w") as f:
+        f.write("\n".join(" ".join(w) for w in rows) + "\n")
+    AR.solve(txt, sol, AR.config(c))
+    with open(sol) as f:
+        assert {w[7] for w in map(str.split, f) if w[:2] == ["SEG", "A"]} == {"0.2780"}

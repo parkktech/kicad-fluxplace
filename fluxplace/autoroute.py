@@ -17,6 +17,7 @@ Every number comes from the board file and the constraints:
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   [flow.autoroute] nice = 19                  how far the engine steps back for other work (0 = not at all): on a busy machine a start
                                               at 19 gets no time and ends unfinished
+  [flow.autoroute] share_supply_layers = true      a layer the supply plan uses stays open to tracks round the plan's copper
   [flow.autoroute] supply_cell_mm = 0.25      grid of the supply plan; a finer one reaches between the pins of small packages
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
@@ -431,8 +432,33 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
     return best
 
 
+def walled(board, cons, out=(), work=None):
+    """The connections the FIXED copper of `board` (locked tracks and vias, pads, keep-outs) leaves no way at all, however the rest
+    is laid: what no router can make -> {"NET" or "NET REF.PIN"}.  The nets `out` are not asked."""
+    import tempfile
+    exe = binary()
+    with tempfile.TemporaryDirectory(prefix="walled-", dir=work) as wd:
+        txt = os.path.join(wd, "in.txt")
+        r = export(board, txt, cons)
+        if r.get("refuse") or not exe:
+            return set()
+        off = {r["word"].get(n, n) for n in out}
+        with open(txt) as f:
+            rows = [ln.split() for ln in f if ln.strip()]
+        for w in rows:
+            if w[0] == "NET" and w[1] in off:
+                w[2] = "F"
+        with open(txt, "w") as f:
+            f.write("\n".join(" ".join(w) for w in rows) + "\n")
+        s = _run(exe, txt, os.path.join(wd, "out.sol"), dict(config(cons), probe=1, iters=8), 60, None)
+    real = {w: n for n, w in r["word"].items()}
+    found = [ln.split()[1:3] for ln in s["notes"] if ln.startswith("sealed ")]
+    return {real.get(n, n) if at == n else f"{real.get(n, n)} {at}" for n, at in found}
+
+
 def _run(exe, txt, sol, cfg, budget_s, log):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
+    args += [f"{k}={cfg[k]}" for k in ("probe", "iters") if cfg.get(k)]
     p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(int(cfg.get("nice", 19))))
     stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
@@ -548,7 +574,7 @@ def _supplies(base, txt, cons, work, log):
                   **({"cell": float(config(cons)["supply_cell_mm"])} if config(cons).get("supply_cell_mm") else {}))
 
 
-def _supply_input(txt, plan):
+def _supply_input(txt, plan, share=False):
     """Put the plan into the engine's input `txt` as rows it knows.  The plan's copper is fixed copper of its net, as a locked track
     is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A supply the plan
     laid is a net of tracks without a current from here on: the plan's copper carries the current, the pads it left get a
@@ -562,6 +588,10 @@ def _supply_input(txt, plan):
         if w[0] == "NET" and w[1] in laid:
             w[2], w[5] = "S", "0"
     layers = [w[1] for w in rows if w[0] == "LAYER"]
+    if share:                                                          # a supply layer is open to tracks round the plan's copper
+        for w in rows:
+            if w[0] == "LAYER" and w[2] == "P" and plan["roles"].get(w[1], "G") not in ("G", "R"):
+                w[2] = "S"
     lines = [" ".join(w) for w in rows]
     box = lambda x0, y0, x1, y1: _poly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])                   # noqa: E731
     for net, layer, x0, y0, x1, y1 in SP.rects(plan):
@@ -624,7 +654,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         from . import supplyplan as SP
         return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
     if plan:
-        _supply_input(txt, plan)
+        _supply_input(txt, plan, bool(cfg.get("share_supply_layers")))
     s = solve(txt, sol, cfg, budget_s, log)
     if s is None:
         return {"status": "no Rust compiler"}

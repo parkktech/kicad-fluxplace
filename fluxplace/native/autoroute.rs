@@ -299,19 +299,22 @@ impl Eng {
                 done.fetch_add(1, Relaxed);
                 // without a way a unit is tried again one step narrower; the tries are counted anew at every step, so the last step gets its own
                 match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a && !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear() } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
-            let mut bad = vec![]; let mut sealed = 0; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
+            let mut bad = vec![]; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
             // every unit, not only those just laid: three overlapping nets can hide one overlap from one of them (the sum of the ids fits), and it shows when the third has left
-            for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if us[i].sealed > 0 && moved[i] { sealed += 1 } if k > 0 && !(us[i].stay && us[i].sealed == 0) { bad.push(i) } }
+            for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if k > 0 && !(us[i].stay && us[i].sealed == 0) { bad.push(i) } }
             // a wide track that stays in conflict round after round takes the next narrower class, as it does where no way exists at all:
             // a track that is too narrow is counted and said, a conflict is a board that cannot be made
             let mut hit = vec![false; us.len()]; for &i in &bad { hit[i] = true }
             for i in 0..us.len() { let u = &mut us[i]; if !hit[i] { u.stuck = 0; continue } u.stuck += 1;
                 if u.stuck >= STUCK && !u.fixed { if let Some(a) = u.alt.take() { u.cls = a; u.alt = self.lower.get(a).copied().filter(|&b| b != a && !u.plane); u.stuck = 0; u.shove = true; best = usize::MAX } } }
-            left = bad.len(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done.load(Relaxed), self.pres, pops.load(Relaxed) as f32 / 1e6, t0.elapsed().as_secs_f32()) }
-            if left == 0 && it > 0 && !us.iter().any(|u| u.sealed > 0 && u.sealed < 3) { break } if left < best { best = left; since = 0 } else { since += 1 } if Instant::now() > until { if left > 0 { CUT.store(true, Relaxed) } break } spent += pops.load(Relaxed); if spent > steps { break }
+            left = bad.len(); let sealed = us.iter().filter(|u| u.sealed > 0).count(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done.load(Relaxed), self.pres, pops.load(Relaxed) as f32 / 1e6, t0.elapsed().as_secs_f32()) }
+            if left == 0 && it > 0 && !us.iter().any(|u| u.sealed > 0 && u.sealed < 3) { break } if left < best { best = left; since = 0 } else { since += 1 }
+            // the best round of all starts is what counts in the end, also when the time runs out in a worse one
+            if left > 0 && it > 0 && kept.as_ref().map_or(true, |k| left < k.0) { kept = Some((left, us.clone())) }
+            if Instant::now() > until { if left > 0 { CUT.store(true, Relaxed) } break } spent += pops.load(Relaxed); if spent > steps { break }
             // no fewer conflicts for sixty rounds: the search goes round in a circle. The first laying starts again twice, with nothing laid,
             // no memory of the jams and the units in another order; the best of the starts is what counts in the end
-            if since > 60 { if on || starts >= 2 { break } starts += 1; if kept.as_ref().map_or(true, |k| left < k.0) { kept = Some((left, us.clone())) }
+            if since > 60 { if on || starts >= 2 { break } starts += 1;
                 for u in us.iter_mut().filter(|u| !u.fixed && !u.stay) { self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); u.shove = true; u.stuck = 0 }
                 for h in self.hist.iter().chain(self.hv.iter()) { h.store(0, Relaxed) } self.pres = 0.5; best = usize::MAX; since = 0; let sd = self.seed + 1 + starts;
                 order = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); order.sort_by(|&a, &b| jitter(sd, a).partial_cmp(&jitter(sd, b)).unwrap());
@@ -325,6 +328,17 @@ impl Eng {
         if let Some((n, old)) = kept { if n < left { for u in us.iter().filter(|u| !u.fixed) { self.count(u, false) } *us = old; for u in us.iter().filter(|u| !u.fixed) { self.count(u, true) } left = n } }
         left
     }
+}
+/// Where the nets left in conflict overlap: one line per square of JAM mm and layer, the worst first, with the nets that meet there.
+const JAM: f32 = 2.5;
+fn jams(e: &Eng, us: &[Unit], q: &Input, sl: &[usize]) {
+    let mut at: HashMap<(usize, usize, usize), (usize, std::collections::BTreeSet<&str>)> = HashMap::new();
+    let bin = |k: usize| (((k % e.nx) as f32 * e.p / JAM) as usize, ((k / e.nx) as f32 * e.p / JAM) as usize);
+    for u in us.iter().filter(|u| u.net < q.nets.len()) { let id = (u.net + 1) as u32; let vk = e.vk(u.net);
+        for &m in u.paths.iter().flatten().filter(|&&m| foreign(e.seen(u.cls, m as usize), id) > 0) { let (x, y) = bin(m as usize % e.n); let d = at.entry((m as usize / e.n, x, y)).or_default(); d.0 += 1; d.1.insert(&q.nets[u.net].name); }
+        for &v in u.vias.iter().filter(|&&v| foreign(e.ov[vk][v as usize].load(Relaxed), id) > 0) { let (x, y) = bin(v as usize); let d = at.entry((e.nl, x, y)).or_default(); d.0 += 1; d.1.insert(&q.nets[u.net].name); } }
+    let mut rows: Vec<_> = at.into_iter().collect(); rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    for ((l, x, y), (c, nets)) in rows { println!("jam {:.1} {:.1} {} {c} {}", e.o[0] + (x as f32 + 0.5) * JAM, e.o[1] + (y as f32 + 0.5) * JAM, if l < e.nl { q.layers[sl[l]].name.as_str() } else { "via" }, nets.into_iter().collect::<Vec<_>>().join(" ")) }
 }
 // ------------------------------------------------------------------ outlines of a cell mask
 fn outlines(e: &Eng, m: &dyn Fn(usize) -> bool) -> Vec<Vec<P2>> {
@@ -457,7 +471,9 @@ fn main() {
     let need = |i: usize| -> f32 { let n = &q.nets[i]; let w = sl.iter().map(|&l| width(n.amps, q.layers[l].oz, inner(l), q.rise)).fold(n.w, f32::max); if role[i] == b'O' { w.max(0.5) } else { w } };
     let mut ws: Vec<(f32, f32)> = vec![]; 
     // track widths come in steps; above the last step every whole mm is one, so no width is cut off
-    let snap = |w: f32| STEPS.iter().copied().find(|v| *v >= w - 1e-3).unwrap_or((w - 1e-3).ceil());
+    // a net with layers of its own or a limit of vias (RF) has its width from its impedance: no step, that very width
+    let very: Vec<f32> = q.nets.iter().filter(|n| n.kind != b'F' && (n.cap.is_some() || n.lay != 0)).map(|n| n.w).collect();
+    let snap = |w: f32| if very.iter().any(|v| (v - w).abs() < 1e-4) { w } else { STEPS.iter().copied().find(|v| *v >= w - 1e-3).unwrap_or((w - 1e-3).ceil()) };
     let base = q.nets.iter().filter(|n| n.kind != b'F').fold((f32::MAX, 0f32), |b, n| (b.0.min(n.w), b.1.max(n.cl)));
     let mut class = |w: f32, cl: f32| -> usize { let w = if w <= base.0 + 1e-3 { base.0 } else { snap(w) }; match ws.iter().position(|c| (c.0 - w / 2.).abs() < 1e-4 && (c.1 - cl).abs() < 1e-4) { Some(i) => i, None => { ws.push((w / 2., cl)); ws.len() - 1 } } };
     let thin = class(base.0, base.1); class(0.3f32.max(base.0), base.1);        // the last step above thin of every ladder
@@ -591,10 +607,15 @@ fn main() {
             let b = net.pads.iter().fold([1e9f32, 1e9, -1e9, -1e9], |b, &p| { let c = q.pads[p].c; [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[0]), b[3].max(c[1])] }); us.push(Unit { net: i, cls: c, alt: Some(e.lower[c]).filter(|&b| b != c && !ruled), terms: t, cap: net.cap, lay: sl.iter().enumerate().filter(|(_, &g)| net.lay >> g & 1 == 1).fold(0, |m, (l, _)| m | 1 << l), len: 10. * (b[2] - b[0] + b[3] - b[1]), label: net.name.clone(), want: if net.mate != usize::MAX { net.w + net.pg.max(net.cl) } else { 0. }, ..Default::default() }) } }
     for i in 0..us.len() { us[i].mate = usize::MAX; let m = q.nets[us[i].net].mate; if m != usize::MAX && !us[i].plane && !us[i].fixed { if let Some(j) = us.iter().position(|v| v.net == m && !v.plane && !v.fixed) { us[i].mate = j } } }
     println!("units {} blind pads {blind}", us.len());
-    ruled_first(&mut e, &mut us, threads, iters, until);
+    ruled_first(&mut e, &mut us, threads, if opt("probe", 0.) > 0. { 400 } else { iters }, until);
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
     let share = planned(&q, &e, &mut us, &sl); e.pres += (LET - e.pres) * share;
     let left = e.negotiate(&mut us, threads, iters, u64::MAX, until, "route", None);
+    if left > 0 { jams(&e, &us, &q, &sl) }
+    if opt("probe", 0.) > 0. {      // the question was only which nets the fixed copper leaves no way
+        for u in us.iter().filter(|u| u.sealed > 0) { println!("sealed {} {}", q.nets[u.net].name, u.label) }
+        println!("result conflicts 0 sealed {} blind {blind} rule_errors 0 open 0 width_short 0 tracks 0 vias 0 length 0 mm areas 0 time {:.1} s stopped 0", us.iter().filter(|u| u.sealed > 0).count(), t0.elapsed().as_secs_f32()); return
+    }
     via_rows(&q, &e, &mut us, &role);
     return_vias(&q, &e, &mut us, ground, &sl, &pl, true);
     // supplies whose areas were cut in pieces by vias: only the main piece counts, pins on the others look for a new way down

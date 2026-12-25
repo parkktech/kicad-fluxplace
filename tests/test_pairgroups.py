@@ -75,3 +75,33 @@ def test_the_engine_steps_back_as_far_as_asked(tmp_path, monkeypatch):
     c["flow"]["autoroute"]["nice"] = 5
     SR.lay(board(tmp_path), c, nets={"D1_P"})
     assert asked[0] == 19 and asked[-1] == 5
+
+
+def test_a_connection_left_no_way_counts_more_than_uneven_legs():
+    even, uneven = {"status": "complete", "skew": 0.1, "limit": 1.0}, {"status": "mismatch", "skew": 0.9, "limit": 1.0}
+    assert GR.score({1: uneven}) < GR.score({1: even}, ["XTAL"]) < GR.score({1: even}, ["XTAL", "GND U1.7"])
+    assert GR.score({1: {"status": "open"}}) > GR.score({1: even}, ["XTAL"])
+
+
+def test_the_next_starts_lay_the_nets_that_were_left_no_way_along(monkeypatch, tmp_path):
+    """The first batch shuts XTAL and a ground pin in: XTAL joins the next batch, a pin of a plane cannot, and later groups get it too."""
+    import json
+    seen = []
+
+    class Done:
+        returncode = 0
+
+        def __init__(self, args, **_):
+            with open(args[-1]) as f:
+                job = json.load(f)
+            seen.append(job["along"])
+            shut = [] if job["along"] else ["GND U1.7", "XTAL"]
+            with open(job["rec"], "w") as f:
+                json.dump({"seed": job["seed"], "status": "ran", "shut": shut, "score": [0, len(shut), 0, 0.1]}, f)
+
+        def wait(self):
+            return 0
+    monkeypatch.setattr(GR.subprocess, "Popen", Done)
+    along = set()
+    best = GR._starts("b", [("A_P", "A_N")], 1, {"starts": 6, "at_once": 2, "threads": 1}, {}, None, str(tmp_path), lambda m: None, along=along)
+    assert seen == [[], [], ["XTAL"], ["XTAL"]] and best[:2] == ((0, 0, 0, 0.1), 3) and along == {"XTAL"}
