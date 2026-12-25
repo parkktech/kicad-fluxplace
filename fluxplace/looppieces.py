@@ -14,7 +14,10 @@ A board is a file in <out>.loop/ (a candidate is a new file, undo is removing it
   area       scoperoute: everything inside the box of the finding laid again, the box growing with the variation; the first
              repair for a starved pad or an island of a filled area (a net that owns a filled area is never taken out whole)
   supplies   autoroute: the whole board laid again with another seed (stand-in until the supplies can be planned alone)
-  parts      the parts of the finding pushed apart, their nets laid again (stand-in for the placer's move, turn, flip)
+  parts      coplace: a window round the finding in one engine for parts and copper: the small parts in the way are shifted, turned or
+             swapped and what they touch is laid again, kept only when a fault falls and none is new.  Then the older pieces: two parts
+             pushed apart, a small part shifted to make room.  No repair takes a part further than Files.limit from where it stood in
+             the placement the board started from
   placement  fastplace with another seed where `[flow.fastplace]` is on, then the whole board laid again (stand-in for the tournament)
   optimize   the whole board laid again with another seed; kept only when shorter with fewer holes and every check still passes
   region, board: no piece yet.  The loop passes over them and names them in its record (`cannot`).
@@ -44,6 +47,10 @@ VARIATIONS = 3              # alternatives a local rung offers for one finding o
 GROUP_NETS = 32             # findings asking for the same cure whose nets are laid again in one go
 GROUP_GROWS = 4             # times that number doubles while the group lay keeps being kept
 AREA_MM = 2.0               # the box of a finding grows by this much per variation
+WINDOWS_MM = (3.0, 6.0, 12.0)    # what the window for moving parts has round the finding, by variation
+MOVES_FOR = ("open", "drc", "electrical")    # kinds of finding the engine for parts and copper is asked about
+GROUP_WINDOWS = 8           # so many findings get their window in one step, before it doubles
+WINDOW_S = 20.0             # one such window is given this long
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
 ROOM_MM = 1.0               # a small part this near to a finding may be shifted to make room for its copper
 ROOM_PADS = 4               # a part with more pads than this is not shifted for that
@@ -79,6 +86,8 @@ class Files:
 
     def __init__(self, work, spec=None):
         self.work, self.n, self._sha, self.reports, self._pours, self._fixed, self.spec = work, 0, {}, {}, {}, {}, spec
+        self.said, self._scene = {}, (None, None)       # finding key -> what the engine for parts and copper answered; its last scene
+        self._starts = os.path.join(work, "starts.json")
         self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place; stored with the loop's state
         os.makedirs(work, exist_ok=True)
 
@@ -119,6 +128,56 @@ class Files:
             from . import preroute as PR, routediag as RD
             self._fixed[board] = set(PR.fixed_parts(RD.load(board), cons))
         return self._fixed[board]
+
+    def start(self, board):
+        """Keep the placement of `board`: a run, or a new start of it, begins here, and the way of every part is measured from it."""
+        from . import routediag as RD
+        at, had = {r: list(p["pos"][:2]) for r, p in RD.load(board)["parts"].items()}, self.starts()
+        if at not in had:
+            with open(self._starts, "w") as f:
+                json.dump(had + [at], f)
+
+    def starts(self):
+        if not os.path.exists(self._starts):
+            return []
+        with open(self._starts) as f:
+            return json.load(f)
+
+    def origins(self, board, B=None):
+        """{part: (x, y)} of the placement `board` started from: the one most of its parts still stand in."""
+        from . import routediag as RD
+        at, had = {r: p["pos"][:2] for r, p in (B or RD.load(board))["parts"].items()}, self.starts()
+        same = lambda s: sum(r in s and math.dist(s[r], p) < 1e-3 for r, p in at.items())        # noqa: E731
+        best = max(had, key=same, default={})                          # the first of equals: the run's own input
+        return {r: tuple(p) for r, p in best.items() if r in at}
+
+    def limit(self, part):
+        """How far in mm a footprint may be moved from its place in all: DRIFT_MM, a large one its own length."""
+        import pcbnew
+        from . import coplace as CP
+        bb = part.GetBoundingBox(False, False)
+        return max(CP.DRIFT_MM, pcbnew.ToMM(max(bb.GetWidth(), bb.GetHeight())))
+
+    def strays(self, board, part):
+        """Whether the footprint `part`, moved from where it stands on `board`, is now too far from where the run started, and
+        further than it was."""
+        import pcbnew
+        from . import routediag as RD
+        ref = part.GetReference()
+        home = self.origins(board).get(ref)
+        if home is None:
+            return False
+        way = math.dist(home, (pcbnew.ToMM(part.GetPosition().x), pcbnew.ToMM(part.GetPosition().y)))
+        return way > max(self.limit(part), math.dist(home, RD.load(board)["parts"][ref]["pos"][:2])) + 1e-3
+
+    def scene(self, board, cons):
+        """`board` as the engine for parts and copper reads it, once per board."""
+        from . import coplace as CP, fastplace as FP, routediag as RD
+        k = self.digest(board)
+        if self._scene[0] != k:
+            B = RD.load(board)
+            self._scene = (k, CP.Scene(board, cons, self.work, self.spec, FP.held_parts(B, cons), self.origins(board, B), B=B))
+        return self._scene[1]
 
     def save(self, path, out, origin=None):
         put(path, out, origin=origin)
@@ -788,6 +847,7 @@ def other_start(files, cons, seed, budget, origin):
     """Another placement of the input board where the placer is switched on, and the whole board laid with another seed."""
     def run(board, f, i, room):
         tmp, note = _placed(files, cons, origin, i)
+        files.start(tmp)
         out, r = _whole(files, cons, seed + 101 + i, budget, tmp)
         files.discard(tmp)
         return {"board": out, "changed": None, "note": f"{note}seed {seed + 101 + i}, {r['status']}"} if out else None
@@ -801,6 +861,7 @@ def other_placement(files, cons, origin):
         if not note:
             files.discard(tmp)
             return None
+        files.start(tmp)
         return {"board": tmp, "changed": None, "note": note.rstrip(", ")}
     return L.Repair("placement", "fastplace-seed", run)
 
@@ -820,6 +881,99 @@ def _push(mover, other, turn):
     along_x = abs(dx) >= abs(dy)
     step = max(need_x if along_x else need_y, pcbnew.FromMM(GAP_MM))
     return pcbnew.VECTOR2I(int(math.copysign(step, dx)) if along_x else 0, 0 if along_x else int(math.copysign(step, dy)))
+
+
+def _wanted(f):
+    """{net: mm} when the finding says how wide its nets have to be."""
+    wide = f["rule"] == "track_width" or "WIDTH" in f["rule"].upper()
+    return {n: float(f["limit"]) for n in f["nets"]} if wide and isinstance(f["limit"], (int, float)) and 0 < f["limit"] <= 10 else {}
+
+
+def _window(files, cons, seed, budget, board, f, margin, **kw):
+    """The engine for parts and copper on a window round the finding. -> its record, or None; what it answered goes to files.said
+    and, one line each, to coplace.jsonl in the work folder."""
+    from . import coplace as CP
+    nets = sorted(f["nets"]) + sorted({n for g in f.get("made") or () for n in g["nets"]} - set(f["nets"]))
+    if not f["box"] or not nets:
+        return None
+    b, out, secs = [f["box"]] + [g["box"] for g in f.get("made") or () if g["box"]], files.new(), min(WINDOW_S, budget.left())
+    box = min(x[0] for x in b) - margin, min(x[1] for x in b) - margin, max(x[2] for x in b) + margin, max(x[3] for x in b) + margin
+    with budget.limit(secs):
+        r = CP.cure(files.scene(board, cons), out, box, nets, files.work, _wanted(f), secs=secs, seed=seed, **kw)
+    said = {k: r[k] for k in ("status", "why", "moved", "kept", "still", "refused_moves") if r.get(k)}
+    files.said[L.key(f)] = said
+    with open(os.path.join(files.work, "coplace.jsonl"), "a") as g:
+        g.write(json.dumps(dict(said, finding=L.key(f), **{k: r[k] for k in ("box", "start", "result", "written") if k in r})) + "\n")
+    return dict(r, board=out) if r["status"] == "cured" else None
+
+
+def _windows(files, cons, seed, budget, board, group, margin, **kw):
+    """One window after the other, each on the board the one before left; of those the longest row that KiCad finds no new hard
+    fault in. -> a step for the loop, or None when none cured anything."""
+    from . import coplace as CP
+    if not CP.binary():
+        return None
+    row = [{"board": board, "changed": {"refs": [], "nets": []}, "box": None}]
+    for f in group:
+        r = _window(files, cons, seed, budget, row[-1]["board"], f, margin, **kw)
+        row += [r] if r else []
+        if budget.left() <= 5.0:
+            break
+    if len(row) == 1:
+        return None
+    k = _unbroken(files, row)
+    for r in row[1:]:
+        if r["board"] != row[k]["board"]:
+            files.discard(r["board"])
+    took = row[1:k + 1]
+    nets, refs = ({x for r in took for x in r["changed"][what]} for what in ("nets", "refs"))
+    box = [fn(r["box"][i] for r in took) for i, fn in enumerate((min, min, max, max))]
+    return {"board": row[k]["board"], "changed": {"refs": sorted(refs), "nets": sorted(nets), "box": box},
+            "note": f"{', '.join(sorted(refs)) or 'no part'} moved, {len(nets)} net(s) laid, {len(took)} window(s)"}
+
+
+def _unbroken(files, row):
+    """The number of the last board of `row` that has no hard fault the first one lacks, found by halving; at least 1: what a single
+    window breaks is for the loop to see and to write down.  A pad that a move left with too few spokes gets its spoke first."""
+    report = kicad_reports(files)
+    hard = lambda b: {L.key(f): f for f in report_findings(report(b)) if f["hard"]}                # noqa: E731
+    was = hard(row[0]["board"])
+
+    def fresh(r):
+        new = {k: f for k, f in hard(r["board"]).items() if k not in was}
+        for k, v in [(k, v) for k, f in new.items() if f["rule"] == "starved_thermal" for v in range(VARIATIONS)]:
+            f = hard(r["board"]).get(k)
+            res = join_thermal(files, report).run(r["board"], f, v, []) if f else None
+            if res and len(now := {k: g for k, g in hard(res["board"]).items() if k not in was}) < len(new):
+                files.discard(r["board"])
+                r["board"], new = res["board"], now
+            elif res:
+                files.discard(res["board"])
+        return new
+    if not fresh(row[-1]):
+        return len(row) - 1
+    good, bad = 0, len(row) - 1
+    while bad - good > 1:
+        k = (good + bad) // 2
+        good, bad = (k, bad) if not fresh(row[k]) else (good, k)
+    return max(good, 1)
+
+
+def move_parts(files, cons, seed, budget):
+    """The small parts in the way of a net moved and the copper they touch laid again in one engine run on a window round the
+    finding (coplace.py); the window grows with the variation."""
+    def run(board, f, v, room):
+        return _windows(files, cons, seed + v, budget, board, [f], WINDOWS_MM[v]) if v < len(WINDOWS_MM) else None
+    return L.Repair("parts", "coplace", run, kinds=MOVES_FOR, but=PLACING)
+
+
+def move_group(files, cons, seed, budget):
+    """move_parts for a finding and the nearest that ask for the same cure, a window for each: the engine needs a fraction of a
+    second for one, the judge seconds for a board.  Twice as many after every such step that was kept."""
+    def run(board, f, v, room):
+        group = ([f] + f["like"])[:GROUP_WINDOWS << min(f.get("streak", 0), GROUP_GROWS)]
+        return _windows(files, cons, seed, budget, board, group, WINDOWS_MM[0]) if v == 0 and len(group) > 1 else None
+    return L.Repair("parts", "coplace-group", run, "group", MOVES_FOR, PLACING)
 
 
 def push_parts(files, cons, seed, budget, lay=True):
@@ -844,6 +998,8 @@ def push_parts(files, cons, seed, budget, lay=True):
         step = _push(mover, other, turn=v >= 2)
         for item in [mover] + _feeds(b, mover, pours):
             item.Move(step)
+        if files.strays(board, mover):
+            return None
         nets = sorted({p.GetNetname() for p in mover.Pads() if p.GetNetname()} - pours)
         for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]:
             b.Delete(t)
@@ -929,6 +1085,8 @@ def make_room(files, cons, seed, budget):
             return None
         part = near[v // 2]
         _shift(b, part, f, bool(v % 2), pours)
+        if files.strays(board, part):
+            return None
         own = {p.GetNetname() for p in part.Pads() if p.GetNetname()}
         nets = sorted((own | set(f["nets"])) - pours)
         for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]:
@@ -949,12 +1107,14 @@ def make_room(files, cons, seed, budget):
 def today(cons, files, origin, budget):
     """The pieces this tree has."""
     seed = int(L.config(cons).get("seed", 1))
+    files.start(origin)
     report = kicad_reports(files)
     own = native_check(cons) or kicad_check(report, "drc", final=False)
     checks = [own, signoff_check(cons, files.work), silk_check(cons), look_check(files), cost_check(), intent_check(cons, files), kicad_check(report)]
     checks = [c for c in checks if c is not None]
     repairs = [fit_silk(files, cons), join_thermal(files, report), join_area(files), lay_group(files, cons, seed, budget), lay_nets(files, cons, seed, budget), lay_area(files, cons, seed, budget), lay_all(files, cons, seed, budget, "supplies"),
-               push_parts(files, cons, seed, budget), make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
+               move_group(files, cons, seed, budget), move_parts(files, cons, seed, budget), push_parts(files, cons, seed, budget),
+               make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
     return L.Pieces(files, checks, repairs)
 
@@ -970,6 +1130,7 @@ def parts_check(report):
 def placing(cons, files, origin, budget):
     """The pieces of the place flow."""
     seed = int(L.config(cons).get("seed", 1))
+    files.start(origin)
     checks = [c for c in (intent_check(cons, files), parts_check(kicad_reports(files))) if c is not None]
     return L.Pieces(files, checks, [push_parts(files, cons, seed, budget, lay=False), other_placement(files, cons, origin)])
 
@@ -1032,10 +1193,13 @@ def _first(files, cons, board, budget, log):
 
 
 def _name_locks(files, rec):
-    """A fault that is left and whose room a lock keeps shut names the parts that lock holds."""
+    """A fault that is left and whose room a lock keeps shut names the parts that lock holds; one the engine for parts and copper
+    refused says why."""
     for f in rec["left"]:
         if files.held.get(f["key"]):
             f["held"] = files.held[f["key"]]
+        if files.said.get(f["key"], {}).get("why"):
+            f["refused"] = files.said[f["key"]]["why"]
 
 
 def command(board, out, cons, pieces=today, log=None, spec=None):
@@ -1068,7 +1232,7 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
         print(f"route: not checked: {u.get('check')}: needs {u.get('missing_input')}")
     for f in rec["left"][:20]:
         print(f"route: left: {'hard' if f['hard'] else 'soft'} {f['key']} at {f['at']}" + (f" (proof: {f['proof']})" if f.get("proof") else "")
-              + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else ""))
+              + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else "") + (f" (parts not moved for it: {f['refused']})" if f.get("refused") else ""))
     print(f"route: loop {rec['state']} after {rec['rounds']} round(s), {rec['seconds']:.0f} s -> {out}"
           + ("; review request written" if rec["state"] == L.PASSED else f"; next: {rec['next']}"))
     return rec["exit"]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Repair loop (`[flow.loop]`): small parts in the way of a net are shifted, turned or swapped and the nets they touch laid again in one
+  native step (docs/COPLACE.md; needs `rustc`, else the older steps run). No repair moves a part more than 2 mm (a longer part: its own
+  length) from where it stood when the run began. A fault that is left names why no part was moved for it.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

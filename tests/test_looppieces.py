@@ -1,5 +1,6 @@
 """looppieces: the repair loop on real boards with the pieces of this tree; faults are planted into laid boards, KiCad judges the end."""
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as PG
 import test_autoroute as TA
-from fluxplace import autoroute as AR, loop as L, looppieces as LP
+from fluxplace import coplace as CP, autoroute as AR, loop as L, looppieces as LP
 
 pcbnew = pytest.importorskip("pcbnew")
 pytestmark = [TA.needs_rust, TA.needs_cli]
@@ -467,7 +468,7 @@ def test_a_fine_pin_boxed_in_gets_room_by_a_shifted_small_part_whose_feed_moves_
     rec = L.Loop(without_signoff(c, LP.Files(str(work)), b, LP.Budget(300)), seconds=300).run(b)
     kept = [h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"]
     assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and TA.violations(rec["board"]) == ({}, 0)
-    assert kept[-1] == "parts:make-room" and all(h["hard"] for h in rec["history"][:-1])       # no lay of the net or the area cures it
+    assert kept[-1] in ("parts:coplace", "parts:coplace-group") and all(h["hard"] for h in rec["history"][:-1])       # no lay of the net or the area cures it
     bd = pcbnew.LoadBoard(rec["board"])
     moved = [r for r in was if bd.FindFootprintByReference(r).GetPosition() != was[r]]
     assert moved == ["C1"]
@@ -488,6 +489,36 @@ def test_a_part_the_constraints_hold_is_not_shifted_to_make_room(tmp_path):
     rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=30).run(b)
     LP._name_locks(files, rec)                                                       # the fault that is left names the lock
     assert rec["state"] != L.PASSED and rec["left"][0]["hard"] and rec["left"][0].get("held") == ["C1", "C2"]
+
+
+@pytest.mark.parametrize("off,free", [(1.5, True), (2.1, False)])
+def test_no_shift_takes_a_part_further_than_the_limit_from_where_the_run_began(tmp_path, off, free):
+    """The two small parts stand `off` mm beside their first place already: over the limit every further step is one too many."""
+    b, c, files = boxed(tmp_path), cons(), LP.Files(str(tmp_path / "w"))
+
+    def back(bd):
+        for ref in ("C1", "C2"):
+            q = bd.FindFootprintByReference(ref)
+            q.SetPosition(q.GetPosition() + pcbnew.VECTOR2I(pcbnew.FromMM(-off), 0))
+    first = str(tmp_path / "first.kicad_pcb")
+    shutil.copy(b, first)
+    files.start(edit(first, back))
+    f = [f for f in LP.report_findings(LP.kicad_reports(files)(b)) if f["hard"]][0]
+    budget = LP.Budget(60)
+    room = LP.make_room(files, c, 1, budget).run(b, f, 0, [])
+    engine = LP.move_parts(files, c, 1, budget).run(b, f, 0, [])
+    assert bool(room) == free and (free is False or engine)
+    for r in [r for r in (room, engine) if r]:                                       # over the limit only the way back is open
+        for ref in ("C1", "C2"):
+            assert math.dist(at(r["board"], ref), at(first, ref)) <= max(off, CP.DRIFT_MM) + 1e-3
+    apart = LP.push_parts(files, c, 1, budget).run(b, L.finding("drc", "courtyards_overlap", at=(6.7, 6), refs=["C1", "C2"]), 0, [])
+    assert bool(apart) == free
+
+
+def test_a_fault_of_courtyards_alone_is_not_for_the_engine_that_lays_nets():
+    f = L.finding("drc", "courtyards_overlap", at=(1, 1), refs=["R1", "R2"])
+    for r in (LP.move_parts(None, {}, 1, None), LP.move_group(None, {}, 1, None)):
+        assert f["kind"] in r.kinds and f["rule"] in r.but
 
 
 def at(path, ref):
