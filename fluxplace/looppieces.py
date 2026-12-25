@@ -120,8 +120,8 @@ class Files:
             self._fixed[board] = set(PR.fixed_parts(RD.load(board), cons))
         return self._fixed[board]
 
-    def save(self, path, out):
-        put(path, out)
+    def save(self, path, out, origin=None):
+        put(path, out, origin=origin)
 
 
 def _unlink(paths):
@@ -130,22 +130,28 @@ def _unlink(paths):
             os.remove(p)
 
 
-def aside(src, dst, say):
+def aside(src, dst, say, origin=None):
     """A project or rules file beside `dst` that is not the one `src` brings would judge a board it was not written for, and it
     may be the user's own work: it is moved to the next free `<name>.old`, never removed and never written over.  `say` gets
-    one line for each that names both places."""
-    s, d = os.path.splitext(src)[0], os.path.splitext(dst)[0]
+    one line for each that names both places.  `origin`: the board `src` was made from; its own files are the input's too."""
+    d = os.path.splitext(dst)[0]
     for ext in SIDECARS:
         have = d + ext
-        if not os.path.exists(have) or (os.path.exists(s + ext) and same_rules(s + ext, have)):
+        if not os.path.exists(have) or _inputs(have, ext, src, origin):
             continue
         old = _free(have + ".old")
         os.rename(have, old)
         say(f"route: {have} is not the one of the input: moved to {old}, the result is judged by the input's")
 
 
+def _inputs(have, ext, *boards):
+    """Is `have` the file with the ending `ext` that one of `boards` brings?  KiCad writes the rules it knows into the project of
+    a board it opens, so the copy the loop worked on and the input's own file differ as files and are the same project."""
+    return any(os.path.exists(s + ext) and same_rules(s + ext, have) for s in (os.path.splitext(b)[0] for b in boards if b))
+
+
 RULES = (("board", "design_settings", "rules"), ("board", "design_settings", "rule_severities"),
-         ("board", "design_settings", "drc_exclusions"), ("net_settings",))               # what of a project file judges a board
+         ("board", "design_settings", "drc_exclusions"), ("net_settings",), ("component_class_settings",))    # what of a project file judges a board
 
 
 def same_rules(src, have):
@@ -190,13 +196,13 @@ def _free(path):
     return p
 
 
-def put(src, dst, sidecars=None):
+def put(src, dst, sidecars=None, origin=None):
     """The board `src` and the project and rules files beside it (or beside `sidecars`) -> `dst`, each written beside its place
     and moved in whole: a run ended in the middle never leaves half a board.  A project at the target that carries the same
-    rules stays as it is: what else it holds is not ours to replace."""
+    rules, or those of the board `origin`, stays as it is: what else it holds is not ours to replace."""
     s, d = os.path.splitext(sidecars or src)[0], os.path.splitext(dst)[0]
     pairs = [(src, dst)] + [(s + ext, d + ext) for ext in SIDECARS
-                            if os.path.exists(s + ext) and not (os.path.exists(d + ext) and same_rules(s + ext, d + ext))]
+                            if os.path.exists(s + ext) and not (os.path.exists(d + ext) and _inputs(d + ext, ext, s, origin))]
     for a, b in pairs:
         if os.path.abspath(a) == os.path.abspath(b):
             continue
@@ -1047,8 +1053,8 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
     lp = L.Loop(pieces(cons, files, board, budget), seconds=cfg.get("seconds", 600), seed=int(cfg.get("seed", 1)),
                 store=L.FileStore(os.path.join(files.work, "state.json")), log=log, notes=files.held)
     rec = lp.run(_first(files, cons, board, budget, log), input=_input(board, cons, spec=spec))
-    aside(rec["board"], out, print)
-    files.save(rec["board"], out)
+    aside(rec["board"], out, print, origin=board)
+    files.save(rec["board"], out, origin=board)
     for name in ("learned", "escapes"):
         with open(os.path.join(files.work, name + ".json"), "w") as f:
             json.dump(rec[name], f, indent=1)
