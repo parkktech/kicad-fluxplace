@@ -162,6 +162,8 @@ def _which(ctx, net, x, y, tgt):
 
 # ---------------------------------------------------------------- options 1 and 2 on one field
 def _own_pad_zone(ctx, F, net, grow):
+    if F.pack:
+        return PK.NP.net_pads(PK.NP.lib(), F, net, grow)
     m = np.zeros((F.ny, F.nx), bool)
     for p in ctx.B["pads"]:
         if p["net"] == net and abs(p["x"] - F.x0) < F.nx * F.step + 2 and abs(p["y"] - F.y0) < F.ny * F.step + 2:

@@ -25,6 +25,7 @@ from collections import defaultdict
 
 from . import constraints as CS
 from . import escapeplan as EP
+from . import nativeplan as NP
 from . import netclass as NC
 
 HARD = ("rf", "switch_node", "bypass", "pair")
@@ -587,90 +588,107 @@ class GlobalRoute:
                                                  -NC.mst_length([t["pxy"] for t in nets[n]["terms"]]), n))
 
     # ------------------------------------------------------------------ search
+    def via_cost(self, nt):
+        return self.pr["via_cost_mm"] * (4.0 if nt["rf"] else 1.0)
+
+    @staticmethod
+    def via_demand(nt):
+        return 2.0 if nt["pair"] else nt["units"]
+
+    def route_nets(self, names, pres):
+        """Route `names` in this order, each net on the demand of those before it."""
+        L = NP.lib()
+        if L and names:
+            for n, paths in zip(names, NP.cells(L, self, names, pres)):
+                self._commit(n, paths)
+        else:
+            for n in names:
+                self.route_net(n, pres)
+
     def route_net(self, name, pres, bbm=7):
+        return self._commit(name, self._search(name, pres, bbm))
+
+    def _prim(self, terms):
+        """Prim's order over the terminal cells, without the first: the nearest to those already taken, the lowest index on a tie."""
+        pts = [divmod(t["cell"], self.nx) for t in terms]
+        near, last, order = dict.fromkeys(range(1, len(pts)), math.inf), 0, []
+        while near:
+            (a, b) = pts[last]
+            for k in near:
+                near[k] = min(near[k], abs(pts[k][0] - a) + abs(pts[k][1] - b))
+            last = min(near, key=lambda k: (near[k], k))
+            del near[last]
+            order.append(last)
+        return order
+
+    def _free(self, terms):
+        """(l, c, dir) of the pads' own cells: they cost no capacity, the track starts inside them."""
+        return {(l, t["cell"], d) for t in terms for l in (t["layers"] if t["layers"] is not None else range(self.nl)) for d in t["free"]}
+
+    def _search(self, name, pres, bbm):
+        """[(terminal, path or None)]: each terminal in Prim order to the tree of those before it.  native/plan/cells.rs does the same."""
         nt = self.nets[name]
-        terms = nt["terms"]
-        w = nt["units"]
-        nx, N, nl = self.nx, self.N, self.nl
-        capH, capV, uH, uV, hH, hV = self.capH, self.capV, self.uH, self.uV, self.hH, self.hV
-        cell = self.cell
-        via_cost = self.pr["via_cost_mm"] * (4.0 if nt["rf"] else 1.0)
-        # Prim order over terminal cells
-        pts = [(t["cell"] % nx, t["cell"] // nx) for t in terms]
-        n = len(terms)
-        order, done = [0], {0}
-        while len(order) < n:
-            b = min((k for k in range(n) if k not in done),
-                    key=lambda k: (min(abs(pts[k][0] - pts[j][0]) + abs(pts[k][1] - pts[j][1]) for j in order), k))
-            order.append(b)
-            done.add(b)
-        tree = set()
-        mine = set()                      # (l, c, dir) already carried by this net: free to reuse
-        conns, vias, path_nodes = [], 0, []
-        free = set()                      # a pad's own cell costs no capacity: the track starts inside it
-        tcells = {t["cell"] for t in terms if not t["fine"]}
-        for t in terms:
-            for l in (t["layers"] if t["layers"] is not None else range(nl)):
-                for d_ in t["free"]:
-                    free.add((l, t["cell"], d_))
-        mine |= free
+        terms, nx, N, nl = nt["terms"], self.nx, self.N, self.nl
+        mine = self._free(terms)                 # already carried by this net: free to reuse
         first = terms[0]
-        for l in (first["layers"] if first["layers"] is not None else range(nl)):
-            tree.add(l * N + first["cell"])
-        for k in order[1:]:
+        tree = {l * N + first["cell"] for l in (first["layers"] if first["layers"] is not None else range(nl))}
+        out = []
+        for k in self._prim(terms):
             t = terms[k]
             srcs = [l * N + t["cell"] for l in (t["layers"] if t["layers"] is not None else range(nl))]
-            tx = [nd % N % nx for nd in tree]
-            ty = [nd % N // nx for nd in tree]
-            bx0, bx1, by0, by1 = min(tx), max(tx), min(ty), max(ty)
-            sx, sy = pts[k]
-            lo_x, hi_x = min(bx0, sx) - bbm, max(bx1, sx) + bbm
-            lo_y, hi_y = min(by0, sy) - bbm, max(by1, sy) + bbm
-            res = None
-            for attempt in (0, 1):
-                if attempt:
-                    lo_x, hi_x, lo_y, hi_y = 0, nx - 1, 0, self.ny - 1
-                res = self._dij(srcs, tree, mine, w, pres, via_cost, nt.get("fixedw"), (lo_x, hi_x, lo_y, hi_y), (bx0, bx1, by0, by1))
-                if res:
-                    break
-            if not res:
-                conns.append({"from": t["pad"], "path": None})
+            path = None
+            if tree:
+                tx = [nd % N % nx for nd in tree]
+                ty = [nd % N // nx for nd in tree]
+                bx0, bx1, by0, by1 = min(tx), max(tx), min(ty), max(ty)
+                sx, sy = t["cell"] % nx, t["cell"] // nx
+                near = (min(bx0, sx) - bbm, max(bx1, sx) + bbm, min(by0, sy) - bbm, max(by1, sy) + bbm)
+                for area in (near, (0, nx - 1, 0, self.ny - 1)):
+                    path = self._dij(srcs, tree, mine, nt["units"], pres, self.via_cost(nt), nt.get("fixedw"), area, (bx0, bx1, by0, by1))
+                    if path:
+                        break
+            out.append((k, path))
+            if path:
+                tree.update(path)
+                self._mark(path, mine)
+        return out
+
+    def _commit(self, name, paths):
+        """Record the paths of a net and add its demand; True when every terminal is reached."""
+        nt = self.nets[name]
+        terms, w, N, nl = nt["terms"], nt["units"], self.N, self.nl
+        free = self._free(terms)
+        tcells = {t["cell"] for t in terms if not t["fine"]}
+        mine, vias, vcells, conns = set(free), 0, set(), []
+        for k, path in paths:
+            conns.append({"from": terms[k]["pad"], "path": path, "a": terms[k]["xy"]} if path else {"from": terms[k]["pad"], "path": None})
+            if not path:
                 continue
-            path = res
-            conns.append({"from": t["pad"], "path": path, "a": t["xy"]})
+            self._mark(path, mine)
             for a, b in zip(path, path[1:]):
                 if a // N != b // N:
                     vias += 1
-            for nd in path:
-                tree.add(nd)
-            self._mark(path, mine)
-        # commit usage of this net
+                    if a % N not in tcells:
+                        vcells.add(a % N)
         keys = mine - free
         fx, mu = nt.get("fixedw"), self.mult
         for (l, c, d) in keys:
             (self.uH if d == 0 else self.uV)[l][c] += w * (mu[c] if fx else 1.0)
-        vcells = set()
-        for cn in conns:
-            p = cn.get("path")
-            if p:
-                for a, b in zip(p, p[1:]):
-                    if a // N != b // N and a % N not in tcells:
-                        vcells.add(a % N)
         for c in vcells:
-            self.vu[c] += w if not nt["pair"] else 2.0
+            self.vu[c] += self.via_demand(nt)
         # a via's barrel, annulus and clearance block every layer it passes: charge the layers the net does not use there
         vuse = []
         vb = self.pr["via_units"]
         if vb > 0:
             for c in vcells:
-                used = {nd // N for cn in conns if cn.get("path") for nd in cn["path"] if nd % N == c}
+                used = {nd // N for cn in conns if cn["path"] for nd in cn["path"] if nd % N == c}
                 for l in range(nl):
                     if l not in used:
-                        uH[l][c] += vb
-                        uV[l][c] += vb
+                        self.uH[l][c] += vb
+                        self.uV[l][c] += vb
                         vuse.append((l, c))
         self.routes[name] = {"conns": conns, "keys": keys, "vcells": vcells, "vias": vias, "vuse": vuse}
-        return all(c.get("path") for c in conns)
+        return all(c["path"] for c in conns)
 
     def _mark(self, path, mine):
         N, nx = self.N, self.nx
@@ -844,8 +862,7 @@ class GlobalRoute:
         for n in todo:
             self.rip(n)
         pres = pres0
-        for n in todo:
-            self.route_net(n, pres)
+        self.route_nets(todo, pres)
         best, best_state = self.total_overflow(), self._save(todo)
         stall = 0
         self.trace = [round(best, 1)]
@@ -877,8 +894,7 @@ class GlobalRoute:
             hs = set(hit)
             for n in [n for n in todo if n in hs]:
                 self.rip(n)
-            for n in [n for n in todo if n in hs]:
-                self.route_net(n, pres)
+            self.route_nets([n for n in todo if n in hs], pres)
             cur = self.total_overflow()
             self.trace.append(round(cur, 1))
             self.log(f"  iter {it}: overflow {cur:g}, {len(hit)} net(s) re-routed")

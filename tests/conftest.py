@@ -42,12 +42,25 @@ def _runs_log_isolated(monkeypatch, tmp_path):
     yield
 
 
+@pytest.fixture(scope="session")
+def _planners(tmp_path_factory):
+    """The compiled planners (nativeplan), built once per test process."""
+    from fluxplace import nativeplan
+    with pytest.MonkeyPatch.context() as m:
+        m.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path_factory.mktemp("_planners")))
+        return nativeplan.lib() and nativeplan._built()
+
+
 @pytest.fixture(autouse=True)
-def _shared_cache_isolated(monkeypatch, tmp_path):
+def _shared_cache_isolated(monkeypatch, tmp_path, _planners):
     """The shared per-user lookup cache (~/.cache/fluxplace) is a tmp dir in tests; no test calls the model (dossier.online).
     A fixture that imports fluxplace asks for this one, so that no import writes to the real cache."""
-    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(tmp_path / "_shared_cache"))
+    cache = tmp_path / "_shared_cache"
+    monkeypatch.setenv("FLUXPLACE_CACHE_HOME", str(cache))
     monkeypatch.setenv("FLUXPLACE_AI", "0")
+    if _planners:                                       # a cli.py started by a test does not compile them again
+        cache.mkdir()
+        os.link(_planners, cache / os.path.basename(_planners))
     yield
 
 
