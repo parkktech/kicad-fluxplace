@@ -139,7 +139,14 @@ intent, separations), then all but the best `finalists` by wire length and cross
 in memory (no board file), one thread each so that the numbers repeat, several at a time. The whole gate (the slow part; a rule worse than before =
 refused) judges the candidates that were routed without a fault, side by side; when none passes, a further round with other seeds and a longer
 search follows (`rounds`, 3). Rank: hard faults (the router's conflicts, sealed pins, open
-connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. The winner is
+connections, rule errors, plus placement rules missed) = 0 first, then supply widths met, then area, then vias, then track length. A supply
+width is missed when the router itself counts it narrower than its current needs (`width_short`; a supply it measures as wide enough is no
+miss). With `[flow.autoroute] supplies = true` every candidate is written as a board and laid as the route stage lays it, its heavy supplies
+planned, laid and measured first (one after the other, slower): a reason the plan fails is a hard fault, a supply that does not measure as
+met a missed width, and the router's `status` (`supplies short`, `supplies failed`) and its word on each supply stay in the record, in
+`NAME.tournament.json` and in what the route stage reports for the board it takes. A router the time limit ended says so (`stopped` of the
+candidate, in the line with `route_seconds`); a search, a plan of traces or a router the time limit ended makes the result one that need not
+repeat (`repeatable = false`, `cut_short` names what was cut). The winner is
 written and checked as a file: the gate, the router's export of the file against what was judged, a full route, and KiCad's design rule check on that
 routed copy (the board keeps no tracks). What the step writes without the tournament (`plain step`, searched with the step's own keys) and the board
 as it is are always routed and ranked with the candidates, so the winner is never worse than either by that rank. Every candidate routed without a
@@ -177,8 +184,10 @@ tried with `routed_clean`. A board the router refuses (no layer to route on, no 
 
 Room a placement must leave (`fastplace.needs`, the engine's `NEED` records, counted as rules by the search and by the judge):
 - a pad joined to a copper area by spokes keeps enough of its four sides free of the copper of other nets for the area's relief gap, its spoke
-  and its least fill width (`min_resolved_spokes` of the project, KiCad's own 2 without it). The sizes are those of the area on the board; for an
-  area the router lays itself they are taken only when the router declares them (`autoroute.POUR`), otherwise the rule is not applied;
+  and its least fill width (`min_resolved_spokes` of the project, KiCad's own 2 without it). The sizes are those of the area on the board. A ground
+  without an area on the board gets the area of the whole-board router (its sizes, `autoroute.POUR`) only where the constraints of this board
+  say that router lays it: `[flow.autoroute] enable`, or the judged step (`tournament`), which routes every candidate with it. A board routed
+  another way is not asked for it, whatever the router's module holds (`fastplace.router_lays`);
 - a small pad of a supply that lives as an area on another layer keeps one place for a via of the project's size beside it, a clearance away from every pad
   (its own too: where the escape plan puts no via the search does not count one);
 - each pad of a net tie keeps one place for a via whose hole stays the hole clearance away from the bar (taken as what lies between the tied pads).

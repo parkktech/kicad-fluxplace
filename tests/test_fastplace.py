@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
 from fluxplace import fastplace as F, geom as GM, intent as IT, legality as LGL, routediag as RD
-from fastkit import FAST, broken, circuit, cons_of, dist, needs_rust, one_engine, solved   # noqa: F401  (one_engine: a fixture)
+from fastkit import FAST, broken, chip, circuit, cons_of, dist, needs_rust, one_engine, quad, solved   # noqa: F401  (one_engine: a fixture)
 
 
 @needs_rust

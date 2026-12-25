@@ -140,6 +140,7 @@ class Judge:
         self.B, self.cons, self.wd, self.board = B, cons, workdir, board
         self.rules = project or board                                  # the project whose rules count (it may lie elsewhere)
         self.cfg = dict(AR.config(cons))
+        self.supplies = bool(self.cfg.get("supplies"))                 # the supplies are planned and laid first: judged as boards (`laid`)
         self.why = None if AR.binary() else "no Rust compiler"
         txt, base = os.path.join(workdir, "judge-base.txt"), os.path.join(workdir, "judge-base.kicad_pcb")
         if not self.why:
@@ -213,7 +214,7 @@ class Judge:
                 return f.read()
 
     def route(self, text, tag, seconds, threads):
-        """A short run of the router on `text`. -> its numbers, with `faults` (hard) and `widths` (supplies laid too narrow)."""
+        """A short run of the router on `text`. -> its numbers (`measured`)."""
         from . import autoroute as AR
         d = os.path.join(self.wd, "judge-" + tag)
         os.makedirs(d, exist_ok=True)
@@ -221,10 +222,49 @@ class Judge:
         with open(txt, "w") as f:
             f.write(text)
         r = AR.solve(txt, sol, dict(self.cfg, seconds=seconds, threads=threads), budget_s=seconds)
-        notes = r.pop("notes", [])
         shutil.rmtree(d, ignore_errors=True)
-        return dict({k: int(r.get(k, 0)) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length", 0.0), seconds=r.get("time", 0.0),
-                    faults=int(sum(r.get(k, 0) for k in FAULTS)), widths=sum(1 for n in notes if n.startswith("width ")))
+        return measured(r)
+
+    def laid(self, mv, box, tag, seconds, threads):
+        """The same for a board whose constraints ask for the supplies first (`[flow.autoroute] supplies = true`): the candidate is
+        written as a board and laid as the route stage lays it, its heavy supplies planned, laid and measured before any signal
+        (the router's own `repair`).  Ranked from its text alone a candidate would be judged without the copper its supplies take."""
+        from . import autoroute as AR
+        d = os.path.join(self.wd, "judge-" + tag)
+        os.makedirs(d, exist_ok=True)
+        cand, out = os.path.join(d, "cand.kicad_pcb"), os.path.join(d, "laid.kicad_pcb")
+        written(self.board, cand, mv, box if box and tuple(box) != tuple(self.B["bbox"]) else None, self.rules)
+        cons = dict(self.cons, flow=dict(self.cons.get("flow") or {}, autoroute=dict(self.cfg, enable=True, seconds=seconds, threads=threads)))
+        r = AR.repair(cand, out, cons, d, budget_s=seconds)
+        shutil.rmtree(d, ignore_errors=True)
+        if r.get("status") in ("not applicable", "no Rust compiler", "off"):
+            raise RuntimeError("the router refuses the candidate: " + str(r.get("why") or r.get("status")))
+        return measured(r)
+
+
+def measured(r):
+    """The numbers of one run of the router (the result of its `solve` or of its `repair`) as the ranking reads them: `faults`
+    (hard: its own count, and every reason a plan of the supplies fails), `widths` (supplies narrower than their current needs:
+    the router's own count `width_short`, and each supply a plan laid that does not measure as met), `stopped` (its own words
+    when the time limit ended it: the numbers are then what stood, not what it reaches), and with a plan of the supplies the
+    router's `status` and what it says of each supply."""
+    said, fail = dict(r.get("supplies") or {}), list(r.get("supply_fail") or [])
+    unmet = sorted(n for n, v in said.items() if not str(v).startswith("met"))
+    out = dict({k: int(r.get(k) or 0) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length") or 0.0, seconds=r.get("time") or 0.0,
+               faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=int(r.get("width_short") or 0) + len(unmet))
+    if r.get("stopped"):
+        out["stopped"] = next((n for n in r.get("notes") or [] if n.startswith("stopped ")), "stopped on the time limit")
+    if said or fail:
+        out.update(status=r.get("status"), supplies=said, supply_fail=fail, unmet=unmet)
+    return out
+
+
+def said_of(m):
+    """What a line says of a run of the router beyond its counts ("" = nothing): the time limit that ended it, the supplies that
+    are short or failed."""
+    out = [m["stopped"]] if m.get("stopped") else []
+    out += [f"supply {n}: {m['supplies'][n]}" for n in m.get("unmet") or []] + ["supplies failed: " + t for t in m.get("supply_fail") or []]
+    return "; ".join(out)
 
 
 SAME_ROUTE = ("enable", "seconds", "threads", "seed")     # router keys that change how long it works, not what it may lay
@@ -324,23 +364,30 @@ def route_stage(engine, base, out, cons, work, budget_s=None, log=None, near=())
         rec = json.load(f)
     if log:
         log(f"the routed board of the tournament is taken as KiCad passed it ({rec.get('winner')}): board, rules, constraints and router are the same")
-    return dict({k: 0 for k in FAULTS}, status="ran", taken=path, **{k: rec["kicad"].get(k) for k in ("vias", "length_mm") if k in rec.get("kicad", {})})
+    k = rec.get("kicad") or {}                                         # the router's own word for that board: short supplies stay short
+    return dict({f: 0 for f in FAULTS}, status=k.get("status") or "ran", taken=path,
+                **{f: k[f] for f in ("vias", "length_mm", "supplies", "supply_fail", "stopped") if k.get(f) is not None},
+                **({"width_short": k["widths"]} if k.get("widths") else {}))
 
 
 def kicad_check(judge, cand, seconds, threads, again=0):
     """Route the written candidate `cand` in full (`again`: with the seed that many further on) and let KiCad's design rule check read it.
-    -> {"faults": the router's, "unconnected": n, "errors": {kind: n}, "bad": their sum} (a board the router cannot lay clean has no file)."""
+    -> {"faults": the router's, "unconnected": n, "errors": {kind: n}, "bad": their sum} (a board the router cannot lay clean has no file),
+    with the router's own `status` ("ran", "partial", "supplies short", ...), `widths`, and `stopped` / `supplies` where it said so."""
     import collections
     from . import autoroute as AR, drcguard as DG
     out = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
     if os.path.exists(out):
         os.remove(out)
-    cons = dict(judge.cons, flow=dict(judge.cons.get("flow") or {}, autoroute=dict(judge.cfg, seconds=seconds, threads=threads,
+    cons = dict(judge.cons, flow=dict(judge.cons.get("flow") or {}, autoroute=dict(judge.cfg, enable=True, seconds=seconds, threads=threads,
                                                                                     seed=int(judge.cfg.get("seed", 1)) + again)))
     r = AR.repair(cand, out, cons, os.path.dirname(cand), budget_s=seconds)
-    faults = int(sum(r.get(k) or 0 for k in FAULTS))
+    m = measured(r)
+    faults = m["faults"]
+    more = {"status": r.get("status"), "widths": m["widths"], **{k: m[k] for k in ("stopped", "supplies", "supply_fail", "unmet") if k in m}}
+    also = "; " + said_of(m) if said_of(m) else ""
     if not os.path.exists(out):
-        return {"faults": faults, "unconnected": None, "errors": {}, "bad": max(1, faults), "why": f"the router lays no clean board ({r.get('status')}, {faults} fault(s))"}
+        return dict(more, faults=faults, unconnected=None, errors={}, bad=max(1, faults), why=f"the router lays no clean board ({r.get('status')}, {faults} fault(s)){also}")
     for ext in (".kicad_pro", ".kicad_dru"):                           # the rules of the candidate, not what pcbnew saved
         if os.path.exists(os.path.splitext(cand)[0] + ext):
             shutil.copy(os.path.splitext(cand)[0] + ext, os.path.splitext(out)[0] + ext)
@@ -348,8 +395,8 @@ def kicad_check(judge, cand, seconds, threads, again=0):
     errors = dict(collections.Counter(v.get("type") for v in d.get("violations") or [] if v.get("severity") == "error"))
     loose = len(d.get("unconnected_items") or [])
     bad = faults + loose + sum(errors.values())
-    return {"faults": faults, "unconnected": loose, "errors": errors, "bad": bad, "vias": int(r.get("vias") or 0), "length_mm": r.get("length"),
-            "why": f"KiCad's check of the routed board: {loose} unconnected, " + (", ".join(f"{n} {k}" for k, n in sorted(errors.items())) or "no error")}
+    return dict(more, faults=faults, unconnected=loose, errors=errors, bad=bad, vias=int(r.get("vias") or 0), length_mm=r.get("length"),
+                why=f"KiCad's check of the routed board: {loose} unconnected, " + (", ".join(f"{n} {k}" for k, n in sorted(errors.items())) or "no error") + also)
 
 
 def same_text(a, b, tol=2e-3):
@@ -487,15 +534,19 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         full = tuple(B["bbox"])
         finalists, secs = max(1, int(tc.get("finalists", n))), float(tc.get("route_seconds", 20))
         search = float(tc.get("seconds") or min(float(cfg.get("seconds", 20)), max(1.0, 0.08 * rec["movable"])))
-        losers, judged, sizes, count = [], [], [], []
+        losers, judged, sizes, count, cuts = [], [], [], [], []
         lost = lambda c, why: losers.append(dict(numbers(c), reason=why))                         # noqa: E731
 
         def routed(cands):
             """The router on each candidate: one thread each (its result then repeats), as many at a time as the thread budget has."""
-            with CF.ThreadPoolExecutor(max(1, min(n, len(cands)))) as pool:
-                jobs = [pool.submit(judge.route, judge.text(c["mv"], c["box"]), f"{len(judged)}-{k}", secs, 1) for k, c in enumerate(cands)]
-                for c, j in zip(cands, jobs):
-                    c["routed"] = j.result()
+            if judge.supplies:                                         # each a board of its own, read and written by KiCad: one after the other
+                for k, c in enumerate(cands):
+                    c["routed"] = judge.laid(c["mv"], c["box"], f"{len(judged)}-{k}", secs, 1)
+            else:
+                with CF.ThreadPoolExecutor(max(1, min(n, len(cands)))) as pool:
+                    jobs = [pool.submit(judge.route, judge.text(c["mv"], c["box"]), f"{len(judged)}-{k}", secs, 1) for k, c in enumerate(cands)]
+                    for c, j in zip(cands, jobs):
+                        c["routed"] = j.result()
             count.append(len(cands))
 
         def exact(c):
@@ -532,7 +583,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                         seed=int(cfg.get("seed", 1)) + again)
             if small and sum((p["court"][2] - p["court"][0]) * (p["court"][3] - p["court"][1]) for p in B["parts"].values() if not p["tht"]) > 2 * area(box):
                 return []                                              # more courtyard than both sides of the box hold: no search
-            sols, _res = F.solve(text, refs, fast, wd, tag=f"t{len(sizes)}")
+            sols, res = F.solve(text, refs, fast, wd, tag=f"t{len(sizes)}")
+            cuts.extend([F.cut_short(sols, res)] if F.cut_short(sols, res) else [])
             cands, seen = [], set()
             for s in sols:
                 c = {"name": entries[s["start"]][0], "box": box, "mv": F.poses(B, s["at"]),
@@ -571,7 +623,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         sizes.append({"outline_mm": numbers(here)["outline_mm"], "routed_clean": here["routed"]["faults"] == 0})
         took, own = {}, os.path.join(wd, "plain.kicad_pcb")            # what the step writes without the tournament: the winner is never worse
         shutil.copyfile(board, own)
-        alone = dict(cons, flow=dict(cons.get("flow") or {}, fastplace={k: v for k, v in cfg.items() if k not in ("tournament", "smallest")}))
+        alone = dict(cons, flow=dict(cons.get("flow") or {}, fastplace=dict({k: v for k, v in cfg.items() if k not in ("tournament", "smallest")}, judged=True)))
         try:
             step = F.place(own, alone, spec, fixed, check, refuse, None, pro, taken=took)
         except Exception as e:                                         # the contest goes on without it; the record says so
@@ -622,7 +674,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                     clean = gate(got, box)                             # a smaller outline is only claimed with a clean route and the whole gate
                     for c in got:
                         if c not in clean and not c.get("refused"):
-                            lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s) within {secs:g} s, {misses(c['grade'])} rule miss(es)")
+                            lost(c, f"not routed clean in {box[2] - box[0]:g} x {box[3] - box[1]:g} mm: {c['routed']['faults']} fault(s) within {secs:g} s, {misses(c['grade'])} rule miss(es)"
+                                    + ("; the router " + said_of(c["routed"]) if said_of(c["routed"]) else ""))
                     judged += clean
                     sizes.append({"outline_mm": [round(box[2] - box[0], 2), round(box[3] - box[1], 2)], "routed_clean": bool(clean)})
                     log(f"tournament: {sizes[-1]['outline_mm'][0]:g} x {sizes[-1]['outline_mm'][1]:g} mm: {'routed clean' if clean else 'no clean route'}, {time.time() - t0:.0f} s")
@@ -658,7 +711,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             why = F.worse(as_written, old)
             if not why:                                                # the router's input of the written file against the one that was judged
                 real = judge.exported(c["mv"], keep=cand)
-                if not judge.exact and not same_text(real, judge.text(c["mv"], c["box"])):
+                if not judge.exact and not judge.supplies and not same_text(real, judge.text(c["mv"], c["box"])):
                     c["routed"] = judge.route(real, "written", secs, 1)
                     c["judged_again"] = True
                     if box and c["routed"]["faults"]:
@@ -713,7 +766,15 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                              "shrink": ("not asked" if not cfg.get("smallest") else why_not or ("outline made smaller" if smaller else "no smaller outline was routed clean and passed as written")),
                              "line": (f"tournament: {w['name']} wins of {len(losers) + 1}, routed with {r['faults']} fault(s), {r['vias']} vias, {r['length_mm']:.0f} mm"
                                       + (f", outline now {w['outline_mm'][0]:g} x {w['outline_mm'][1]:g} mm" if smaller else "")
+                                      + (f", {r['widths']} supply width(s) missed" if r["widths"] else "")
+                                      + ("; the router " + said_of(r) + (f": raise route_seconds ({secs:g} s)" if r.get("stopped") else "") if said_of(r) else "")
                                       + ("; " + winner["kicad"]["why"] if winner.get("kicad") else ""))}
+        if step.get("repeatable") is False:
+            cuts.append("the plain step: " + (step.get("cut_short") or "the search"))
+        late = sum(1 for c in ranked if c["routed"].get("stopped")) + sum(1 for c in ranked if (c.get("kicad") or {}).get("stopped"))
+        cuts.extend([f"the router on {late} candidate(s)"] if late else [])
+        rec["repeatable"] = not cuts                                   # what a time limit ended need not come out the same again
+        rec.update({"cut_short": "; ".join(dict.fromkeys(cuts))} if cuts else {})
         beside = os.path.splitext(board)[0] + ".tournament.kicad_pcb"    # the routed board KiCad passed: what was judged can be what is delivered
         for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru", ".json"):
             if os.path.exists(os.path.splitext(beside)[0] + ext):

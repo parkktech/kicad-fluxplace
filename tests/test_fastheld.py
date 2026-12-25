@@ -134,6 +134,41 @@ def test_a_held_part_in_the_room_of_another_held_part_is_named_before_the_search
     assert [b["ref"] for b in rec["seated"]] == ["R9"] and rec["stuck"] == [{"ref": "R9", "fault": fault}] and not ran, rec
 
 
+def test_held_parts_that_no_placement_can_part_are_named_before_the_search(tmp_path, monkeypatch):
+    """Two parts that are both held and stand nearer than a hard distance asks, a held part nearer to a keep-out of the board than
+    one asks, and a held part outside the outline: nothing the search may move changes any of them, so each is named first, with
+    what it is too near to, and nothing is searched.  With one of the two free the search can part them and nothing is said."""
+    body = chip("Q1", 14, 10, "A", "B") + chip("Q2", 16.5, 10, "B", "C") + chip("Q3", 7.5, 4, "C", "D") + small(4)
+    board = g.board(tmp_path, body, outline=(0, 0, 32, 20))
+    B = RD.load(board)
+    sep = [{"name": "apart", "a": ["Q1"], "b": ["Q2"], "min_mm": 3.0}, {"name": "edge room", "a": ["Q3"], "b": ["keepout:edge"], "min_mm": 2.0}]
+    room = {"keepout": {"edge": {"rect": [0, 0, 6, 20], "layers": "all", "source": "test"}}}
+    cons = lambda fixed, **kw: cons_of(fast={"seconds": 0.2, "threads": 1}, placement=dict(room, fixed=fixed), separation=sep, **kw)   # noqa: E731
+    court = lambda r: B["parts"][r]["court"]                                                        # noqa: E731
+    two = round(court("Q2")[0] - court("Q1")[2], 2)
+    one = round(court("Q3")[0] - 6, 2)
+    assert 0 < two < 3 and 0 < one < 2 and gaps(B, cons([])) == ["fail", "fail"]
+    pair = [{"ref": "Q1", "fault": f"stands {two:g} mm from Q2, which cannot move either: apart asks 3 mm"},
+            {"ref": "Q2", "fault": f"stands {two:g} mm from Q1, which cannot move either: apart asks 3 mm"}]
+    edge = [{"ref": "Q3", "fault": f"stands {one:g} mm from keepout:edge, which cannot move either: edge room asks 2 mm"}]
+    stuck = lambda c: F.stuck(B, c, F.held_parts(B, c))                                             # noqa: E731
+    assert stuck(cons(["Q1", "Q2"])) == pair and stuck(cons(["Q3"])) == edge and stuck(cons(["Q1", "Q2", "Q3"])) == pair + edge
+    assert stuck(cons(["Q1"])) == stuck(cons(["Q2"])) == stuck(cons([])) == []
+    soft = dict(cons(["Q1", "Q2", "Q3"]), separation=[dict(e, hard=False) for e in sep])
+    assert stuck(soft) == []
+    ran = []
+    monkeypatch.setattr(F, "solve", lambda *a, **k: ran.append(1))
+    for run in (F.place, TN.run):
+        rec = run(str(board), cons(["Q1", "Q2", "Q3"]))
+        assert rec["status"] == "kept the old placement" and rec["stuck"] == pair + edge and edge[0]["fault"] in rec["why"] and not ran, rec
+    out = g.board(tmp_path, chip("Q1", 31.8, 10, "A", "B") + small(4), outline=(0, 0, 32, 20), name="out.kicad_pcb")
+    O, held = RD.load(out), cons_of(fast={"seconds": 0.2, "threads": 1}, placement={"fixed": ["Q1"]})
+    assert F.stuck(O, held, F.held_parts(O, held)) == [{"ref": "Q1", "fault": "stands outside the outline"}]
+    assert F.stuck(O, cons_of(), F.held_parts(O, cons_of())) == []
+    rec = F.place(str(out), held)
+    assert rec["status"] == "kept the old placement" and "Q1 stands outside the outline" in rec["why"] and not ran, rec
+
+
 def lock_board(tmp_path):
     """Four chips with a capacitor each and their resistors, none held; U2 gets a row elsewhere, at another angle, on the other face."""
     board = g.four_layers(g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40)))       # (a file KiCad reads: it does the flip)

@@ -56,9 +56,16 @@
   jlcsearch 1, DigiKey 4, Mouser one per 2.1 s).
 - `route-ready`: an escape check that could not run is a FAIL that no waiver covers (was a WARN, exit 0).
 - A numpy that is installed but does not load stops every board command with exit 1, and `doctor` names it.
-- `place-routable` (whole-board placer, `fastplace`): what changes a placement with every option off. (1) Always on since they were
+- **`place-routable` writes other placements than before, with every option off.** The plain step (no `tournament`, no `plan`, no
+  `tidy`) with the same board, seed and settings does not give the positions it gave before these commits: d5f3ff2 (room for spokes, vias
+  and net-tie vias at pads), ed71ca9 (parts leave the way of a heavy supply), 79993e0 (a via place for a small net on both faces),
+  862486c (hard distances from the first step, held parts settled before the search). A placement kept from an earlier run is not
+  reproduced by a new run; what was placed before stays valid only as far as the new rules pass it. In detail (whole-board placer,
+  `fastplace`): (1) Always on since they were
   added: room for spokes, vias and net-tie vias at pads (NEED), parts leaving the way of a heavy supply (WAY), a via place for a small net
-  on both faces, and the gate that refuses a candidate that breaks them: the plain step places differently than before them. (2) A hard
+  on both faces, and the gate that refuses a candidate that breaks them. The spokes of a ground the whole-board router lays itself are
+  asked for only where the constraints of the board switch that router on (`[flow.autoroute] enable`, or `tournament`): placements change
+  there, and nowhere else because of it. (2) A hard
   distance limit (the support of a pin, `[[intent.near]]` with `hard`) is a broken rule from the first step, and the seating picks the
   parts it moves from every kind of fault: placements and the `hard` figure of a result change. (3) A part with a `[lock.at]` row that
   stands elsewhere is moved to its row before anything is measured; the record (`seated`) and the result line name it. (4) A held part
@@ -67,6 +74,11 @@
   under a part that may move is measured where that part stands in each candidate (record `ROOM`): changes placements where such a
   `[[separation]]` exists. Options only: the trace plan (`plan`) changes plans, never placements; the neatness rule's search of
   repeated circuits may move a quarter as many parts as the free search has moves, and changes results only on boards with repeated circuits.
+- Judged step of the placer (`tournament`): a supply the router measures as wide enough is no missed width (`width_short` decides); a
+  router the time limit ended is said (`stopped`); with `[flow.autoroute] supplies = true` candidates are laid as the route stage lays
+  them and the status `supplies short` / `supplies failed` stays in the record, in `NAME.tournament.json` and in what the route stage
+  reports for the board it takes. `repeatable = false` (with `cut_short`) also when the time limit ended the plan of the traces or a
+  router, not only a search.
 - Placer tests: `tests/test_fastplace.py` is five files by theme, plus `test_fastrepair.py`, `test_fastheld.py`, `test_fastneat.py`,
   `test_fastplan.py`; one engine build for a session (`tests/fastkit.py`).
 

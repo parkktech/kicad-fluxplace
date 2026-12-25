@@ -89,3 +89,30 @@ def test_both_placements_are_judged_by_the_rules_of_the_source_project(tmp_path,
     monkeypatch.setattr(F, "grade", lambda B, c, s=None, quick=False: seen.append((B["track"], B["clearance"])) or real(B, c, s, quick))
     rec = F.stage_step(out, cons_of(placement={"side": {"flip_cost": 0.0}}), project=pro)
     assert rec["status"] == "placed" and rec["flipped"] and set(seen) == {(0.21, 0.17)}
+
+
+@needs_rust
+@needs_pcbnew
+def test_a_plan_the_time_limit_ended_is_a_result_that_need_not_repeat(tmp_path, monkeypatch):
+    """The plan of the traces and the loop that moves parts out of its jams end on the same time limit as the search.  When that
+    limit ends them the engine says so for the start (`stop` of its plan) while no search was cut: another run need not give
+    this result, and the record and the line say it as they do for a search that was cut."""
+    cons = cons_of(fast={"seconds": 0.5, "plan": True})
+    real, late = F.solve, []
+
+    def solve(*a, **k):
+        sols, res = real(*a, **k)
+        assert all(s["plan"]["stop"] in F.STOPS for s in sols)
+        for s in sols[:len(late)]:
+            s["plan"]["stop"] = F.STOPS[5]                              # the engine's word for: the time limit of the run struck
+        return sols, dict(res, cut=0)
+    monkeypatch.setattr(F, "solve", solve)
+    for n in (0, 2):
+        late[:] = [1] * n
+        src = str(tmp_path / f"b{n}.kicad_pcb")
+        shutil.copyfile(g.four_layers(g.board(tmp_path, circuit(12), outline=(0, 0, 50, 40), name=f"raw{n}.kicad_pcb")), src)
+        rec = F.stage_step(src, cons)
+        assert rec["status"] == "placed", rec
+        assert rec["repeatable"] is (n == 0) and rec.get("cut_short") == ("the plan of 2 start(s)" if n else None)
+        assert ("the time cap cut the plan of 2 start(s) short: this result cannot be repeated" in rec["line"]) is (n == 2)
+    assert F.cut_short([{"plan": {"stop": F.STOPS[5]}}, {}], {"cut": 3}) == "3 search(es); the plan of 1 start(s)" and F.cut_short([{}], {}) == ""

@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
-from fluxplace import fastplace as F, routediag as RD
+from fluxplace import autoroute as AR, fastplace as F, routediag as RD
 from fastkit import (AREA, FAST, ROOM, SUPPLY, big, broken, chip, circuit, cons_of, corridor, grid, needs_pcbnew, needs_rust,   # noqa: F401
                      one_engine, solved)                                                                  # (one_engine: a fixture)
 
@@ -53,6 +53,30 @@ def test_a_pad_in_a_copper_area_keeps_two_sides_free_for_its_spokes(tmp_path):
     assert sols[0]["hard"] == 0 and res["drift"] < 1e-6
     assert F.grade(N, ROOM, quick=True)["rules"] == {} and not broken(N, ROOM)
     assert F.worse(F.grade(B, ROOM, quick=True), F.grade(N, ROOM, quick=True))        # a placement that takes the room away is refused
+
+
+def test_a_ground_the_router_lays_asks_for_spokes_only_on_a_board_that_router_lays(tmp_path, monkeypatch):
+    """A ground without an area on the board gets one from the whole-board router, with spokes at its pads.  A placement is asked to
+    keep sides free for them only where the constraints of this board switch that router on (`[flow.autoroute] enable`, or the judged
+    step, which routes with it), with the router's sizes.  What the router's module holds asks nothing of a board routed another
+    way: the same board gives the same answer whatever ran before."""
+    row = "".join(chip(f"C{k}", 10, 5 + k * 1.0, f"S{k}", "GND" if k == 2 else f"T{k}") for k in range(5))
+    B = RD.load(g.board(tmp_path, row, outline=(0, 0, 30, 20)))
+    relief = lambda cons: [n for n in F.needs(B, cons) if n["kind"] == "relief"]                  # noqa: E731
+    who = lambda cons: [(n["ref"], n["pad"], n["need"]) for n in relief(cons)]                    # noqa: E731
+    deep = lambda cons: (lambda r: r[2] - r[0])(max(relief(cons)[0]["rects"], key=lambda r: r[0]))   # noqa: E731  (the side with no pad on it)
+    routed = dict(ROOM, flow=dict(ROOM["flow"], autoroute={"enable": True}))
+    judged, plain_of_judged = cons_of(fast={"tournament": True}), cons_of(fast={"judged": True})
+    off = dict(ROOM, flow=dict(ROOM["flow"], autoroute={"enable": False, "seconds": 5}))
+    assert AR.POUR["connect"] == "thermal" and who(ROOM) == who(off) == []
+    assert who(routed) == who(judged) == who(plain_of_judged) == [("C2", "2", 2)]
+    name = F.ROOM["relief"]
+    assert deep(routed) == pytest.approx(AR.POUR["gap"] + AR.POUR["min"] + B["clearance"])        # the router's gap and least width, the board's clearance
+    assert F.grade(B, routed, quick=True)["rules"] == {name: 1} and name not in F.grade(B, ROOM, quick=True)["rules"]
+    monkeypatch.setattr(AR, "POUR", dict(AR.POUR, gap=AR.POUR["gap"] + 0.4))                      # the router's sizes, read when asked
+    assert deep(routed) == pytest.approx(AR.POUR["gap"] + AR.POUR["min"] + B["clearance"]) and who(ROOM) == who(off) == []
+    monkeypatch.setattr(AR, "POUR", None, raising=False)                                          # a router that does not say how: no rule
+    assert who(routed) == who(judged) == []
 
 
 @needs_rust

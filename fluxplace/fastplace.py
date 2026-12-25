@@ -44,6 +44,15 @@ def config(cons):
     return ((cons or {}).get("flow") or {}).get("fastplace") or {}
 
 
+def router_lays(cons):
+    """True where the constraints of this board say that the whole-board router lays it: `[flow.autoroute] enable`, or the judged
+    step (`[flow.fastplace] tournament`, which routes every candidate with it; `judged` is what that step sets for its own plain
+    step).  Only then do the areas that router lays (its ground areas with their spokes) ask anything of a placement."""
+    from . import autoroute as AR
+    c = config(cons)
+    return bool(AR.config(cons).get("enable") or c.get("tournament") or c.get("judged"))
+
+
 def binary(cache=None):
     """Path of the compiled engine, built when the source changed; None without a Rust compiler."""
     rc = shutil.which("rustc") or next((p for p in [os.path.expanduser("~/.cargo/bin/rustc")] if os.path.exists(p)), None)
@@ -445,14 +454,17 @@ def needs(B, cons, spec=None, planes=None, turn=None, taps=None):
               one net share a `group`: their free rectangles are one sum.  `side` is the face of the pad.  With `turn` (the parts that
               may change face) the nets that would come to lie on both faces are listed too, for the search.
     What the part's own copper takes away is left out: only what a placement can change is asked for.  Every size comes from the copper
-    areas of the board (or the router's, where it declares the areas it will lay) and from the board's rules."""
+    areas of the board and from the board's rules.  A ground without an area on the board gets the areas of the whole-board router
+    (`autoroute.POUR`) only where the constraints of this board switch that router on (`router_lays`): what a module holds decides
+    nothing for a board routed another way."""
     from . import autoroute as AR, escapeplan as EP, geom as GM, netclass as NC
     cons, X, pr, out = cons or {}, _file(B), EP.plan_params(cons), []
     if planes is None:
         planes = EP.plane_nets(B, cons, NC.classify(B, cons, spec), pr)
     clr, hclr = float(B.get("clearance") or pr["clearance_mm"]), float(B.get("hole_clearance") or 0.0)
     via, drill = X["via"] or pr["via_mm"], X["drill"] or pr["drill_mm"]
-    laid = getattr(AR, "POUR", None)                                    # the areas the router lays itself, when it says how
+    # the areas the whole-board router lays itself: only on a board whose constraints switch that router on, and only when it says how
+    laid = getattr(AR, "POUR", None) if router_lays(cons) else None
     outer = (B["copper"][0], B["copper"][-1])
 
     def area(net, lay, q):
@@ -710,6 +722,13 @@ def tidy(cfg):
 
 def threads(cfg):
     return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
+
+
+def cut_short(sols, res):
+    """What the time limit of the run ended early, in words ("" = nothing): a search (`cut` of the result line) or the plan of a
+    start's traces with its jam loop, which moves parts too (`stop` of the plan).  Either way another run need not give this result."""
+    n = sum(1 for s in sols if (s.get("plan") or {}).get("stop") == STOPS[5])
+    return "; ".join(t for t in (f"{int(res['cut'])} search(es)" if res.get("cut") else "", f"the plan of {n} start(s)" if n else "") if t)
 
 
 def plan_work(cfg, parts):
@@ -1077,7 +1096,8 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         if short:
             rec["short_room"] = short
         sols, res = solve(text, refs, cfg, wd, log)
-        rec.update(movable=int(res["movable"]), search_s=round(time.time() - t0, 1), repeatable=not res.get("cut"))
+        rec.update(movable=int(res["movable"]), search_s=round(time.time() - t0, 1), repeatable=not cut_short(sols, res))
+        rec.update({"cut_short": cut_short(sols, res)} if cut_short(sols, res) else {})
         rec.update({k: res[k] for k in ("unplanned", "no_plan") if res.get(k)})
         if not sols:
             return dict(rec, status="not applicable", why="no part may move")
@@ -1167,7 +1187,7 @@ def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, proj
     if rec.get("smallest_mm"):
         rec["line"] += "; the parts also fit in {:g} x {:g} mm (outline not changed)".format(*rec["smallest_mm"])
     if rec.get("repeatable") is False:
-        rec["line"] += "; the time cap cut the search short: this result cannot be repeated"
+        rec["line"] += f"; the time cap cut {rec.get('cut_short') or 'the search'} short: this result cannot be repeated"
     with open(os.path.splitext(board)[0] + ".fastplace.json", "w") as fh:
         json.dump(rec, fh, indent=1, default=str)
     print(rec["line"], flush=True)

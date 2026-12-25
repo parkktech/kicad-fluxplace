@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
-from fluxplace import fastplace as F, intent as IT, routediag as RD
+from fluxplace import budget as BG, fastplace as F, intent as IT, routediag as RD
 from fastkit import SUPPLY, broken, chip, circuit, cons_of, corridor, dist, grid, needs_pcbnew, needs_rust, one_engine, planned, quad, solved   # noqa: F401  (one_engine: a fixture)
 
 REPAIR = {"seconds": 0, "threads": 1, "tidy": False}
@@ -126,3 +126,19 @@ def test_the_repair_moves_the_parts_that_take_the_room_of_a_pad(tmp_path):
     N, s = repaired(B, cons, tmp_path)
     assert s["hard"] == 0 and F.lacking(N, cons, F.needs(N, cons)) == {} and not broken(N, cons)
     assert N["parts"]["C11"]["pos"] == B["parts"]["C11"]["pos"]
+
+
+@needs_rust
+def test_the_repair_parts_what_stands_nearer_than_a_hard_separation(tmp_path):
+    """Parts that break no rule of their own where they are drawn and only stand nearer to parts of another group than a hard
+    `[[separation]]` asks: the repair alone takes them up like any part that breaks a rule and sets the groups apart, from the board
+    as drawn and from a spring start."""
+    body = "".join(chip(f"A{k}", 12 + 2.4 * k, 10, f"P{k}", f"P{k + 1}") + chip(f"B{k}", 12 + 2.4 * k, 11.6, f"Q{k}", f"Q{k + 1}") for k in range(5))
+    B = RD.load(g.board(tmp_path, body, outline=(0, 0, 40, 30)))
+    cons = cons_of(fast=REPAIR, separation=[{"name": "apart", "a": ["A*"], "b": ["B*"], "min_mm": 4.0, "hard": True}])
+    verdicts = lambda N: [r["verdict"] for r in BG.separation_rows(N, cons)]                      # noqa: E731
+    assert verdicts(B) == ["fail"] and not broken(B, cons)
+    for kind in (0, 3):
+        N, s = repaired(B, cons, tmp_path, kind)
+        assert s["hard"] == 0 and verdicts(N) == ["ok"] and not broken(N, cons), kind
+        assert min(dist(N, f"A{i}", f"B{j}") for i in range(5) for j in range(5)) >= 4.0, kind
