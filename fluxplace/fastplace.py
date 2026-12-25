@@ -105,7 +105,7 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
     """The engine's input for the board model `B`. -> (text, [ref of part 0, 1, ...]).  `box` = a smaller outline to try;
     `starts` = [(kind, crowd, cross, allow)] of a tournament: where each start begins (0 the board, 1 warm, 2 scattered, 3 spring) and its weights;
     `laid` = the traces of an earlier plan (`solve`), which a plan of this board begins from."""
-    from . import clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, netclass as NC, power as PW, preroute as PR
+    from . import clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, netclass as NC, pairs as PA, power as PW, preroute as PR
     cons, P = cons or {}, B["parts"]
     refs = sorted(P)
     idx = {r: i for i, r in enumerate(refs)}
@@ -127,13 +127,15 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
     out += [] if plain else [f"SEG {f(*a, *b)}" for a, b in edge]
     nets = sorted({q["net"] for p in P.values() for q in p["pads"] if q["net"]})
     nid = {n: i for i, n in enumerate(nets)}
+    project = PA.project_classes(B["file"]) if B.get("file") else ({}, [], {})
     for n in nets:
         c = cls.get(n) or {}
+        own = float(PA.class_of(n, *project).get("clearance") or 0.0)   # what the net's class keeps clear, when more than the board's
         w = 0.0 if n in planes or NC.is_ground(n) else c.get("weight", 0.0)
         if n not in planes and c.get("class") == "rail" and not NC.is_ground(n):
             w = max(w, 0.3)                                            # a rail without a plane is laid as tracks: it counts
         lim = NC.effective_budget(c) if c and w > 0 else None
-        out.append(f"NET {f(w, wide.get(n, track) + clr, UNLIMITED if lim is None else lim, PR.W_HARD if c.get('class') in PR.HARD else PR.W_SOFT)}")
+        out.append(f"NET {f(w, wide.get(n, track) + clr, UNLIMITED if lim is None else lim, PR.W_HARD if c.get('class') in PR.HARD else PR.W_SOFT, own if own > clr else 0.0)}")
     side = (cons.get("placement") or {}).get("side") or {}
     pinned = list(side.get("override") or {})
     may_flip = side.get("flip_cost") is not None
@@ -180,6 +182,7 @@ def export(B, cons, spec=None, fixed=None, box=None, starts=None, laid=None):
     X, pr = _file(B), EP.plan_params(cons)                              # what the trace planner lays by: the board's own rules
     out.append(f"PLAN {f(track, clr, X['via'] or pr['via_mm'], X['drill'] or pr['drill_mm'], X['holes'] or 0.0, L.cem)}")
     out += [f"TAP {k}" for k in sorted({num(r, q) for r, q in taps} - {None})]
+    out += _bars(B, cons, held, f)
     out += [f"LAID {net} {int(tap)} " + " ".join(f"{layer} {x:.4f} {y:.4f}" for layer, x, y in pts) for net, tap, pts in laid or []]
     out += _links(B, cons, spec, num, f) + [f"FREE {idx[a]} {idx[b]}" for a, b in sorted(sorted(s) for s in L.allow if len(s) == 2) if a in idx and b in idx]
     for a in IT.items(B, cons)["away"]:
@@ -237,6 +240,31 @@ SPOKES = 2                                                             # KiCad's
 ROOM = {"relief": "copper area: a pad with too few free sides", "via": "no room for the via of a pad", "tie": "no room for a via at a net tie",
         "hop": "no room for the via of a net on both faces"}
 SMALL = 4                                                              # pads: a larger net has many places for its via and is not counted
+
+
+def _bars(B, cons, held, f):
+    """BAR records: the board's rule areas that allow no tracks or no vias, on the layers the planner lays on (front first, back
+    last; where the planner's layers are a number and not the board's names, an inner layer closes every inner layer).  The area
+    of a footprint counts while its part is held; one that moves with its part is not followed."""
+    from . import preroute as PR
+    sig, nl, out = PR.layer_split(B, cons)[0], PR.signal_layer_count(B, cons), []
+    inner = ((1 << nl) - 1) & ~1 & ~(1 << (nl - 1))
+    for z in B.get("zones") or []:
+        if not z.get("keepout") or not (z.get("no_tracks") or z.get("no_vias")) or len(z["pts"]) < 3 or ("owner" in z and z["owner"] not in held):
+            continue
+        cu, mask = [l for l in z["layers"] if l in B["copper"]], 0
+        for l in cu:
+            if l == B["copper"][0]:
+                mask |= 1
+            elif l == B["copper"][-1]:
+                mask |= 1 << (nl - 1)
+            elif len(sig) != nl:
+                mask |= inner
+            elif l in sig:
+                mask |= 1 << sig.index(l)
+        if cu:
+            out.append(f"BAR {int(bool(z.get('no_tracks')))} {int(bool(z.get('no_vias')))} {mask} " + " ".join(f(x, y) for x, y in z["pts"]))
+    return out
 
 
 def _file(B):

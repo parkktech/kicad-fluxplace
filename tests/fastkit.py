@@ -2,6 +2,7 @@
 import os
 import random
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -85,3 +86,34 @@ def one_engine(monkeypatch, tmp_path_factory, _shared_cache_isolated):
     still gets a build of its own (test_the_engine_is_built_where_the_cache_says)."""
     real, home = F.binary, str(tmp_path_factory.getbasetemp() / "engine")
     monkeypatch.setattr(F, "binary", lambda cache=None: real(cache or home))
+
+
+def sheet(pads, laid, holes=(), bars=(), nets=None, plan=(0.2, 0.2, 0.5, 0.3, 0.25, 0.3), hole_gap=0.25, size=(20, 12)):
+    """An engine input written by hand, for the exact check alone: every pad `(x, y, layers, net)` and hole `(x, y, radius)` is a
+    locked part of its own, `laid` the traces as `(net, tap, [(layer, x, y), ...])`, `bars` the rule areas as
+    `(tracks, vias, layers, [(x, y), ...])`, `nets` = {net: (width with clearance, class clearance)}, `plan` = track, clearance,
+    via, drill, hole to hole, copper to edge.  The grid is one track and one clearance wide: cell middles at half a pitch plus whole ones."""
+    f = lambda *v: " ".join(f"{x:.4f}" for x in v)                                                # noqa: E731
+    part = lambda x, y: f"PART 1 0 {f(x, y, *(-0.5, -0.5, 0.5, 0.5) * 3)} 1 1"                      # noqa: E731
+    out = [f"RULE {f(0.2, hole_gap, 0.3, 2, 0.1, 2.0, 0.35)}", f"OUTLINE {f(0, 0, *size)} 1"]
+    for k in range(1 + max(q[3] for q in pads)):
+        width, gap = (nets or {}).get(k) or (plan[0] + plan[1], 0)
+        out.append(f"NET {f(1, width, -1, 1, gap)}")
+    for i, (x, y, layers, net) in enumerate(pads):
+        out += [part(x, y), f"PAD {i} {f(0, 0, 0.3, 0.3)} {layers} {net}"]
+    for i, (x, y, r) in enumerate(holes, len(pads)):
+        out += [part(x, y), f"HOLE {i} {f(0, 0, r, r)} 3 -1"]
+    out.append(f"PLAN {f(*plan)}")
+    out += [f"BAR {tracks} {vias} {layers} " + " ".join(f(*q) for q in pts) for tracks, vias, layers, pts in bars]
+    out += [f"LAID {net} {tap} " + " ".join(f"{layer} {f(x, y)}" for layer, x, y in pts) for net, tap, pts in laid]
+    return "\n".join(out) + "\n"
+
+
+def checked(text, tmp_path, tag="check"):
+    """What the exact check alone counts on the traces an engine input brings (`check=1`: no search, no plan) -> (faults, [(x, y)])."""
+    src, out = tmp_path / f"{tag}.txt", tmp_path / f"{tag}.sol"
+    src.write_text(text)
+    run = subprocess.run([F.binary(), str(src), str(out), "check=1"], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0 and "result movable" in run.stdout, run.stdout + run.stderr
+    rows = [ln.split() for ln in out.read_text().splitlines()]
+    return next(int(r[5]) for r in rows if r[0] == "PLAN"), [(float(r[1]), float(r[2])) for r in rows if r[0] == "HOT"]

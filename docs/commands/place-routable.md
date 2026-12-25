@@ -36,7 +36,16 @@ hole-to-hole distance, a via for every pad that needs one to its plane, wide net
 again at a rising price, the others stay; the best round is kept. It stops when no cell is shared (`clean`), when the faults have not
 fallen for 100 rounds, when the work is used, or when nothing collides but a pad is not reached, and says which (`stop`). A separate check
 then measures the laid traces and vias as copper against pads, holes, each other, the outline and what must be joined (`exact`): a plan is
-only `clean` when that check finds nothing. Figures per start (`judged[].plan` of the record, `engine.plan` of every candidate of a
+only `clean` when that check finds nothing. What both the grid and the check keep, each from the board and its project, never a constant:
+the clearance of a net's own class where it is larger than the board's (fifth value of a `NET` record); the copper-to-hole clearance
+round every drilled hole, a via's own hole included (a trace or via beside a hole of any size, a hole beside a via); the width of a wide
+net; rule areas without tracks, per layer, and without vias (`BAR tracks vias layers x y ...`: the areas of the board, and those of the
+footprints of locked parts); the board edge; the end of a trace on the pad it is for. The engine run with `check=1` searches nothing and
+plans nothing: it measures the `LAID` traces of its input on the placement of its input, so the check can be tested alone, with traces
+written by hand. Known limits, said rather than hidden: the grid is the safe side by up to about one cell, so a wide net or a net with a
+large class clearance between pads at a tight pitch ends `open` (it is not laid wrong); a net of weight 0 is neither laid nor counted
+open; a round pad is measured by its box; inside the clearance of its own pads a wide net counts at track width; a rule area inside the
+footprint of a part that moves is not followed. Figures per start (`judged[].plan` of the record, `engine.plan` of every candidate of a
 tournament): `jammed` (cells two nets take), `open` (pads not reached), `close` (vias of one net too near each other), `exact`, `vias`,
 `length_mm`, `rounds`, `work`, `stop`, `hot` (x, y, weight: where the faults are). The same input gives the same plan with any number of
 threads. The plan changes no placement (unless `jam` is set, below) and does not decide a tournament. The time limit of a run, which only

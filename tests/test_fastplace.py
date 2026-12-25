@@ -188,6 +188,24 @@ def test_a_spring_start_lays_the_parts_out_by_their_nets(tmp_path):
 
 
 @needs_rust
+def test_a_spring_start_turns_a_part_to_face_its_nets(tmp_path):
+    """Six resistors between a chip on the left and one on the right, each drawn with its left pad on the net of the right chip.
+    The spring start, without one move of the search, turns them: no resistor is left with its pads crossed (the seating that
+    follows only moves a part that breaks a rule, so a part that lies free between the chips keeps the turn the spring gave it)."""
+    body = quad("U1", 10, 10, [""] * 6 + [f"A{k}" for k in range(6)], locked=True) + quad("U2", 30, 10, [f"B{k}" for k in range(6)] + [""] * 6, locked=True)
+    body += "".join(chip(f"R{k + 1}", 5 + 6 * k, 2, f"B{k}", f"A{k}") for k in range(6))
+    B = RD.load(g.board(tmp_path, body, outline=(0, 0, 40, 20)))
+    assert {q["net"][0]: q["x"] for r in ("U1", "U2") for q in B["parts"][r]["pads"] if q["net"]} == {"A": 12.0, "B": 28.0}
+    cons = cons_of(fast={"seconds": 0, "threads": 1, "tidy": False}, lock={"refs": ["U1", "U2"]})
+    text, refs = F.export(B, cons, starts=[(3, 1.0, 0.0, 1.0)])
+    sols, _ = F.solve(text, refs, F.config(cons), str(tmp_path))
+    after = F.moved_board(B, F.poses(B, sols[0]["at"]))
+    x = [{q["net"][0]: q["x"] for q in after["parts"][f"R{k + 1}"]["pads"]} for k in range(6)]
+    assert sols[0]["hard"] == 0 and all(12 < q["A"] <= q["B"] < 28 for q in x), (x, sols[0]["at"])
+    assert sum(q["A"] < q["B"] for q in x) >= 3                                         # turned round, not only set upright
+
+
+@needs_rust
 def test_the_smallest_outline_is_reported_and_the_outline_stays(tmp_path):
     p = g.board(tmp_path, circuit(20, locked=False), outline=(0, 0, 50, 40))
     rec = F.stage_step(p, cons_of(fast={"smallest": True, "seconds": 1}))
