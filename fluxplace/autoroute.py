@@ -16,6 +16,7 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
+  least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
 Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
@@ -226,7 +227,8 @@ def export(board, txt, cons, traces=None):
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
     lines = [f"RULE {cfg.get('grid_mm', 0.1)} {mm(vd):.4f} {mm(vh):.4f} {mm(ds.m_HoleClearance):.4f} {mm(ds.m_HoleToHoleMin):.4f} "
-             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g}"]
+             f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g} "
+             f"{ds.m_MinResolvedSpokes}"]
     for i, n in enumerate(names):
         lines.append(f"LAYER {n} {'P' if n in planes else 'S' if n in signal else 'X'} {oz.get(n, 1)}")
     out = pcbnew.SHAPE_POLY_SET()

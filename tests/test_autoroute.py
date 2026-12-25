@@ -986,11 +986,11 @@ def test_a_drilled_pin_of_a_light_supply_gets_spokes_and_stays_joined(tmp_path, 
 PIN = '(pad "{}" thru_hole circle (at {} {}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{}"))'
 
 
-def shut_pin(tmp_path):
+def shut_pin(tmp_path, shut=3):
     """A drilled ground pin whose spokes on the front are shut but one: a pad of another net sits in three of the four ways, on the
-    front only.  Three more ground pins stand free, and two nets have to be laid."""
+    front only (`shut`: in fewer of them).  Three more ground pins stand free, and two nets have to be laid."""
     near = [f'(pad "{i + 2}" smd rect (at {x} {y}) (size 0.6 0.6) (layers "F.Cu") (net "N{i}"))'
-            for i, (x, y) in enumerate([(1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15)])]
+            for i, (x, y) in enumerate([(1.15, 1.15), (-1.15, 1.15), (-1.15, -1.15)][:shut])]
     body = PG.fp("J1", 8, 8, [PIN.format(1, 0, 0, "GND")] + near) + PG.fp("J2", 14, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(3)])
     return rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
 
@@ -1011,6 +1011,33 @@ def test_a_pad_with_room_for_one_spoke_only_is_left_out_of_the_area_there(tmp_pa
     AR.apply(out, str(tmp_path / "autoroute.sol"), str(tmp_path / "again.kicad_pcb"))
     assert sum(z.GetIsRuleArea() for z in pcbnew.LoadBoard(str(tmp_path / "again.kicad_pcb")).Zones()) == 1
     assert violations(str(tmp_path / "again.kicad_pcb")) == ({}, 0)
+
+
+def asks(board, spokes):
+    """Set the least number of spokes of a pad in the project of `board`."""
+    pro = board[:-len("kicad_pcb")] + "kicad_pro"
+    with open(pro) as f:
+        d = json.load(f)
+    d["board"]["design_settings"]["rules"]["min_resolved_spokes"] = spokes
+    with open(pro, "w") as f:
+        json.dump(d, f)
+    return board
+
+
+@needs_rust
+@needs_cli
+def test_an_area_keeps_as_many_spokes_on_a_pad_as_the_board_asks_for(tmp_path):
+    """The least number of spokes is a setting of the board; the engine counted against two whatever it was. A drilled pin with two
+    of its four ways shut on the front has two spokes there: on a board that asks for three it stayed in the area and KiCad called
+    it starved. It is kept out of the area on that layer now. A board that asks for one keeps a pin with one spoke in the area."""
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    for shut, spokes, out_of in ((2, 2, False), (2, 3, True), (3, 1, False)):
+        board = asks(shut_pin(tmp_path, shut), spokes)
+        assert lines(board, tmp_path, c, "RULE")[1][0][10] == str(spokes)
+        r, out, log = run(board, tmp_path, c)
+        kept = [ln for ln in log if "spokes:" in ln]
+        assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), (shut, spokes, r)
+        assert kept == [f"autoroute: spokes: 1 pads kept out of the area of their net on one layer, fewer than {spokes} spokes fit there"][:out_of], kept
 
 
 @needs_rust

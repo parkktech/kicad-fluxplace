@@ -8,7 +8,6 @@ const STEPS: [f32; 13] = [0.15, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0
 const SPOKE: f32 = 0.3;     // mm, width of one spoke of a thermal relief (autoroute.py writes the same)
 const RELIEF: f32 = 0.2;    // mm, gap of a thermal relief around its pad (autoroute.py writes the same)
 const THIN: f32 = 0.2;      // mm, the narrowest copper an area keeps (autoroute.py writes the same)
-const MIN_SPOKES: usize = 2; // KiCad's default for the spokes a pad needs: with fewer it reports a starved relief
 const FREE: u16 = 0; const WALL: u16 = u16::MAX; const EPS: f32 = 0.0005;
 struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4], spoke: f32 }
 struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, vd: f32, vh: f32, cap: Option<usize>, lay: u32, pads: Vec<usize> }
@@ -19,7 +18,7 @@ struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4]
 struct Open { net: usize, sole: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 /// a planned way of a net: its width and its points, each on a layer of the input
 struct Trace { net: usize, w: f32, pts: Vec<(usize, P2)> }
-struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
+struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
 
 impl Input {
     /// the gap an area keeps from copper of this net: the gap of the planes or the net's own clearance
@@ -55,14 +54,14 @@ fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" =>
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
-    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![] };
+    let mut q = Input { grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> {
         let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
         (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
     let kind = |s: &str| s.bytes().next().unwrap_or_else(|| refuse("a row of the input has an empty word where its kind belongs"));
     for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); if w.len() < fewest(w[0]) { refuse(&format!("this row of the input is cut short: {l}")) } match w[0] {
-        "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)) }
+        "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)); q.spokes = w.get(10).map_or(2, |v| whole(v)) }
         "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: kind(w[2]), oz: f(w[3]) }),
         "LOOP" => q.loops.push(poly(&w[1..])),
         // NET name kind width clearance amps mate pair-gap [return-via limit [via drill [most-vias layers]]]: via and drill where the net's class has
@@ -509,7 +508,8 @@ fn main() {
       e.st = st; e.sv = sv; e.neck = neck; }
     // how the area of a net joins its pads: 0 spokes at all pads, 1 solid, 2 spokes at drilled pads only
     let joint = |i: usize| -> u8 { if role[i] == b'0' { 0 } else if pl.iter().all(|&l| 4. * SPOKE >= width(q.nets[i].amps, q.layers[l].oz, inner(l), q.rise)) { 2 } else { 1 } };
-    // A drilled pad that takes its copper from an area lives on its spokes: two of them are kept free of the holes of other nets.
+    // A drilled pad that takes its copper from an area lives on its spokes: as many as the board asks for are kept free of the holes
+    // of other nets.
     // Tracks may pass: on a layer with tracks a pad that loses its spokes is taken out of the area and stays joined on the planes.
     let spare: Vec<Vec<(P2, P2)>> = q.pads.iter().map(|d| if d.hole > 0. && d.spoke >= 0. && d.net != usize::MAX && matches!(role[d.net], b'0' | b'G' | b'P') && joint(d.net) != 1 { spare_lanes(&q, d) } else { vec![] }).collect();
     for (d, l) in q.pads.iter().zip(&spare) {
@@ -664,7 +664,7 @@ fn main() {
         if laid < w - 0.05 || !few.is_empty() { short += 1; println!("width {} {:.1} A: needs {:.2} mm, reaches {:.2} mm as a track{few}: SHORT", q.nets[u.net].name, amps, w, laid) }
     }
     // how pads join an area: 0 spokes (main ground), 1 solid, 2 spokes at drilled pads only, where four of them carry the net's current
-    // a pad that would get fewer than two spokes on a layer is kept out of the area there: KiCad calls one spoke a fault
+    // a pad that would get fewer spokes on a layer than the board asks for is kept out of the area there: KiCad calls that a fault
     let how: Vec<u8> = (0..nn).map(|i| if zones.iter().any(|z| z.1 == i) { joint(i) } else { 1 }).collect();
     let mut bare: Vec<(usize, usize)> = vec![];
     let mut keep_out: Vec<(usize, usize)> = vec![];
@@ -672,7 +672,7 @@ fn main() {
     if let (Some(c), Some(g0)) = (&coarse, ground) {
         for (j, (l, _)) in regions.iter().enumerate() { let mut m: Vec<u16> = pcs[j].iter().map(|&z| pnet[z as usize]).collect(); for (k, beside) in starved(&q, &e, *l, &mut m, &segs, &vias, &how) { bare.push((k, *l)); if beside { keep_out.push((k, *l)) } } }
         for (l, own) in &outer { let mut m = outer_fill(&q, &e, c, *l, own, g0, &segs, &vias); for (k, beside) in starved(&q, &e, *l, &mut m, &segs, &vias, &how) { bare.push((k, *l)); if beside { keep_out.push((k, *l)) } } }
-        if !keep_out.is_empty() { println!("spokes: {} pads kept out of the area of their net on one layer, fewer than {MIN_SPOKES} spokes fit there", keep_out.len()) }
+        if !keep_out.is_empty() { println!("spokes: {} pads kept out of the area of their net on one layer, fewer than {} spokes fit there", keep_out.len(), q.spokes) }
     }
     let lay: Vec<usize> = regions.iter().map(|r| r.0).collect();
     let (errs, open) = check(&q, &segs, &vias, &e, &role, &pcs, npc, &pnet, &lay, &bare);
@@ -1219,7 +1219,7 @@ fn spokes(d: &Pad) -> Vec<(P2, P2)> {
 fn poly_seg(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) { 0. } else { (0..poly.len()).fold(f32::MAX, |m, i| m.min(seg_seg(poly[i], poly[(i + 1) % poly.len()], a, b))) } }
 
 /// The spokes of a drilled pad to keep free: those that nothing fixed on the board shuts, the ones with the most room first; none
-/// if fewer than MIN_SPOKES are open.
+/// if fewer are open than the board asks for (the last word of RULE, KiCad's least number of spokes; 2 where it is not given).
 fn spare_lanes(q: &Input, d: &Pad) -> Vec<(P2, P2)> {
     let room = |t: P2| -> f32 {
         if !inside(&q.loops[0], t) { return -1. }
@@ -1232,9 +1232,9 @@ fn spare_lanes(q: &Input, d: &Pad) -> Vec<(P2, P2)> {
         r - THIN / 2.
     };
     let mut l: Vec<(f32, (P2, P2))> = spokes(d).into_iter().map(|s| (room(s.1), s)).filter(|s| s.0 >= 0.).collect();
-    if l.len() < MIN_SPOKES { return vec![] }
+    if l.len() < q.spokes { return vec![] }
     l.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    l.truncate(MIN_SPOKES);
+    l.truncate(q.spokes);
     l.into_iter().map(|s| s.1).collect()
 }
 
@@ -1265,9 +1265,10 @@ fn around(p: &[P2], g: f32) -> Vec<P2> {
 /// point, clear of the pads of other nets, and no track or via of another net, with its gap, narrows the way there below the
 /// narrowest area copper; the piece it reaches must hold something else of the net (a via, the end of a track, a pad joined solid
 /// or another pad that counts): KiCad wants that of one spoke, and so does this for a pad with a track of its own, but a drilled
-/// pad lives on its spokes and needs it of MIN_SPOKES. A track from the pad to the area is not counted: KiCad counts it on one
-/// piece of an area only. A pad with fewer than MIN_SPOKES is kept out, and the outline that keeps it out takes that copper
-/// from its neighbours too, so the count is repeated until it stands. `fill` is net + 1 of the area copper per node after every cut;
+/// pad lives on its spokes and needs it of as many as the board asks for. A track from the pad to the area is not counted: KiCad
+/// counts it on one piece of an area only. A pad with fewer spokes than the board asks for is kept out, and the outline that keeps
+/// it out takes that copper from its neighbours too, so the count is repeated until it stands. `fill` is net + 1 of the area copper
+/// per node after every cut;
 /// `how` per net: 0 spokes at every pad, 2 at drilled pads only, 1 none. The flag says that area copper of the net is near the pad.
 fn starved(q: &Input, e: &Eng, layer: usize, fill: &mut [u16], segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], how: &[u8]) -> Vec<(usize, bool)> {
     let (n, nx) = (e.n, e.nx);
@@ -1344,7 +1345,7 @@ fn starved(q: &Input, e: &Eng, layer: usize, fill: &mut [u16], segs: &[(usize, u
         let gone: Vec<usize> = (0..pads.len()).filter(|&a| !out[a] && {
             let all = into[a].iter().map(|&c| c as usize).filter(|&c| c > 0 && (c <= num || !out[c - num - 1])).count();
             let real = into[a].iter().map(|&c| c as usize).filter(|&c| c > 0 && if c > num { !out[c - num - 1] } else { held[c] || others[c] > 1 }).count();
-            all < MIN_SPOKES || real < if q.pads[pads[a]].hole > 0. { MIN_SPOKES } else { 1 }
+            all < q.spokes || real < if q.pads[pads[a]].hole > 0. { q.spokes } else { q.spokes.min(1) }
         }).collect();
         if gone.is_empty() { break }
         for &a in &gone {
