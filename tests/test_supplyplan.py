@@ -1017,7 +1017,21 @@ def test_a_declared_return_gets_its_barrels_to_the_planes_and_measures_met(tmp_p
     assert m["via_max"] <= BARREL_A * 1.001 and SP.tightest(m)["reached_mm"] >= SP.tightest(m)["need_mm"]
     assert not kicad(out)[0]
     assert any(line.startswith("return U2: 12 A to GND, 15 barrels") for line in SP.report(p))
-    assert "current GND: U2 returns 12 A through its pads ([[dcdrop]] row on GND)" in SP.report(p)
+    assert "current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the ground planes" in SP.report(p)
+
+
+def test_a_drop_row_on_a_ground_says_in_one_line_that_it_sizes_barrels():
+    rows = [{"net": "GND", "from": "U2", "current_a": 12.0, "max_mv": 50}, {"net": "GND", "from": "U3", "current_a": 0},
+            {"net": "GND", "from": "U4", "to": "J1", "current_a": 6.0, "peak_a": 20.0, "peak_s": 0.1},
+            {"net": "VP", "from": "U1", "to": "U2", "current_a": 12.0}]
+    back, said = SP._returns({"dcdrop": rows}, {})
+    assert sorted(b.split()[2] for b in back) == ["J1", "U2", "U4"]                  # the row on the supply sizes no barrel
+    assert dict((t.split()[0], t) for _, t in said) == {
+        "U2": "U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the ground planes",
+        "U3": "U3 returns 0 A through its pads: its [[dcdrop]] row on GND asks no barrel",
+        "U4": "U4 returns 6 A through its pads, 20 A for 0.1 s: its [[dcdrop]] row on GND sizes barrels to the ground planes",
+        "J1": "J1 returns 6 A through its pads, 20 A for 0.1 s: its [[dcdrop]] row on GND sizes barrels to the ground planes"}
+    assert all(net == "GND" for net, _ in said)
 
 
 def test_a_return_that_is_not_declared_is_named_and_gets_no_barrel(tmp_path):

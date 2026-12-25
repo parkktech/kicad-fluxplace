@@ -6,6 +6,12 @@ Constraints: `[power."NET"] nominal_v min_v max_v surge_v source source_a load_e
 
 Power budget (`fluxplace/powerbudget.py`, shown by `ready` as the "power plan" line and `power-plan.json`): `[[dcdrop]]` also takes `from` / `to` / `temp_c` / `to_a = {REF = amps}`; `[route] power_crowding` (1.25) and `[env] temp_max_c` set the reach (`L_max = (R_allow - R_vias) x W / (Rsq(T_hot) x 1.15 x crowding)`); `[power.NET] support = {REF = "IC.PAD"}` names the pin a rail-only support part serves. Facts `decap_mm` / `bulk_mm` replace the default support limits.
 
+Changed: a `[[dcdrop]]` row on a ground net (`net = "GND"`, `from` = a part, `current_a`, for a short case `peak_a` with `peak_s`) also declares
+the current that returns through the pads of that part (and of `to`, where it is one part). The supply plan (`fluxplace/supplyplan.py`) stands
+the barrels this current asks beside those pads, down to the ground planes, and measures them like a supply; before, such a row gave a voltage
+drop budget only. `current_a = 0` says the current leaves through other pins and asks no barrel. The plan's report names every such row:
+`current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the ground planes`.
+
 ## Ports and isolation ([KNOWLEDGE.md](../KNOWLEDGE.md) lessons 1-3)
 
 ```toml

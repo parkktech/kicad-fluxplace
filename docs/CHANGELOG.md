@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Changed: a `[[dcdrop]]` row whose `net` is a ground (`from` = a part, `current_a` above 0) now also declares the current that returns
+  through the pads of that part. The supply plan (`fluxplace/supplyplan.py`) stands the barrels this current asks beside those pads, down to
+  the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
+  report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
+  ground planes`.
+
 ## 0.31.0 - 2026-12-24
 
 - `route --board B --out O` and `[flow.autoroute] enable = true`: a native engine (needs `rustc`) lays all nets and supply areas of a board in

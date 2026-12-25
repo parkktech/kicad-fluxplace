@@ -70,6 +70,8 @@ to the pads, under the name `GROUND@return` (with the seconds of its peak behind
 Barrels that do not all find room are a row in plan["fail"].  A return is never guessed: a part that takes more from the heavy
 supplies than it gives on, with pads on a ground and no such row, is named in plan["open_returns"] and in report(), and no
 barrel is sized for it; `current_a = 0` in its row says that its current leaves through other pins.
+A `[[dcdrop]]` row on a ground was read for its voltage drop only before; it now sizes barrels as well, and report() says so
+in the `current` line of that part (`its [[dcdrop]] row on GND sizes barrels to the ground planes`).
 """
 import hashlib
 import math
@@ -263,8 +265,9 @@ def _returns(cons, word):
         short = top > amps * 1.001
         if amps > 0:
             rows.append(f"BACK {word.get(net, net)} {ref.replace(' ', '_')} {amps:.4f} {top if short else 0:.4f} {secs if short else 0:.4f}")
-        said.append((word.get(net, net), f"{ref} returns {amps:g} A through its pads ([[dcdrop]] row on {net})"
-                     + (f", {top:g} A for {secs:g} s" if short and secs > 0 else ", its peak without peak_s: sized as a current that lasts" if short else "")))
+        said.append((word.get(net, net), f"{ref} returns {amps:g} A through its pads"
+                     + (f", {top:g} A for {secs:g} s" if short and secs > 0 else ", its peak without peak_s: sized as a current that lasts" if short else "")
+                     + f": its [[dcdrop]] row on {net} " + ("sizes barrels to the ground planes" if amps > 0 else "asks no barrel")))
     return rows, said
 
 
