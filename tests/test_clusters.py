@@ -574,3 +574,51 @@ def test_the_catch_diode_belongs_to_its_converter(tmp_path):
     own, _ = CL.ownership(B, cls, {}, spec)
     assert own["D3"]["ic"] == "U1" and own["D3"]["net"] == "SW"
     assert "D4" not in own                                  # a clamp on another pin is not the converter's
+
+
+def _bank(tmp_path, caps, chips=("U5001", "U5002", "U5003", "U5004")):
+    """Four chips of one block on a shared rail, and capacitors numbered chip by chip (C5012 is written with U5001)."""
+    b = ""
+    for i, u in enumerate(chips):
+        b += g.ic(u, 20 + 20 * i, 20, ["VDD", f"A{i}", f"X{i}", "GND", f"Y{i}", f"Z{i}"], pitch=0.5)
+    for i, c in enumerate(caps):
+        b += g.two(c, 20 + 8 * i, 40, "VDD", "GND")
+    B = RD.load(g.board(tmp_path, b))
+    for c in caps:
+        B["parts"][c]["value"] = "100nF 16V"
+    return B
+
+
+def test_no_chip_gets_a_second_bypass_while_one_of_its_block_has_none(tmp_path):
+    B = _bank(tmp_path, ["C5012", "C5022", "C5032", "C5042"])
+    own, _ = CL.ownership(B)
+    assert [own[c]["ic"] for c in ("C5012", "C5022", "C5032", "C5042")] == ["U5001", "U5002", "U5003", "U5004"]
+    assert own["C5012"]["how"] == "spread" and own["C5042"]["how"] == "refdes"        # a changed owner is a guess, a kept one is not
+
+
+def test_fewer_capacitors_than_chips_go_to_one_chip_each(tmp_path):
+    B = _bank(tmp_path, ["C5012", "C5022"])
+    own, _ = CL.ownership(B)
+    assert len({own[c]["ic"] for c in ("C5012", "C5022")}) == 2 and own["C5022"]["ic"] == "U5004"
+
+
+def test_a_named_owner_counts_and_is_not_dealt(tmp_path):
+    B = _bank(tmp_path, ["C5012", "C5022", "C5032", "C5042"])
+    cons = {"power": {"VDD": {"support": {"C5012": "U5003.1"}}}}
+    own, _ = CL.ownership(B, None, cons)
+    assert (own["C5012"]["ic"], own["C5012"]["how"]) == ("U5003", "explicit")
+    assert [own[c]["ic"] for c in ("C5022", "C5032", "C5042")] == ["U5001", "U5002", "U5004"]
+
+
+def test_a_chip_on_the_rail_by_a_tied_input_only_gets_no_capacitor(tmp_path):
+    B = _bank(tmp_path, ["C5012", "C5022", "C5032"])
+    spec = {"components": [{"ref": "U5002", "pinmap": {"EN": 1, "P": 2, "Q": 3, "GND": 4, "R": 5, "S": 6}}]}
+    own, _ = CL.ownership(B, None, None, spec)
+    assert [own[c]["ic"] for c in ("C5012", "C5022", "C5032")] == ["U5001", "U5003", "U5004"]
+
+
+def test_a_capacitor_with_the_number_of_its_chip_keeps_it(tmp_path):
+    B = _bank(tmp_path, ["C5002", "C5003", "C5012", "C5013"])
+    own, _ = CL.ownership(B)
+    assert (own["C5002"]["ic"], own["C5003"]["ic"]) == ("U5002", "U5003")
+    assert {own["C5012"]["ic"], own["C5013"]["ic"]} == {"U5001", "U5004"}

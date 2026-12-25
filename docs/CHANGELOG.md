@@ -20,6 +20,8 @@
 - Judged step: `repeatable` is false also when the router was cut short only on candidates that lost (the smaller outlines). A routed board
   that was judged is taken again only when the engines that plan and measure the supplies (and every other engine a module of the router
   names) are unchanged as well: boards judged before this change are routed once more.
+- Bypass capacitors on a shared rail: no chip of a block gets a second equal one while another chip of the block has none; a `support` row
+  is taken before any guess. Boards with capacitors numbered chip by chip get other owners, and with them other near limits.
 - `BULK_NO_OWNER`: a warning for a bulk capacitor of a planned supply that no support or near row names while others of that rail are named.
 - Supply planner: a supply branch that cannot be laid at all is reported as not met; it ended the run with a division by zero.
 - `SUPPLY_NO_SOURCE`: with `[flow.autoroute] supplies = true` the ready gate fails a heavy supply without a source part on the board and names the

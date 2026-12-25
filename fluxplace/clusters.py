@@ -127,10 +127,17 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
             rails.sort(key=lambda q: min(math.hypot(x["x"] - q["x"], x["y"] - q["y"]) for x in pads[q["net"]] if x["ref"] in ic_refs))
         if rails:
             rail_caps.append((ref, rails[0]))
-    # shared-rail parts: block, then nearest reference, then spread by pin count
-    load = defaultdict(int)
+    # shared-rail parts: block, then nearest reference, then spread by pin count. A part the project gave a pin itself is no guess:
+    # it takes no part in the dealing and counts for its chip.
+    load, dealt = defaultdict(int), {}
+    named = {}
+    _explicit(B, cons, named, set())
+    for o in named.values():
+        load[(o["net"], o["ic"])] += 1
     for ref, p in rail_caps:
         net = p["net"]
+        if ref in named:
+            continue
         cand = ics_on[net]
         same = [c for c in cand if block(c) == block(ref)] if block(ref) else []
         how = "block"
@@ -142,6 +149,7 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
             m = min(d.values())
             near = [c for c in cand if d[c] == m]
             how = "refdes"
+            dealt[ref] = (net, tuple(cand))
             cand = near
         if len(cand) > 1:
             cand = sorted(cand, key=lambda c: (load[(net, c)] / max(1, sum(
@@ -151,10 +159,60 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
         load[(net, ic)] += 1
         tgt = nearest_pad(ic, net, p)
         own[ref] = {"ic": ic, "net": net, "pad": tgt["num"], "via": p["num"], "how": how}
+    _one_each(B, spec, own, dealt, load, nearest_pad)
     _by_group(B, cons, spec, own)
     _interchange(B, cons, own)
     _explicit(B, cons, own, links)
     return own, links
+
+
+def _one_each(B, spec, own, dealt, load, nearest_pad):
+    """No chip of a block gets a second bypass capacitor of a value on a shared rail while a chip of that block has none on the rail.
+    The nearest reference number gives every capacitor numbered above the last chip to that last chip; where that leaves a chip
+    bare, the equal capacitors are dealt in the order of the numbers, one chip after the other, with the least sum of number
+    differences. A capacitor with the number of its chip (C32 at U32) is written for it and stays. A chip that meets the rail with
+    tied-off inputs only needs none. A capacitor that changes its chip is a guess ("spread"): it is asked about, and a `support`
+    entry decides it. dealt = {ref: (net, chips of the block on the net)}."""
+    parts, names = B["parts"], NC.pin_names(spec)
+    groups = defaultdict(list)
+    for ref, (net, chips) in dealt.items():
+        uf = cap_uf(parts[ref].get("value")) if ref.startswith("C") else None
+        if uf is not None and uf <= BULK_UF:
+            groups[(net, chips, uf)].append(ref)
+
+    def draws(ic, net):
+        got = [str(names.get(ic, {}).get(str(q["num"])) or "").strip("/") for q in parts[ic]["pads"] if q["net"] == net]
+        return not all(n and all(_INPUT_NAME.match(x) for x in n.split("/")) for n in got)
+
+    for (net, chips, _uf), refs in sorted(groups.items()):
+        have = {own[r]["ic"] for r in refs}
+        chips = sorted((c for c in chips if c in have or (not load[(net, c)] and draws(c, net))), key=number)
+        if len(chips) == len(have) or len(refs) == len(have):
+            continue                        # no bare chip, or no chip with a second one
+        same = {own[r]["ic"] for r in refs if number(r) == number(own[r]["ic"])}
+        refs = sorted((r for r in refs if number(r) != number(own[r]["ic"])), key=number)
+        n, m = len(refs), len(chips) - len(same)
+        held = {own[r]["ic"] for r in refs}
+        low = [int(c not in same and (c in held or n >= m)) for c in chips]
+        high = [n if n >= m else int(c not in same) for c in chips]
+        best = {0: (0, ())}                 # capacitors dealt so far -> (sum of number differences, chip of each)
+        for j, c in enumerate(chips):
+            step = {}
+            for i, (cost, seq) in best.items():
+                for k in range(low[j], min(high[j], n - i) + 1):
+                    t = (cost + sum(abs(number(c) - number(r)) for r in refs[i:i + k]), seq + (c,) * k)
+                    if i + k not in step or t < step[i + k]:
+                        step[i + k] = t
+            best = step
+        if n not in best:
+            continue
+        for r, c in zip(refs, best[n][1]):
+            o = own[r]
+            if o["ic"] != c:
+                load[(net, o["ic"])] -= 1
+                load[(net, c)] += 1
+                via = next(q for q in parts[r]["pads"] if q["num"] == o["via"])
+                own[r] = dict(o, ic=c, pad=nearest_pad(c, net, via)["num"], how="spread")
 
 
 def _interchange(B, cons, own):
