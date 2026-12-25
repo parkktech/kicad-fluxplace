@@ -788,19 +788,20 @@ def _headroom(B, pr, plan, parts, ob, fine_refs, site_ok, phase):
         pp = [q for q in part["pads"] if not q.get("np")]
         if not pp:
             continue
-        x0 = min(q["x"] - q["ex"] for q in pp) - pr["reach_mm"]
-        y0 = min(q["y"] - q["ey"] for q in pp) - pr["reach_mm"]
-        x1 = max(q["x"] + q["ex"] for q in pp) + pr["reach_mm"]
-        y1 = max(q["y"] + q["ey"] for q in pp) + pr["reach_mm"]
+        reach = pr["reach_mm"]
+        near = {}                                      # the sites within reach of a pad
+        for r in map(prect, pp):
+            for ij, (x, y) in hexsites(phase, r[0] - reach, r[1] - reach, r[2] + reach, r[3] + reach, pr["slot_mm"]):
+                if ij not in near and _rect_gap_pt(r, x, y) <= reach:
+                    near[ij] = (x, y)
+        x0 = min(q["x"] - q["ex"] for q in pp) - reach
+        y0 = min(q["y"] - q["ey"] for q in pp) - reach
+        x1 = max(q["x"] + q["ex"] for q in pp) + reach
+        y1 = max(q["y"] + q["ey"] for q in pp) + reach
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         free = defaultdict(int)
-        for ij, (x, y) in hexsites(phase, x0, y0, x1, y1, pr["slot_mm"]):
-            if ij in plan.used:
-                continue
-            gaps = min(_rect_gap_pt(prect(q), x, y) for q in pp)
-            if gaps > pr["reach_mm"] or not site_ok(phase, ij, (x, y))[0]:
-                continue
-            if site_ok(phase, ij, (x, y))[1]:
+        for ij, (x, y) in near.items():
+            if ij in plan.used or not ok_site(site_ok, phase, ij, x, y):
                 continue
             dx, dy = x - cx, y - cy
             side = ("E" if dx > 0 else "W") if abs(dx) >= abs(dy) else ("S" if dy > 0 else "N")

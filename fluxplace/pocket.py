@@ -10,12 +10,14 @@ board edge; nets in `own` and `ignore` items never count) and which item that wa
   dist(mask, seeds)    path length in mm to every cell (octile chamfer, exact enough at 0.05 mm)
 
 Pad shapes are exact for rect / oval / circle (roundrect is taken as a rect: conservative).  Used by closure.py and the
-escape reservation (escres.py).  Pure numpy; no pcbnew."""
+escape reservation (escres.py).  No pcbnew.  The field and the path length run in Rust when there is a compiler (nativeplan.py); the
+numpy versions here are the reference and the fallback, and give the same bits."""
 import math
 
 from . import lazy
 np = lazy.module("numpy", globals(), "np")
 
+from . import nativeplan as NP
 from . import routeaudit as RA
 from .geom import MASK_MARGIN
 
@@ -68,7 +70,8 @@ def poly_mask(pts, X, Y):
 
 class Field:
     def __init__(self, B, center, half=5.0, step=0.05, own=(), ignore=(), clearance=None, edge_clearance=0.3,
-                 skip_refs=(), extra_pads=()):
+                 skip_refs=(), extra_pads=(), pack=None):
+        """`pack`: nativeplan.Pack(B), for a caller that makes many fields of one board state."""
         self.B, self.step, self.own = B, step, set(own)
         self.clr = float(clearance if clearance is not None else B.get("clearance", 0.127))
         cx, cy = center
@@ -78,10 +81,17 @@ class Field:
         ys = self.y0 + (np.arange(self.ny) + 0.5) * step
         self.X, self.Y = np.meshgrid(xs, ys)
         self.copper = list(B["copper"])
+        self.ignore = set(ignore)
+        self.maskd = np.full((self.ny, self.nx), CAP, np.float32)       # signed distance to the solder-mask openings whose copper may not be ours
+        self.pack = None
+        L = NP.lib() if not skip_refs and not extra_pads else None
+        if L:
+            self.pack = pack or NP.Pack(B)
+            NP.field(L, self, self.pack, edge_clearance, MASK_MARGIN)
+            return
         self.dist = {l: np.full((self.ny, self.nx), CAP, np.float32) for l in self.copper}
         self.owner = {l: np.full((self.ny, self.nx), -1, np.int32) for l in self.copper}
         self.items = []                       # (kind, key, net, label)
-        self.ignore = set(ignore)
         self._build(edge_clearance, set(skip_refs), list(extra_pads))
 
     # -- construction
@@ -145,7 +155,6 @@ class Field:
                 i = self._add("keepout", z.get("name") or z.get("owner") or "keep-out", "", "keep-out")
                 inside = poly_mask(z["pts"], self.X[sl], self.Y[sl])
                 self._put(z["layers"] or self.copper, sl, np.where(inside, -1.0, CAP).astype(np.float32), i)
-        self.maskd = np.full((self.ny, self.nx), CAP, np.float32)       # signed distance to the solder-mask openings whose copper may not be ours
         for z in B.get("mask_open", []):
             if (z["owner"] and z["owner"] in self.own) or len(z["pts"]) < 3:
                 continue
@@ -169,15 +178,25 @@ class Field:
         if net in self.own:
             return
         sl = self._sl(x, y, x, y)
-        if sl:
-            self._put(self.copper, sl, np.hypot(self.X[sl] - x, self.Y[sl] - y) - d / 2, self._add("via", None, net, "reserved"))
+        if not sl:
+            return
+        i = self._add("via", None, net, "reserved")
+        if self.pack:
+            NP.block(NP.lib(), self, (x, y, d), self.copper, i)
+        else:
+            self._put(self.copper, sl, np.hypot(self.X[sl] - x, self.Y[sl] - y) - d / 2, i)
 
     def block_seg(self, a, b, w, layer, net=""):
         if net in self.own:
             return
         sl = self._sl(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
-        if sl:
-            self._put([layer], sl, seg_sdf(a, b, w, self.X[sl], self.Y[sl]), self._add("seg", None, net, "reserved"))
+        if not sl:
+            return
+        i = self._add("seg", None, net, "reserved")
+        if self.pack:
+            NP.block(NP.lib(), self, (a[0], a[1], b[0], b[1], w), [layer], i)
+        else:
+            self._put([layer], sl, seg_sdf(a, b, w, self.X[sl], self.Y[sl]), i)
 
     # -- queries
     def cell(self, x, y):
@@ -232,8 +251,12 @@ def _shift(a, dy, dx, fill):
     return out
 
 
-def dist(mask, seeds, step):
-    """path length (mm) from the seed cells to every cell of `mask` through `mask` (inf elsewhere)."""
+def dist(mask, seeds, step, limit=math.inf):
+    """path length (mm) from the seed cells to every cell of `mask` through `mask` (inf elsewhere).  With a `limit` only the values up to it
+    are promised; a longer path may read as any value above it."""
+    L = NP.lib()
+    if L:
+        return NP.dist(L, mask, seeds, step, limit)
     d = np.full(mask.shape, INF, np.float32)
     d[seeds & mask] = 0.0
     w1, w2 = np.float32(step), np.float32(step * math.sqrt(2))

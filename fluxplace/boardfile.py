@@ -25,9 +25,18 @@ __all__ = ["parse", "facts_from_file", "board_version"]
 # --------------------------------------------------------------------------
 # S-expressions
 # --------------------------------------------------------------------------
+NATIVE_FROM = 20000             # characters: a shorter text is read before the library is loaded
+
+
 def parse(text):
     """Nested lists of str. Quoted and bare atoms both come back as str; an
     empty quoted string stays "" (a pad with `(net "")` is a real case)."""
+    if len(text) >= NATIVE_FROM:
+        from . import nativeplan as NP
+        L = NP.lib()
+        root = NP.sexpr(L, text) if L else None
+        if root is not None:
+            return root
     out, stack, i, n = None, [], 0, len(text)
     while i < n:
         c = text[i]

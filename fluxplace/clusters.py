@@ -552,7 +552,7 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
     parts = B["parts"]
     if facts is None:
         facts, mpn_map = PB.facts_for(cons, spec)          # once per build (cached per manifest), never per part
-    by = defaultdict(list)
+    by, pads = defaultdict(list), NC.net_pads(B)
     for ref, o in own.items():
         part = parts[ref]
         sp = next(p for p in part["pads"] if p["num"] == o["via"])
@@ -561,7 +561,7 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
         row = PB.support_row(B, cons, spec, ref, o["net"], info, facts=facts, mpn_map=mpn_map)    # default limit (no served pin yet)
         lim = row["max"]
         planned_bulk = row["role"] == "bulk"
-        sole = len({q["ref"] for q in NC.net_pads(B)[o["net"]] if NC.is_ic(q["ref"], parts[q["ref"]])}) == 1
+        sole = len({q["ref"] for q in pads[o["net"]] if NC.is_ic(q["ref"], parts[q["ref"]])}) == 1
         guess = o["how"] == "spread" and not (planned_bulk and sole)     # one IC on a planned rail: nothing to guess between
         sure, how, ic_, pad_, dist = not guess, o["how"], o["ic"], o["pad"], math.hypot(
             sp["x"] - pin["x"], sp["y"] - pin["y"])
@@ -569,7 +569,7 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             # shared rail: a cap already within its limit of ANY IC pin on the rail serves that pin. Not a planned rail's bulk
             # part with a decided owner: storage belongs to the regulator or load it was sized for, wherever it sits (a bulk part
             # parked at another IC's pin is a far part, not a served pin; identical bulk parts are re-dealt in _interchange).
-            best = min(((math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]), q) for q in NC.net_pads(B)[o["net"]]
+            best = min(((math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]), q) for q in pads[o["net"]]
                         if NC.is_ic(q["ref"], parts[q["ref"]])), key=lambda t: t[0], default=None)
             if best and best[0] <= lim:
                 ic_, pad_, dist, sure, how = best[1]["ref"], best[1]["num"], best[0], True, "near"

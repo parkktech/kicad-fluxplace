@@ -201,6 +201,18 @@ struct Router {
         }
         prune(net); return !failed[net];
     }
+    bool sealed(int net) const {                       // no way at all, whatever the other nets do: fixed copper, pads and edges part its pads (the steps of `route` without costs)
+        auto& P = pins[net]; if (P.size() < 2) return false; map<int, vector<int>> at; for (size_t g = 0; g < P.size(); g++) for (int n : P[g]) at[n].push_back(g);
+        vector<char> seen(2 * NN, 0), got(P.size(), 0); vector<int> st; size_t left = P.size(); auto put = [&](int n) { if (!seen[n]) seen[n] = 1, st.push_back(n); }; auto may = [&](int o) { return o == -1 || o == net; };
+        auto grp = [&](int g) { if (!got[g]) { got[g] = 1; left--; for (int n : P[g]) put(n); } }; grp(0);
+        while (st.size() && left) { int n = st.back(); st.pop_back(); auto f = at.find(n); if (f != at.end()) for (int g : f->second) grp(g); int l = n / NN, i = n % NN, x = i % NX, y = i / NX;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) { int X = x + dx, Y = y + dy; if ((!dx && !dy) || X < 0 || Y < 0 || X >= NX || Y >= NY) continue; int j = Y * NX + X, m = l * NN + j;
+                if ((dy && (b.cross[i] == 'x' || b.cross[j] == 'x')) || (dx && (b.cross[i] == 'y' || b.cross[j] == 'y')) || !may(oT[m]) || (dx && dy && !(may(oD[m]) && may(oD[n])))) continue; put(m); }
+            if (may(oV[i]) && may(oT[(1 - l) * NN + i])) put((1 - l) * NN + i); }
+        return left > 0;
+    }
+    bool hopeless() { if (hope < 0) { hope = 0; for (int n : order()) if (failed[n] && !sealed(n)) hope = 1; } return !hope; }     // only asked when no part can move: the answer stays
+    int hope = -1;
     int loose(int net) {                               // connections still missing: groups of pads and copper that the kept paths do not join
         if (pins[net].size() < 2) return 0; ccur++; vector<int> par; function<int(int)> fd = [&](int a) { while (par[a] != a) a = par[a] = par[par[a]]; return a; };
         auto add = [&](const vector<int>& v) { int c = par.size(); par.push_back(c); for (int n : v) if (cver[n] == ccur) par[fd(c)] = fd(cid[n]); else cver[n] = ccur, cid[n] = c; };
@@ -229,7 +241,7 @@ struct Router {
 };
 struct State { vector<array<double, 3>> pos; vector<Paths> sol; double score = 1e18; int over = 1 << 30, bad = 0; bool clean() const { return !over && !bad; } double key() const { return score + (clean() ? 0 : 1e6); } };
 struct Worker {
-    Router r; State s, cur; vector<int> mv; vector<P2> hot; mt19937& rng;
+    Router r; State s, cur; vector<int> mv; vector<P2> hot; mt19937& rng; int tries = 0;   // tries: fresh starts for a lost net, over all rounds
     Worker(const Board& b, int seed) : r(b, seed), rng(r.rng) { for (size_t i = 0; i < b.fps.size(); i++) if (b.fps[i].mov > 0 && b.fps[i].region >= 0) mv.push_back(i); }
     void get(State& t) { t.pos.clear(); for (auto& f : r.b.fps) t.pos.push_back({f.x, f.y, (double)f.rot}); t.sol = r.sol; }
     void pos(const State& t) { for (size_t i = 0; i < t.pos.size(); i++) r.b.fps[i].x = t.pos[i][0], r.b.fps[i].y = t.pos[i][1], r.b.fps[i].rot = t.pos[i][2]; }
@@ -265,10 +277,10 @@ int main(int c, char** v) {
         if (best.clean() && !polish) { if (ps < 2) break; polish = true; done = false; t1 = el(); ms = ps; tend = t1 + ps; stale = 0; for (auto& k : w) k->s = best; }   // 3 legal: shorten the near terms, drop vias
         if (el() >= tend - 1 || (!best.over && !parts && !polish)) break;
         idle = 0; double rend = min(tend, el() + 15), temp = max(.7, min(14.0, best.over * .12) * (1 - (el() - t1) / ms)); temp = min(14.0, temp * (1 + .6 * stale)); double wide = 3 + min(4.0, .7 * stale), kept = best.key(); if (polish) temp = .05 + .6 * (1 - (el() - t1) / ms);
-        par([&](int i) { Worker& k = *w[i]; State cu = stale % 4 && k.cur.pos.size() ? k.cur : k.s; Router& r = k.r; r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); k.heat(); auto un = [&](double a, double d) { return uniform_real_distribution<>(a, d)(k.rng); }; bool same = true; int tries = 0;
+        par([&](int i) { Worker& k = *w[i]; State cu = stale % 4 && k.cur.pos.size() ? k.cur : k.s; Router& r = k.r; r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); k.heat(); auto un = [&](double a, double d) { return uniform_real_distribution<>(a, d)(k.rng); }; bool same = true;
             while (el() < rend && !done) {
                 bool lo = cu.over < 80; if (polish) { k.hot.clear(); for (int n = 0; n < nn; n++) for (auto& p : r.sol[n]) for (size_t a = 0; a < p.size(); a++) if (r.isVia(p, a)) k.hot.push_back({X0 + (p[a] % NN % NX) * G, Y0 + (p[a] % NN / NX) * G}); }
-                bool lost = !parts && k.hot.empty(); if (lost && (polish || ++tries > 40)) { idle++; break; }   // nothing to move and no crossing to undo: a net that stays unreachable after 40 fresh tries is given up
+                bool lost = !parts && k.hot.empty(); if (lost && (polish || r.hopeless() || ++k.tries > 40)) { idle++; break; }   // nothing to move and no crossing to undo: a net without any way is given up at once, one that stays unreachable after 40 fresh tries
                 bool kn = k.hot.size() && (!parts || un(0, 1) < (lo ? .75 : .4)); float pr = lo ? 12 : 6;
                 if (lost) { r.whole(); r.noise(3 * un(0, 1)); r.again(un(1, pr)); }
                 else if (kn) { if (!same) { r.whole(); k.pos(cu); r.start(cu.sol, {}, 6); same = true; } P2 h = k.hot[k.rng() % k.hot.size()]; double a = un(.6, wide), d = un(.6, wide); h.x += un(-.7, .7); h.y += un(-.7, .7); r.window(h.x - a, h.y - d, h.x + a, h.y + d); r.noise(3 * un(0, 1)); r.knot(un(1, pr)); }

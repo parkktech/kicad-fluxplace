@@ -28,7 +28,7 @@ import tempfile
 import time
 from collections import Counter
 
-from . import hrgeom as G
+from . import hrgeom as G, nativeplan as NP
 
 
 # ======================================================================================================= DRC / state
@@ -1906,21 +1906,16 @@ def _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok):
     """The measured reason a search stalled: region reached per layer and the foreign obstacles that bound it (most frequent first)."""
     import numpy as np
     per = {}
-    for (k, iy, ix, d) in reached:
-        r = per.setdefault(lays[k], [1e9, 1e9, -1e9, -1e9, 0])
-        x, y = float(xs[ix]), float(ys[iy])
-        r[0], r[1], r[2], r[3], r[4] = min(r[0], x), min(r[1], y), max(r[2], x), max(r[3], y), r[4] + 1
+    k, iy, ix = reached[:, 0], reached[:, 1], reached[:, 2]
+    for lay in k[np.sort(np.unique(k, return_index=True)[1])]:
+        x, y = xs[ix[k == lay]], ys[iy[k == lay]]
+        per[lays[lay]] = [float(x.min()), float(y.min()), float(x.max()), float(y.max()), len(x)]
     H, W = free[lays[0]].shape
-    seen = set()
-    border = []
-    for (k, iy, ix, d) in reached:
-        if (k, iy, ix) in seen:
-            continue
-        seen.add((k, iy, ix))
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            jy, jx = iy + dy, ix + dx
-            if 0 <= jy < H and 0 <= jx < W and not free[lays[k]][jy, jx]:
-                border.append((k, jy, jx))
+    blocked = ~np.pad(np.stack([free[l] for l in lays]), ((0, 0), (1, 1), (1, 1)), constant_values=True)
+    cell = (k * H + iy) * W + ix
+    first = np.sort(np.unique(cell, return_index=True)[1])                  # each cell once, in the order the search came to it
+    around = reached[first, None, :3] + np.array([(0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)])
+    border = around[blocked[around[..., 0], around[..., 1] + 1, around[..., 2] + 1]].tolist()
     step = max(1, len(border) // 400)
     cnt = {}
     for k, jy, jx in border[::step]:
@@ -1961,6 +1956,56 @@ def _auto_endpoints(M, net, isl):
     return best[1:] if best else (None, None, None, None)
 
 
+def _search(xs, ys, pit, free, start, goal, viaok, via_cost, max_nodes, soft=None, via_soft=None, soft_cost=0.0):
+    """A* over (layer, row, column, direction of arrival; 8 = a start, 9 = by a via) from the cells `start` to the nearest of `goal`.
+    `soft` cells and `via_soft` sites hold copper that would have to move and cost more.
+    -> (states expanded, the path as a list of states, every state reached as an array in the order it was first reached)."""
+    import numpy as np
+    H, Wd = viaok.shape
+    ty, tx = np.nonzero(goal.any(0))
+    dx, dy = (xs - float(xs[tx].mean())).tolist(), (ys - float(ys[ty].mean())).tolist()
+    ahead = [[math.hypot(x, y) for x in dx] for y in dy]
+    L = NP.lib()
+    if L:
+        pops, seq, reached = NP.path(L, (max_nodes, pit, via_cost, soft_cost, 6 * soft_cost), free, start, goal, viaok, soft, via_soft, np.array(ahead))
+        state = lambda v: np.stack(np.unravel_index(v.astype(np.int64), (*free.shape, 10)), 1)      # noqa: E731
+        return pops, [tuple(s) for s in state(seq).tolist()], state(reached)
+    dirs = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142)]
+    dist, par, pq = {}, {}, []
+
+    def reach(m, g, came):
+        if g < dist.get(m, 1e18) - 1e-12:
+            dist[m], par[m] = g, came
+            heapq.heappush(pq, (g + ahead[m[1]][m[2]], g, m))
+    for k, iy, ix in np.argwhere(start).tolist():
+        reach((k, iy, ix, 8), 0.0, None)
+    seq, pops = [], 0
+    while pq:
+        f, g, n = heapq.heappop(pq)
+        if g > dist[n] + 1e-12:
+            continue
+        pops += 1
+        if pops > max_nodes:
+            break
+        k, iy, ix, d = n
+        if goal[k, iy, ix]:
+            while n is not None:
+                seq.append(n)
+                n = par[n]
+            break
+        for di, (dx, dy, c) in enumerate(dirs):
+            jy, jx = iy + dy, ix + dx
+            if 0 <= jy < H and 0 <= jx < Wd and free[k, jy, jx]:
+                if dx and dy and not (free[k, iy, jx] and free[k, jy, ix]):
+                    continue
+                reach((k, jy, jx, di), g + c * pit + ((0.0 if d in (8, di) else 0.15) + (soft_cost if soft is not None and soft[k, jy, jx] else 0.0)), n)
+        if viaok[iy, ix] and d != 9:
+            for k2 in range(len(free)):
+                if k2 != k and free[k2, iy, ix]:
+                    reach((k2, iy, ix, 9), g + via_cost + (6 * soft_cost if via_soft is not None and via_soft[iy, ix] else 0.0), n)
+    return pops, seq[::-1], np.array(list(dist), int).reshape(-1, 4)
+
+
 def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, width=None, via=None, pitch=0.05, margin=2.0,
             via_cost=2.0, layers=None, max_nodes=2500000, any_angle=False, M=None, raw=None, avoid=None, relax=False, relax_cost=1.5, skip_ids=(), explore=False,
             include_locked=False, rec=None, copper_only=False):
@@ -1999,25 +2044,46 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
     lays = [G.norm_layer(l, M.cu) for l in layers] if layers else list(M.cu)
     bb = (min(pa[0], pb[0]) - margin, min(pa[1], pb[1]) - margin, max(pa[0], pb[0]) + margin, max(pa[1], pb[1]) + margin)
     last, ep_fail = {"violations": []}, False
-    for attempt, extra in enumerate((0.0, pitch * 0.5, pitch * 1.0)):
-        sk = (lambda o: o.id in skip_ids) if skip_ids else None
-        xs, ys, pit, st, sv, sh = _free_fields(M, net, lays, bb, w, pitch, skip=sk)
-        H, Wd = len(ys), len(xs)
+    sk = (lambda o: o.id in skip_ids) if skip_ids else None
+    xs, ys, pit, st, sv, sh = _free_fields(M, net, lays, bb, w, pitch, skip=sk)
+    if relax:
+        _, _, _, st_h, sv_h, sh_h = _free_fields(M, net, lays, bb, w, pitch, skip=lambda o: (o.kind in ("track", "via") and not o.locked and o.net != net) or o.id in skip_ids)
+    X, Y = np.meshgrid(xs, ys)
+
+    def cells_of(index):
+        res = {l: np.zeros(X.shape, bool) for l in lays}
+        for o in isl[index]["items"]:
+            at = [l for l in lays if l in o.layers]
+            slack = pit * 1.2 if o.kind == "via" else 0.0
+            reach = slack + 1e-9
+            ix0, ix1 = np.searchsorted(xs, o.bb[0] - reach), np.searchsorted(xs, o.bb[2] + reach, side="right")
+            iy0, iy1 = np.searchsorted(ys, o.bb[1] - reach), np.searchsorted(ys, o.bb[3] + reach, side="right")
+            if at and ix0 < ix1 and iy0 < iy1:
+                sl = (slice(iy0, iy1), slice(ix0, ix1))
+                on = G.ob_dist_np(X[sl], Y[sl], o) <= (-(o.g[3] - slack) if o.kind == "via" else 0.0)
+                for l in at:
+                    res[l][sl] |= on
+        for zi, l, fi in isl[index]["zones"]:
+            if l in res:
+                fp = M.zones[zi]["fills"][l][fi]
+                bx0, by0, bx1, by1 = fp["bb"]
+                if bx1 >= xs[0] and bx0 <= xs[-1] and by1 >= ys[0] and by0 <= ys[-1]:
+                    res[l] |= G.in_fill(np.stack([X.ravel(), Y.ravel()], 1), fp).reshape(X.shape)
+        return res
+    on_a, on_b = cells_of(ia), cells_of(ib)
+    for extra in (0.0, pitch * 0.5, pitch * 1.0):
         free = {l: st[l] >= w / 2 + extra - G.EPS for l in lays}
         soft = {}
         if relax:
-            _, _, _, st_h, sv_h, sh_h = _free_fields(M, net, lays, bb, w, pitch, skip=lambda o: (o.kind in ("track", "via") and not o.locked and o.net != net) or o.id in skip_ids)
             hard = {l: st_h[l] >= w / 2 + extra - G.EPS for l in lays}
             soft = {l: hard[l] & ~free[l] for l in lays}
             free = hard
             viaok_strict = (sv >= vd / 2 + extra - G.EPS) & (sh >= vdr / 2 - G.EPS)
-            sv, sh = sv_h, sh_h
         if avoid:
             for (ax, ay, ar) in avoid:
-                X, Y = np.meshgrid(xs, ys)
                 for l in lays:
                     free[l] &= (np.hypot(X - ax, Y - ay) > ar)
-        viaok = (sv >= vd / 2 + extra - G.EPS) & (sh >= vdr / 2 - G.EPS)
+        viaok = ((sv_h if relax else sv) >= vd / 2 + extra - G.EPS) & ((sh_h if relax else sh) >= vdr / 2 - G.EPS)
         # no via where an own-net track would end inside it off its centre (KiCad track_not_centered_on_via; W16 BT4_RF: the via
         # landed on the fan-out stubs of the target island and every candidate was refused by the lay guard)
         for o in M.obs:
@@ -2027,84 +2093,21 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
                         ix0, ix1 = np.searchsorted(xs, ex - vd / 2), np.searchsorted(xs, ex + vd / 2, side="right")
                         iy0, iy1 = np.searchsorted(ys, ey - vd / 2), np.searchsorted(ys, ey + vd / 2, side="right")
                         if ix1 > ix0 and iy1 > iy0:
-                            X, Y = np.meshgrid(xs[ix0:ix1], ys[iy0:iy1])
-                            dd = np.hypot(X - ex, Y - ey)
+                            dd = np.hypot(X[iy0:iy1, ix0:ix1] - ex, Y[iy0:iy1, ix0:ix1] - ey)
                             viaok[iy0:iy1, ix0:ix1] &= ~((dd > 0.0005) & (dd < vd / 2))
-
-        def cells_of(index):
-            res = {l: np.zeros((H, Wd), bool) for l in lays}
-            X, Y = np.meshgrid(xs, ys)
-            for o in isl[index]["items"]:
-                for l in lays:
-                    if l in o.layers:
-                        res[l] |= (G.ob_dist_np(X, Y, o) <= (-(o.g[3] - pit * 1.2) if o.kind == "via" else 0.0))
-            for zi, l, fi in isl[index]["zones"]:
-                if l in res:
-                    fp = M.zones[zi]["fills"][l][fi]
-                    bx0, by0, bx1, by1 = fp["bb"]
-                    if bx1 >= xs[0] and bx0 <= xs[-1] and by1 >= ys[0] and by0 <= ys[-1]:
-                        res[l] |= G.in_fill(np.stack([X.ravel(), Y.ravel()], 1), fp).reshape(X.shape)
-            return res
-        S0, T0 = cells_of(ia), cells_of(ib)
-        for l in lays:
-            S0[l] &= free[l]
-            T0[l] &= free[l]
+        S0, T0 = {l: on_a[l] & free[l] for l in lays}, {l: on_b[l] & free[l] for l in lays}
         if not any(S0[l].any() for l in lays) or not any(T0[l].any() for l in lays):
             return {"found": False, "reason": "an endpoint island has no free grid cell at this track width/clearance (pad sealed in at this pitch: try --pitch smaller or --width smaller)",
                     "source_free_cells": {l: int(S0[l].sum()) for l in lays}, "target_free_cells": {l: int(T0[l].sum()) for l in lays}}
-        tx = np.argwhere(np.stack([T0[l] for l in lays]).any(0))
-        tgt_c = (float(xs[tx[:, 1]].mean()), float(ys[tx[:, 0]].mean()))
-        dirs = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142)]
-        li = {l: k for k, l in enumerate(lays)}
-        dist, par = {}, {}
-        pq = []
-        for l in lays:
-            for iy, ix in np.argwhere(S0[l]):
-                n = (li[l], int(iy), int(ix), 8)
-                dist[n] = 0.0
-                heapq.heappush(pq, (math.hypot(xs[ix] - tgt_c[0], ys[iy] - tgt_c[1]), 0.0, n))
-        goal = None
-        pops = 0
-        while pq:
-            f, g, n = heapq.heappop(pq)
-            if g > dist.get(n, 1e18) + 1e-12:
-                continue
-            pops += 1
-            if pops > max_nodes:
-                break
-            k, iy, ix, d = n
-            lay = lays[k]
-            if T0[lay][iy, ix]:
-                goal = n
-                break
-            for di, (dx, dy, c) in enumerate(dirs):
-                jy, jx = iy + dy, ix + dx
-                if 0 <= jy < H and 0 <= jx < Wd and free[lay][jy, jx]:
-                    if dx and dy and not (free[lay][iy, jx] and free[lay][jy, ix]):
-                        continue
-                    pen = (0.0 if (d == 8 or d == di) else 0.15) + (relax_cost if soft and soft[lay][jy, jx] else 0.0)
-                    m = (k, jy, jx, di)
-                    ng = g + c * pit + pen
-                    if ng < dist.get(m, 1e18) - 1e-12:
-                        dist[m] = ng
-                        par[m] = n
-                        heapq.heappush(pq, (ng + math.hypot(xs[jx] - tgt_c[0], ys[jy] - tgt_c[1]), ng, m))
-            if viaok[iy, ix] and (d != 9):
-                for k2, l2 in enumerate(lays):
-                    if k2 != k and free[l2][iy, ix]:
-                        m = (k2, iy, ix, 9)
-                        ng = g + via_cost + (6 * relax_cost if relax and not viaok_strict[iy, ix] else 0.0)
-                        if ng < dist.get(m, 1e18) - 1e-12:
-                            dist[m] = ng
-                            par[m] = n
-                            heapq.heappush(pq, (ng + math.hypot(xs[ix] - tgt_c[0], ys[iy] - tgt_c[1]), ng, m))
-        if goal is None:
+        pops, seq, reached = _search(xs, ys, pit, *(np.stack([m[l] for l in lays]) for m in (free, S0, T0)), viaok, via_cost, max_nodes,
+                                     np.stack([soft[l] for l in lays]) if relax else None, ~viaok_strict if relax else None, relax_cost)
+        if not seq:
             plain = {"found": False, "reason": f"no grid path at width {w} (searched {pops} nodes, pitch {pit}, window {[round(v, 2) for v in bb]}, layers {lays})",
-                     "width": w, "pitch": pit, "window": [round(v, 3) for v in bb], "sealed_by": _seal_report(M, net, dist, lays, free, xs, ys, w, pit, viaok)}
+                     "width": w, "pitch": pit, "window": [round(v, 3) for v in bb], "sealed_by": _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok)}
             if not explore:
                 return plain
             if explore:
-                res = {"found": False, "reason": f"no grid path at width {w}", "sealed_by": _seal_report(M, net, dist, lays, free, xs, ys, w, pit, viaok), "explore": []}
+                res = {"found": False, "reason": f"no grid path at width {w}", "sealed_by": _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok), "explore": []}
 
                 def removal_item(o):
                     item = {"net": o.net, "id": _sid(o.id), "uuid": o.id, "kind": o.kind, "locked": o.locked}
@@ -2146,10 +2149,6 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
                                                       "path": r.get("path"), "length_mm": r.get("length_mm")})
                 res["reason"] = plain["reason"]
                 return res
-        seq = [goal]
-        while seq[-1] in par:
-            seq.append(par[seq[-1]])
-        seq.reverse()
         blockers = {}
         if relax:
             for (k, iy, ix, d) in seq:
