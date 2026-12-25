@@ -448,6 +448,10 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     return dict(res, notes=notes)
 
 
+# The areas apply() draws, in mm: the gap of a thermal relief round a pad, the width of one spoke, the narrowest copper an area
+# keeps; and how the ground joins its pads. The engine counts spokes with the same numbers (RELIEF, SPOKE, THIN in autoroute.rs).
+# A placer reads them here to keep sides of a pad free for its spokes.
+POUR = {"gap": 0.2, "spoke": 0.3, "min": 0.2, "connect": "thermal"}
 NOFILL = "fluxplace-no-area"      # the rule areas apply() draws round pads that would get too few spokes; each apply() makes them anew
 
 
@@ -499,9 +503,9 @@ def apply(board, sol, out, keep=()):
         elif w[0] == "ZONE":
             z = pcbnew.ZONE(b)
             z.SetLayer(layer[w[2]]); z.SetNet(nets[w[1]]); z.SetAssignedPriority(int(w[3]))                  # noqa: E702
-            z.SetLocalClearance(pcbnew.FromMM(float(w[4]))); z.SetMinThickness(pcbnew.FromMM(0.2))           # noqa: E702
+            z.SetLocalClearance(pcbnew.FromMM(float(w[4]))); z.SetMinThickness(pcbnew.FromMM(POUR["min"]))   # noqa: E702
             z.SetPadConnection({"1": pcbnew.ZONE_CONNECTION_FULL, "2": pcbnew.ZONE_CONNECTION_THT_THERMAL}.get(w[5], pcbnew.ZONE_CONNECTION_THERMAL))
-            z.SetThermalReliefGap(pcbnew.FromMM(0.2)); z.SetThermalReliefSpokeWidth(pcbnew.FromMM(0.3))      # noqa: E702
+            z.SetThermalReliefGap(pcbnew.FromMM(POUR["gap"])); z.SetThermalReliefSpokeWidth(pcbnew.FromMM(POUR["spoke"]))      # noqa: E702
             z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
             z.Outline().NewOutline()
             for x, y in zip(w[7::2], w[8::2]):

@@ -1014,6 +1014,26 @@ def test_a_pad_with_room_for_one_spoke_only_is_left_out_of_the_area_there(tmp_pa
 
 
 @needs_rust
+def test_the_settings_of_the_laid_areas_are_one_named_value(tmp_path, monkeypatch):
+    """The gap of a relief, the width of a spoke and the least width of an area stood as bare numbers where the areas are drawn: a
+    placer that keeps sides of a pad free for its spokes had to copy them. They are AR.POUR: what the engine counts spokes with,
+    and what apply() draws."""
+    with open(AR.SRC) as f:
+        src = f.read()
+    engine_has = {k: float(re.search(rf"const {n}: f32 = ([0-9.]+);", src).group(1)) for k, n in (("gap", "RELIEF"), ("spoke", "SPOKE"), ("min", "THIN"))}
+    assert AR.POUR == dict(engine_has, connect="thermal")
+    def drawn(path):
+        return {tuple(round(pcbnew.ToMM(v), 3) for v in (z.GetThermalReliefGap(), z.GetThermalReliefSpokeWidth(), z.GetMinThickness()))
+                for z in pcbnew.LoadBoard(path).Zones() if not z.GetIsRuleArea()}
+    board = shut_pin(tmp_path)
+    r, out, _ = run(board, tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
+    assert r["status"] == "ran" and drawn(out) == {(AR.POUR["gap"], AR.POUR["spoke"], AR.POUR["min"])}
+    monkeypatch.setattr(AR, "POUR", {"gap": 0.25, "spoke": 0.35, "min": 0.22, "connect": "thermal"})
+    AR.apply(board, str(tmp_path / "autoroute.sol"), str(tmp_path / "other.kicad_pcb"))
+    assert drawn(str(tmp_path / "other.kicad_pcb")) == {(0.25, 0.35, 0.22)}
+
+
+@needs_rust
 @needs_cli
 def test_an_area_outline_without_a_pad_or_via_of_its_net_goes_to_ground(tmp_path):
     """A heavy supply crosses a field of small parts on three light ones: laying the areas again through the vias leaves scraps of
