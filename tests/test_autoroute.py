@@ -1619,3 +1619,120 @@ def test_a_net_laid_first_is_not_laid_narrower_than_its_width(tmp_path):
     r = engine(tmp_path, slot(" 0 0 0 0 0"))[0]
     assert r["open"] == r["sealed"] == 1 and r["conflicts"] == r["rule_errors"] == 0 and not segs(tmp_path, "A"), r
     assert [n for n in r["notes"] if n.startswith("sealed A ")], r["notes"]
+
+
+def box(x0, y0, x1, y1):
+    return rect((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0)
+
+
+def no_fill(tmp_path, layer):
+    """-> the middle of every outline that keeps a pad out of the area of its net on this layer."""
+    rows = [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"NOFILL {layer} ")]
+    return [(round(sum(r[0::2]) / len(r[0::2]), 3), round(sum(r[1::2]) / len(r[1::2]), 3)) for r in rows]
+
+
+@needs_rust
+def test_two_vias_of_different_nets_keep_the_larger_of_their_two_clearances(tmp_path):
+    """Two nets that both change the layer, one with 0.2 mm clearance and one with 0.5 mm. Vias may stand in one short slot between
+    their pads and in the far part of the board. Two vias fit into the slot at 0.2 mm, not at 0.5 mm: one net goes the long way."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10.5, 10, 21, 20)}"]
+    t += ["NET A S 0.2 0.2 0 - 0", "NET B S 0.2 0.5 0 - 0"]
+    t += [f"PAD R1 1 A 1 0 0 5 10 {rect(5, 10, 0.6, 0.6)}", f"PAD R1 2 A 2 0 0 5 8 {rect(5, 8, 0.6, 0.6)}"]
+    t += [f"PAD R2 1 B 1 0 0 16 10 {rect(16, 10, 0.6, 0.6)}", f"PAD R2 2 B 2 0 0 16 8 {rect(16, 8, 0.6, 0.6)}"]
+    # no via below y = 15, but for the middles from x = 10.0 to 10.9 on the row y = 10
+    t += [f"AREA 1 0 3 {box(*b)}" for b in [(0, 0, 9.77, 15), (11.13, 0, 21, 15), (9.77, 0, 11.13, 9.77), (9.77, 10.23, 11.13, 15)]]
+    r = engine(tmp_path, "\n".join(t) + "\n")[0]
+    at = {n: [[float(v) for v in ln.split()[2:4]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"VIA {n} ")] for n in "AB"}
+    assert clean(r) and at["A"] and at["B"], (r, at)
+    assert min(math.dist(a, b) for a in at["A"] for b in at["B"]) >= 0.45 + 0.5 - 1e-6, at
+
+
+@needs_rust
+def test_a_hole_in_an_area_takes_the_larger_clearance_of_the_two_nets(tmp_path):
+    """Three drilled pads of other nets in a row across a narrow board, 0.9 mm apart, and ground pads on both sides of the row.
+    At 0.13 mm clearance the ground of the planes passes between the pads. When the pads' nets or the ground ask for 0.5 mm, the
+    holes round the pads close the row on every layer, and the ground on one side is cut off: that is said, not hidden."""
+    def fence(pads, ground):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+        t += [f"LOOP {rect(6, 2.8, 12, 5.6)}", f"NET GND G 0.13 {ground} 0 - 0"] + [f"NET W{i} S 0.13 {pads} 0 - 0" for i in range(3)]
+        t += [f"PAD R{i} 1 GND 1 0 0 {x} 2.8 {rect(x, 2.8, 0.6, 0.6)}" for i, x in enumerate((2, 9, 10.5))]
+        t += [f"PAD J{i} 1 W{i} 15 0.5 0 6 {y} {rect(6, y, 1.0, 1.0)}" for i, y in enumerate((0.9, 2.8, 4.7))]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, fence(0.13, 0.13))[0])
+    for pads, ground in [(0.5, 0.13), (0.13, 0.5)]:
+        r = engine(tmp_path, fence(pads, ground))[0]
+        assert r["open"] > 0 and r["conflicts"] == r["rule_errors"] == 0, (pads, ground, r)
+        assert [n for n in r["notes"] if n.startswith("open GND ")], r["notes"]
+
+
+@needs_rust
+def test_two_areas_that_meet_on_an_outer_layer_keep_the_gap_of_their_two_nets(tmp_path):
+    """A drilled ground pin that needs all four spokes, and 1.4 mm beside it the pad of a supply with its own area on the front.
+    Half way the two areas meet. At 0.13 mm clearance ground copper is left at the end of the spoke on that side. When one of the
+    two nets asks for 0.5 mm, the ground stops before it and the pin is kept out of the area there. The 0.5 mm of a third net
+    that is far away changes nothing."""
+    def beside(supply, ground):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1"] + [f"LAYER In{i}.Cu P 1" for i in (1, 2, 3)]
+        t += ["LAYER B.Cu S 1", f"LOOP {rect(12, 8, 24, 16)}", f"NET GND G 0.13 {ground} 0 - 0", f"NET VS P 0.13 {supply} 2 - 0"]
+        t += ["NET VT P 0.13 0.5 2 - 0", f"PAD J1 1 GND 31 0.9 0 8 8 {rect(8, 8, 1.6, 1.6)}", f"PAD R1 1 VS 1 0 0 10.5 8 {rect(10.5, 8, 0.6, 0.6)}"]
+        t += [f"PAD R2 1 VT 1 0 0 20 13 {rect(20, 13, 0.6, 0.6)}"]
+        t += [f"PAD R3 1 GND 1 0 0 3 3 {rect(3, 3, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}"]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, beside(0.13, 0.13))[0]) and no_fill(tmp_path, "F.Cu") == []
+    for supply, ground in [(0.5, 0.13), (0.13, 0.5)]:
+        assert clean(engine(tmp_path, beside(supply, ground))[0]) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)], (supply, ground)
+
+
+@needs_rust
+def test_two_areas_that_meet_on_a_plane_keep_the_gap_of_their_two_nets(tmp_path):
+    """Two drilled supply pins 3.6 mm apart that need all four spokes, each in the area of its net on the supply plane. The larger
+    area steps back from where they meet. At 0.13 mm clearance its copper still reaches the end of the spoke on that side. When
+    its net asks for 0.5 mm it does not, and the pin is kept out of the area there. The 0.5 mm of a third supply that is far
+    away changes nothing."""
+    def pins(large, third):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1"] + [f"LAYER In{i}.Cu P 1" for i in (1, 2, 3)]
+        t += ["LAYER B.Cu S 1", f"LOOP {rect(12, 8, 24, 16)}", "NET GND G 0.13 0.13 0 - 0", f"NET VS P 0.13 {large} 0.5 - 0"]
+        t += ["NET VT P 0.13 0.13 0.5 - 0", f"NET VU P 0.13 {third} 0.5 - 0"]
+        t += [f"PAD J1 1 VS 31 0.9 0 14 8 {rect(14, 8, 1.6, 1.6)}", f"PAD J2 1 VT 31 0.9 0 17.6 8 {rect(17.6, 8, 1.6, 1.6)}"]
+        t += [f"PAD R1 1 VS 1 0 0 4 4 {rect(4, 4, 0.6, 0.6)}", f"PAD R2 1 VT 1 0 0 21 12 {rect(21, 12, 0.6, 0.6)}"]
+        t += [f"PAD R5 1 VU 1 0 0 6 11 {rect(6, 11, 0.6, 0.6)}"]
+        t += [f"PAD R3 1 GND 1 0 0 3 13 {rect(3, 13, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}"]
+        return "\n".join(t) + "\n"
+    assert clean(engine(tmp_path, pins(0.13, 0.5))[0]) and no_fill(tmp_path, "In2.Cu") == []
+    assert clean(engine(tmp_path, pins(0.5, 0.13))[0]) and no_fill(tmp_path, "In2.Cu") == [(14.0, 8.0)]
+
+
+def lone_pin(other):
+    """A drilled ground pin that needs all four spokes, on a board with 0.13 mm clearance and ground planes inside, and one pad of
+    another net on the front: `other` is the rest of its row, from the middle on."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02 4", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += [f"LOOP {rect(12, 8, 24, 16)}", "NET GND G 0.13 0.13 0 - 0", "NET X S 0.13 0.13 0 - 0", f"PAD J1 1 GND 15 0.9 0 8 8 {rect(8, 8, 1.6, 1.6)}"]
+    t += [f"PAD R3 1 GND 1 0 0 3 3 {rect(3, 3, 0.6, 0.6)}", f"PAD R4 1 GND 1 0 0 16 3 {rect(16, 3, 0.6, 0.6)}", f"PAD F1 1 X 1 0 0 {other}"]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_ground_on_an_outer_layer_passes_a_slot_that_is_wide_enough_at_the_clearance_of_its_nets(tmp_path):
+    """The pad of the other net lies round the pin like a C. Through a slot of 0.55 mm the board's 0.13 mm clearance leaves
+    0.29 mm of ground: the ground inside is joined to the rest and the pin keeps its spokes. The 0.2 mm gap of the planes would
+    shut that slot. A slot of 0.4 mm is shut at 0.13 mm too: the ground inside holds nothing, and the pin is kept out of it."""
+    def ring(slot):
+        a, b = 8 - slot / 2, 8 + slot / 2
+        c = [(5.6, 5.6), (10.4, 5.6), (10.4, a), (9.8, a), (9.8, 6.2), (6.2, 6.2), (6.2, 9.8), (9.8, 9.8), (9.8, b), (10.4, b), (10.4, 10.4), (5.6, 10.4)]
+        return lone_pin(f"8 8 {len(c)} " + " ".join(f"{x} {y}" for x, y in c))
+    assert clean(engine(tmp_path, ring(0.55))[0]) and no_fill(tmp_path, "F.Cu") == []
+    assert clean(engine(tmp_path, ring(0.4))[0]) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)]
+
+
+@needs_rust
+def test_a_pad_on_an_outer_layer_only_shuts_a_spoke_at_the_clearance_of_that_layer(tmp_path):
+    """The pad of the other net is on the front only, 0.265 mm from the end of one spoke: more than the board's 0.13 mm clearance
+    and half the narrowest copper, less than that with the 0.2 mm gap of the planes. The spoke counts and is kept free: the pin
+    stays in the area and gets no via of its own. At 0.15 mm the spoke is shut: the pin is kept out and gets its via."""
+    def beside(far):
+        x = 8 + 0.8 + 0.305 + far + 0.3
+        return lone_pin(f"{x} 8 {rect(x, 8, 0.6, 0.6)}")
+    r, _, vias = engine(tmp_path, beside(0.265))
+    assert clean(r) and no_fill(tmp_path, "F.Cu") == [] and vias["GND"] == 2, (r, vias)
+    r, _, vias = engine(tmp_path, beside(0.15))
+    assert clean(r) and no_fill(tmp_path, "F.Cu") == [(8.0, 8.0)] and vias["GND"] == 3, (r, vias)
