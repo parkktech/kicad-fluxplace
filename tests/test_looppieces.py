@@ -821,3 +821,26 @@ def test_the_place_flow_judges_with_the_rules_beside_the_project(tmp_path):
     assert placed() is True
     least(0.8)
     assert placed() is False                                                         # other rules beside the project: another run
+
+
+def test_a_build_slower_than_the_time_of_a_step_does_not_cost_the_step_its_lay(tmp_path, monkeypatch):
+    """The compiler is a child that runs longer than the timer of the step waits: started inside the timer it would be ended."""
+    slow = [True]
+
+    def binary(*a, **k):
+        if slow and slow.pop():
+            subprocess.run(["sleep", "2"], check=True)
+        return "engine"
+
+    def repair(board, out, c, work, **k):
+        AR.binary()                                                                  # the engine's run asks for it first
+        shutil.copy(board, out)
+        return {}
+    monkeypatch.setattr(LP, "KILL_AFTER_S", 0.2)
+    monkeypatch.setattr(AR, "binary", binary)
+    monkeypatch.setattr(AR, "repair", repair)
+    b, work, c = TA.crossing(tmp_path), tmp_path / "w", cons()
+    work.mkdir()
+    c["flow"]["autoroute"]["seconds"] = 0.2                                          # the timer ends the step's children after 0.7 s
+    out, _ = LP._whole(LP.Files(str(work)), c, 1, LP.Budget(0), b)
+    assert out and not slow
