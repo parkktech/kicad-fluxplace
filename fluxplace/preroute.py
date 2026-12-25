@@ -52,7 +52,7 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "SUPPORT_MAP", "SUPPLY_NO_CAP", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
-         "COLLISION"]
+         "COLLISION", "AREA_NOT_LAID"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -728,6 +728,8 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     if board_path:
         f += FC.check_board(board_path, cons)
     f += FC.refused_waivers(waivers)
+    from . import autoroute as AR                   # a waiver does not make the engine take the board
+    f += [_f(FAIL, "AREA_NOT_LAID", f"{n} has a filled area the routing engine would not lay again, so it refuses the board: {cure}") for n, cure in AR.area_findings(B, cons)]
     pads = NC.net_pads(B)
     weighted = sum(info["weight"] * NC.mst_length([NC.pad_xy(p) for p in pads[n]])
                    for n, info in cls.items())

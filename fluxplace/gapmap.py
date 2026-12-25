@@ -43,6 +43,7 @@ _X = {
     "STALE_FILL": (None, "close"),
     "CRIT_LENGTH_OVER_BUDGET": (None, "critroute"),      # 3055caa: WARN unless [critroute] hard; the critroute search is the owner
     "SUPPORT_MAP": (None, OWNER_DATA),             # a support row that cannot hold: the constraints name a wrong part or pad
+    "AREA_NOT_LAID": (None, OWNER_DATA),           # an area the constraints do not call a pour, or no plane layer: the engine refuses the board
     "SUPPLY_NO_CAP": (None, OWNER_DATA),           # no capacitor is named for the chip: spec or constraints
     "RESERVED_NO_RECT": (None, OWNER_DATA),        # a reserved region without a rect: the constraints are incomplete
     "SOURCE_OVERLOAD": (None, OWNER_DATA),

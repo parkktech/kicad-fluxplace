@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ready` and `route-ready` fail (`AREA_NOT_LAID`) when `[flow.autoroute]` is on and a filled area on the board belongs to a net that is
+  neither a ground nor `pour = true` in `[power]`, or when there is no plane layer: the engine refused such a board only at routing time.
 - Repair loop (`[flow.loop]`): a net is joined on the copper that is there; unlocked tracks in its way are taken out piece by piece, also far
   from the fault, and laid again (`coplace-through`, needs `rustc`). It comes before the lays that empty whole nets.
 - Repair loop (`[flow.loop]`): small parts in the way of a net are shifted, turned or swapped and the nets they touch laid again in one
