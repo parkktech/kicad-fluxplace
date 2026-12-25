@@ -1597,7 +1597,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], vias: &[(usize,
     for (i, t) in q.nets.iter().enumerate() {
         if role[i] != b'P' || t.amps < HEAVY_A { continue }
         let parts = main_parts(q, t);
-        if parts.len() < 2 { continue }
+        if parts.len() < 2 { println!("width {} {:.1} A: not measured, fewer than two parts with a pad of {MAIN_PAD} mm2 or more carry it", t.name, t.amps); continue }
         let id = (i + 1) as u16;
         let need = width(t.amps, ref_oz, true, q.rise);
         let weight: Vec<f32> = layers.iter().map(|&l| need / width(t.amps, q.layers[l].oz, l != 0 && l != last, q.rise)).collect();

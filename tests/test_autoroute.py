@@ -915,6 +915,15 @@ def test_an_outline_of_four_slanted_sides_keeps_the_copper_inside(tmp_path):
 
 
 @needs_rust
+def test_a_heavy_supply_whose_width_is_not_measured_says_so(tmp_path):
+    """5 A on small pads only: the measure runs between two parts with a large pad and there is none. No line at all read like
+    a supply that is wide enough."""
+    r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VA=5), field()))
+    said = [ln for ln in r["notes"] if ln.startswith("width VA ")]
+    assert clean(r) and "VA" not in w and len(said) == 1 and "not measured" in said[0], (r, said)
+
+
+@needs_rust
 def test_the_areas_do_not_work_past_the_time_given(tmp_path):
     said = []
     parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field()
