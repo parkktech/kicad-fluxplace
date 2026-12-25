@@ -848,7 +848,7 @@ def _to_router(plan, measured):
     ends = {(e["net"], e["to"]) for e in plan.get("edges") or []}
     for net, d in measured.items():
         bare = {s["loads"][0] for s in d["sets"] if len(s["loads"]) == 1 and s["reached_mm"] == 0 and (net, s["loads"][0]) not in ends}
-        if not bare or d.get("why") != "width":
+        if not bare or d.get("why") != "width" or not any(n == net for n, _ in ends):      # a supply without any branch was not planned
             continue
         d["router"] = sorted(bare)
         if not d.get("via_over") and all(s["met"] for s in d["sets"] if not set(s["loads"]) <= bare):
