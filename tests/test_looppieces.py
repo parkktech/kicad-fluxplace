@@ -1009,3 +1009,49 @@ def test_a_board_name_with_a_dot_in_it_keeps_the_same_project_beside_the_result(
     (tmp_path / "out.rev1.kicad_pro").write_text(mine)
     LP.put(str(src), str(dst))
     assert dst.read_text() == "(kicad_pcb)" and (tmp_path / "out.rev1.kicad_pro").read_text() == mine
+
+
+def facing(tmp_path, order="BA"):
+    """Two chips with a row of pins each facing the other; the pairs A and B stand in `order` at the second one."""
+    row = lambda o: [f"{p}_{leg}" for p in o for leg in "PN"]                        # noqa: E731
+    chip = lambda ref, x, nets: PG.fp(ref, x, 5, [PG.pad(str(i + 1), 0, -1.5 + i, n, 0.8, 0.4) for i, n in enumerate(nets)])     # noqa: E731
+    return TA.rules(TA.make(tmp_path, chip("U1", 3, row("AB")) + chip("U2", 13, row(order)), (16, 10), layers=2))
+
+
+@pytest.mark.parametrize("order,crossed", [("BA", True), ("AB", False)])
+def test_pairs_in_crossed_order_are_reported_with_both_orders_and_not_repaired(tmp_path, order, crossed):
+    from fluxplace import preroute as PR, routediag as RD
+    b, files, asked = facing(tmp_path, order), LP.Files(str(tmp_path / "w")), []
+    B = RD.load(b)
+    rows = [x for x in PR.run(B, cons(), None, escape=False)[0] if x["code"] == "PAIR_ORDER_CROSSED"]
+    assert [(x["level"], x["refs"]) for x in rows] == ([("WARN", ["U1", "U2"])] if crossed else [])
+    r = LP._not_for_crossed(files, cons(), L.Repair("net", "any", lambda board, f, v, room: asked.append([g["nets"] for g in [f] + f["like"]]), "group"))
+    between, other = L.finding("drc", "tracks_crossing", at=(8, 5), nets=["A_P", "B_N"]), L.finding("drc", "clearance", at=(8, 5), nets=["A_P", "X"])
+    r.run(b, dict(between, like=[]), 0, [])
+    r.run(b, dict(other, like=[between]), 0, [])
+    if crossed:
+        why = files.said[L.key(between)]["why"]
+        assert "at U1 they stand A_P/A_N, B_P/B_N; at U2 B_P/B_N, A_P/A_N" in why and why in rows[0]["msg"]
+        assert asked == [[["A_P", "X"]]]                                             # neither itself nor in the group of another
+    else:
+        assert files.said == {} and asked == [[["A_P", "B_N"]], [["A_P", "X"], ["A_P", "B_N"]]]
+
+
+def test_a_start_with_more_faults_than_the_time_can_cure_is_said_and_still_repaired(tmp_path, monkeypatch):
+    assert LP._heavy(1700, 600) and "1700 hard faults" in LP._heavy(1700, 600) and LP._heavy(138, 600) is None
+    b, log, files = TA.crossing(tmp_path), [], LP.Files(str(tmp_path / "w"))
+    rough = str(tmp_path / "rough.kicad_pcb")
+    shutil.copy(b, rough)
+    monkeypatch.setattr(LP, "_whole", lambda *a: (None, {"status": "not clean", "stopped": 1, "conflicts": 40}))
+    monkeypatch.setattr(LP, "_rough", lambda *a: rough)
+    monkeypatch.setattr(LP, "CURES_PER_S", 0.0)
+    assert LP._first(files, cons(), b, LP.Budget(100), log.append)() == rough
+    assert any("time was used up" in m for m in log) and files.heavy and any(files.heavy in m for m in log)
+
+
+def test_a_window_that_ran_out_of_time_says_so_and_does_not_pass_for_a_cure_that_does_not_exist(tmp_path, monkeypatch):
+    b, files = TA.crossing(tmp_path), LP.Files(str(tmp_path / "w"))
+    rep = {"status": "nothing", "why": None, "moved": [], "kept": {}, "result": {"open": 1.0, "clash": 0.0, "kept": 0.0, "time": 20.0, "cut": "clock"}}
+    monkeypatch.setattr(CP, "cure", lambda *a, **k: dict(rep))
+    f = L.finding("open", "unconnected_items", at=(5, 5), nets=["A"])
+    assert LP._window(files, cons(), 1, LP.Budget(60), b, f, 3.0) is None and "ran out of time (20 s)" in files.said[L.key(f)]["why"]

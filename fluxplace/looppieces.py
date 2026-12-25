@@ -51,6 +51,7 @@ AREA_MM = 2.0               # the box of a finding grows by this much per variat
 WINDOWS_MM = (3.0, 6.0, 12.0)    # what the window for moving parts has round the finding, by variation
 MOVES_FOR = ("open", "drc", "electrical")    # kinds of finding the engine for parts and copper is asked about
 GROUP_WINDOWS = 8           # so many findings get their window in one step, before it doubles
+CURES_PER_S = 2.7           # the fastest repair measured: 138 hard faults in 52 s (118 parts, 4 layers); a tangled start went at 0.8
 WINDOW_S = 20.0             # one such window is given this long
 GAP_MM = 0.25               # what a pushed part keeps beyond touching
 ROOM_MM = 1.0               # a small part this near to a finding may be shifted to make room for its copper
@@ -87,6 +88,8 @@ class Files:
 
     def __init__(self, work, spec=None):
         self.work, self.n, self._sha, self.reports, self._pours, self._fixed, self.spec = work, 0, {}, {}, {}, {}, spec
+        self.heavy = None                                 # what to say about a start with too many faults
+        self._pairs = (None, [])                          # digest of a board, its pairs in crossed order
         self.said, self._scene = {}, (None, None)       # finding key -> what the engine for parts and copper answered; its last scene
         self._starts = os.path.join(work, "starts.json")
         self.held = {}                                   # finding key -> the small parts beside it that a lock keeps in place; stored with the loop's state
@@ -151,6 +154,19 @@ class Files:
         same = lambda s: sum(r in s and math.dist(s[r], p) < 1e-3 for r, p in at.items())        # noqa: E731
         best = max(had, key=same, default={})                          # the first of equals: the run's own input
         return {r: tuple(p) for r, p in best.items() if r in at}
+
+    def crossed(self, board, cons, f):
+        """Why no local repair can cure the finding: its copper is of pairs that stand in crossed order at their two parts; or None."""
+        from . import preroute as PR, routediag as RD
+        if len(f["nets"]) < 2:
+            return None
+        k = self.digest(board)
+        if self._pairs[0] != k:
+            self._pairs = (k, PR.pair_order_crossed(RD.load(board), cons))
+        for x in self._pairs[1]:
+            if any(set(f["nets"]) <= set(a.split("/")) | set(b.split("/")) and all(set(f["nets"]) & set(p.split("/")) for p in (a, b)) for a, b in x["cross"]):
+                return PR.pair_order_text(x)
+        return None
 
     def limit(self, part):
         """How far in mm a footprint may be moved from its place in all: DRIFT_MM, a large one its own length."""
@@ -919,6 +935,8 @@ def _window(files, cons, seed, budget, board, f, margin, whole=False, **kw):
         r = CP.cure(files.scene(board, cons), out, box, nets, files.work, _wanted(f), secs=secs, seed=seed, **kw)
     said = {k: r[k] for k in ("status", "why", "moved", "kept", "still", "refused_moves") if r.get(k)}
     good = "result" in r and not r["result"]["open"] + r["result"]["clash"] and not r["kept"] and (r["status"] == "cured" or not r["result"]["kept"])
+    if r["status"] == "nothing" and r["result"].get("cut") not in (None, "none"):
+        said["why"] = f"the window ran out of time ({r['result']['time']:.0f} s), it may still be curable"
     files.said[L.key(f)] = dict(said, clean=good, box=box)
     with open(os.path.join(files.work, "coplace.jsonl"), "a") as g:
         g.write(json.dumps(dict(said, finding=L.key(f), **{k: r[k] for k in ("box", "start", "result", "written") if k in r})) + "\n")
@@ -1137,6 +1155,20 @@ def make_room(files, cons, seed, budget):
     return L.Repair("parts", "make-room", run, kinds=COPPER)
 
 
+def _not_for_crossed(files, cons, repair):
+    """The local repair `repair`, not asked for a fault between pairs whose order at their two parts makes them cross: the fault is
+    left with that reason, and the time goes to the others."""
+    def run(board, f, v, room):
+        why = files.crossed(board, cons, f)
+        if why:
+            files.said[L.key(f)] = {"why": why}
+            return None
+        if repair.scope == "group":
+            f = dict(f, like=[g for g in f["like"] if not files.crossed(board, cons, g)])
+        return repair.run(board, f, v, room)
+    return repair._replace(run=run)
+
+
 def today(cons, files, origin, budget):
     """The pieces this tree has."""
     seed = int(L.config(cons).get("seed", 1))
@@ -1150,6 +1182,7 @@ def today(cons, files, origin, budget):
                move_group(files, cons, seed, budget), move_parts(files, cons, seed, budget), push_parts(files, cons, seed, budget),
                make_room(files, cons, seed, budget), other_start(files, cons, seed, budget, origin),
                lay_all(files, cons, seed, budget, L.OPTIMIZE, top=10 ** 6)]
+    repairs = [_not_for_crossed(files, cons, r) if r.rung in ("net", "area", "parts") else r for r in repairs]
     return L.Pieces(files, checks, repairs)
 
 
@@ -1204,6 +1237,15 @@ def _rough(files, board, r):
     return None
 
 
+def _heavy(hard, seconds):
+    """What to say when the start has more hard faults than the repairs can clear in the time, or None.  Not refused: the best board
+    is still worth having."""
+    if hard <= CURES_PER_S * seconds:
+        return None
+    return (f"the start has {hard} hard faults; the repairs clear at most about {CURES_PER_S:g} a second, so {seconds:.0f} s are not enough for them: "
+            f"a longer first lay ([flow.autoroute] seconds) or a better placement comes first")
+
+
 def _first(files, cons, board, budget, log):
     """The start of the loop: the board laid once by the whole-board engine; without a clean lay its last one when that is nearer
     to the end than the input, else the input."""
@@ -1219,9 +1261,14 @@ def _first(files, cons, board, budget, log):
             log(f"loop: first lay failed to run: {e}")
             return board
         log(f"loop: first lay, {secs:.0f} s allowed: {json.dumps({k: v for k, v in r.items() if k != 'notes'}, default=str)}")
+        if not out and r.get("stopped"):
+            log("loop: the first lay ended because its time was used up, not because the board cannot be laid: [flow.autoroute] seconds")
         rough = None if out else _rough(files, board, r)
         if rough:
             log("loop: no clean first lay; starting from the last one, its rule errors are findings")
+            files.heavy = _heavy(sum(f["hard"] for f in report_findings(kicad_reports(files)(rough))), budget.left())
+            if files.heavy:
+                log("loop: " + files.heavy)
         return out or rough or board
     return make
 
@@ -1258,7 +1305,7 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
             json.dump(rec[name], f, indent=1)
     _name_locks(files, rec)
     with open(stem + ".route.json", "w") as f:
-        json.dump({"loop": dict(rec, board=out)}, f, indent=1, default=str)
+        json.dump({"loop": dict(rec, board=out, heavy_start=files.heavy)}, f, indent=1, default=str)
     if rec["state"] == L.PASSED:
         from . import critique as CQ
         CQ.request(out, stem + ".review-request.md", beside=board)
@@ -1266,9 +1313,11 @@ def command(board, out, cons, pieces=today, log=None, spec=None):
         print(f"route: not checked: {u.get('check')}: needs {u.get('missing_input')}")
     for f in rec["left"][:20]:
         print(f"route: left: {'hard' if f['hard'] else 'soft'} {f['key']} at {f['at']}" + (f" (proof: {f['proof']})" if f.get("proof") else "")
-              + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else "") + (f" (parts not moved for it: {f['refused']})" if f.get("refused") else ""))
+              + (f" (held in place beside it: {', '.join(f['held'])})" if f.get("held") else "") + (f" (not repaired: {f['refused']})" if f.get("refused") else ""))
     print(f"route: loop {rec['state']} after {rec['rounds']} round(s), {rec['seconds']:.0f} s -> {out}"
           + ("; review request written" if rec["state"] == L.PASSED else f"; next: {rec['next']}"))
+    if files.heavy and rec["exit"]:
+        print("route: " + files.heavy)
     return rec["exit"]
 
 
