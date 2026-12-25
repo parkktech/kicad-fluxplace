@@ -255,6 +255,8 @@ def test_how_much_a_supply_is_short_comes_from_its_measurement(tmp_path):
     m = T.measured(dict(CLEAN, width_short=2, notes=["width A 1.0 A: needs 1.0 mm, reaches 2.0 mm from U1 to U2, pads allow 2.0 mm",
                                                      "width B 3.0 A: needs 2.0 mm, reaches 1.0 mm from U1 to U3, pads allow 1.0 mm: SHORT, not possible at these pads"]))
     assert (m["widths"], m["lacks"], m["worst"], m["lack"]) == (2, {"B": 0.5, T.UNNAMED: 1.0}, 1.0, 1.5)   # the short one without a line: the whole
+    m = T.measured(dict(CLEAN, width_short=3, notes=[]))               # three short ones without a line: three wholes, none more than whole
+    assert (m["widths"], m["lacks"], m["worst"], m["lack"]) == (3, {T.UNNAMED: 3.0}, 1.0, 3.0)
     run = lambda **reached: T.measured(dict(CLEAN, status="supplies short", supplies=as_measured(str(tmp_path), **reached)), str(tmp_path))   # noqa: E731
     grade = {"rules": {}, "score": 1.0}
     wide = {"name": "a", "box": (0, 0, 30, 20), "grade": grade, "routed": run(VDD=3.0)}

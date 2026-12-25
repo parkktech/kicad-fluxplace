@@ -304,7 +304,7 @@ def measured(r, work=None):
     lacks.update({n: lack(said[n], exact.get(n)) for n in unmet})
     out = dict({k: int(r.get(k) or 0) for k in FAULTS + ("vias", "tracks")}, length_mm=r.get("length") or 0.0, seconds=r.get("time") or 0.0,
                faults=int(sum(r.get(k) or 0 for k in FAULTS)) + len(fail), widths=own + len(unmet), lacks=lacks,
-               worst=max(lacks.values(), default=0.0), lack=round(sum(lacks.values()), 4))
+               worst=min(1.0, max(lacks.values(), default=0.0)), lack=round(sum(lacks.values()), 4))   # several without a name are one entry
     if r.get("stopped"):
         out["stopped"] = next((n for n in r.get("notes") or [] if n.startswith("stopped ")), "stopped on the time limit")
     if said or fail:
