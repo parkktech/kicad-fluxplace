@@ -43,6 +43,7 @@ _X = {
     "STALE_FILL": (None, "close"),
     "CRIT_LENGTH_OVER_BUDGET": (None, "critroute"),      # 3055caa: WARN unless [critroute] hard; the critroute search is the owner
     "SUPPORT_MAP": (None, OWNER_DATA),             # a support row that cannot hold: the constraints name a wrong part or pad
+    "BULK_NO_OWNER": (None, OWNER_DATA),           # a support row is missing in the constraints
     "SUPPLY_NO_CAP": (None, OWNER_DATA),           # no capacitor is named for the chip: spec or constraints
     "SUPPLY_NO_SOURCE": (None, OWNER_DATA),        # the planner is asked for a supply whose source part is not named or not placed
     "RESERVED_NO_RECT": (None, OWNER_DATA),        # a reserved region without a rect: the constraints are incomplete

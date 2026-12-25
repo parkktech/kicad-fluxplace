@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `BULK_NO_OWNER`: a warning for a bulk capacitor of a planned supply that no support or near row names while others of that rail are named.
 - Supply planner: a supply branch that cannot be laid at all is reported as not met; it ended the run with a division by zero.
 - `SUPPLY_NO_SOURCE`: with `[flow.autoroute] supplies = true` the ready gate fails a heavy supply without a source part on the board and names the
   parts that could be it. Before, the planner refused after minutes. `SUPPLY_SOURCE_SMALL` warns when the named source is a small part beside a

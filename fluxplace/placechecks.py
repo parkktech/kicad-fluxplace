@@ -299,6 +299,24 @@ def supply_caps(B, cons=None, spec=None, clusters=None):
                        f'give it one of them in [power."{net}"] support, or draw one more') if caps else "the netlist has no capacitor on that rail: draw one"
                 out.append(_f("FAIL" if len(p["pads"]) > 16 else "WARN", "SUPPLY_NO_CAP",
                               f"{ref}: {k} pads on {net} and no capacitor of that rail belongs to it; {why}", refs=[ref], value=k))
+    return out + bulk_owners(B, cons)
+
+
+def bulk_owners(B, cons=None):
+    """BULK_NO_OWNER (WARN, one per rail): a bulk capacitor of a supply the planner lays that no support or near row names, while
+    other capacitors of that rail are named. Nothing holds it: the placer may leave it at the far end of the board."""
+    from . import clusters as CL, powerbudget as PB, supplyplan as SP
+    out, near = [], set()
+    for e in ((cons or {}).get("intent") or {}).get("near") or []:
+        near |= {str(r) for k in ("chain", "refs") for r in e.get(k) or []}
+    for net in sorted(SP.heavy(cons)):
+        named = set(cons["power"][net].get("support") or {})
+        bulk = sorted(r for r, p in B["parts"].items() if r.startswith("C") and any(q["net"] == net for q in p["pads"])
+                      and any(NC.is_ground(q["net"] or "") for q in p["pads"]) and (CL.cap_uf(p.get("value")) or 0) > PB.BULK_UF)
+        lone = [r for r in bulk if r not in named | near]
+        if named and lone:
+            out.append(_f("WARN", "BULK_NO_OWNER", f'{net}: no row names the part that bulk capacitor {", ".join(lone)} belongs to, so the placer has to guess; '
+                          f'add it to [power."{net}"] support, as REF = "PART.PAD"', refs=lone, value=len(lone)))
     return out
 
 

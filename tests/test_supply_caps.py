@@ -66,3 +66,17 @@ def test_a_planned_supply_needs_a_source_on_the_board(tmp_path):
     assert small(B, "Q1") == []                                                            # nothing clearly larger to name instead
     B = load(tmp_path, chip("U1", 40, 40, "+3V3"))
     assert "not placed yet" in said(B, {"power": {"+3V3": rail}, **on})[0]
+
+
+def test_a_bulk_capacitor_no_row_names_is_reported(tmp_path):
+    B = load(tmp_path, chip("U1", 40, 40, "+3V3") + "".join(cap(r, x, 60, "+3V3") for r, x in (("C1", 40), ("C2", 90), ("C3", 95))))
+    for r, v in (("C1", "100uF"), ("C2", "100uF"), ("C3", "100nF")):
+        B["parts"][r]["value"] = v
+    rail = {"pour": True, "max_current_ma": 9000}
+    def lone(sup, ma=9000, near=()):
+        cons = {"power": {"+3V3": {**rail, "max_current_ma": ma, "support": sup}}, "intent": {"near": list(near)}}
+        return [(f["level"], f["refs"]) for f in PCK.supply_caps(B, cons) if f["code"] == "BULK_NO_OWNER"]
+    assert lone({"C1": "U1.1"}) == [("WARN", ["C2"])]                    # not the 100 nF one
+    assert lone({"C1": "U1.1", "C2": "U1.2"}) == []
+    assert lone({"C1": "U1.1"}, near=[{"refs": ["C2"], "to": "U1", "max_mm": 15}]) == []
+    assert lone({"C1": "U1.1"}, ma=100) == [] and lone({}) == []         # not a planned supply / no table on that rail
