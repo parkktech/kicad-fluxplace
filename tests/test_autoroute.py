@@ -1773,10 +1773,15 @@ def test_an_rf_net_is_laid_at_its_very_width(tmp_path):
 
 @needs_rust
 def test_twins_with_the_same_ends_do_not_take_the_same_way_for_ever(tmp_path):
-    """Two nets between the same two rows, laid at the same moment by two threads, each took the best way without seeing the other,
-    round after round: on a real board 27 nets stayed in conflict that had all the room they wanted."""
+    """Twins at one corner settle within a few rounds. A guard only: the older engine passes it too. The fault (two nets on one way
+    for 70 mm, laid at the same moment round after round) was seen and measured on a crowded real board, see the ledger."""
     one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
-    body = "".join(one(f"L{i}", 3, 3 + 0.6 * i, f"N{i}") + one(f"R{i}", 57, 3 + 0.6 * i, f"N{i}") for i in range(40))
-    b = make(tmp_path, body, (60, 30), layers=2)
-    r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 60}}))
-    assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 60
+    body, wall = "", ""
+    for i in range(24):                                  # 24 lanes, in each two nets that both want the inner corner of one gap
+        y = 2 + 3.0 * i
+        body += "".join(one(f"{s}{i}{k}", x, y + 0.6 * k, f"N{i}{k}") for s, x in (("L", 3), ("R", 57)) for k in (0, 1))
+        wall += "".join(f'(segment (start 30 {y - 0.9:.2f}) (end 30 {y + 0.75:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n'
+                        f'(segment (start 3 {y - 0.9:.2f}) (end 57 {y - 0.9:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n' for la in ("F.Cu", "B.Cu"))
+    b = make(tmp_path, body + one("W1", 30, 1.1, "W") + one("W2", 40, 1.1, "W") + wall, (60, 76), layers=2)
+    r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 40}}))
+    assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 30
