@@ -302,6 +302,45 @@ def supply_caps(B, cons=None, spec=None, clusters=None):
     return out
 
 
+# ------------------------------------------------------------------ supply sources
+def supply_sources(B, cons=None):
+    """SUPPLY_NO_SOURCE: `[flow.autoroute] supplies = true` and a supply the planner has to lay has no source part on the board
+    (`[power."NET"] source`, or `from` of a `[[dcdrop]]` row). The planner can bring it no current: it used to say so only after
+    minutes of planning. The message names the parts that join the rail to another net, most likely sources first.
+    SUPPLY_SOURCE_SMALL (WARN): the declared source has narrower pads than its current needs, and another part that joins
+    the rail to another net has at least three times as much: most likely the wrong part is named, and every branch starts too narrow."""
+    if not ((((cons or {}).get("flow") or {}).get("autoroute")) or {}).get("supplies"):
+        return []
+    from . import power as PW, supplyplan as SP
+    parts, out = B["parts"], []
+    for net, rail in sorted(SP.heavy(cons).items()):
+        on = {r for r, p in parts.items() if any(q["net"] == net for q in p["pads"])}
+        named = PW._rail_sources(cons, net, rail.get("current_a"))[0]
+        ways = []
+        for ref in on:
+            kind = re.match(r"^(J|P|L|FB|F|Q)\d", ref)
+            others = {q["net"] for q in parts[ref]["pads"]} - {net, ""}
+            if kind and (kind[1] in "JP" or any(not NC.is_ground(n) for n in others)):
+                ways.append(("JPLFQ".index(kind[1][0]), ref))
+        ways = [r for _, r in sorted(ways)]
+        if named & on:
+            wide = {r: sum(max(q["w"], q["h"]) for q in parts[r]["pads"] if q["net"] == net) for r in {*ways, *(named & on)}}
+            has, need = sum(wide[r] for r in named & on), rail.get("width_outer") or rail.get("track_mm") or 0.0
+            big = max((r for r in ways if r not in named), key=lambda r: wide[r], default=None)
+            if big and has < need and wide[big] >= 3 * has:
+                src = ", ".join(sorted(named & on))
+                out.append(_f("WARN", "SUPPLY_SOURCE_SMALL", f"{net}: its source {src} has {has:.1f} mm of pads for {rail['current_a']:g} A, which need "
+                              f"{need:.1f} mm; {big} has {wide[big]:.1f} mm on that rail: is {src} really the part that carries the current?",
+                              refs=[*sorted(named & on), big], value=round(has, 2), limit=round(need, 2)))
+            continue
+        why = f"{', '.join(sorted(named))} has no pad on it" if named else "none is declared"
+        hint = (f"; parts that join it to another net: {', '.join(ways[:8])}{', ...' if len(ways) > 8 else ''}" if ways else
+                "; no connector, coil, fuse or transistor on the board feeds it: its source part is not placed yet")
+        out.append(_f("FAIL", "SUPPLY_NO_SOURCE", f'{net}: no source for the supply planner ({why}); set [power."{net}"] source = "REF"{hint}',
+                      refs=ways[:8]))
+    return out
+
+
 # ------------------------------------------------------------------ height regions
 def height_regions(B, cons=None):
     """[[placement.height_region]] name, rect=[x0,y0,x1,y1], side="B", max_height_mm; part

@@ -287,6 +287,12 @@ def test_a_load_measured_short_alone_asks_the_branch_that_ends_at_it(tmp_path):
     assert SP.asks(p)["wider"] == {("VP", "U2"): pytest.approx(1.03 * 2.0 / 1.6, abs=0.001)}
 
 
+def test_a_branch_the_plan_could_not_lay_is_not_asked_again():
+    p = {"edges": [{"net": "VP", "from": "U1", "to": "U2", "got": 0.0}], "asks": {"wider": {}, "tight": {}},
+         "measured": {"VP": {"sets": [{"loads": ["U2"], "need_mm": 2.0, "reached_mm": 0.0}]}}}
+    assert SP.asks(p) == {"wider": {}, "tight": {}}           # was a division by zero: the run ended without a report
+
+
 def fills(path):
     """{(net, layer): [filled mm2 of each area]} of a board, as KiCad filled it."""
     import pcbnew
