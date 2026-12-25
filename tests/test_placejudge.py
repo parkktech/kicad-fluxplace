@@ -324,6 +324,27 @@ def test_the_route_stage_delivers_the_board_kicad_passed(small, tmp_path):
     assert stage(board, cons)[0] == {"status": "routed again"} and "changed after KiCad read it" in said[-1] and len(calls) == 5
 
 
+def test_the_router_is_every_module_it_routes_by(tmp_path, monkeypatch):
+    """A routed board that KiCad passed is taken again for the same router only.  The router is its engine, its module and every
+    module that one loads, itself or through another: a changed width rule or layer rule is another router."""
+    code = T.router_code()
+    names = {os.path.basename(p) for p in code}
+    assert {"autoroute.rs", "autoroute.py", "power.py", "preroute.py", "constraints.py", "lockpolicy.py", "routediag.py", "netclass.py"} <= names
+    assert len(code) == len(names) and all(os.path.exists(p) for p in code)
+    board = tmp_path / "b.kicad_pcb"
+    board.write_text("(kicad_pcb)\n")
+    before = T.inputs(str(board), {})
+    copies = [shutil.copy(p, tmp_path / os.path.basename(p)) for p in code]
+    monkeypatch.setattr(T, "router_code", lambda: copies)
+    assert T.inputs(str(board), {}) == before                         # the same bytes: the same router
+    for name in ("power.py", "netclass.py", "autoroute.rs"):
+        with open(tmp_path / name, "a") as f:
+            f.write("\n# a rule changed\n")
+        now = T.inputs(str(board), {})
+        assert now["router"] != before["router"] and {k for k in now if now[k] != before[k]} == {"router"}, name
+        before = now
+
+
 def test_the_whole_gate_judges_what_was_routed_clean_and_has_the_last_word(small, tmp_path, monkeypatch):
     """The slow checks run for the candidates the router laid without a fault, not for every finalist; what they refuse does not win,
     and a further round with other seeds is tried before the board is kept as it is."""

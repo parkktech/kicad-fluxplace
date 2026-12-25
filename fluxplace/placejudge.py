@@ -231,10 +231,30 @@ SAME_ROUTE = ("enable", "seconds", "threads", "seed")     # router keys that cha
 PARTS = {"board": "the board file", "rules": "the rules of its project", "constraints": "the constraints", "router": "the router", "kicad": "KiCad"}
 
 
+def router_code():
+    """The files a routed board depends on as code: the router's engine, its module, and every module of this package that
+    module loads, itself or through another one (the widths, the layers, the locks and the rules it routes by are theirs)."""
+    import ast
+    from . import autoroute as AR
+    here, seen, todo = os.path.dirname(os.path.abspath(AR.__file__)), {}, ["autoroute"]
+    while todo:
+        name = todo.pop()
+        path = os.path.join(here, name + ".py")
+        if name in seen or not os.path.exists(path):
+            continue
+        with open(path) as f:
+            seen[name] = path
+            tree = ast.parse(f.read())
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and n.level == 1:
+                todo += [n.module.split(".")[0]] if n.module else [a.name for a in n.names]
+    return [AR.SRC] + [seen[k] for k in sorted(seen)]
+
+
 def inputs(board, cons, project=None):
     """What a routed board that KiCad judged depends on, one hash each: the board file, the rules (design and net settings of the
-    project, its custom rules), the constraints (without the placer's keys and the router's budget), the router's source, KiCad."""
-    from . import autoroute as AR
+    project, its custom rules), the constraints (without the placer's keys and the router's budget), the router's code
+    (`router_code`), KiCad."""
 
     def sha(*data):
         h = hashlib.sha256()
@@ -262,7 +282,7 @@ def inputs(board, cons, project=None):
     except Exception:                                                  # noqa: BLE001 - no KiCad: nothing was judged by it either
         kicad = ""
     return {"board": sha(read(board)), "rules": sha(rules, read(os.path.splitext(pro)[0] + ".kicad_dru")), "constraints": sha(dict(cons or {}, flow=flow)),
-            "router": sha(read(AR.SRC), read(AR.__file__)), "kicad": sha(kicad)}
+            "router": sha(*(read(p) for p in router_code())), "kicad": sha(kicad)}
 
 
 def judged(board, cons, near=()):
