@@ -15,6 +15,7 @@ plane layer, so it needs three plane layers; the net-by-net flow pours on the la
 
 FluxPlace never adds a layer by itself: it reports, it asks (questions.py), the person decides."""
 import math
+import re
 
 from . import netclass as NC, power as PW, preroute as PR
 
@@ -306,3 +307,81 @@ def summary(v):
     few = v.get("fewest")
     hint = f"; {few} layers would do by these numbers" if few and few < n else ""
     return f"{n} layers {spell(v['stack'])}: {v['level']} ({'; '.join(r['text'] for r in worst)}){hint}"
+
+
+# ------------------------------------------------------------------ has the search stalled
+# Counted in rounds and in work, never in time: a busy machine makes a round slower, not less useful.
+PLATEAU = {
+    "plateau_rounds": (120, "runs that ended clean went at most 54 rounds without fewer conflicts; the engine starts anew after 60, so 120 leaves the "
+                            "new order the same time"),
+    "plateau_work": (30.0, "the most a run that ended clean had spent since its last best: 28.7 layings of all connections"),
+    "plateau_local": (0.03, "not calibrated: up to 3 % of the connections is a few places, not a lack of room"),
+}
+
+
+def _plateau(cons, key):
+    return float(((cons or {}).get("layer_plan") or {}).get(key, PLATEAU[key][0]))
+
+
+class Plateau:
+    """Reads the whole-board engine's log line by line.  line() returns the verdict once the search has stalled, else None:
+    the number of connections in conflict has not fallen for `plateau_rounds` rounds, the engine has begun anew in another order in that
+    time without getting below its best, and the work since the best equals `plateau_work` layings of all connections (steps against the
+    steps of the first round).  `warn` = a log line for a run that has used half of its time with conflicts left; time decides nothing."""
+    ROUND = re.compile(r"^route (\d+): laid (\d+) in conflict (\d+) \(\d+ places\) sealed (\d+) pres \S+ ([\d.]+)M steps ([\d.]+) s")
+    PADS = re.compile(r"^units \d+ blind pads (\d+)")
+    AGAIN = re.compile(r"^route \d+: \d+ left in conflict, start \d+ in another order")
+
+    def __init__(self, cons, seconds=None):
+        self.need, self.work = _plateau(cons, "plateau_rounds"), _plateau(cons, "plateau_work")
+        self.seconds, self.warn = seconds, None
+        self.best = self.best_at = self.first = None
+        self.conns = self.last = 0
+        self.spent, self.starts, self.warned, self.blind = 0.0, 0, False, 0
+
+    def line(self, text):
+        text = text.strip()
+        if self.AGAIN.match(text):
+            self.starts += 1
+            return None
+        m = self.PADS.match(text)
+        self.blind = int(m[1]) if m else self.blind
+        m = self.ROUND.match(text)
+        if not m:
+            return None
+        at, laid, left, sealed, steps, secs = int(m[1]), int(m[2]), int(m[3]), int(m[4]), float(m[5]), float(m[6])
+        if self.first is None:
+            self.first, self.conns = max(steps, 0.05), laid
+        self.spent += steps * max(1, at - self.last)                 # the engine prints every fifth round
+        self.last = at
+        if self.best is None or left < self.best:
+            self.best, self.best_at, self.spent, self.starts = left, at, 0.0, 0
+        if self.seconds and not self.warned and left and secs > self.seconds / 2:
+            self.warned = True
+            self.warn = f"WARN half of the {self.seconds:.0f} s is used, {left} connections still in conflict (time decides nothing, the machine may be busy)"
+        if left and self.starts and at - self.best_at >= self.need and self.spent >= self.work * self.first:
+            return {"best": self.best, "connections": self.conns, "round": at, "best_round": self.best_at, "sealed": sealed, "blind": self.blind,
+                    "work": round(self.spent / self.first, 1), "seconds": secs}
+        return None
+
+
+def plateau_text(p):
+    return (f"the search has stalled: {p['best']} of {p['connections']} connections in conflict at best (round {p['best_round']}), no fewer in "
+            f"{p['round'] - p['best_round']} rounds and {p['work']:g} times the work of laying them all once, with a new start in between")
+
+
+def watch(cons, seconds, log=None):
+    """The reader autoroute.repair() hands the engine's log to, or None where the search is left to end by itself: `[layer_plan] plateau_stop
+    = false`, and `[flow.loop]`, whose repairs start from the lay the engine writes at its end."""
+    from . import loop as LO
+    if ((cons or {}).get("layer_plan") or {}).get("plateau_stop") is False or LO.config(cons).get("enable"):
+        return None
+    p = Plateau(cons, seconds)
+
+    def read(ln):
+        got = p.line(ln)
+        if p.warn and log:
+            log("autoroute: " + p.warn)
+        p.warn = None
+        return got
+    return read

@@ -403,14 +403,15 @@ def words(names):
 FINEST_MM = 0.05
 
 
-def solve(txt, sol, cfg, budget_s=None, log=None):
+def solve(txt, sol, cfg, budget_s=None, log=None, watch=None):
     """Run the engine. -> the numbers of its result line as a dict, or None without a compiler.
+    `watch(line)` reads every line of the log; what it returns stops the engine and stands in the result as `plateau`.
     Pins that fall between the grid points (`blind`) ask for a finer grid: half the step is tried and the better result stays."""
     exe = binary()
     if not exe:
         return None
     bad = lambda r: (r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"], r["open"])     # noqa: E731
-    best = _run(exe, txt, sol, cfg, budget_s, log)
+    best = _run(exe, txt, sol, cfg, budget_s, log, watch)
     left = (budget_s or 1e9) - best["time"]
     with open(txt) as f:
         rule, rest = f.read().split("\n", 1)
@@ -428,16 +429,20 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
     return best
 
 
-def _run(exe, txt, sol, cfg, budget_s, log):
+def _run(exe, txt, sol, cfg, budget_s, log, watch=None):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
     p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(19))
     stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
-    res, notes = None, []
+    res, notes, stall = None, [], None
     for ln in p.stdout:
         if log:
             log("autoroute: " + ln.rstrip())
+        stall = watch(ln) if watch else None
+        if stall:
+            p.kill()
+            break
         w = ln.split()
         if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned"):
             notes.append(ln.strip())
@@ -445,6 +450,9 @@ def _run(exe, txt, sol, cfg, budget_s, log):
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
     code = p.wait()
     stop.cancel()
+    if stall:                                                         # nothing is written: a lay with conflicts is no board
+        return {"conflicts": float(stall["best"]), "sealed": float(stall["sealed"]), "blind": float(stall["blind"]), "rule_errors": 0.0, "open": 0.0,
+                "time": stall["seconds"], "rounds": float(stall["round"]), "stopped": 0.0, "plateau": stall, "notes": notes}
     if code or res is None:
         raise RuntimeError(f"autoroute engine failed (exit {p.returncode})")
     return dict(res, notes=notes)
@@ -621,9 +629,12 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
     if plan:
         _supply_input(txt, plan)
-    s = solve(txt, sol, cfg, budget_s, log)
+    from . import layerplan as LY
+    s = solve(txt, sol, cfg, budget_s, log, LY.watch(cons, min(float(cfg.get("seconds", 120)), budget_s or 1e9), log))
     if s is None:
         return {"status": "no Rust compiler"}
+    if s.get("plateau"):
+        s["why"] = LY.plateau_text(s["plateau"])
     s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))

@@ -168,6 +168,65 @@ def test_the_fewest_layers_come_first(tmp_path):
     assert "2 layers would do" in LY.summary(LY.assess(B, cons(amps=0.2, engine=False)))
 
 
+# ------------------------------------------------------------------ 3 the stall
+def log_of(best, start=100, again=60, rounds=400, steps=1.0):
+    """An engine log whose conflicts fall to `best` in 40 rounds and stay above it; from `again` rounds later on in another order."""
+    out = [f"units {start} blind pads 0", f"route 0: laid {start} in conflict {start} (900 places) sealed 0 pres 0.5 {steps:.1f}M steps 0.4 s"]
+    for it in range(5, rounds, 5):
+        left = max(best, start - (start - best) * it // 40) + (3 if it > 45 else 0)
+        if it == 40 + again + 5:
+            out.append(f"route {it - 1}: {left} left in conflict, start 1 in another order")
+        out.append(f"route {it}: laid 20 in conflict {left} (99 places) sealed 0 pres 6.6 {steps:.1f}M steps {it}.0 s")
+    return out
+
+
+def read(lines, c=None, seconds=None):
+    p = LY.Plateau(c or {}, seconds)
+    return next((g for g in map(p.line, lines) if g), None), p
+
+
+def test_a_stalled_search_is_seen_from_the_log():
+    got, _ = read(log_of(12))
+    need = LY.PLATEAU["plateau_rounds"][0]
+    assert got["best"] == 12 and got["connections"] == 100 and need <= got["round"] - got["best_round"] < need + 10
+    assert "12 of 100 connections" in LY.plateau_text(got)
+
+
+def test_no_stall_while_conflicts_fall_or_before_a_new_start():
+    assert read([f"route {i}: laid 9 in conflict {500 - i} (9 places) sealed 0 pres 6.6 1.0M steps {i}.0 s" for i in range(0, 495, 5)])[0] is None
+    assert read(log_of(12, again=10 ** 6))[0] is None                  # the engine has not tried another order yet
+    assert read([ln.replace("in conflict 3 ", "in conflict 0 ") for ln in log_of(0)])[0] is None       # nothing in conflict
+    few = [ln.replace("1.0M", "0.0M") if ln.startswith("route ") and not ln.startswith("route 0:") else ln for ln in log_of(12)]
+    assert read(few)[0] is None                                        # rounds that did no work are no evidence
+
+
+def test_time_only_warns():
+    got, p = read(log_of(12, again=10 ** 6), seconds=100)              # four times the time allowed
+    assert got is None and p.warn.startswith("WARN half of the 100 s")
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    """A stand-in for the compiled engine that prints a stalled log and then hangs."""
+    from fluxplace import autoroute as AR
+    exe = tmp_path / "engine"
+    exe.write_text("#!/bin/sh\ncat <<'X'\n" + "\n".join(log_of(12)) + "\nX\nexec sleep 60\n")
+    exe.chmod(0o755)
+    monkeypatch.setattr(AR, "binary", lambda cache=None: str(exe))
+    return AR
+
+
+def test_the_engine_is_stopped_on_the_plateau(tmp_path, engine):
+    import time
+    p, t0 = grid(tmp_path, 6), time.time()
+    r = engine.repair(p, str(tmp_path / "o.kicad_pcb"), cons(GOOD), str(tmp_path))
+    assert r["status"] == "not clean" and r["plateau"]["best"] == 12 and "stalled" in r["why"] and time.time() - t0 < 40
+    assert LY.watch(cons(GOOD, layer_plan={"plateau_stop": False}), 10) is None
+    c = cons(GOOD)
+    c["flow"]["loop"] = {"enable": True}
+    assert LY.watch(c, 10) is None                                     # the loop starts from the lay the engine writes at its end
+
+
 def test_wires_are_not_judged_before_the_parts_are_placed(tmp_path):
     B, c = RD.load(grid(tmp_path, 6, links=3)), cons(GOOD, layer_plan={"wire_tight": 0.001, "wire_short": 0.002})
     assert LY.assess(B, c)["level"] == LY.SHORT
