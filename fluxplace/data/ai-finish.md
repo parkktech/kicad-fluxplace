@@ -24,6 +24,8 @@ apply it to each `lay`. A change that breaks it is undone at once, not repaired 
   Commands and path syntax: docs/AI-FINISH.md.
 - Read `W.session/ledger.txt` before each attempt. A path that was refused once is refused again.
 
+- On a board that was routed before, the last routing decisions had reasons you cannot see. Compare with the old board before you undo one.
+
 ## Job 1: finishing an open connection
 1. Take the list in its order: the freest straight line first, then the ones with things in the way.
 2. Straight line free on a wire layer: draw it, with one 45-degree corner if the ends do not line up.

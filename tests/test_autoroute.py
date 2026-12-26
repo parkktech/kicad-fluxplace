@@ -369,12 +369,41 @@ def test_a_slanted_track_keeps_its_distance_from_a_via_in_its_middle_too(tmp_pat
     assert violations(out) == ({}, 0)
 
 
-def test_areas_that_would_be_lost_are_refused(tmp_path):
-    """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
+@needs_rust
+@needs_cli
+def test_an_area_on_a_signal_layer_stays_and_is_filled_round_the_new_tracks(tmp_path):
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
-    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10), layers=2)
+    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + PG.two("R3", 10, 5, "A", "B") + zone, (14, 10), layers=2)
     r, out, _ = run(b, tmp_path, cons())
-    assert r["status"] == "not applicable" and not os.path.exists(out)
+    assert r["status"] == "ran" and r["areas_kept"] == ["A"] and open(out).read().count("(zone") == 1 and violations(out)[1] == 0
+
+
+def test_areas_on_a_plane_layer_that_would_be_lost_are_refused(tmp_path):
+    zone = '(zone (net "A") (layer "In1.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
+    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10))
+    r, out, _ = run(b, tmp_path, dict(cons(), preroute={"plane_layers": ["In1.Cu"]}))
+    assert r["status"] == "not applicable" and "plane layer" in r["why"] and not os.path.exists(out)
+
+
+@needs_rust
+@needs_cli
+def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
+    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    assert AR.command(b, one, cons()) == 0 and "the board was routed" not in capsys.readouterr().out
+    assert AR.command(one, two, cons()) == 0                           # as good as it gets already
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert rec["taken"] == "old" and "the old routing stays" in capsys.readouterr().out and open(two).read() == open(one).read()
+    # a detour in the way of net A: the engine does better
+    t = open(one).read()
+    x, y = re.search(r'\(segment\s*\(start ([\d.]+) ([\d.]+)\)', t).groups()
+    net = re.search(r'\(segment.*?\(net "([^"]+)"\)', t, re.S).group(1)
+    loop = "".join(f'(segment (start {a} {p}) (end {c} {q}) (width 0.2) (layer "F.Cu") (net "{net}"))\n'
+                   for a, p, c, q in ((x, y, float(x) + 0.3, y), (float(x) + 0.3, y, x, float(y) + 0.3), (x, float(y) + 0.3, x, y))) * 6
+    open(one, "w").write(t.rstrip()[:-1] + loop + ")\n")
+    os.remove(two)
+    AR.command(one, two, cons())
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert rec["taken"] == "new" and AR.effort(rec["now"]) < AR.effort(rec["was"])
 
 
 def test_hard_locked_nets_keep_their_copper(tmp_path):
@@ -472,10 +501,27 @@ def test_the_count_form_of_signal_layers(tmp_path):
     assert r["signal"] == ["F.Cu", "B.Cu"]
 
 
-def test_what_a_result_costs(tmp_path):
-    p = tmp_path / "a.sol"                    # 3 + 0.283 + 1.8 mm, two corners, the piece between them is short, one via
-    p.write_text("SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15\n")
-    assert AR.effort(str(p)) == pytest.approx(3 + 0.2 * 2 ** 0.5 + 1.8 + 2 + 1 + 3 + 4)
+@needs_rust
+@needs_cli
+def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
+    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    assert AR.command(b, one, cons()) == 0
+    t = open(one).read()
+    w = re.search(r"\(width (0\.[12]\d*)\)", t[t.index("(segment"):]).group(1)
+    open(one, "w").write(t[:t.index("(segment")] + t[t.index("(segment"):].replace(f"(width {w})", "(width 0.45)"))
+    r, out, _ = run(one, tmp_path, cons())
+    import pcbnew
+    got = AR.widths(pcbnew.LoadBoard(out))
+    assert r["status"] == "ran" and all(v["usual"] == pytest.approx(0.45) for v in got.values()), got
+    thin = str(tmp_path / "thin.kicad_pcb")
+    open(thin, "w").write(t)
+    assert "thinner" in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0})
+
+
+def test_what_a_result_costs():
+    text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
+    m = AR.measure([ln.split() for ln in text.splitlines()])
+    assert m == {"mm": pytest.approx(9.083), "vias": 1, "corners": 2, "short": 1} and AR.effort(m) == pytest.approx(9.083 + 3 + 2 + 1)
 
 
 def test_the_best_of_several_tries_stays(tmp_path, monkeypatch):

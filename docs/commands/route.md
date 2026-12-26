@@ -228,6 +228,18 @@ needed ones, the engine reports what does not fit.
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
 and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
 
+### A board that is routed already
+
+`fluxplace route --board ROUTED.kicad_pcb --constraints C --out O.kicad_pcb` on a board with tracks routes it anew and compares. Its unlocked
+tracks are replaced, by tracks of the width each net had where that is more than its class asks for; lock what has to stay (locked tracks, RF and gated pairs keep their copper). KiCad checks both boards and the new routing is
+taken only when it leaves no more connections open, brings no error that was not there, puts no net on tracks under 80 % of the mean width it had, and has fewer opens or errors or less effort (length + 3 mm for a via +
+1 mm for a corner or a short piece). Else `O` is the board you gave, unchanged, and the last lines say why.
+`O.route.json` has both measures (`was`, `now`), `taken` (`new` or `old`) and `why`; the layer list and the AI hand-over are written in either case, so
+the run also brings the notes of a finished board up to date. The input file is never touched.
+
+Areas on signal layers (a ground pour on a two-layer board) stay as they are drawn and are filled again round the new tracks; the tracks join
+their nets without them.
+
 ### Layers and stackup
 
 The engine routes on every signal layer of the board at once, two or eight. Each run prints, and writes to `engine.layers` in `O.route.json`

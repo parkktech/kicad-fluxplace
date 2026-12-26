@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.33.0 - 2026-12-26
+
+- `route --out` on a board that is routed already keeps the better routing: the new one is taken only when KiCad finds no more opens and no new
+  error and it is shorter or simpler; else the board comes back as it was, with the reason. Both are measured in `O.route.json`.
+- A net whose tracks were drawn wider than its class asks for keeps that width, and a result that puts any net on thinner tracks is not taken.
+- Boards with areas on signal layers, such as a two-layer board with a ground pour, are routed instead of refused; the areas stay.
+
 ## 0.32.1 - 2026-12-26
 
 - Copper layers with a name of their own ("Top" for F.Cu) carry tracks. Before, the whole-board router found no layer on such a board and left
