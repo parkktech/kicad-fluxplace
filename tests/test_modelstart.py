@@ -153,3 +153,19 @@ def test_rebind_swapped_searches_every_library_up_the_tree_not_only_the_nearest(
     b.write_text('(kicad_pcb (footprint "Connector_Molex:Molex_Micro-Fit_3.0_43650-0315_1x03_P3.00mm_Vertical" (property "Reference" "J3")))')
     r = MS.rebind_swapped(str(b), "Connector_Molex:Molex_Micro-Fit_3.0_43650-0315_1x03_P3.00mm_Vertical", [(stock, (0, 0, 0), (1, 1, 1), (0, 0, 0))])
     assert r["bound"] and r["bound"].endswith("MOLEX_43650-0315.step") and str(src / "lib") in r["bound"]
+
+
+def test_rebind_swapped_takes_the_seat_written_with_the_projects_own_file(tmp_path):
+    """The stock library's offset belongs to the stock drawing: a plug's body stood 3 mm beside its pins, on the neighbour's holes."""
+    name = "Molex_Micro-Fit_3.0_43650-0300_1x03_P3.00mm_Horizontal"
+    stock = "${KICAD10_3DMODEL_DIR}/Connector_Molex.3dshapes/" + name + ".step"
+    b, lib = _project(tmp_path, [("J3", name)], {"J3": stock})
+    _step(os.path.join(lib, "Molex_43650-0300.step"))
+    (tmp_path / "hardware" / "tools").mkdir(parents=True, exist_ok=True)
+    src = tmp_path / "hardware" / "tools" / "model_sources.json"
+    with open(src, "w") as fh:
+        json.dump({"bindings": {name: {"file": "Molex_43650-0300.step", "offset": [3.0, -0.88, 0], "rotate": [0, 0, 0]}}}, fh)
+    assert MS.find_sources(lib), "the project's list of sources is found"
+    MS.rebind_swapped(b, name, [(stock, (0, 0, 0), (1, 1, 1), (0, 0, 0))])
+    t = open(b).read()
+    assert "Molex_43650-0300.step" in t and "(xyz 3 -0.88 0" in t.replace("3.0 ", "3 ").replace("0.0)", "0)"), t[-600:]
