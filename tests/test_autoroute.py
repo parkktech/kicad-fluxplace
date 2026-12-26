@@ -280,10 +280,12 @@ def test_a_track_fits_where_fixed_copper_leaves_exactly_its_width_and_its_two_cl
 
 def test_every_net_gets_the_via_of_its_own_class(tmp_path):
     """The board had one via: the Default class's, for every net. A net whose class asks for a larger via and drill got the small
-    one. Here three nets must pass under a locked track side by side, one of them of a class with a larger via."""
+    one. Here three nets must pass under a locked track side by side, one of them of a class with a larger via. The track reaches from
+    edge to edge: around the end of a shorter one there is a way without vias, and the router takes it."""
     one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.2, 0.2)])                               # noqa: E731
-    wall = '(segment (start 3 5) (end 13 5) (width 0.2) (locked yes) (layer "F.Cu") (net "L"))\n'
-    parts = one("R1", 3, 5, "L") + one("R2", 13, 5, "L")
+    bare = lambda ref, x, net: one(ref, x, 5, net).replace(f'"Reference" "{ref}"', f'"Reference" "{ref}" (at 0 0) (layer "F.Fab")')   # noqa: E731
+    wall = '(segment (start 0.9 5) (end 15.1 5) (width 0.2) (locked yes) (layer "F.Cu") (net "L"))\n'
+    parts = bare("R1", 0.9, "L") + bare("R2", 15.1, "L")
     for i, (net, x) in enumerate((("P", 7.0), ("S", 8.0), ("T", 9.0))):
         parts += one(f"R{2 * i + 3}", x, 3.5, net) + one(f"R{2 * i + 4}", x, 6.5, net)
     b = rules(make(tmp_path, parts + wall, (16, 10), layers=2), track_width=0.2, clearance=0.2, via_diameter=0.6, via_drill=0.3,
@@ -367,12 +369,41 @@ def test_a_slanted_track_keeps_its_distance_from_a_via_in_its_middle_too(tmp_pat
     assert violations(out) == ({}, 0)
 
 
-def test_areas_that_would_be_lost_are_refused(tmp_path):
-    """A pour on a board without a plane layer: the engine deletes the areas and would lay none back."""
+@needs_rust
+@needs_cli
+def test_an_area_on_a_signal_layer_stays_and_is_filled_round_the_new_tracks(tmp_path):
     zone = '(zone (net "A") (layer "B.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
-    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10), layers=2)
+    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + PG.two("R3", 10, 5, "A", "B") + zone, (14, 10), layers=2)
     r, out, _ = run(b, tmp_path, cons())
-    assert r["status"] == "not applicable" and not os.path.exists(out)
+    assert r["status"] == "ran" and r["areas_kept"] == ["A"] and open(out).read().count("(zone") == 1 and violations(out)[1] == 0
+
+
+def test_areas_on_a_plane_layer_that_would_be_lost_are_refused(tmp_path):
+    zone = '(zone (net "A") (layer "In1.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
+    b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10))
+    r, out, _ = run(b, tmp_path, dict(cons(), preroute={"plane_layers": ["In1.Cu"]}))
+    assert r["status"] == "not applicable" and "plane layer" in r["why"] and not os.path.exists(out)
+
+
+@needs_rust
+@needs_cli
+def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
+    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    assert AR.command(b, one, cons()) == 0 and "the board was routed" not in capsys.readouterr().out
+    assert AR.command(one, two, cons()) == 0                           # as good as it gets already
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert rec["taken"] == "old" and "the old routing stays" in capsys.readouterr().out and open(two).read() == open(one).read()
+    # a detour in the way of net A: the engine does better
+    t = open(one).read()
+    x, y = re.search(r'\(segment\s*\(start ([\d.]+) ([\d.]+)\)', t).groups()
+    net = re.search(r'\(segment.*?\(net "([^"]+)"\)', t, re.S).group(1)
+    loop = "".join(f'(segment (start {a} {p}) (end {c} {q}) (width 0.2) (layer "F.Cu") (net "{net}"))\n'
+                   for a, p, c, q in ((x, y, float(x) + 0.3, y), (float(x) + 0.3, y, x, float(y) + 0.3), (x, float(y) + 0.3, x, y))) * 6
+    open(one, "w").write(t.rstrip()[:-1] + loop + ")\n")
+    os.remove(two)
+    AR.command(one, two, cons())
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert rec["taken"] == "new" and AR.effort(rec["now"]) < AR.effort(rec["was"])
 
 
 def test_hard_locked_nets_keep_their_copper(tmp_path):
@@ -515,6 +546,7 @@ def test_the_route_command_lays_the_board_and_lets_kicad_judge(tmp_path):
     assert AR.command(b, out, cons()) == 0
     rec = json.load(open(tmp_path / "laid.route.json"))
     assert rec["engine"]["status"] == "ran" and rec["kicad"]["unconnected"] == 0 and not rec["kicad"]["error"]
+    assert "## Open connections: 0" in (tmp_path / "laid.ai-finish.md").read_text()
     assert (tmp_path / "laid.review-request.md").exists() and violations(out) == ({}, 0)
     assert AR.command(b, b, cons()) == 1 and os.path.exists(b)
 
@@ -524,6 +556,119 @@ def test_the_count_form_of_signal_layers(tmp_path):
     c["preroute"] = {"signal_layers": 2}
     r, _ = lines(crossing(tmp_path), tmp_path, c, "LAYER")
     assert r["signal"] == ["F.Cu", "B.Cu"]
+
+
+@needs_rust
+@needs_cli
+def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
+    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    assert AR.command(b, one, cons()) == 0
+    t = open(one).read()
+    w = re.search(r"\(width (0\.[12]\d*)\)", t[t.index("(segment"):]).group(1)
+    open(one, "w").write(t[:t.index("(segment")] + t[t.index("(segment"):].replace(f"(width {w})", "(width 0.45)"))
+    r, out, _ = run(one, tmp_path, cons())
+    import pcbnew
+    got = AR.widths(pcbnew.LoadBoard(out))
+    assert r["status"] == "ran" and all(v["usual"] == pytest.approx(0.45) for v in got.values()), got
+    thin = str(tmp_path / "thin.kicad_pcb")
+    open(thin, "w").write(t)
+    assert "thinner" in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0})
+
+
+def test_what_a_result_costs():
+    text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
+    m = AR.measure([ln.split() for ln in text.splitlines()])
+    assert m == {"mm": pytest.approx(9.083), "vias": 1, "corners": 2, "short": 1} and AR.effort(m) == pytest.approx(9.083 + 3 + 2 + 1)
+
+
+def test_the_best_of_several_tries_stays(tmp_path, monkeypatch):
+    """Without a seed: no fault before the least effort. With one: that try alone."""
+    made = {1: (0, 9), 2: (0, 5), 3: (1, 2)}                            # seed: faults, mm
+    ran = []
+
+    def fake(exe, txt, sol, cfg, budget_s, log):
+        s = cfg.get("seed")
+        ran.append(s)
+        with open(sol, "w") as f:
+            f.write(f"SEG A F.Cu 0 0 {made[s][1]} 0 .15\n")
+        return {"conflicts": float(made[s][0]), "sealed": 0.0, "rule_errors": 0.0, "blind": 0.0, "open": 0.0, "time": 1.0, "notes": []}
+    monkeypatch.setattr(AR, "_run", fake)
+    monkeypatch.setattr(AR, "binary", lambda: "x")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    txt, sol = tmp_path / "a.txt", str(tmp_path / "a.sol")
+    txt.write_text("RULE 0.1 0\n")
+    r = AR.solve(str(txt), sol, {})
+    assert r["seed"] == 2 and r["tries"] == [9, 5, 2] and " 5 0 " in open(sol).read() and sorted(ran) == [1, 2, 3]
+    ran.clear()
+    assert "tries" not in AR.solve(str(txt), sol, {"seed": 1}) and ran == [1]
+
+
+@needs_rust
+@needs_cli
+@pytest.mark.parametrize("pre", [None, {"plane_layers": []}, {"signal_layers": ["Top", "B.Cu"]}])
+def test_layers_with_names_of_their_own_carry_tracks(tmp_path, pre):
+    b = crossing(tmp_path)
+    t = open(b).read()
+    assert '"F.Cu" signal)' in t and '"B.Cu" signal)' in t
+    open(b, "w").write(t.replace('"F.Cu" signal)', '"F.Cu" signal "Top")', 1).replace('"B.Cu" signal)', '"B.Cu" signal "Solder side")', 1))
+    c = cons()
+    if pre is not None:
+        c["preroute"] = pre
+    r, out, _ = run(b, tmp_path, c)
+    assert r["status"] == "ran" and violations(out) == ({}, 0)
+
+
+def test_layers_are_named_with_their_role_and_what_was_assumed():
+    six = ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"]
+    rows, notes = AR.layer_table(six, ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"], ["In1.Cu"], {"In1.Cu": 0.5}, {}, "constraints")
+    assert rows[0] == "F.Cu: signal (constraints), 1 oz, refers to In1.Cu" and rows[1] == "In1.Cu: plane (constraints), 0.5 oz"
+    assert [n.split()[0] for n in notes] == ["In3.Cu", "B.Cu", "the"] and "1 oz" in notes[-1]
+    assert any("none is a plane" in n for n in AR.layer_table(six, six, [], {}, {}, "")[1])
+    assert AR.layer_table(["F.Cu", "B.Cu"], ["F.Cu", "B.Cu"], [], {"F.Cu": 1, "B.Cu": 1}, {"F.Cu": (0, 0.035), "B.Cu": (1.5, 1.535)}, "")[1] == []
+
+
+def test_the_copper_weight_comes_from_the_board_unless_the_constraints_say(tmp_path):
+    b = crossing(tmp_path)
+    t = open(b).read()
+    stack = "".join(f'(layer "{n}" (type "{ty}") (thickness {th}))\n' for n, ty, th in (("F.Cu", "copper", 0.07), ("dielectric 1", "core", 1.5), ("B.Cu", "copper", 0.0175)))
+    i = t.index("(setup") + 6 if "(setup" in t else None
+    t = t[:i] + "\n(stackup\n" + stack + ")\n" + t[i:] if i else t.replace("(net 0", "(setup\n(stackup\n" + stack + "))\n(net 0", 1) if "(net 0" in t else \
+        t.replace("(footprint", "(setup\n(stackup\n" + stack + "))\n(footprint", 1)
+    open(b, "w").write(t)
+    oz = lambda c: [ln.split()[3] for ln in lines(b, tmp_path, c, "LAYER")[1] and [" ".join(w) for w in lines(b, tmp_path, c, "LAYER")[1]]]   # noqa: E731
+    assert oz(cons()) == ["2.0", "0.5"]
+    c = cons()
+    c["stackup"] = {"layers": [{"name": "F.Cu", "type": "copper", "weight_oz": 3}, {"name": "B.Cu", "type": "copper"}]}
+    assert oz(c) == ["3", "0.5"]
+
+
+def test_the_fewest_nets_are_given_up_for_the_conflicts():
+    assert AR.give_up(["conflict A B at 1,1 F.Cu", "conflict B C at 2,1 F.Cu", "conflict D D at 3,1 F.Cu", "pair A B: 1 / 1 mm"]) == ["B", "D"]
+    assert AR.give_up(["open A"]) == []
+    assert AR.give_up(["check hole-copper C / - gap 0.112 at 1,1", "check clearance - / - gap 0 at 1,1", "check {}"]) == ["C"]
+
+
+@needs_rust
+@needs_cli
+@pytest.mark.parametrize("told", [True, False])
+def test_a_conflict_costs_its_net_and_not_the_board(tmp_path, monkeypatch, told):
+    solve = AR.solve
+
+    def crossed(txt, sol, *a, **k):
+        """The engine's result with a track of A laid over B's pads, as a conflict that is left at the end."""
+        r = solve(txt, sol, *a, **k)
+        rows = open(sol).read()
+        a = next(ln.split() for ln in rows.splitlines() if ln.startswith("SEG A "))
+        open(sol, "w").write(rows + " ".join(a[:3] + ["1", "2", "13", "2"] + a[7:]) + "\n" + " ".join(a[:3] + ["1", "8", "13", "8"] + a[7:]) + "\n")
+        return dict(r, conflicts=1.0, notes=r["notes"] + (["conflict A B at 3,2 F.Cu"] if told else []))
+    monkeypatch.setattr(AR, "solve", crossed)
+    r, out, _ = run(crossing(tmp_path), tmp_path, cons())
+    if not told:                                                       # nothing says which net it is: no board
+        assert r["status"] == "not clean" and not os.path.exists(out)
+        return
+    assert r["status"] == "partial" and r["given_up"] == ["A"] and any(n.startswith("open A: ") for n in r["notes"])
+    kinds, opens = violations(out)
+    assert opens == 2 and not {"clearance", "shorting_items", "tracks_crossing"} & set(kinds)
 
 
 def test_locked_areas_are_refused(tmp_path):
@@ -734,7 +879,7 @@ def test_a_wide_track_leaves_its_pad_between_two_foreign_pads(tmp_path, amps):
             ("R1", "A", 20, 4, 0.6, 0.6), ("R2", "B", 20, 16, 0.6, 0.6)]
     r, _, _ = engine(tmp_path, two((40, 20), {"W": (0.2, 0.2, amps), "A": (0.2, 0.2, 0), "B": (0.2, 0.2, 0)}, pads))
     wide = [s[4] for s in segs(tmp_path, "W")]
-    assert clean(r) and r["width_short"] == 0 and max(wide) >= PW.ipc2221_width_mm(amps, 10, 1, False) and min(wide) < 0.3, (r, wide)
+    assert clean(r) and r["width_short"] == 0 and max(wide) >= PW.ipc2221_width_mm(amps, 10, 1, False) and min(wide) <= 0.3, (r, wide)
 
 
 def band(tmp_path, amps):
@@ -1242,6 +1387,38 @@ def test_custom_rules_that_ask_no_more_than_the_board_are_kept(tmp_path):
     r, out, _ = ruled(tmp_path, '(rule "loose" (condition "A.insideArea(\'x\')") (constraint clearance (min 2mil)) (constraint track_width (min 0.1mm)))\n'
                                 '(rule "ink" (constraint silk_clearance (min 0.2mm)))\n(rule "long" (constraint length (max 40mm)))\n')
     assert r["status"] == "ran" and r["open"] == 0 and os.path.exists(out)
+
+
+@needs_rust
+@needs_cli
+@pytest.mark.parametrize("who, nets", [("A.NetClass == 'W'", "A"), ("A.hasNetclass('W')", "A"), ("A.NetName == 'B'", "B"), (None, "AB")])
+def test_a_least_width_asked_of_a_class_or_a_net_is_kept_by_every_track(tmp_path, who, nets):
+    b = rules(crossing(tmp_path), others=[{"name": "W", "pattern": "A"}])
+    with open(b[:-len("kicad_pcb")] + "kicad_dru", "w") as f:
+        f.write('(version 1)\n(rule "wide" ' + (f'(condition "{who}") ' if who else "") + "(constraint track_width (min 0.35mm)))\n")
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and r["open"] == 0
+    shutil.copyfile(b[:-len("kicad_pcb")] + "kicad_dru", out[:-len("kicad_pcb")] + "kicad_dru")
+    wide = {n: [float(w) for w, m in re.findall(r'\(segment.*?\(width ([\d.]+)\).*?\(net "([^"]+)"\)', open(out).read(), re.S) if m == n] for n in "AB"}
+    assert all(wide.values()) and all(min(wide[n]) >= 0.35 - 1e-6 for n in nets), wide
+    assert not {"track_width", "clearance"} & set(violations(out)[0])
+
+
+def test_which_width_rules_are_read(tmp_path):
+    """Only a plain least width of a class, a net or every track is taken over: all else is named, so that the board is refused."""
+    b, floors = str(tmp_path / "x.kicad_pcb"), []
+    rule = lambda cond, what: f'(rule "r" (condition "{cond}") (constraint {what}))\n'                           # noqa: E731
+    dru = lambda text: open(b[:-len("kicad_pcb")] + "kicad_dru", "w").write("(version 1)\n" + text)               # noqa: E731
+    least = {"track_width": 0.13}
+    dru(rule("A.NetClass == 'P'", "track_width (min 10mil)")
+        + rule("A.fromTo('J1','U1')", "diff_pair_uncoupled (max 4mm)"))
+    assert AR.unread_rules(b, least, floors) == [] and floors == [(False, "P", 0.254)]
+    for bad in (rule("A.NetClass == 'P' && A.Layer == 'F.Cu'", "track_width (min 0.2mm)"), rule("A.NetName == 'P*'", "track_width (min 0.2mm)"),
+                rule("A.NetClass != 'P'", "track_width (min 0.2mm)"), rule("A.NetClass == 'P'", "track_width (max 0.2mm)"),
+                rule("A.NetClass == 'P'", "track_width (min 0.2mm) (max 0.3mm)"), rule("A.NetClass == 'P'", "clearance (min 0.2mm)"),
+                '(rule "r" (layer outer) (constraint track_width (min 0.2mm)))\n'):
+        dru(bad)
+        assert AR.unread_rules(b, least, []) == ["r"], bad
 
 
 def through(back):

@@ -665,3 +665,18 @@ def test_from_a_later_stage_on_the_original_input_is_refused(tmp_path):
     assert _from_on_original_input("trace-finish", out, st, stages) is None        # the last output given: fine
     assert _from_on_original_input("fanout", b0, st, stages) is None               # a real restart from the top
     assert _from_on_original_input(None, b0, st, stages) is None                   # no --from: resume_point decides
+
+
+@pytest.mark.parametrize("verdict", ["pass", "fail"])
+def test_a_flow_that_came_as_far_as_routing_ends_with_the_ai_finish(tmp_path, monkeypatch, capsys, verdict):
+    from test_autoroute import crossing
+    PL.run(_args(tmp_path, crossing(tmp_path), to_stage="anchor-check"))
+    assert "AI finish" not in capsys.readouterr().out                # nothing is routed yet
+    monkeypatch.setitem(PL.FUNCS, "route", lambda c, n, board: {"verdict": verdict, "line": "stub", "board": board})
+    rc = PL.run(_args(tmp_path, None, from_stage="route", to_stage="route", answer=["rule-floors=standard"]))
+    said = capsys.readouterr().out
+    assert verdict == "pass" or rc == 1, said
+    assert "last step, the AI finish: " in said
+    if shutil.which("kicad-cli"):
+        ask = said.split("last step, the AI finish: read and do ")[1].splitlines()[0]
+        assert ("## Open connections: 4" if verdict == "fail" else "## Open connections: ") in open(ask).read()

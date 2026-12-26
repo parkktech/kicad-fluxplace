@@ -219,7 +219,7 @@ After Freerouting the per-net router finishes what is left (`route_batches(hybri
 before any net-by-net router and in place of the KiCadRoutingTools chain. Layers, widths, currents, pairs and hard-locked nets come from the
 board, its net classes and the constraints. The board is taken only when the engine's own check finds no rule error and KiCad then counts
 fewer opens and no more violations; what is left goes to the usual rounds. `"status"` in the route line: `ran` (every connection made),
-`partial` (the counts say what is open), `not clean` (nothing written), `not applicable` (the reason is named). Keys: head of
+`partial` (the counts say what is open), `not clean` (errors whose nets are not known; nothing written), `not applicable` (the reason is named). Keys: head of
 `fluxplace/autoroute.py`. Unlocked tracks and areas are replaced. Locked tracks and nets of the hard lock level (RF, gated pairs, controlled)
 keep their copper. Supplies get areas on boards with more than two plane layers. Heavy supplies: compare the reported narrowest widths with the
 needed ones, the engine reports what does not fit.
@@ -271,6 +271,49 @@ a check that falls over has not checked, which is `NOT_CHECKED` and never a pass
 `place` with the switch on repairs the placement the same way before copper exists: parts KiCad finds too close are pushed apart, then the
 placer is run with another seed (`[flow.fastplace]`); exit 1 with what is left when that does not cure it. Pieces and stand-ins: head of
 `fluxplace/looppieces.py`; the loop itself and the interfaces a new piece has to meet: head of `fluxplace/loop.py`.
+
+### A board that is routed already
+
+`fluxplace route --board ROUTED.kicad_pcb --constraints C --out O.kicad_pcb` on a board with tracks routes it anew and compares. Its unlocked
+tracks are replaced, by tracks of the width each net had where that is more than its class asks for; lock what has to stay (locked tracks, RF and gated pairs keep their copper). KiCad checks both boards and the new routing is
+taken only when it leaves no more connections open, brings no error that was not there, puts no net on tracks under 80 % of the mean width it had, and has fewer opens or errors or less effort (length + 3 mm for a via +
+1 mm for a corner or a short piece). Else `O` is the board you gave, unchanged, and the last lines say why.
+`O.route.json` has both measures (`was`, `now`), `taken` (`new` or `old`) and `why`; the layer list and the AI hand-over are written in either case, so
+the run also brings the notes of a finished board up to date. The input file is never touched.
+
+Areas on signal layers (a ground pour on a two-layer board) stay as they are drawn and are filled again round the new tracks; the tracks join
+their nets without them.
+
+### Layers and stackup
+
+The engine routes on every signal layer of the board at once, two or eight. Each run prints, and writes to `engine.layers` in `O.route.json`
+and to the AI hand-over, what it takes each copper layer for; read it before you trust a result, on boards of four layers and more above all.
+
+- **Which layers are planes**: `[preroute] plane_layers = [...]` or `signal_layers = [...]`; else `[stackup] planes`; else an inner layer is a plane
+  when one copper area of the board covers 90 % of it. Layer names may be KiCad's (`In1.Cu`) or the board's own.
+- **Copper weight** (track width for a current; inner layers need more): `weight_oz` of `[[stackup.layers]]`, else the thickness in the board's
+  own stackup, else 1 oz.
+- **Heights** (length of vias in matched groups): the board's stackup.
+- `CHECK:` lines name what was assumed or looks wrong: no plane on a board of more than two layers, a signal layer without a plane beside it, no
+  stackup in the file.
+- **Not done**: widths and gaps for an impedance are those of the net classes (`netclass` computes them from the stackup, the engine does not), and
+  nothing says yet whether another number of layers would do.
+
+For eight layers, for example: `[preroute] plane_layers = ["In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"]`, signals on F, In2, In5 and B, each beside a plane.
+
+What the run does about KiCad's findings, before it hands the board over:
+- **Custom rules** (`.kicad_dru` beside the board). A least `track_width` of a net class, a net or of every track is kept by every piece the
+  engine draws, necks at pads and planes included. Rules for silkscreen, courtyards, text, length, skew and uncoupled pair length do not stop
+  the run: KiCad judges them on the result. Any other rule on copper that asks for more than the board's own minimum is refused by name,
+  because the engine would break it without knowing.
+- **Fit pass** (`trackfit.py`). KiCad's report on the engine's board is read and only the copper it names is changed: too short pair and group
+  members get bumps, thin tracks are widened (or moved up to 0.05 mm to make room), pads with too few spokes join their area solid, dangling
+  ends go. No way is searched. A net that costs a new DRC item stays as it was.
+- **Conflicts.** Nets still in conflict at the end are left out, as few as end all conflicts (`given_up` in the record), and stay open for the
+  usual rounds or the AI finish. The board is written only when KiCad then finds no other new error.
+- **Whose error is it.** KiCad checks the input too. `kicad.router_errors` in `O.route.json` counts the errors that were not there before; the
+  line says when all errors came with the input. The exit code stays strict: any error is exit 1.
+- **AI finish.** `O.ai-finish.md` is written for every result, see [AI-FINISH.md](../AI-FINISH.md).
 
 ## Dense 2-layer boards that stay open: `[flow.negotiate]`
 

@@ -32,6 +32,7 @@ loop, or one narrower than its net's class asks for now, only leads.  `planned N
 them nothing changes.
 """
 import collections
+import concurrent.futures
 import hashlib
 import math
 import os
@@ -155,15 +156,20 @@ def _windows(pcbnew, b, ids, drawn, name, ring, least):
     return rows
 
 
-NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew")   # other stages keep these
+NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew",
+              "diff_pair_uncoupled")   # other stages keep these; a pair is laid together, and KiCad counts what runs apart afterwards
 LEAST = {"clearance": "m_MinClearance", "track_width": "m_TrackMinWidth", "hole_clearance": "m_HoleClearance", "hole_to_hole": "m_HoleToHoleMin",
          "edge_clearance": "m_CopperEdgeClearance", "via_diameter": "m_ViasMinSize", "annular_width": "m_ViasMinAnnularWidth"}
 UNIT = {"mm": 1.0, "um": 0.001, "mil": 0.0254, "in": 25.4}
 
 
-def unread_rules(board, least):
+WHOSE = re.compile(r"""\s*A\.(?:NetClass\s*==\s*|(has)Netclass\(\s*|(NetName)\s*==\s*)'([^'*?]+)'\s*\)?\s*""")
+
+
+def unread_rules(board, least, floors=None):
     """Custom rules beside the board (.kicad_dru) that the engine would break. It knows the board's own least values (`least`, mm by
     kind) and the net classes, nothing else: a rule that only lowers a minimum is kept anyway, every other rule on copper is named.
+    `floors`: a list that takes the least track widths asked of a net class or a net, (is it a net, its name, mm), which the engine keeps.
     -> names, or None when the file cannot be read."""
     path = os.path.splitext(board)[0] + ".kicad_dru"
     if not os.path.exists(path):
@@ -185,11 +191,21 @@ def unread_rules(board, least):
         return (kind in least and bool(vals) and all(k == "min" for k, _ in vals) and all(nums)
                 and all(float(m.group(1)) * UNIT[m.group(2)] <= least[kind] + 1e-6 for m in nums))
 
+    def floor(rest, part):
+        """A least track width for one class, one net or every net."""
+        vals = re.fullmatch(r"\s*\(\s*min\s+([0-9.]+)\s*(mm|um|mil|in)\s*\)\s*", rest)
+        cond = re.findall(r'\(\s*condition\s+"((?:[^"\\]|\\.)*)"', part)
+        who = WHOSE.fullmatch(cond[0]) if len(cond) == 1 else None
+        if floors is None or not vals or re.search(r"\(\s*layer\b", part) or "condition" in part and (not who or bool(who[1]) != cond[0].rstrip().endswith(")")):
+            return False
+        floors.append((bool(who and who[2]), who[3] if who else None, float(vals[1]) * UNIT[vals[2]]))
+        return True
+
     names = []
     for part in re.split(r"\(\s*rule\b", text)[1:]:
         name = re.match(r'\s*("(?:[^"\\]|\\.)*"|[^\s()]+)', part)
         found = re.findall(r"\(\s*constraint\s+([a-z_]+)((?:[^()]|\([^()]*\))*)\)", part)
-        if not name or not found or not all(kept(k, rest) for k, rest in found):
+        if not name or not found or not all(kept(k, rest) or k == "track_width" and floor(rest, part) for k, rest in found):
             names.append(name.group(1).strip('"') if name else "?")
     return names
 
@@ -212,6 +228,48 @@ def rf_rules(board, cons, nets, outer, home):
     return out
 
 
+def own_layers(cons, std):
+    """The constraints with [preroute]'s layers by their standard names; they may be written with the names the board shows."""
+    pre = {k: [v if v in std.values() else std.get(v, v) for v in w] if isinstance(w, list) else w for k, w in (cons.get("preroute") or {}).items()}
+    return dict(cons, preroute=pre) if pre else cons
+
+
+def heights(board, names):
+    """{copper layer: (top, bottom) in mm from the top} by the stackup in the board file; {} when it has none for every layer."""
+    try:
+        with open(board, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(200000)
+    except OSError:
+        return {}
+    i = head.find("(stackup")
+    rows = re.findall(r'\(layer "([^"]+)"[^\n]*?\n?\s*\(type "([^"]+)"\)(?:(?!\(layer ).)*?\(thickness ([\d.]+)', head[i:i + 8000], re.S) if i > 0 else []
+    z, at = 0.0, {}
+    for nm, ty, th in rows:
+        if ty == "copper":
+            at[nm] = (z, z + float(th))
+        if ty in ("copper", "core", "prepreg"):
+            z += float(th)
+    return at if all(n in at for n in names) else {}
+
+
+def layer_table(names, signal, planes, oz, at, by):
+    """What the engine takes each copper layer for -> (one text per layer, what had to be assumed or looks wrong)."""
+    rows, notes = [], []
+    for i, n in enumerate(names):
+        role = "plane" if n in planes else "signal" if n in signal else "not used"
+        why = by or ("one area covers it" if role == "plane" else "outer" if i in (0, len(names) - 1) else "no area covers 90 % of the board")
+        beside = [m for m in names[max(0, i - 1):i + 2] if m != n and m in planes]
+        rows.append(f"{n}: {role} ({why}), {oz.get(n, 1):g} oz" + (f", {at[n][0]:.3f} mm down" if at else "")
+                    + (f", refers to {' and '.join(beside)}" if role == "signal" and beside else ""))
+        if role == "signal" and not beside and planes:
+            notes.append(f"{n} carries signals and has no plane beside it: keep pairs, clocks and RF off it")
+    if len(names) > 2 and not planes:
+        notes.append(f"{len(names)} copper layers and none is a plane: supplies are laid as tracks; name the planes in [preroute] plane_layers")
+    if not at:
+        notes.append("the board file has no stackup: heights are not known" + ("" if all(n in oz for n in names) else " and copper is taken as 1 oz"))
+    return rows, notes
+
+
 def export(board, txt, cons, traces=None):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}.  `traces`: planned ways to start from,
     [(net, width mm, [(layer, x mm, y mm), ...]), ...] in the board's own coordinates."""
@@ -219,13 +277,17 @@ def export(board, txt, cons, traces=None):
     cfg, mm = config(cons), pcbnew.ToMM
     b = pcbnew.LoadBoard(board)
     ids = list(b.GetEnabledLayers().CuStack())
-    names = [b.GetLayerName(i) for i in ids]
+    names = [str(b.GetStandardLayerName(i)) for i in ids]              # as the file has them: the designer may have given a layer another name
+    cons = own_layers(cons, {str(b.GetLayerName(i)): str(b.GetStandardLayerName(i)) for i in ids})
     from . import constraints as C, graph as G, lockpolicy as LP, power as PW, preroute as PR, returnpath as RP, routediag as RD
     signal, planes = PR.layer_split(RD.load(board), cons)
     pre = cons.get("preroute") or {}
     if isinstance(pre.get("plane_layers"), list):                    # a layer in neither list carries nothing of ours
         planes = [n for n in names if n in pre["plane_layers"]]
-    oz = {r.get("name"): r.get("weight_oz", 1) for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
+    at = heights(board, names)
+    oz = {n: round((b_ - a) / 0.035, 2) or 1 for n, (a, b_) in at.items()}           # the board's own stackup; the constraints' goes first
+    oz.update({r.get("name"): r["weight_oz"] for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper" and r.get("weight_oz")})
+    table = layer_table(names, signal, planes, oz, at, "constraints" if pre.get("signal_layers") or pre.get("plane_layers") else "")
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
@@ -240,7 +302,8 @@ def export(board, txt, cons, traces=None):
     b.GetBoardPolygonOutlines(out, False)
     if out.OutlineCount() != 1:
         return {"refuse": f"{out.OutlineCount()} board outlines"}
-    unread = unread_rules(board, {k: mm(getattr(ds, a)) for k, a in LEAST.items()})
+    floors = []
+    unread = unread_rules(board, {k: mm(getattr(ds, a)) for k, a in LEAST.items()}, floors)
     if unread is None or unread:
         dru = os.path.basename(os.path.splitext(board)[0] + ".kicad_dru")
         return {"refuse": f"{dru} cannot be read" if unread is None else f"rules in {dru} the engine does not keep: " + ", ".join(unread)[:120]}
@@ -249,8 +312,11 @@ def export(board, txt, cons, traces=None):
     held = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and not z.IsTeardropArea() and z.GetNetname()}
     rails = {n: PW.rail(cons, n, layers=len(names)) or {} for n in cons.get("power") or {}}
     lost = sorted(n for n in held if not planes or not (is_ground(n) or (rails.get(n) or {}).get("pour")))
-    if lost:
-        return {"refuse": "copper areas the engine would not lay again (no plane layer, or not a pour in [power]): " + ", ".join(lost)[:120]}
+    areas = {z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and not z.IsTeardropArea()
+             and any(b.GetStandardLayerName(i) in planes for i in z.GetLayerSet().CuStack())}
+    if set(lost) & areas:
+        lost = sorted(set(lost) & areas)
+        return {"refuse": "copper areas on a plane layer that the engine would not lay again (not a pour in [power]): " + ", ".join(lost)[:120]}
     ring = lambda c: [(mm(c.CPoint(i).x), mm(c.CPoint(i).y)) for i in range(c.PointCount())]      # noqa: E731
     lines += ["LOOP " + _poly(ring(out.Outline(0)))] + sorted("LOOP " + _poly(ring(out.Hole(0, k))) for k in range(out.HoleCount(0)))
     pads = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
@@ -279,9 +345,12 @@ def export(board, txt, cons, traces=None):
         if p.GetNetname() in on:
             on[p.GetNetname()].update(k for k, i in zip(names, ids) if k in outer and p.IsOnLayer(i))
     rf = rf_rules(board, cons, sorted(on), outer, {n: c.most_common(1)[0][0] for n, c in on.items() if c})
+    usual = {n: round(v["usual"], 4) for n, v in widths(b).items()}
     for n in nets:
         c = b.FindNet(n).GetNetClassSlow()
         w, cl = mm(max(c.GetTrackWidth(), ds.m_TrackMinWidth)), mm(max(c.GetClearance(), ds.m_MinClearance))
+        if n not in pairs:                                         # what the designer drew wider than the class asks for stays that wide
+            w = max(w, usual.get(n, 0))
         q = rails.get(n) or {}
         amps = q.get("current_a") or 0
         if q.get("width_source") == "[power] width_mm":
@@ -290,6 +359,9 @@ def export(board, txt, cons, traces=None):
         gap = 0
         if n in pairs and c.HasDiffPairWidth() and c.HasDiffPairGap():
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
+        of = {n} | {x.strip() for x in str(c.GetName()).split(",")}
+        floor = max([v for net, who, v in floors if who is None or (who == n if net else who in of - {n})] or [0])
+        w = max(w, floor)
         # the via of the net's own class, where it is another than the board's: two more words at the end of the row
         own = max(c.GetViaDiameter(), ds.m_ViasMinSize), max(c.GetViaDrill(), ds.m_MinThroughDrill)
         via = f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""
@@ -298,6 +370,26 @@ def export(board, txt, cons, traces=None):
             via = f"{via or ' 0 0'} {rf[n][1]} {sum(1 << names.index(k) for k in rf[n][2])}"
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
                      f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}" + via)
+        if floor > mm(ds.m_TrackMinWidth) + 1e-6:
+            lines.append(f"LEAST {word[n]} {floor:.4f}")
+    # where each copper layer lies in the board: KiCad counts a via by the layers it joins
+    zs = "zs=" + ",".join(f"{at[n][0]:.4f}:{at[n][1]:.4f}" for n in names) + " " if at else ""
+    if cons.get("match"):
+        from . import lengthmatch
+        for group in lengthmatch.groups(cons):
+            members = lengthmatch.members(group, nets)
+            if len(members) > 1:
+                # the tolerance and what KiCad adds per through via let the engine tune the short members itself
+                tol = group["tol"] if group.get("unit") == "mm" and group.get("target") is None and not group.get("reference") else None
+                head = (f"tol={float(tol):.3f} " if tol else "") + f"via={mm(ds.GetBoardThickness()):.4f} " + zs
+                lines.append("MATCH " + head + " ".join(word[n] for n in members))
+    # a pair with a skew limit is a matched group of two: the engine lengthens the shorter member itself
+    for prefix, pc in sorted((cons.get("pairs") or {}).items()):
+        skew = pc.get("skew_mm") if isinstance(pc, dict) else None
+        if skew:
+            for n in sorted(pairs):
+                if n.startswith(prefix) and n < pairs[n] and n in word and pairs[n] in word:
+                    lines.append(f"MATCH tol={float(skew):.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
@@ -363,7 +455,7 @@ def export(board, txt, cons, traces=None):
               for n, w, pts in traces or () if n in word and n not in fixed and len(pts) > 1]
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
-    return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
+    return {"areas_kept": lost, "layers": table[0], "layer_notes": table[1], "nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
             "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1), "word": word}
 
 
@@ -408,14 +500,79 @@ def words(names):
 FINEST_MM = 0.05
 
 
+TRIES = 3
+
+
+def measure(rows):
+    """{"mm", "vias", "corners", "short"} of the SEG and VIA rows of a result; short: pieces under half a mm between two corners."""
+    ends, mm, vias = {}, 0.0, 0
+    for w in rows:
+        if w and w[0] == "VIA":
+            vias += 1
+        elif w and w[0] == "SEG":
+            a, b = (round(float(w[3]), 3), round(float(w[4]), 3)), (round(float(w[5]), 3), round(float(w[6]), 3))
+            d = math.dist(a, b)
+            mm += d
+            for p, q in ((a, b), (b, a)):
+                ends.setdefault((w[1], w[2], p), []).append((q, d))
+    turn, short = 0, {}
+    for k, v in ends.items():
+        if len(v) == 2:
+            (p, d), (q, e) = v
+            if d > 0 and e > 0 and ((p[0] - k[2][0]) * (q[0] - k[2][0]) + (p[1] - k[2][1]) * (q[1] - k[2][1])) / d / e > -0.999:
+                turn += 1
+                for other, n in v:
+                    if n < 0.5:
+                        s = k[:2] + (frozenset((k[2], other)),)
+                        short[s] = short.get(s, 0) + 1
+    return {"mm": round(mm, 3), "vias": vias, "corners": turn, "short": sum(n == 2 for n in short.values())}
+
+
+def effort(m):
+    """What tracks cost, in mm: their length, 3 for a via, 1 for a corner and 1 more for a short piece.  Compares results of one board."""
+    return m["mm"] + 3 * m["vias"] + m["corners"] + m["short"]
+
+
+def _rows(sol):
+    with open(sol) as f:
+        return [ln.split() for ln in f]
+
+
+def drawn_on(board):
+    """`measure` of the tracks and vias a board file has."""
+    import pcbnew
+    mm, rows = pcbnew.ToMM, []
+    for t in pcbnew.LoadBoard(board).GetTracks():
+        if t.Type() == pcbnew.PCB_VIA_T:
+            rows.append(["VIA"])
+        else:
+            rows.append(["SEG", t.GetNetname(), t.GetLayer(), mm(t.GetStart().x), mm(t.GetStart().y), mm(t.GetEnd().x), mm(t.GetEnd().y)])
+    return measure(rows)
+
+
 def solve(txt, sol, cfg, budget_s=None, log=None):
     """Run the engine. -> the numbers of its result line as a dict, or None without a compiler.
+    The order in which nets start is drawn by lot, and the lot decides much of how neat a board gets: without a `seed` of its own several
+    tries run side by side, one per processor that is free (TRIES at most, one is left to the machine), and the best stays.
     Pins that fall between the grid points (`blind`) ask for a finer grid: half the step is tried and the better result stays."""
     exe = binary()
     if not exe:
         return None
     bad = lambda r: (r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"], r["open"])     # noqa: E731
-    best = _run(exe, txt, sol, cfg, budget_s, log)
+    n = 1 if cfg.get("seed") else max(1, min(TRIES, len(os.sched_getaffinity(0)) - 1 if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2) - 1))
+    if n == 1:
+        best = _run(exe, txt, sol, cfg, budget_s, log)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(n) as ex:               # the first one is the one that is heard
+            runs = [ex.submit(_run, exe, txt, f"{sol}.{i}", dict(cfg, seed=i + 1), budget_s, None if i else log) for i in range(n)]
+            runs = [f.result() for f in runs]
+        costs = [(bad(x), effort(measure(_rows(f"{sol}.{i}")))) for i, x in enumerate(runs)]
+        i = costs.index(min(costs))
+        best = dict(runs[i], seed=i + 1, tries=[round(c, 1) for _, c in costs])
+        os.replace(f"{sol}.{i}", sol)
+        if log:
+            log(f"autoroute: try {i + 1} of {n} stays: " + ", ".join(f"{c:.0f} mm" + (f" and {b[0]:.0f} faults" if b[0] else "") for b, c in costs))
+        cfg = dict(cfg, seed=i + 1)
     left = (budget_s or 1e9) - best["time"]
     with open(txt) as f:
         rule, rest = f.read().split("\n", 1)
@@ -435,7 +592,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
 
 def _run(exe, txt, sol, cfg, budget_s, log):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
-    p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(19))
+    p = subprocess.Popen(["nice", "-n", "19", exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
@@ -444,7 +601,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned"):
+        if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned") or w[0] == "check" and "/" in w):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -477,24 +634,43 @@ def _spoke(pcbnew, f, p, npth):
     return f" {-(p.GetOrientation().AsDegrees() + p.GetThermalSpokeAngleDegrees()) % 90:.2f}"
 
 
-def apply(board, sol, out, keep=()):
+FITS = {"track_width", "skew_out_of_range", "starved_thermal"}      # KiCad's errors that the fit pass is there for
+
+
+def give_up(notes):
+    """The fewest nets whose tracks have to go so that no conflict in `notes` is left (the net in most conflicts first), as words of the
+    engine's files."""
+    left, out = {frozenset(ln.split()[1:3]) for ln in notes if ln.startswith("conflict ")}, []
+    for w in (ln.split() for ln in notes if ln.startswith("check ")):               # "check KIND NET / NET ...": what its last check found
+        left |= {frozenset({w[2], w[4]} - {"-"})} - {frozenset()} if len(w) > 4 and w[3] == "/" else set()
+    while left:
+        names = sorted(n for c in left for n in c)
+        out.append(max(sorted(set(names)), key=names.count))
+        left = {c for c in left if out[-1] not in c}
+    return out
+
+
+def apply(board, sol, out, keep=(), drop=(), areas=()):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
-    `keep` and rule areas."""
+    `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out.  areas: nets whose areas on signal
+    layers stay as they are drawn and are filled again round the new tracks, which join these nets without them."""
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
     word = words(str(k) for k in b.GetNetsByName().keys() if str(k))
     nets = {word[str(k)]: v for k, v in b.GetNetsByName().items() if str(k)}
-    layer = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
+    layer = {str(b.GetStandardLayerName(i)): i for i in b.GetEnabledLayers().CuStack()}
     for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
         b.Delete(t)
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
-        if not (z.IsTeardropArea() and _stays(b, z, keep)):
+        if not (z.IsTeardropArea() and _stays(b, z, keep)) and (z.GetNetname() not in areas or z.IsTeardropArea()):
             b.Delete(z)
     n = {"tracks": 0, "vias": 0, "areas": 0}
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     for w in rows:
+        if w[0] in ("SEG", "VIA") and w[1] in drop:
+            continue
         if w[0] == "SEG":
             t = pcbnew.PCB_TRACK(b)
             t.SetStart(V(w[3], w[4])); t.SetEnd(V(w[5], w[6])); t.SetWidth(pcbnew.FromMM(float(w[7])))      # noqa: E702
@@ -626,47 +802,137 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
     if plan:
         _supply_input(txt, plan)
+    if log:
+        for ln in r["layers"] + ["CHECK: " + n for n in r["layer_notes"]]:
+            log("layer " + ln)
     s = solve(txt, sol, cfg, budget_s, log)
     if s is None:
         return {"status": "no Rust compiler"}
-    s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
+    s.update({k: r[k] for k in ("kept", "hard_laid", "areas_kept", "layers", "layer_notes") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
-    if s["conflicts"] or s["rule_errors"]:
+    drop = give_up(s["notes"])
+    if (s["conflicts"] or s["rule_errors"]) and not drop:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
     if plan:
         _supply_output(txt, sol, plan)
-    done = dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    done = dict(s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"]), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
     return _supply_verdict(done, out, cons, work, plan) if plan else done
+    if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
+        from . import drcguard as DG
+        s["given_up"] = drop
+        s["notes"] = [f"open {n}: left out, it was in conflict with its neighbours" for n in drop] + s["notes"]
+        had, got = (DG.keys_from_report(DG.drc_json(x), keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for x in (base, out))
+        if not {kind for kind, _ in DG.new_keys(had, got)} <= FITS:
+            os.remove(out)
+            return dict(s, status="not clean")
+    s["fit"] = _fit(out, cons, work)
+    return s
+
+
+def _fit(out, cons, work):
+    """Lengths, widths and spokes KiCad's check still asks for, before anyone else sees the board (trackfit, guarded)."""
+    from . import gaps as GP, netclass as NC, routediag as RD, trackfit as TW
+    tmp = os.path.join(work, "fit.kicad_pcb")
+    try:
+        r = TW.fit(out, tmp, NC.classify(RD.load(out, project=None), cons, None), cons)
+        if r["kept"] and r["nets"]:
+            shutil.copyfile(tmp, out)
+            GP._sidecars(tmp, out)
+        return r
+    except Exception as e:                                             # the routed board stands without it
+        return {"kept": False, "nets": [], "why": f"{type(e).__name__}: {e}"[:200]}
+
+
+def widths(b):
+    """{net: {"usual": the width half of its track length has at least, "mean": the mean over its length}} of a loaded board, mm."""
+    import pcbnew
+    d = {}
+    for t in b.GetTracks():
+        if t.Type() != pcbnew.PCB_VIA_T and t.GetNetname() and t.GetLength():
+            d.setdefault(t.GetNetname(), []).append((pcbnew.ToMM(t.GetWidth()), pcbnew.ToMM(t.GetLength())))
+    out = {}
+    for n, v in d.items():
+        total, run = sum(k for _, k in v), 0.0
+        for w, k in sorted(v, reverse=True):
+            run += k
+            if run >= total / 2 - 1e-9:
+                break
+        out[n] = {"usual": w, "mean": sum(a * k for a, k in v) / total}
+    return out
+
+
+THIN = 0.8                    # a net may lose this much of its mean width at new necks and narrow places, no more
+
+
+def no_better(old, new, was):
+    """Why the routing of `new` is not taken for that of `old` -> text, "" when it is better: no more open connections, no error that was
+    not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`)."""
+    from . import drcguard as DG
+    d0, d1 = DG.drc_json(old), DG.drc_json(new)
+    n0, n1 = (len(d.get("unconnected_items") or []) for d in (d0, d1))
+    if n1 > n0:
+        return f"it would leave {n1} connections open instead of {n0}"
+    had, got = (DG.keys_from_report(d, keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for d in (d0, d1))
+    worse = DG.new_keys(had, got)
+    if worse and sum(got.values()) >= sum(had.values()):
+        return "it would bring errors that are not there now: " + ", ".join(sorted({k[0] for k in worse}))
+    import pcbnew
+    w0, w1 = (widths(pcbnew.LoadBoard(x)) for x in (old, new))
+    thin = sorted((w1[n]["mean"] / v["mean"], n) for n, v in w0.items() if n in w1 and w1[n]["mean"] < THIN * v["mean"])
+    if thin:
+        return f"tracks would get thinner on {len(thin)} nets: " + ", ".join(f"{n} {w0[n]['mean']:.2f} to {w1[n]['mean']:.2f} mm" for _, n in thin[:4])
+    a, b = effort(was), effort(drawn_on(new))
+    return "" if n1 < n0 or sum(got.values()) < sum(had.values()) or b < a else f"it is no shorter or simpler ({b:.0f} against {a:.0f})"
 
 
 def command(board, out, cons):
     """`route --board B --out O` with the engine switched on: lays the board, then KiCad's own check judges the file written.
+    A board that is routed already is routed anew, and the new routing is taken only when it is better.
     -> exit code: 0 = every connection made and no error, 1 = anything else.  The record goes to <out>.route.json."""
     import collections
     import json
     import tempfile
-    from . import critique as CQ, drcguard as DG
+    from . import aifinish as AF, critique as CQ, drcguard as DG
     stem = os.path.splitext(out)[0]
     if os.path.abspath(out) == os.path.abspath(board):
         print("route: --out must be another file than --board")
         return 1
     if os.path.exists(out):                                            # an older result must not pass for this one
         os.remove(out)
-    with tempfile.TemporaryDirectory(prefix="autoroute-") as wd:
+    with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
+        before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        d_in = before.result()
     rec = {"engine": r, "kicad": None}
+    was = drawn_on(board)
+    if was["mm"]:                                                      # routed already: the new routing has to be the better one
+        rec["was"] = dict(was, unconnected=len(d_in.get("unconnected_items") or []))
+        if os.path.exists(out):
+            rec["now"], why = drawn_on(out), no_better(board, out, was)
+        else:
+            why = "the engine wrote no board"
+        rec["taken"] = "old" if why else "new"
+        if why:
+            from . import gaps as GP
+            rec["why"] = why
+            shutil.copyfile(board, out)
+            GP._sidecars(board, out)
     if os.path.exists(out):
         d = DG.drc_json(out)
         kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
         rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),
                         **{sev: {t: n for (s, t), n in sorted(kinds.items()) if s == sev} for sev in ("error", "warning")}}
-    ok = bool(rec["kicad"]) and r["status"] == "ran" and not rec["kicad"]["unconnected"] and not rec["kicad"]["error"]
+        errs = lambda x: DG.keys_from_report(x, keep=lambda v: v.get("severity") == "error", unconnected=False)[0]      # noqa: E731
+        rec["kicad"]["router_errors"] = sum(DG.new_keys(errs(d_in), errs(d)).values())
+    ok = bool(rec["kicad"]) and (r["status"] == "ran" or rec.get("taken") == "old") and not rec["kicad"]["unconnected"] and not rec["kicad"]["error"]
     with open(stem + ".route.json", "w") as f:
         json.dump(rec, f, indent=1, default=str)
     if ok:
         CQ.request(out, stem + ".review-request.md", beside=board)
+    routed = rec["kicad"] is not None
+    todo = AF.request(out if routed else board, AF.path_for(out), d if routed else d_in, engine=r, d_in=d_in, routed=routed)
     if r.get("width_short"):
         print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs:")
         for ln in r.get("notes") or []:
@@ -680,5 +946,12 @@ def command(board, out, cons):
         print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
+    if was["mm"]:
+        say = lambda m: f"{m['mm']:.0f} mm, {m['vias']} vias, {m['corners']} corners, {m['short']} short pieces"             # noqa: E731
+        print(f"route: the board was routed: {say(was)}" + (f"; the engine: {say(rec['now'])}" if "now" in rec else ""))
+        print("route: the new routing is better and is taken" if rec["taken"] == "new" else f"route: the old routing stays: {rec['why']}")
+    if routed and rec["kicad"]["error"] and not rec["kicad"]["router_errors"]:
+        print("route: every error KiCad reports was in the input already; the router added none")
+    print(f"route: last step, the AI finish: {todo}")
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1

@@ -82,6 +82,41 @@
   the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
   report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
   ground planes, less what the plated holes of its own pads carry`.
+## 0.33.0 - 2026-12-26
+
+- `route --out` on a board that is routed already keeps the better routing: the new one is taken only when KiCad finds no more opens and no new
+  error and it is shorter or simpler; else the board comes back as it was, with the reason. Both are measured in `O.route.json`.
+- A net whose tracks were drawn wider than its class asks for keeps that width, and a result that puts any net on thinner tracks is not taken.
+- Boards with areas on signal layers, such as a two-layer board with a ground pour, are routed instead of refused; the areas stay.
+
+## 0.32.1 - 2026-12-26
+
+- Copper layers with a name of their own ("Top" for F.Cu) carry tracks. Before, the whole-board router found no layer on such a board and left
+  every connection open.
+- An error the engine's last check finds on a net costs that net, not the board.
+- Copper weight is read from the board's own stackup when the constraints do not give it (they go first). Before, every layer counted as 1 oz, so
+  supply tracks on thinner inner copper came out too narrow for their current.
+- Every run prints and records what it takes each copper layer for: signal, plane or not used, why, its copper weight, its height and the planes
+  beside it, and names what it had to assume (`docs/commands/route.md`, Layers and stackup). The AI hand-over carries the same list.
+- `[flow.autoroute]` without a `seed`: up to three tries run side by side, one per free processor, and the one with no fault and the least length,
+  vias and corners stays (`tries`, `seed` in the record). On three boards the neatness score rises from 113.7 (mean of single tries) to 117.6
+  in about the same time. A `seed` in the constraints runs that one alone.
+
+## 0.32.0 - 2026-12-26
+
+- `route --out` and `[flow.autoroute]`: the engine draws neater boards. Tracks that go the same way run as tight bundles, room is kept for the
+  nets still to come, finished nets are drawn again as long as that saves length, corners or vias, tracks run straight into their pads, and
+  matched nets are tuned with few tall bumps. On three boards of 91, 451 and 365 connections every connection was made and the router
+  added no error; 0.31.0 added 43, 28 and 170 errors on the same placements.
+- A least track width in the board's `.kicad_dru` (of a net class, a net or all tracks) is kept instead of refused. Rules on uncoupled pair
+  length no longer stop the run; KiCad judges them.
+- New fit pass after the engine: length, width, thermal spokes and dangling ends that KiCad still reports are cured on the copper itself, and kept
+  only where the DRC gets no worse.
+- A conflict that is left at the end costs its net, not the board: the fewest nets that end all conflicts are left out and named
+  (`given_up`), the rest is written when KiCad agrees that it is clean. Before, no board was written.
+- `O.route.json` has `kicad.router_errors`: errors that were not in the input already.
+- The last step is the AI finish: `pipeline` and `route --out` write `<board>.ai-finish.md` with the instructions and the facts an agent needs to
+  close open nets, clean errors and warnings and improve the routing by hand.
 
 ## 0.31.0 - 2026-12-24
 
