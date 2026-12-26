@@ -227,6 +227,8 @@ def _terminals(board, cons, layers=None):
         for ref, a in sorted(draws.items()):
             if a is None or a > 0:
                 own = _load_peak(drows, ref)
+                if own is None and a and a < SMALL_A and any(_load_peak(drows, r) for r in draws):
+                    own = a             # a bias pin beside loads that declare their peaks: no way to it is sized for the peak of the supply
                 rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}" + (f" {own:.4f}" if own else ""))
                 named.append((name, f"{ref} no current declared" if a is None else f"{ref} {a:g} A ({how.get(ref, '?')})"
                               + (f", its own peak {own:g} A from peak_a of its [[dcdrop]] row" if own else "")))
@@ -244,6 +246,7 @@ def _terminals(board, cons, layers=None):
                                 "open_returns": _open_returns(cons, (ctx or {}).get("b"), rails, feeds, drawn)}
 
 
+SMALL_A = 0.3                                             # a load below this is fed by the copper of its neighbour, as in native/supplyplan.rs
 RETURN = "@return"                                        # in the name a ground's returns are measured under
 
 

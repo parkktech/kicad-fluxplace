@@ -1328,3 +1328,18 @@ def test_a_return_whose_ground_has_no_plane_says_so(tmp_path):
     SP.final(str(tmp_path / "fit.kicad_pcb"), made[1], str(tmp_path), p)                         # a routed board: no ground on the planes of this file
     assert "GND@return" not in p["met"]
     assert "  no barrel of these returns ends on a plane of GND: no plane layer holds this ground where they stand" in SP.report(p)
+
+
+def test_a_small_load_beside_a_large_one_does_not_ask_for_the_peak_of_the_whole_supply(tmp_path):
+    """Every load of a supply declared its peak but one bias pin of 16 mA.  Its copper is that of the large load beside it, and it
+    took the declared peak of that load away: the branch was sized for the fault current of the supply, 25 mm of copper for 0.3 A."""
+    def needs(name, bias):
+        (tmp_path / name).mkdir()
+        board, c = SB.tree(tmp_path / name, unknown=bias)
+        c["power"]["VP"].update(peak_a=25, peak_s=0.1)
+        c["dcdrop"] = [r for r in c["dcdrop"] if r["to"] != "U9"] + ([dict(net="VP", to="U9", current_a=0.016)] if bias else [])
+        for row, a in zip(c["dcdrop"], (12, 5, 2)):
+            row["peak_a"] = a
+        return [e["need"] for e in branches(solve(tmp_path / name, (board, c))[0])]
+
+    assert needs("bias", True) == pytest.approx(needs("plain", False), abs=0.05)
