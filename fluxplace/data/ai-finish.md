@@ -33,15 +33,21 @@ apply it to each `lay`. A change that breaks it is undone at once, not repaired 
 4. Something in the way: move the cheapest unlocked piece (a track before a via, a signal before a supply), lay the blocked net,
    then re-lay what you moved. Never leave the moved net open "for later".
 5. A pad ringed on every layer: open the ring at the pad, not far away. A small via in or beside the pad on the free side is the usual answer.
-6. Locked copper and matched pairs stay. When only they are in the way, say so in the report; do not cut them.
-7. Two refusals for the same reason mean that the plan is wrong. Go back to the picture and pick another layer or another side.
+   A net may be joined anywhere along its tracks: when one of them runs within 1.5 mm of the pad on another layer, one via beside the pad and a
+   short square tap into the middle of that track is enough.
+6. An open supply or ground pin is often two pieces of filled copper that do not touch. Look at the filled areas, join the pieces on the pad's
+   layer at full width, fill again and check that no other pin lost its way.
+7. Locked copper and matched pairs stay. When only they are in the way, say so in the report; do not cut them.
+8. Two refusals for the same reason mean that the plan is wrong. Go back to the picture and pick another layer or another side.
 
 ### Breaking a jam
 A jam is a gap that has to pass more tracks than it holds. Moving one track in it only moves the problem to the next one.
 1. Count first: the free width of the gap on each wire layer, divided by width + clearance, is what it holds. Name every net that wants
    through, open or drawn. If all fit, it is a question of order or pitch; if not, some have to leave.
+   Where several groups want out, the one with the fewest ways out chooses first; ground and supply pins of that row before the signals.
 2. Enough room, wrong pitch: take the whole group and lay it again at the least pitch, from the wall outwards.
 3. Enough room, wrong order: two nets that cross have to swap once. Do it where there is space, at a pad row or beside a via, not in the gap.
+   In a bundle that peels off to one side, the net that leaves first takes the lane on that side, the last one the far lane; a pair moves as one.
 4. Not enough room: send away the net that loses least by it, which is the one with ends on both sides of the board, a via already, or a
    short way round. Never a pair, a clock, RF or a supply that needs its width.
 5. Vias block every layer. Look for a via in the gap that can stand 1 mm further back, and for two ground vias that can be one.
@@ -65,6 +71,10 @@ Go over the picture area by area and look for:
 - a net that goes around the board when its ends are close ("Worth a look" below lists the longest detours);
 - two vias where a layer change could be avoided by swapping two neighbours;
 - small steps and jogs in a track that could be one straight run; corners sharper than 45 degrees;
+- a run of three or more pieces without a branch: try to replace all of it by one straight and one 45-degree piece between its two ends, even when
+  no single corner can go. With dx and dy between the ends, the least length is the longer one + 0.41 times the shorter one;
+- a track that passes its via, reaches the pad and comes back: end the track at the via and feed the pad from there;
+- parallel tracks that turn together: the outer one turns 0.41 times the pitch later, or the gap shrinks on the 45-degree run;
 - tracks that go the same way but far apart: bring them together as a bundle at the minimum pitch and give the freed room to the rest;
 - a track ending beside a pad's centre when it could run straight in: end inside the pad, already in line; the small steps beside pads are
   the most common flaw;
