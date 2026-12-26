@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.32.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "The whole-board router draws neater boards and keeps least track widths from the custom rules file; what KiCad still reports on length, width and thermal spokes is cured after the run; the flow ends with a written hand-over for an AI that finishes and cleans the board by hand."
+    },
+    {
       "version": "0.31.0",
       "status": "development",
       "kicad_version": "10.0",

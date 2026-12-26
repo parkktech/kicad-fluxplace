@@ -2749,7 +2749,7 @@ def _run(a):
     if STAGES_[i0] in RENET_FROM and os.path.isfile(board):
         board = _renet_entry(c, work, board, st)
     led = _Ledger(work, STAGES_, i0)
-    done = i0 - 1
+    done = reached = i0 - 1
     failed_on = []
     for k in STAGES_[:i0]:                                     # PHASE3I F2: a resume past an unclean gate does not start
         gk_prev = GP_.gate_kinds(c.cons, k)
@@ -2785,6 +2785,7 @@ def _run(a):
     from . import incplace as IP
     incremental = False
     for i in range(i0, i1 + 1):
+        reached = i
         name = STAGES_[i]
         if incremental and name in IP.SKIP_STAGES:      # w74: new parts on a routed board; nothing re-places or re-lays copper
             st["stages"][name] = {"verdict": "na", "line": "incremental placement: stage skipped (existing parts and copper stay)",
@@ -2945,6 +2946,9 @@ def _run(a):
             ask = os.path.splitext(board)[0] + ".review-request.md"
             CQ.request(board, ask, beside=st.get("board0") or board)
             print(f"pipeline: engineer review to run now: {ask}")
+    if "route" in STAGES_[:reached + 1] and rc in (0, 1, SG.EXIT):       # open, failed or clean: the hand finish comes last
+        from . import aifinish as AF
+        print("pipeline: " + AF.last_step(board, st.get("board0"), kicad_cli=getattr(a, "kicad_cli", None) or "kicad-cli"))
     inc = led.finish(done)
     if failed_on:
         note = "stage(s) FAILED on sealed pins, passed by --allow-incomplete: " + ", ".join(failed_on)

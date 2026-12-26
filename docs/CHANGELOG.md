@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.32.0 - 2026-12-26
+
+- `route --out` and `[flow.autoroute]`: the engine draws neater boards. Tracks that go the same way run as tight bundles, room is kept for the
+  nets still to come, finished nets are drawn again as long as that saves length, corners or vias, tracks run straight into their pads, and
+  matched nets are tuned with few tall bumps. On three boards of 91, 451 and 365 connections every connection was made and the router
+  added no error; 0.31.0 added 43, 28 and 170 errors on the same placements.
+- A least track width in the board's `.kicad_dru` (of a net class, a net or all tracks) is kept instead of refused. Rules on uncoupled pair
+  length no longer stop the run; KiCad judges them.
+- New fit pass after the engine: length, width, thermal spokes and dangling ends that KiCad still reports are cured on the copper itself, and kept
+  only where the DRC gets no worse.
+- A conflict that is left at the end costs its net, not the board: the fewest nets that end all conflicts are left out and named
+  (`given_up`), the rest is written when KiCad agrees that it is clean. Before, no board was written.
+- `O.route.json` has `kicad.router_errors`: errors that were not in the input already.
+- The last step is the AI finish: `pipeline` and `route --out` write `<board>.ai-finish.md` with the instructions and the facts an agent needs to
+  close open nets, clean errors and warnings and improve the routing by hand.
+
 ## 0.31.0 - 2026-12-24
 
 - `route --board B --out O` and `[flow.autoroute] enable = true`: a native engine (needs `rustc`) lays all nets and supply areas of a board in

@@ -17,6 +17,7 @@ Supplies from 1.5 A on are measured after the last step: the narrowest cut of th
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
 result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
 """
+import concurrent.futures
 import hashlib
 import math
 import os
@@ -140,15 +141,20 @@ def _windows(pcbnew, b, ids, drawn, name, ring, least):
     return rows
 
 
-NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew")   # other stages keep these
+NOT_COPPER = ("silk_clearance", "courtyard_clearance", "text_height", "text_thickness", "length", "skew",
+              "diff_pair_uncoupled")   # other stages keep these; a pair is laid together, and KiCad counts what runs apart afterwards
 LEAST = {"clearance": "m_MinClearance", "track_width": "m_TrackMinWidth", "hole_clearance": "m_HoleClearance", "hole_to_hole": "m_HoleToHoleMin",
          "edge_clearance": "m_CopperEdgeClearance", "via_diameter": "m_ViasMinSize", "annular_width": "m_ViasMinAnnularWidth"}
 UNIT = {"mm": 1.0, "um": 0.001, "mil": 0.0254, "in": 25.4}
 
 
-def unread_rules(board, least):
+WHOSE = re.compile(r"""\s*A\.(?:NetClass\s*==\s*|(has)Netclass\(\s*|(NetName)\s*==\s*)'([^'*?]+)'\s*\)?\s*""")
+
+
+def unread_rules(board, least, floors=None):
     """Custom rules beside the board (.kicad_dru) that the engine would break. It knows the board's own least values (`least`, mm by
     kind) and the net classes, nothing else: a rule that only lowers a minimum is kept anyway, every other rule on copper is named.
+    `floors`: a list that takes the least track widths asked of a net class or a net, (is it a net, its name, mm), which the engine keeps.
     -> names, or None when the file cannot be read."""
     path = os.path.splitext(board)[0] + ".kicad_dru"
     if not os.path.exists(path):
@@ -170,11 +176,21 @@ def unread_rules(board, least):
         return (kind in least and bool(vals) and all(k == "min" for k, _ in vals) and all(nums)
                 and all(float(m.group(1)) * UNIT[m.group(2)] <= least[kind] + 1e-6 for m in nums))
 
+    def floor(rest, part):
+        """A least track width for one class, one net or every net."""
+        vals = re.fullmatch(r"\s*\(\s*min\s+([0-9.]+)\s*(mm|um|mil|in)\s*\)\s*", rest)
+        cond = re.findall(r'\(\s*condition\s+"((?:[^"\\]|\\.)*)"', part)
+        who = WHOSE.fullmatch(cond[0]) if len(cond) == 1 else None
+        if floors is None or not vals or re.search(r"\(\s*layer\b", part) or "condition" in part and (not who or bool(who[1]) != cond[0].rstrip().endswith(")")):
+            return False
+        floors.append((bool(who and who[2]), who[3] if who else None, float(vals[1]) * UNIT[vals[2]]))
+        return True
+
     names = []
     for part in re.split(r"\(\s*rule\b", text)[1:]:
         name = re.match(r'\s*("(?:[^"\\]|\\.)*"|[^\s()]+)', part)
         found = re.findall(r"\(\s*constraint\s+([a-z_]+)((?:[^()]|\([^()]*\))*)\)", part)
-        if not name or not found or not all(kept(k, rest) for k, rest in found):
+        if not name or not found or not all(kept(k, rest) or k == "track_width" and floor(rest, part) for k, rest in found):
             names.append(name.group(1).strip('"') if name else "?")
     return names
 
@@ -203,7 +219,8 @@ def export(board, txt, cons):
     b.GetBoardPolygonOutlines(out, False)
     if out.OutlineCount() != 1:
         return {"refuse": f"{out.OutlineCount()} board outlines"}
-    unread = unread_rules(board, {k: mm(getattr(ds, a)) for k, a in LEAST.items()})
+    floors = []
+    unread = unread_rules(board, {k: mm(getattr(ds, a)) for k, a in LEAST.items()}, floors)
     if unread is None or unread:
         dru = os.path.basename(os.path.splitext(board)[0] + ".kicad_dru")
         return {"refuse": f"{dru} cannot be read" if unread is None else f"rules in {dru} the engine does not keep: " + ", ".join(unread)[:120]}
@@ -247,11 +264,49 @@ def export(board, txt, cons):
         gap = 0
         if n in pairs and c.HasDiffPairWidth() and c.HasDiffPairGap():
             w, gap = mm(max(c.GetDiffPairWidth(), ds.m_TrackMinWidth)), mm(c.GetDiffPairGap())
+        of = {n} | {x.strip() for x in str(c.GetName()).split(",")}
+        floor = max([v for net, who, v in floors if who is None or (who == n if net else who in of - {n})] or [0])
+        w = max(w, floor)
         # the via of the net's own class, where it is another than the board's: two more words at the end of the row
         own = max(c.GetViaDiameter(), ds.m_ViasMinSize), max(c.GetViaDrill(), ds.m_MinThroughDrill)
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
                      f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}"
                      + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
+        if floor > mm(ds.m_TrackMinWidth) + 1e-6:
+            lines.append(f"LEAST {word[n]} {floor:.4f}")
+    # where each copper layer lies in the board, from the stackup in the file: KiCad counts a via by the layers it joins
+    zs = ""
+    try:
+        with open(board) as fh:
+            head = fh.read(200000)
+        i = head.find("(stackup")
+        rows = re.findall(r'\(layer "([^"]+)"[^\n]*?\n?\s*\(type "([^"]+)"\)(?:(?!\(layer ).)*?\(thickness ([\d.]+)', head[i:i + 8000], re.S) if i > 0 else []
+        z, at = 0.0, {}
+        for nm, ty, th in rows:
+            if ty == "copper":
+                at[nm] = (z, z + float(th))
+            if ty in ("copper", "core", "prepreg"):
+                z += float(th)
+        if all(n in at for n in names):
+            zs = "zs=" + ",".join(f"{at[n][0]:.4f}:{at[n][1]:.4f}" for n in names) + " "
+    except OSError:
+        pass
+    if cons.get("match"):
+        from . import lengthmatch
+        for group in lengthmatch.groups(cons):
+            members = lengthmatch.members(group, nets)
+            if len(members) > 1:
+                # the tolerance and what KiCad adds per through via let the engine tune the short members itself
+                tol = group["tol"] if group.get("unit") == "mm" and group.get("target") is None and not group.get("reference") else None
+                head = (f"tol={float(tol):.3f} " if tol else "") + f"via={mm(ds.GetBoardThickness()):.4f} " + zs
+                lines.append("MATCH " + head + " ".join(word[n] for n in members))
+    # a pair with a skew limit is a matched group of two: the engine lengthens the shorter member itself
+    for prefix, pc in sorted((cons.get("pairs") or {}).items()):
+        skew = pc.get("skew_mm") if isinstance(pc, dict) else None
+        if skew:
+            for n in sorted(pairs):
+                if n.startswith(prefix) and n < pairs[n] and n in word and pairs[n] in word:
+                    lines.append(f"MATCH tol={float(skew):.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
@@ -424,9 +479,23 @@ def _spoke(pcbnew, f, p, npth):
     return f" {-(p.GetOrientation().AsDegrees() + p.GetThermalSpokeAngleDegrees()) % 90:.2f}"
 
 
-def apply(board, sol, out, keep=()):
+FITS = {"track_width", "skew_out_of_range", "starved_thermal"}      # KiCad's errors that the fit pass is there for
+
+
+def give_up(notes):
+    """The fewest nets whose tracks have to go so that no conflict in `notes` is left (the net in most conflicts first), as words of the
+    engine's files."""
+    left, out = {frozenset(ln.split()[1:3]) for ln in notes if ln.startswith("conflict ")}, []
+    while left:
+        names = sorted(n for c in left for n in c)
+        out.append(max(sorted(set(names)), key=names.count))
+        left = {c for c in left if out[-1] not in c}
+    return out
+
+
+def apply(board, sol, out, keep=(), drop=()):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
-    `keep` and rule areas."""
+    `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out."""
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
@@ -442,6 +511,8 @@ def apply(board, sol, out, keep=()):
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     for w in rows:
+        if w[0] in ("SEG", "VIA") and w[1] in drop:
+            continue
         if w[0] == "SEG":
             t = pcbnew.PCB_TRACK(b)
             t.SetStart(V(w[3], w[4])); t.SetEnd(V(w[5], w[6])); t.SetWidth(pcbnew.FromMM(float(w[7])))      # noqa: E702
@@ -499,10 +570,35 @@ def repair(base, out, cons, work, budget_s=None, log=None):
     s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
-    if s["conflicts"] or s["rule_errors"]:
+    drop = give_up(s["notes"])
+    if (s["conflicts"] or s["rule_errors"]) and not drop:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
-    return dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    s.update(apply(base, sol, out, r["kept"], drop), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
+        from . import drcguard as DG
+        s["given_up"] = drop
+        s["notes"] = [f"open {n}: left out, it was in conflict with its neighbours" for n in drop] + s["notes"]
+        had, got = (DG.keys_from_report(DG.drc_json(x), keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for x in (base, out))
+        if not {kind for kind, _ in DG.new_keys(had, got)} <= FITS:
+            os.remove(out)
+            return dict(s, status="not clean")
+    s["fit"] = _fit(out, cons, work)
+    return s
+
+
+def _fit(out, cons, work):
+    """Lengths, widths and spokes KiCad's check still asks for, before anyone else sees the board (trackfit, guarded)."""
+    from . import gaps as GP, netclass as NC, routediag as RD, trackfit as TW
+    tmp = os.path.join(work, "fit.kicad_pcb")
+    try:
+        r = TW.fit(out, tmp, NC.classify(RD.load(out, project=None), cons, None), cons)
+        if r["kept"] and r["nets"]:
+            shutil.copyfile(tmp, out)
+            GP._sidecars(tmp, out)
+        return r
+    except Exception as e:                                             # the routed board stands without it
+        return {"kept": False, "nets": [], "why": f"{type(e).__name__}: {e}"[:200]}
 
 
 def command(board, out, cons):
@@ -511,26 +607,32 @@ def command(board, out, cons):
     import collections
     import json
     import tempfile
-    from . import critique as CQ, drcguard as DG
+    from . import aifinish as AF, critique as CQ, drcguard as DG
     stem = os.path.splitext(out)[0]
     if os.path.abspath(out) == os.path.abspath(board):
         print("route: --out must be another file than --board")
         return 1
     if os.path.exists(out):                                            # an older result must not pass for this one
         os.remove(out)
-    with tempfile.TemporaryDirectory(prefix="autoroute-") as wd:
+    with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
+        before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        d_in = before.result()
     rec = {"engine": r, "kicad": None}
     if os.path.exists(out):
         d = DG.drc_json(out)
         kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
         rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),
                         **{sev: {t: n for (s, t), n in sorted(kinds.items()) if s == sev} for sev in ("error", "warning")}}
+        errs = lambda x: DG.keys_from_report(x, keep=lambda v: v.get("severity") == "error", unconnected=False)[0]      # noqa: E731
+        rec["kicad"]["router_errors"] = sum(DG.new_keys(errs(d_in), errs(d)).values())
     ok = bool(rec["kicad"]) and r["status"] == "ran" and not rec["kicad"]["unconnected"] and not rec["kicad"]["error"]
     with open(stem + ".route.json", "w") as f:
         json.dump(rec, f, indent=1, default=str)
     if ok:
         CQ.request(out, stem + ".review-request.md", beside=board)
+    routed = rec["kicad"] is not None
+    todo = AF.request(out if routed else board, AF.path_for(out), d if routed else d_in, engine=r, d_in=d_in, routed=routed)
     if r.get("width_short"):
         print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs:")
         for ln in r.get("notes") or []:
@@ -540,5 +642,8 @@ def command(board, out, cons):
         print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
+    if routed and rec["kicad"]["error"] and not rec["kicad"]["router_errors"]:
+        print("route: every error KiCad reports was in the input already; the router added none")
+    print(f"route: last step, the AI finish: {todo}")
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1

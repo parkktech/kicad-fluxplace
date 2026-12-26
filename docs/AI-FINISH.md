@@ -7,6 +7,15 @@ board's rules raised by `--constraints` ([route], [fab] profile) and are never c
 
 Measurement is `kicad-cli pcb drc --refill-zones` with the `.kicad_pro` beside the board. Work on copies only.
 
+## The last step of the flow
+
+`pipeline` (once it has come as far as `route`: finished, open or stopped at a gate) and `route --out` end with a file `<board>.ai-finish.md` and
+name it in their last lines. An agent reads it and does it: it holds the working instructions (`fluxplace/data/ai-finish.md`: finish the
+open nets, break jams, clean errors and copper warnings, then look over all the routing and improve it, each change without a new error or warning) and
+the facts of this board: every open connection with what is in its way on each layer, freest first; KiCad's errors and warnings, those of the
+input apart; what the router said it could not do; the longest detours. The file changes no board, and a flow never fails because of it.
+The board counts as finished only by KiCad's check after the hand work.
+
 ## Commands (all take `--json`; `--constraints C.toml` raises the floors)
 
 | command | does |
