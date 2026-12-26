@@ -21,6 +21,7 @@ STAGES = frozenset({"ready", "modules", "floorplan", "fanout", "placetour", "loo
 _X = {
     # placement (floorplan / placetour dispatcher: placegaps kinds)
     "SUPPORT_PART_FAR": ("support-far", "floorplan"),
+    "STAGE_PART_FAR": ("support-far", "floorplan"),
     "NET_OVER_BUDGET": ("net-budget", "floorplan"),
     "ANCHOR_MISORIENTED": ("row-template", "floorplan"),
     "CONNECTOR_BLOCKED": ("row-edge", "floorplan"),

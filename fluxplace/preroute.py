@@ -7,6 +7,7 @@ exactly like review findings (same matcher).
   NET_OVER_BUDGET      FAIL  MST length of a net > its class budget (netclass.py)
   NET_OVER_TARGET      WARN  a crystal net's total copper (MST) > the class target but inside the multi-drop allowance
   SUPPORT_PART_FAR     FAIL  confidently-owned support part beyond its limit (clusters.py)
+  STAGE_PART_FAR       FAIL  gate part, driver, shunt or power diode away from its power transistor (powerstage.py); WARN over the target
   ANCHOR_MISORIENTED   FAIL  an anchor > 15 % worse than its best rotation (anchors.py)
   PIN_ESCAPE_BLOCKED   FAIL  fine-pitch pin with a foreign obstacle in its outward
                              lane within track + clearance
@@ -49,7 +50,7 @@ from . import placechecks as PCK
 from . import ratsnest as RN
 
 FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
-CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
+CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "STAGE_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "SUPPORT_MAP", "SUPPLY_NO_CAP", "BULK_NO_OWNER", "SUPPLY_NO_SOURCE", "SUPPLY_SOURCE_SMALL", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
          "COLLISION"]
@@ -172,6 +173,20 @@ def support_far(B, cons, spec):
                f"within max {s['limit']:g} mm: {s['source']})", refs=[s["ref"], c["ic"]], value=round(s["dist"], 2), limit=s["target"])
             for c in cl for s in c["supports"] if s["sure"] and s["target"] < s["dist"] <= s["limit"]]
     return missed + far + soft
+
+
+def stage_far(B, cls, cons=None):
+    """FAIL: a gate part, driver, shunt or power diode beyond the limit of its power stage; WARN over the target. A pair with a hard
+    [[intent.near]] rule is graded there."""
+    from . import powerstage as PS
+    placed = set()
+    if ((cons or {}).get("intent") or {}).get("near"):
+        from . import intent as IT
+        placed = IT.near_refs({"near": [n for n in IT.items(B, cons)["near"] if n["hard"]]})
+    return [_f(FAIL if r["dist"] > r["limit"] else WARN, "STAGE_PART_FAR",
+               f"{r['ref']} is {r['dist']:.1f} mm from {r['to']} pin {r['pad']} ({r['net']}, {r['role']} of a power stage; "
+               f"target {r['target']:g} mm, limit {r['limit']:g} mm)", refs=[r["ref"], r["to"]], value=round(r["dist"], 2), limit=r["limit"])
+            for r in sorted(PS.rows(B, cls), key=lambda r: -r["dist"]) if r["dist"] > r["target"] and r["ref"] not in placed]
 
 
 def keepout_trapped(B):
@@ -676,6 +691,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     f = []
     f += net_over_budget(B, cls, cons)
     f += support_far(B, cons, spec)
+    f += stage_far(B, cls, cons)
     if anchors:
         f += AN.findings(B, cons, spec, cls)
     f += pin_escape_blocked(B, skip_escaped=True)        # a pad its own copper already leaves needs no escape lane (routed boards)
@@ -768,7 +784,7 @@ def score(findings, card):
         over = max(0.0, (x["value"] or 0) - (x["limit"] or 0))
         if c == "NET_OVER_BUDGET":
             t += (W_HARD if x.get("cls") in HARD else W_SOFT) * over
-        elif c == "SUPPORT_PART_FAR":
+        elif c in ("SUPPORT_PART_FAR", "STAGE_PART_FAR"):
             t += W_SUPPORT * over
         elif c == "PLACEMENT_ILLEGAL":
             t += W_STRUCT * (x["value"] or 1)
