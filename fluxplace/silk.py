@@ -1281,6 +1281,62 @@ def _touches(a, b):
 
 
 # ------------------------------------------------------------------ driver
+def pin_names(board, out, cons):
+    """`[silk.pins] REF = ["NAME", ...]` (or a table PAD = "NAME"): the names of a connector's pins as board texts beside them, on the
+    side away from its body, clear of pads and holes; `out` is written, the names of an earlier run are replaced.
+    -> [(ref, why)] of the connectors without room or with another number of pins; None without the table."""
+    want = ((cons or {}).get("silk") or {}).get("pins")
+    if not want:
+        return None
+    import pcbnew
+    b, mm, bad, cfg = pcbnew.LoadBoard(board), pcbnew.FromMM, [], settings(cons)
+    high, clear = mm(cfg["min_height_mm"]), mm(max(cfg["pad_clearance_mm"], cfg["hole_clearance_mm"]))
+    for ref, names in want.items():
+        f = b.FindFootprintByReference(ref)
+        pads = {} if f is None else {p.GetNumber(): p for p in f.Pads() if p.GetNumber()}
+        if not isinstance(names, dict):
+            pins = sorted((k for k in pads if k.isdigit()), key=int)
+            names = dict(zip(pins, names)) if len(names) == len(pins) else {}
+        if not names or not set(names) <= set(pads):
+            bad.append((ref, "not on the board, or its pins do not match the names"))
+            continue
+        layer = pcbnew.B_SilkS if f.IsFlipped() else pcbnew.F_SilkS
+        at = {n: pads[n].GetPosition() for n in names}
+        for d in [d for d in b.GetDrawings() if d.GetClass() == "PCB_TEXT" and d.GetLayer() == layer]:
+            if any(d.GetText() == names[n] and (d.GetPosition() - at[n]).EuclideanNorm() < mm(8) for n in names):
+                b.Delete(d)
+        xs, ys = [q.x for q in at.values()], [q.y for q in at.values()]
+        flat, mid = max(xs) - min(xs) >= max(ys) - min(ys), f.GetBoundingBox(False).GetCenter()
+        ahead = 1 if (sum(ys) / len(ys) >= mid.y if flat else sum(xs) / len(xs) >= mid.x) else -1
+        copper = pcbnew.B_Cu if f.IsFlipped() else pcbnew.F_Cu
+        shapes = [p.GetEffectiveShape(copper) for p in b.GetPads() if p.IsOnLayer(copper) or p.HasHole()]
+        shapes += [g.GetEffectiveShape(layer) for x in b.GetFootprints() for g in x.GraphicalItems() if g.GetLayer() == layer and g.GetClass() == "PCB_SHAPE"]
+        made = None
+        for way in (ahead, -ahead):
+            for step in range(8, 41):
+                row = []
+                for n, name in names.items():
+                    x = pcbnew.PCB_TEXT(b)
+                    x.SetText(name); x.SetLayer(layer); x.SetMirrored(f.IsFlipped())                  # noqa: E702
+                    x.SetTextSize(pcbnew.VECTOR2I(high, high)); x.SetTextThickness(mm(max(cfg["min_stroke_mm"], 0.12)))      # noqa: E702
+                    off = way * mm(step / 10)
+                    x.SetPosition(at[n] + (pcbnew.VECTOR2I(0, off) if flat else pcbnew.VECTOR2I(off, 0)))
+                    row.append(x)
+                boxes = [x.GetBoundingBox() for x in row]
+                if (not any(a.Intersects(c) for i, a in enumerate(boxes) for c in boxes[i + 1:])
+                        and not any(s.Collide(pcbnew.SHAPE_RECT(c), clear) for s in shapes for c in boxes)):
+                    made = row
+                    break
+            if made:
+                break
+        if not made:
+            bad.append((ref, "no room beside its pins"))
+        for x in made or []:
+            b.Add(x)
+    pcbnew.SaveBoard(out, b)
+    return bad
+
+
 def run_check(board, cons=None, side="both", py=None, sc=None, spec=None, title=None):
     sc, cfg = prepare(board, cons, spec, title, py, sc)
     return sc, cfg, check(sc, cfg, side)

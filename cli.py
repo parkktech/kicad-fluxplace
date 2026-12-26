@@ -2692,8 +2692,20 @@ def cmd_silk(a):
     import json as _json
     from fluxplace import silk as SK
     cons, spec = _text_ctx(a)
+    board, none = a.board, None
+    if a.fix and ((cons or {}).get("silk") or {}).get("pins"):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="silk-")
+        import atexit
+        atexit.register(shutil.rmtree, tmp, True)
+        board = os.path.join(tmp, os.path.basename(a.board))
+        pro = os.path.splitext(a.board)[0] + ".kicad_pro"
+        if os.path.exists(pro):
+            shutil.copy(pro, os.path.splitext(board)[0] + ".kicad_pro")
+        none = SK.pin_names(a.board, board, cons)
     try:
-        sc, cfg, before = SK.run_check(a.board, cons, a.side, spec=spec, title=a.title)
+        sc, cfg, before = SK.run_check(board, cons, a.side, spec=spec, title=a.title)
     except RuntimeError as e:
         raise SystemExit(f"silk: cannot run: {e}")
     order = {"FAIL": 0, "WARN": 1, "INFO": 2}
@@ -2702,7 +2714,8 @@ def cmd_silk(a):
     if a.fix:
         out = a.board if a.in_place else (a.out or os.path.splitext(a.board)[0] + ".silk.kicad_pcb")
         res = SK.fit(sc, cfg, before, side=a.side)
-        shown, _ = SK.apply_guarded(a.board, out, sc, cfg, before, res, a.side)
+        shown, _ = SK.apply_guarded(board, out, sc, cfg, before, res, a.side)
+        shown += [{"level": "WARN", "code": "SILK_PIN_NAMES", "msg": f"{r}: the names of its pins were not written: {w}", "refs": [r]} for r, w in none or []]
         shown = SK.settle_titleblock(out, cons, spec, shown)
         label = out
     if a.json:

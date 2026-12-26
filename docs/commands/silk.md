@@ -55,6 +55,8 @@ legal spot is hidden on silk (it stays on Fab) and listed as `HIDDEN <ref>`.
     auto_fit = true              # write hooks re-fit the moved parts' references
     check_graphics = true
     # [silk.title] below
+    [silk.pins]                  # `--fix` writes these names beside the pins, away from the body; pins in number order
+    J3 = ["BAT", "GND", "ACC"]   # or a table: J3 = { 1 = "BAT", 2 = "GND" }
 
 #### Title / version text
 

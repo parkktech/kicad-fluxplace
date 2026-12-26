@@ -556,3 +556,18 @@ def test_the_fit_goes_further_out_before_it_uses_the_own_outline(tmp_path):
     q = str(tmp_path / "o.kicad_pcb")
     SK.fix_board(p, q)
     assert _kicad(q) == 0
+
+
+def test_the_names_of_a_connectors_pins_stand_beside_them(tmp_path):
+    """`[silk.pins]`: one name per pin, off the pads, once however often the command runs; a wrong count is said."""
+    f = brd(tmp_path, part("J3", 20, 15, w=8.0) + part("R1", 20, 12, ref_at=(0, -1.5)))
+    cli = os.path.join(os.path.dirname(__file__), "..", "cli.py")
+    c = tmp_path / "c.toml"
+    c.write_text('[silk.pins]\nJ3 = ["BAT", "ACC"]\nR1 = ["A"]\n')
+    for src, out in ((f, tmp_path / "o1.kicad_pcb"), (tmp_path / "o1.kicad_pcb", tmp_path / "o2.kicad_pcb")):
+        r = subprocess.run([SK.PY, cli, "silk", str(src), "--constraints", str(c), "--fix", "--out", str(out)], capture_output=True, text=True)
+        assert "SILK_PIN_NAMES" in r.stdout and "R1: the names" in r.stdout, r.stdout + r.stderr[-600:]
+        sc, _, found = SK.run_check(str(out), None)
+        names = {t["text"] for t in sc["texts"] if t["kind"] == "board"}
+        assert names == {"BAT", "ACC"} and sum(t["kind"] == "board" for t in sc["texts"]) == 2
+        assert not [x for x in found if x["level"] == "FAIL"], found
