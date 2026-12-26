@@ -148,11 +148,17 @@ def board_words(board, also=()):
     return _WORDS[key]
 
 
+def least(cons):
+    """The current from which on a pour supply is planned here: `[flow.autoroute] supply_from_a`, else HEAVY_A."""
+    a = _number((((cons or {}).get("flow") or {}).get("autoroute") or {}).get("supply_from_a"))
+    return HEAVY_A if a is None or a <= 0 else a
+
+
 def heavy(cons, layers=None):
     """{net: rail} of the pour supplies of `[power]` the engine plans."""
     from . import power as PW
     rails = {n: PW.rail(cons, n, layers=layers) or {} for n in (cons or {}).get("power") or {}}
-    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n)[0]) >= HEAVY_A}
+    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n)[0]) >= least(cons)}
 
 
 def _number(v):
@@ -536,6 +542,8 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
     with open(txt) as f, open(inp, "w") as g:
         g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {word.get(n, n)} {x:.3f} {y:.3f}" for n, x, y in hints] + _ask_rows(asks)) + "\n")
+    if least(cons) != HEAVY_A:
+        opts = dict(opts, heavy=least(cons))
     r = subprocess.run(["nice", exe, inp, out] + [f"{k}={v}" for k, v in sorted(opts.items())], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         if log:

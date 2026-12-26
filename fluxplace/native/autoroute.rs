@@ -196,7 +196,11 @@ const MEND: usize = 250;
 /// A square laid again may leave the two tracks of a pair this uneven (mm) where no limit is given, or as uneven as they were.
 const EVEN: f32 = 3.;
 /// So many squares without a unit less in conflict, and `mend` gives up; on a small board four per unit, it has fewer arrangements.
-const PATIENCE: usize = 600;
+const PATIENCE: usize = 3000;
+/// How good a state is, less is better: a net without a way weighs more than any number of overlaps. Counted by overlaps alone, a round
+/// in which a large supply was not laid yet stayed the best one.
+const UNLAID: usize = 1_000_000;
+fn worth(left: usize, us: &[Unit]) -> usize { left + UNLAID * us.iter().filter(|u| u.sealed > 0).count() }
 impl Eng {
     fn new(bb: [f32; 4], p: f32, nl: usize, cls: Vec<(f32, f32)>, vcl: Vec<(f32, f32, f32)>, hh: f32, via: f32) -> Eng {
         let o = [(bb[0] / p).floor() * p, (bb[1] / p).floor() * p]; let (nx, ny) = (((bb[2] - o[0]) / p).ceil() as usize + 1, ((bb[3] - o[1]) / p).ceil() as usize + 1); let n = nx * ny;
@@ -344,20 +348,22 @@ impl Eng {
     /// The last jams: a few lanes in the wrong order, which no unit leaves alone. All copper in a square round a place of a jam is taken up
     /// and laid again between the ends the square cuts, in another order; the outcome stays when no more units overlap in the square than
     /// before, else the old copper comes back. Outcomes as good as before stay too: that is how the search leaves a dead end. Every thread
-    /// has a square of its own at any time, and no two of them share room or a unit.
+    /// has a square of its own at any time, and no two of them share room. A net laid first (RF) may move too, within its limit of vias
+    /// and little longer than it was.
     fn mend(&mut self, us: &mut Vec<Unit>, th: &mut [Thr], until: Instant, tag: &str) -> usize {
         struct Pool { us: Vec<Unit>, busy: Vec<[i32; 4]>, new: Vec<bool>, sd: u32, tries: usize, took: usize, last: usize, low: usize, end: bool }
         let first = self.faults(us); if first.0 == 0 { return 0 } let t0 = Instant::now(); let before = us.clone(); println!("{tag} mend: {} units in conflict", first.0);
-        let all: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); let far = |d: &Vec<Vec<Vec<(i32, i32)>>>| d.iter().flatten().flatten().map(|o| o.0.abs().max(o.1.abs())).max().unwrap_or(0); let reach = far(&self.dt).max(far(&self.dtv)).max(far(&self.dvv)).max(far(&self.dvh));
+        let all: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed).collect(); let far = |d: &Vec<Vec<Vec<(i32, i32)>>>| d.iter().flatten().flatten().map(|o| o.0.abs().max(o.1.abs())).max().unwrap_or(0); let reach = far(&self.dt).max(far(&self.dtv)).max(far(&self.dvv)).max(far(&self.dvh));
         let n_ = us.len(); let pool = std::sync::Mutex::new(Pool { us: std::mem::take(us), busy: vec![], new: vec![false; n_], sd: self.seed.wrapping_mul(7919).wrapping_add(2), tries: 0, took: 0, last: 0, low: first.0, end: false });
-        let (me, pool_, all_): (&Eng, _, &Vec<usize>) = (self, &pool, &all); let wide = |b: [i32; 4], m: i32| [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
+        let (me, pool_, all_, first_): (&Eng, _, &Vec<usize>, &Vec<Unit>) = (self, &pool, &all, &before); let wide = |b: [i32; 4], m: i32| [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
         let inside = |b: &[i32; 4], k: usize| { let (x, y) = ((k % me.nx) as i32, (k / me.nx) as i32); x >= b[0] && y >= b[1] && x <= b[2] && y <= b[3] };
         std::thread::scope(|s| { for t in th.iter_mut() { s.spawn(move || { let nap = || std::thread::sleep(std::time::Duration::from_millis(1)); loop {
-            let mut g = pool_.lock().unwrap(); let patience = (PATIENCE * g.low / 8).max(PATIENCE).min(4 * all_.len());
+            let mut g = pool_.lock().unwrap(); let patience = (PATIENCE * g.low / 8).max(PATIENCE).min(60.max(4 * all_.len()));
             if g.end || g.tries >= g.last + patience || Instant::now() > until { g.end = true; break }
-            let mut spots = vec![]; for &i in all_ { let u = &g.us[i]; let id = (u.net + 1) as u32; let vk = me.vk(u.net); spots.extend(u.paths.iter().flatten().filter(|&&m| foreign(me.seen(u.cls, m as usize), id) > 0).map(|&m| m as usize % me.n)); spots.extend(u.vias.iter().filter(|&&v| foreign(me.ov[vk][v as usize].load(Relaxed), id) > 0 || me.oh[vk][v as usize].load(Relaxed) > me.own[v as usize].load(Relaxed) >> 24).map(|&v| v as usize)) }
-            if !g.busy.is_empty() { spots.retain(|&k| !g.busy.iter().any(|b| inside(&wide(*b, reach), k))) } if spots.is_empty() { if g.busy.is_empty() { g.end = true; break } drop(g); nap(); continue }
-            g.sd = g.sd.wrapping_add(1); let sd = g.sd; let rad = ([0.8f32, 1.4, 2.2, 3.5, 5.][(jitter(sd, 3) * 5.) as usize] / me.p) as i32; let c = spots[(jitter(sd, 2) * spots.len() as f32) as usize];
+            // every unit in conflict has the same chance, however long its jam is
+            let mut spots: Vec<Vec<usize>> = vec![]; for &i in all_ { let u = &g.us[i]; let id = (u.net + 1) as u32; let vk = me.vk(u.net); let mut v: Vec<usize> = u.paths.iter().flatten().filter(|&&m| foreign(me.seen(u.cls, m as usize), id) > 0).map(|&m| m as usize % me.n).collect(); v.extend(u.vias.iter().filter(|&&v| foreign(me.ov[vk][v as usize].load(Relaxed), id) > 0 || me.oh[vk][v as usize].load(Relaxed) > me.own[v as usize].load(Relaxed) >> 24).map(|&v| v as usize)); if !v.is_empty() { spots.push(v) } }
+            if !g.busy.is_empty() { for v in spots.iter_mut() { v.retain(|&k| !g.busy.iter().any(|b| inside(&wide(*b, reach), k))) } spots.retain(|v| !v.is_empty()) } if spots.is_empty() { if g.busy.is_empty() { g.end = true; break } drop(g); nap(); continue }
+            g.sd = g.sd.wrapping_add(1); let sd = g.sd; let rad = ([0.8f32, 1.4, 2.2, 3.5, 5.][(jitter(sd, 3) * 5.) as usize] / me.p) as i32; let v = &spots[(jitter(sd, 2) * spots.len() as f32) as usize]; let c = v[(jitter(sd, 6) * v.len() as f32) as usize];
             let (cx, cy) = ((c % me.nx) as i32 + ((jitter(sd, 4) - 0.5) * rad as f32) as i32, (c / me.nx) as i32 + ((jitter(sd, 5) - 0.5) * rad as f32) as i32); let w = [cx - rad, cy - rad, cx + rad, cy + rad]; let only = wide(w, 4); let a = wide(only, 2 * reach);
             if g.busy.iter().any(|b| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]) { drop(g); nap(); continue }
             let mut out = vec![]; let mut ps: Vec<Unit> = vec![]; let mut old = vec![]; for &i in all_ { if let Some((rest, v)) = me.cut(&g.us[i], w, only) { let a = ps.len(); ps.extend(v); old.push(me.part(&g.us[i], &wide(w, 2 * reach))); out.push((i, me.part(&rest, &wide(w, 2 * reach)), a, ps.len())) } }
@@ -371,7 +377,7 @@ impl Eng {
                 come = new.iter().zip(&out).map(|(u, o)| me.less(t, u, &o.1)).collect(); for u in &come { me.count(u, true) } now = new.iter().filter(|u| hits(u)).count() }
             let mut g = pool_.lock().unwrap(); let mut good = false;
             if now <= was { let whole: Vec<(usize, Unit)> = out.iter().map(|(i, _, a, b)| { let mut u = Unit { mate: g.us[*i].mate, even: g.us[*i].even, ..Default::default() }; if let Some((rest, _)) = me.cut(&g.us[*i], w, only) { u.paths = rest.paths; u.vias = rest.vias } for p in &ps[*a..*b] { u.paths.extend(p.paths.iter().cloned()); u.vias.extend(&p.vias) } u.vias.sort(); u.vias.dedup(); (*i, u) }).collect();
-                good = whole.iter().all(|(i, u)| { if u.mate == usize::MAX { return true } let m = whole.iter().find(|q| q.0 == u.mate).map_or(&g.us[u.mate], |q| &q.1); (me.long(u) - me.long(m)).abs() <= (me.long(&g.us[*i]) - me.long(&g.us[u.mate])).abs().max(u.even) });
+                good = whole.iter().all(|(i, u)| { let o = &first_[*i]; if o.cap.map_or(false, |c| u.vias.len() > c) || (o.stay && me.long(u) > me.long(&g.us[*i]).max(1.1 * me.long(o) + 1.)) { return false } if u.mate == usize::MAX { return true } let m = whole.iter().find(|q| q.0 == u.mate).map_or(&g.us[u.mate], |q| &q.1); (me.long(u) - me.long(m)).abs() <= (me.long(&g.us[*i]) - me.long(&g.us[u.mate])).abs().max(u.even) });
                 if good { g.took += 1; for (i, u) in whole { g.us[i].paths = u.paths; g.us[i].vias = u.vias; g.new[i] = true } } }
             if !good { for u in &come { me.count(u, false) } for u in &gone { me.count(u, true) } }
             let k = g.busy.iter().position(|b| *b == only).unwrap(); g.busy.swap_remove(k); let _ = &ids;
@@ -400,7 +406,7 @@ impl Eng {
         'rounds: for round in 0..25 { let mut hit = 0; for &a in &s { if round > 0 { if self.clash(&ps[a], true) == 0 { continue } self.count(&ps[a], false) } hit += 1; t.pres = Some(pres);
                 let m = twin[of[a]]; ps[a].pull.clear(); if m != usize::MAX { let v = Unit { paths: (out[m].2..out[m].3).flat_map(|b| ps[b].paths.iter().cloned()).collect(), ..Default::default() }; if !v.paths.is_empty() { ps[a].pull = self.beside(&ps[a], &v) } }
                 match self.route(t, &ps[a]) { Some((p, v, _)) => { ps[a].paths = p; ps[a].vias = v; self.stamp(t, &mut ps[a]) } None => { ps[a].cells.clear(); ps[a].vc.clear(); ps[a].hc.clear(); ps[a].sc.clear(); ps[a].vias.clear(); won = false; break 'rounds } } }
-            if hit == 0 || Instant::now() > until || t.pops > 4_000_000 { break } pres *= 1.35; let k = (jitter(sd, 50 + round) * s.len() as f32) as usize; s.rotate_left(k) }
+            if hit == 0 || Instant::now() > until || t.pops > 1_500_000 { break } pres *= 1.35; let k = (jitter(sd, 50 + round) * s.len() as f32) as usize; s.rotate_left(k) }
         for p in ps.iter() { self.count(p, false) } won
     }
     // all units at once: copper may overlap at first, overlap gets dearer until none is left
@@ -428,13 +434,13 @@ impl Eng {
             left = bad.len(); let sealed = us.iter().filter(|u| u.sealed > 0).count(); if it % 5 == 0 || left == 0 { println!("{tag} {it}: laid {} in conflict {left} ({c} places) sealed {sealed} pres {:.1} {:.1}M steps {:.1} s", done, self.pres, pops as f32 / 1e6, t0.elapsed().as_secs_f32()) }
             if left == 0 && it > 0 && !us.iter().any(|u| u.sealed > 0 && u.sealed < 3) { break } if left < best { best = left; since = 0 } else { since += 1 }
             // the best round of all starts is what counts in the end, also when the time runs out in a worse one
-            if left > 0 && it > 0 && kept.as_ref().map_or(true, |k| left < k.0) { kept = Some((left, us.clone())) }
+            if left > 0 && it > 0 && kept.as_ref().map_or(true, |k| worth(left, us) < k.0) { kept = Some((worth(left, us), us.clone())) }
             if Instant::now() > until { if left > 0 { CUT.store(true, Relaxed) } break } spent += pops; if spent > steps { break }
             // no fewer conflicts for sixty rounds: the search goes round in a circle. The first laying starts again twice, with nothing laid,
             // no memory of the jams and the units in another order; the best of the starts is what counts in the end
             // few enough left, and at most a quarter that would still take a narrower class: jam by jam from the best round; with what that leaves the rounds go on
-            if it >= from && tag == "route" && left <= MEND && 4 * bad.iter().filter(|&&i| us[i].alt.is_some() && us[i].sealed == 0).count() <= bad.len() { if let Some((n, old)) = kept.take() { if n < left { self.swap(us, old) } }
-                left = self.mend(us, &mut th, until, tag); if left == 0 { break } if held.as_ref().map_or(true, |k| left < k.0) { held = Some((left, us.clone())) } bad = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay && self.clash(&us[i], false) > 0).collect(); from = it + 25 }
+            if it >= from && tag == "route" && left <= MEND && !us.iter().any(|u| !u.fixed && !u.stay && (1..3).contains(&u.sealed)) && 4 * bad.iter().filter(|&&i| us[i].alt.is_some() && us[i].sealed == 0).count() <= bad.len() { if let Some((n, old)) = kept.take() { if n < worth(left, us) { self.swap(us, old) } }
+                left = self.mend(us, &mut th, until, tag); if left == 0 { break } if held.as_ref().map_or(true, |k| worth(left, us) < k.0) { held = Some((worth(left, us), us.clone())) } bad = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay && self.clash(&us[i], false) > 0).collect(); from = it + 25 }
             if since > 60 { if on || starts >= 2 { break } starts += 1;
                 for u in us.iter_mut().filter(|u| !u.fixed && !u.stay) { self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); u.shove = true; u.stuck = 0 }
                 for h in self.hist.iter().chain(self.hv.iter()) { h.store(0, Relaxed) } self.pres = 0.5; best = usize::MAX; since = 0; let sd = self.seed + 1 + starts;
@@ -446,7 +452,7 @@ impl Eng {
                 for i in 0..us.len() { if !us[i].fixed && !us[i].stay && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } if it < 30 { self.pres = self.pres.min(LET) } } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && us[i].sealed < 3 && !order.contains(&i) { order.push(i) } }
             self.pres = (self.pres * 1.3).min(30.)
         }
-        for k in [kept, held] { if let Some((n, old)) = k { if n < left { self.swap(us, old); left = n } } } if left == 0 { CUT.store(false, Relaxed) }
+        for k in [kept, held] { if let Some((n, old)) = k { if n < worth(left, us) { self.swap(us, old); left = n % UNLAID } } } if left == 0 { CUT.store(false, Relaxed) }
         left
     }
 }

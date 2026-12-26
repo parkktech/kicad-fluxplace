@@ -1739,7 +1739,7 @@ fn main() {
     let t0 = Instant::now();
     let q = load(&av[1]);
     let mut out = String::new();
-    let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= HEAVY_A).collect();
+    let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= opt("heavy", HEAVY_A)).collect();
     let asked: std::collections::BTreeSet<usize> = heavy.iter().copied().chain(q.back.iter().filter(|k| k.2 > 0.).map(|k| k.0)).collect();
     if asked.is_empty() || q.loops.is_empty() || !q.layers.iter().any(|l| l.kind == b'P') {
         let why = if q.loops.is_empty() { "the board has no outline" } else { "the board has no plane layer" };
