@@ -847,6 +847,7 @@ def command(board, out, cons):
         best = os.path.join(wd, "autoroute.sol")
         if r["status"] == "not clean" and os.path.exists(best):
             shutil.copy(best, stem + ".best.sol")
+            shutil.copy(os.path.join(wd, "autoroute.txt"), stem + ".best.txt")      # the pair `jam` works on
             print(f"route: not clean yet; what it reached is in {stem}.best.sol, [flow.autoroute] resume = goes on from there")
     rec = {"engine": r, "kicad": None}
     if os.path.exists(out):

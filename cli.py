@@ -4102,6 +4102,8 @@ def build_parser():
     pru.add_argument("--json", action="store_true", help="JSON output")
     pru.set_defaults(fn=cmd_rules)
 
+    from fluxplace import jam as JAM
+    JAM.add_parser(sub)
     prd = sub.add_parser("route-diagnose",
                          help="read-only: explain why nets stayed unrouted and "
                               "which parts to move (never edits the board)")
