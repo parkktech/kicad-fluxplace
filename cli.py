@@ -1710,8 +1710,15 @@ def cmd_fab_advise(a):
         print(FCM.format_text(FCM.common(names, layers=("F.Cu", "In2.Cu", "B.Cu")), names))
         if not a.board:
             return
+    if a.rules:
+        from fluxplace import dealbreaker as DB
+        fab = (C.load(a.constraints).get("fab") or {}) if a.constraints else {}
+        own = fab.get("profile") or ["pcbway-standard", "jlcpcb-standard"]
+        names = [x for x in (a.profiles or "").split(",") if x] or ([own] if isinstance(own, str) else own)
+        print(DB.maker_rules(names, a.layers or (FC.board_layer_count(a.board) if a.board else 4)))
+        return
     if not a.board:
-        raise SystemExit("fab-advise: give --board (or --list)")
+        raise SystemExit("fab-advise: give --board (or --list, or --rules)")
     cons = C.load(a.constraints) if a.constraints else {}
     facts, _stk = R.apply_constraint_stackup(R.facts_from_board(a.board), cons)
     for f_ in _stk:
@@ -1851,7 +1858,7 @@ def _review_gate(a, stage="review", hard=True):
         base_info = {"board": os.path.abspath(base), "sha256": R.file_sha(base)}
         print(f"baseline: {base} sha {base_info['sha256']}", flush=True)
     print(f"REVIEW ({stage}) — {board}")
-    n = R.summarize(findings, log=lambda m: print(m, flush=True))
+    n = R.summarize(findings, log=lambda m: print(m, flush=True), cons=C.load(getattr(a, "constraints", None)) if getattr(a, "constraints", None) else None)
     for l in R.knowledge_lines(findings, C.load(getattr(a, "constraints", None)), facts):
         print(l, flush=True)
     if getattr(a, "json", None) and stage == "review":
@@ -4028,6 +4035,8 @@ def build_parser():
     pfa.add_argument("--constraints", default=None, help="[fab] profile / [route] floors / [pairs] are read")
     pfa.add_argument("--profiles", default=None, help="comma list of <vendor>-<tier> the board must fit ALL of (default: [fab] profile list)")
     pfa.add_argument("--stackups", default=None, help="comma list of stackup templates (one per fab): one common 50/90/100 ohm geometry on all of them")
+    pfa.add_argument("--rules", action="store_true", help="what each maker can and cannot do, side by side, with the sources")
+    pfa.add_argument("--layers", type=int, default=None, help="copper layers for --rules (default: the board's, else 4)")
     pfa.add_argument("--list", action="store_true", help="list every known <vendor>-<tier> profile with its source")
     pfa.add_argument("--json", default=None, help="also write the result as JSON")
     pfa.set_defaults(fn=cmd_fab_advise)

@@ -270,11 +270,16 @@ def attempt(txt, sol, at, r, ways, out, cfg=None, log=None):
             g.writelines(ln for ln in f if not ln.startswith("TRACE "))
             for net, w, pts in _plan(m, sol, at, r, ways):
                 g.write(f"TRACE {net} {w:.4f} " + " ".join(f"{a} {x:.4f} {y:.4f}" for a, x, y in pts) + "\n")
+        if os.path.exists(sol + ".state"):                             # all but the drawn nets lie exactly as they did
+            with open(sol + ".state") as f, open(t + ".state", "w") as g:
+                g.writelines(ln for ln in f if not (ln.startswith("U ") and ln.split()[1] in ways))
         res = AR._run(AR.binary(), t, s, dict(cfg or {}, resume=1), None, log)
         found = look(txt, s)
         better = wrong(found) < before
         if better:
             shutil.copy(s, out)
+            if os.path.exists(s + ".state"):
+                shutil.copy(s + ".state", out + ".state")
     return {"before": before, "after": wrong(found), "kept": better, "left": found,
             "said": [n for n in res["notes"] if n.startswith(("planned", "sealed", "conflict"))]}
 

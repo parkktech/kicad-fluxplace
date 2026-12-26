@@ -7,7 +7,7 @@
       "retrieved": "2026-11-15",
       "features": {
         "impedance": {"layers": [4, 24], "tolerance": "+/-10%, 50 ohm and below +/-5 ohm", "source": "https://www.pcbway.com/capabilities.html (Advanced PCB table)", "price_step": "published only as an instant-quote option; price not published"},
-        "via_in_pad": {"source": "https://www.pcbway.com/pcb_prototype/PCB_Via_in_Pad.html", "price_step": "\"may be more expensive than traditional PTHs\" (resin filled + electroplated cap); no dimension limits given"},
+        "via_in_pad": {"source": "https://www.pcbway.com/orderonline.aspx", "price_step": "offered under Additional Options (\"All vias filled with resin and capped\", \"Via in pad\"); \"We may add extra cost for these special options which will be confirmed after review\"", "retrieved": "2026-12-25"},
         "blind_buried": {"source": "https://www.pcbway.com/pcb_prototype/Blind_vias_and_Buried_Vias.html", "price_step": "\"can significantly increase the cost of the circuit board\"; IPC advice: via dia not above 6 mil (150 um)"},
         "back_drill": {"source": "https://www.pcbway.com/pcb_prototype/PCB_Backdrill.html", "price_step": "special process; price not published"},
         "heavy_copper": {"above_oz": 4, "source": "https://www.pcbway.com/capabilities.html", "price_step": "Advanced table: 0.5-4 oz normal, 4-6 oz medium difficulty, >6 oz high difficulty"},
@@ -40,16 +40,36 @@
           "retrieved": "2026-11-15",
           "price_step": "Standard table: holes \"smaller than 0.2mm will be subject to extra charges\"; Advanced table: drill <0.2 mm aspect ratio >=10 is medium difficulty",
           "inherits": "standard",
-          "override": {"drill_min": 0.15, "via_annular_min": 0.127}
+          "override": {
+            "drill_min": 0.15,
+            "via_annular_min": 0.127
+          }
         }
-      }
+      },
+      "rules": [
+        {"kind": "limit", "rule": "unplated hole to track, via to track", "value": "not published; hole to inner copper is the figure used", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "mask bridge, green", "value": "0.10 in the table, 0.19 on the mask page: the pages disagree", "source": "https://www.pcbway.com/capabilities.html ; https://www.pcbway.com/pcb_prototype/PCB_Solder_mask.html", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "ring of a via", "value": "0.127 (5 mil) normal process; the headline table says 0.15", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "hole depth to width", "value": "8 to 1 normal, 10 to 1 medium", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "outline", "value": "+/-0.2 routed", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "plated hole", "value": "+/-0.08", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "copper", "rule": "inner copper on the order form", "value": "1 oz and more; 0.5 oz only in the advanced table", "source": "https://www.pcbway.com/orderonline.aspx ; https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "cost", "rule": "hole under 0.2", "value": "costs more", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "filled vias", "rule": "filled and capped", "value": "ordered under Additional Options, all vias or via in pad; extra cost, told after their review", "source": "https://www.pcbway.com/orderonline.aspx", "retrieved": "2026-12-25"},
+        {"kind": "filled vias", "rule": "hole", "value": "plugging listed for 0.2 to 0.7; no figure of its own for via in pad", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "test", "rule": "bare board", "value": "flying probe and optical inspection free", "source": "https://www.pcbway.com/capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "test", "rule": "what it finds", "value": "opens, shorts, resistance, capacitance", "source": "https://www.pcbway.com/pcb_prototype/Electronic_test___probe_test.html", "retrieved": "2026-12-25"},
+        {"kind": "assembly", "rule": "parts", "value": "pin pitch 0.25, BGA pitch 0.3, 01005, both sides", "source": "https://www.pcbway.com/assembly-capabilities.html", "retrieved": "2026-12-25"},
+        {"kind": "assembly", "rule": "panel", "value": "50 x 50 to 330 x 530; 3 fiducials 1.0 with 1.7 opening", "source": "https://www.pcbway.com/pcb_prototype/Panel_Requirements_for_Assembly.html", "retrieved": "2026-12-25"},
+        {"kind": "not published", "rule": "spacing between parts, bow and twist", "value": "ask before ordering", "source": "https://www.pcbway.com/assembly-capabilities.html", "retrieved": "2026-12-25"}
+      ]
     },
     "jlcpcb": {
       "source": "https://jlcpcb.com/capabilities/pcb-capabilities",
       "retrieved": "2026-11-15",
       "features": {
         "impedance": {"layers": [4, 32], "tolerance": "+/-10% standard (+/-5 ohm below 50 ohm); +/-5% on special request", "source": "https://jlcpcb.com/capabilities/pcb-capabilities ; https://jlcpcb.com/help/article/hdi-pcb-capabilities-faq", "price_step": "\"tight impedance control\" listed among options that \"may increase both cost and production time\"; price not published"},
-        "via_in_pad": {"source": "https://jlcpcb.com/help/article/pcb-via-covering", "price_step": "epoxy/copper-filled and capped 0.15-0.55 mm; \"default for 6-layer and above\"; via-covering page: \"Complex process, high cost\" (page also says free for 6+ layers - conflict, unverified)"},
+        "via_in_pad": {"source": "https://jlcpcb.com/capabilities/pcb-capabilities ; https://jlcpcb.com/help/article/pcb-via-covering", "price_step": "filled and capped holes 0.15 to 0.5 mm; default and free of charge for 6 layers and up", "retrieved": "2026-12-25"},
         "blind_buried": {"source": "https://jlcpcb.com/help/article/hdi-pcb-capabilities-faq", "price_step": "\"blind/buried vias, HDI (laser vias), heavy copper (up to 3oz)\" \"may increase both cost and production time\""},
         "heavy_copper": {"above_oz": 2, "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "price_step": "multilayer outer copper offered 1 / 2 oz only"},
         "surface_finish": {"source": "https://jlcpcb.com/capabilities/pcb-capabilities ; https://jlcpcb.com/help/article/jlcpcb-surface-finish", "retrieved": "2026-11-15", "offered": ["ENIG (1 or 2 uin gold)", "OSP"], "price_step": "HASL is NOT offered on FR-4 boards of 6 or more layers; ENIG carries a per-area surcharge (amount not published); OSP no extra charge"},
@@ -79,7 +99,11 @@
           "retrieved": "2026-11-15",
           "price_step": "\"0.1mm or 0.15mm hole size with any size via diameter ... will cost more.\"",
           "inherits": "standard",
-          "override": {"drill_min": 0.15, "via_dia_min": 0.25, "via_annular_min": 0.05}
+          "override": {
+            "drill_min": 0.15,
+            "via_dia_min": 0.25,
+            "via_annular_min": 0.05
+          }
         },
         "extreme-trace": {
           "rank": 30,
@@ -88,10 +112,36 @@
           "retrieved": "2026-11-15",
           "price_step": "\"In tight spaces, we support an extreme line width/spacing of 2.7/2.7 mil, but this will increase difficulty and cost.\"",
           "inherits": "fine-drill",
-          "override": {"track_min": 0.0686, "space_min": 0.0686},
+          "override": {
+            "track_min": 0.0686,
+            "space_min": 0.0686
+          },
           "unverified": ["extreme track/space is from the HDI FAQ and not confirmed for plain multilayer"]
         }
-      }
+      },
+      "rules": [
+        {"kind": "limit", "rule": "via hole to track", "value": "0.2", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "plated part hole to track", "value": "0.28, 0.35 recommended", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "unplated hole", "value": "0.5 or more; 0.2 to track", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "pad to track, 1 oz", "value": "0.1; 0.09 locally at BGA pads", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "SMD pad to SMD pad, other net", "value": "0.15", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "mask opening to the next track", "value": "0.09", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "copper to a V-cut edge", "value": "0.4", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "plated slot, multilayer", "value": "0.35 wide, twice as long", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "castellated hole", "value": "0.5 hole, 1.0 to the edge corner, 0.5 between holes, board 0.6 thick", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "limit", "rule": "mask bridge, black or white", "value": "0.13; any colour at 2 oz 0.20", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "outline", "value": "+/-0.2 routed, +/-0.1 high precision", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "hole position", "value": "+/-0.075", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "track width", "value": "+/-20 %", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "tolerance", "rule": "thickness", "value": "+/-10 % from 1.0 mm on", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "cost", "rule": "via pad under 0.45 with a 0.2 or 0.25 hole, or a hole under 0.2", "value": "costs more", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "filled vias", "rule": "filled and capped", "value": "hole 0.15 to 0.5; default and free from 6 layers on", "source": "https://jlcpcb.com/capabilities/pcb-capabilities ; https://jlcpcb.com/help/article/pcb-via-covering", "retrieved": "2026-12-25"},
+        {"kind": "filled vias", "rule": "distance to an ordinary plated or unplated hole", "value": "over 0.45 (page of 2022)", "source": "https://jlcpcb.com/blog/Free-Via-in-Pad-on-6-20-Layer-PCBs-with-POFV", "retrieved": "2026-12-25"},
+        {"kind": "finish", "rule": "6 layers and more", "value": "ENIG or OSP, no HASL", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "assembly", "rule": "standard assembly", "value": "pin pitch 0.35, BGA pitch 0.3, 01005, both sides, rails and fiducials needed", "source": "https://jlcpcb.com/capabilities/pcb-assembly-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "assembly", "rule": "economic assembly", "value": "pin pitch 0.4, BGA pitch 0.5, 0402, one side", "source": "https://jlcpcb.com/capabilities/pcb-assembly-capabilities", "retrieved": "2026-12-25"},
+        {"kind": "not published", "rule": "electrical test of the bare board, bow and twist, spacing between parts", "value": "ask before ordering", "source": "https://jlcpcb.com/capabilities/pcb-capabilities", "retrieved": "2026-12-25"}
+      ]
     }
   }
 }

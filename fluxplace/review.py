@@ -100,6 +100,7 @@ import re
 from . import bomopt as BO
 from . import modelpaths as MP
 from . import constraints as C
+from . import dealbreaker as DB
 from . import graph as G
 from . import si as SI
 from . import stackup as ST
@@ -2521,6 +2522,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_pads(facts)
     out += check_via_types(facts, cons)
     out += check_fab_capability(facts, cons)
+    out += DB.check_via_in_pad(facts, cons)
     out += check_acid_traps(facts, cons)
     out += check_slivers(facts, cons)
     out += check_models(facts, bundled=(stage == "deliver"))   # deliver bundles every model into the delivery's lib/3dmodels
@@ -2648,7 +2650,7 @@ def knowledge_lines(findings, cons=None, facts=None, per_code=3):
     return out
 
 
-def summarize(findings, log=print):
+def summarize(findings, log=print, cons=None):
     n = {FAIL: 0, WARN: 0, INFO: 0}
     inh = {FAIL: 0, WARN: 0, INFO: 0}
     for f in findings:
@@ -2657,6 +2659,8 @@ def summarize(findings, log=print):
         log(f"  {f['level']:4s} {'INHERITED ' if old else ''}{f['code']:28s} {f['msg']}")
     from . import secondlook as SL
     for line in SL.section(findings):
+        log(line)
+    for line in DB.lines(findings, cons):
         log(line)
     log(f"review: {n[FAIL]} FAIL, {n[WARN]} WARN, {n[INFO]} INFO")
     if any(f.get("baseline") for f in findings):
@@ -3030,6 +3034,7 @@ def _facts_swig(board_path, mpn_map=None, plane_track_max_mm=200.0):
         "mpn_map_path": path,
         "dup_bare_pads": sorted(dup_bare),
         "vias": vias,
+        "via_in_pad": [{k: x for k, x in v.items() if k != "via"} for v in DB.vias_in_pads(board)],
         "via_type_counts": dict(via_type_counts),
         "track_geom": track_geom,
         "track_segs": track_segs,

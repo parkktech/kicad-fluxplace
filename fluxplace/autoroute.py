@@ -20,6 +20,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] share_supply_layers = true      a layer the supply plan uses stays open to tracks round the plan's copper
   [flow.autoroute] starts = 3                 so many searches side by side, each with a seed of its own; the first clean one is taken
   [flow.autoroute] resume = "FILE.sol"        go on from what an earlier run reached; `route` leaves OUT.best.sol when it ends unclean
+  [flow.autoroute] via_in_pad = ["U1.C*"]     pads (REF.PAD) that may hold a via of their net, where no other way is left. The makers must fill
+                                              and cap them: only with [fab] filled_vias = true, and they are marked so on the board
   [flow.autoroute] loosen = true              pairs an earlier stage laid lead the search but may move; the pair check judges them again
   [[flow.autoroute.fill]] net / layers / rect / clearance_mm      a supply that fills what the tracks leave free of a signal layer
   [flow.autoroute] supply_from_a = 1.5        a pour supply of this current or more is planned
@@ -38,6 +40,7 @@ loop, or one narrower than its net's class asks for now, only leads.  `planned N
 them nothing changes.
 """
 import collections
+import fnmatch
 import hashlib
 import math
 import os
@@ -337,6 +340,9 @@ def export(board, txt, cons, traces=None):
         if (mm_even := _uneven_mm(cons, n)) is not None:
             lines.append(f"EVEN {word[n]} {mm_even:.3f}")
     big_min, first = 2 * vd, len(lines)
+    inpad = (((cons or {}).get("flow") or {}).get("autoroute") or {}).get("via_in_pad") or []
+    if inpad and not ((cons or {}).get("fab") or {}).get("filled_vias"):
+        raise ValueError("[flow.autoroute] via_in_pad needs [fab] filled_vias = true: a hole in a solder pad has to be filled and capped by the maker")
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
         hole = [mm(v) for v in (p.GetDrillSize().x, p.GetDrillSize().y)]
@@ -352,6 +358,7 @@ def export(board, txt, cons, traces=None):
             p.TransformShapeToPolygon(ps, l, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
             pts = ring(ps.Outline(0))
         big = not max(hole) and f.GetPadCount() >= 5 and min(p.GetSize(ids[0] if mask & 1 else ids[-1])) >= big_min
+        big |= not max(hole) and any(fnmatch.fnmatch(f"{f.GetReference()}.{p.GetNumber()}", q) for q in inpad)
         lines.append(f"PAD {f.GetReference().replace(' ', '_') or '?'} {(p.GetNumber() or '_').replace(' ', '_')} {name(p.GetNetname())} {mask} "
                      f"{max(hole):.3f} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts) + _spoke(pcbnew, f, p, npth))
     for z in list(b.Zones()) + [z for f in b.GetFootprints() for z in f.Zones()]:
@@ -495,6 +502,8 @@ def _starts(exe, txt, sol, cfg, budget_s, log):
             if clean(r):
                 end.set()
     os.replace(f"{sol}.{best[1]}", sol)
+    if os.path.exists(f"{sol}.{best[1]}.state"):
+        os.replace(f"{sol}.{best[1]}.state", sol + ".state")
     return best[2]
 
 
@@ -537,7 +546,7 @@ def _run(exe, txt, sol, cfg, budget_s, log, end=None):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned"):
+        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned", "state:"):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -572,7 +581,7 @@ def _spoke(pcbnew, f, p, npth):
     return f" {-(p.GetOrientation().AsDegrees() + p.GetThermalSpokeAngleDegrees()) % 90:.2f}"
 
 
-def apply(board, sol, out, keep=()):
+def apply(board, sol, out, keep=(), filled=False):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas."""
     import pcbnew
@@ -626,6 +635,9 @@ def apply(board, sol, out, keep=()):
                 z.Outline().Append(V(x, y))
             b.Add(z)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    if filled:
+        from . import dealbreaker as DB
+        n["filled"] = DB.mark_filled(b)
     b.Save(out)
     return n
 
@@ -795,6 +807,8 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         import pcbnew
         real = {w: n for n, w in words(str(k) for k in pcbnew.LoadBoard(base).GetNetsByName().keys() if str(k)).items()}
         traces = _resumed(cfg["resume"], real)
+        if os.path.exists(cfg["resume"] + ".state"):                   # every net exactly as it lay; the drawn ways serve where it does not fit
+            shutil.copy(cfg["resume"] + ".state", txt + ".state")
     r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
@@ -825,7 +839,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     _fill_output(txt, sol, cons, r["word"])
     if plan:
         _supply_output(txt, sol, plan)
-    done = dict(s, **apply(base, sol, out, r["kept"]), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    done = dict(s, **apply(base, sol, out, r["kept"], bool((cons.get("fab") or {}).get("filled_vias"))), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
     return _supply_verdict(done, out, cons, work, plan) if plan else done
 
 
@@ -847,6 +861,8 @@ def command(board, out, cons):
         best = os.path.join(wd, "autoroute.sol")
         if r["status"] == "not clean" and os.path.exists(best):
             shutil.copy(best, stem + ".best.sol")
+            if os.path.exists(best + ".state"):
+                shutil.copy(best + ".state", stem + ".best.sol.state")
             shutil.copy(os.path.join(wd, "autoroute.txt"), stem + ".best.txt")      # the pair `jam` works on
             print(f"route: not clean yet; what it reached is in {stem}.best.sol, [flow.autoroute] resume = goes on from there")
     rec = {"engine": r, "kicad": None}
@@ -873,5 +889,10 @@ def command(board, out, cons):
         print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
+    left = [n for n in r.get("notes") or [] if n.startswith(("conflict ", "sealed ", "open "))]
+    if left:
+        print("route: IT WILL NOT WORK AS DRAWN: these connections touch another one, or have no way (`jam show` draws the place):")
+        for ln in left[:20]:
+            print("  " + ln)
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1

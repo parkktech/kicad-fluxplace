@@ -159,3 +159,7 @@ the pins of dense parts down, layer by layer. No fab's numbers are built in. Wit
 
 `review --json X.json` also writes `X.provenance.json`: the fluxplace revision, the KiCad version, the sha256 of every input and the seed. `parts`,
 `bom-opt` and `plan-compare` hold the same record inside their JSON; `pipeline` keeps one per stage in `<workdir>/provenance.json`.
+
+**Deal breakers.** A review ends with every FAIL in one of three groups (`fluxplace/dealbreaker.py`): THE MAKER CANNOT BUILD IT, IT WILL
+NOT WORK AS DRAWN, and NOT SHOWN YET (a part, a paper or a setting without an answer). It names the makers whose limits were used, or
+says that none is named. Matters of degree are not deal breakers; they stand in "Worth a second look".

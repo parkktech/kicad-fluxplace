@@ -1847,4 +1847,12 @@ def test_a_run_goes_on_from_what_an_earlier_one_reached(tmp_path):
     (tmp_path / "one").mkdir(); (tmp_path / "two").mkdir()                                                            # noqa: E702
     assert AR.repair(b, str(tmp_path / "o.kicad_pcb"), cons(), str(tmp_path / "one"))["status"] == "ran"
     r = AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(resume=str(tmp_path / "one" / "autoroute.sol")), str(tmp_path / "two"))
-    assert r["status"] == "ran" and any(re.match(r"planned 4 nets: 4 laid as planned", s) for s in r["notes"]), r["notes"]
+    assert r["status"] == "ran" and any(re.match(r"state: (\d+) of \1 units as they lay", s) for s in r["notes"]), r["notes"]
+
+
+def test_two_nets_do_not_add_up_to_a_third():
+    """Ground 131 with nets 130 and 132 on one spot: the plain sum said "twice ground", and a ground via was set on two tracks."""
+    with open(os.path.join(os.path.dirname(AR.__file__), "native", "autoroute.rs")) as f:
+        assert "wrapping_mul(2 * id + 1).wrapping_mul(0x9e3b) & 0x1ffff" in f.read()
+    tag = [(i * (2 * i + 1) * 0x9e3b) & 0x1ffff for i in range(1, 1001)]
+    assert len(set(tag)) == len(tag) and all(tag[i - 1] + tag[i + 1] != 2 * tag[i] for i in range(1, 999))

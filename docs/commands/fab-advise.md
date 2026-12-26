@@ -31,3 +31,11 @@ they match (`matches`, `common_with`).
 Power: `[power."NET"]` (`max_current_ma | load_a | current_a`, `max_v`, `pour`, `temp_rise_c`) is sized by `fluxplace/power.py`
 (IPC-2221 width by layer weight, via ampacity, IPC-2221B spacing, pour-over-2-mm policy; `[env] trace_rise_c`, default 10 C).
 Review: `POWER_WIDTH`, `POWER_VIAS` (FAIL), `POWER_CURRENT_UNKNOWN` (WARN, lists rails with no current).
+
+**What each maker can and cannot do.** `fab-advise --rules [--layers 6] [--profiles a,b]` prints the published limits of the makers side
+by side with the strictest, then every other rule on file (`rules` in `fab_capabilities.json`): tolerances, filled vias, test, assembly,
+cost steps, and what a maker does not publish. Each carries its page and the day it was read.
+
+**Filled vias.** `[fab] filled_vias = true` says that vias in solder pads are ordered filled with resin and capped. Only then does
+`[flow.autoroute] via_in_pad = ["U1.C*"]` let the router put a via of the net into those pads; `route` marks each such via filled and
+capped on the board, and review lists them (`VIA_IN_PAD_ORDER`). Without it a via hole in a solder pad is a FAIL (`VIA_IN_PAD`).
