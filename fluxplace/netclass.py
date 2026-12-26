@@ -114,6 +114,7 @@ def is_slow(net):
         return "analog audio"
     return ""
 RAIL_PADS = 8
+POWER_PAD_MM2 = 2.0  # a pad this large is there for current or heat (a 1206 or a power tab), not for a logic pin or a 0603
 _RF_TOK = {"RF", "RFIN", "RFOUT", "COAX", "UFL", "LNA", "ANTENNA"}
 _CLK = re.compile(r"(^|_)(X?TAL\d?|CLK|MCLK|REFCLK|OSC\d?|XO\d?|XIN|XOUT)(_|$|\d)", re.I)
 _SWNAME = re.compile(r"(^|_)(SW|LX|PHASE|SWITCH)\d?($|_)", re.I)
@@ -205,6 +206,24 @@ def _pairs(names, cons):
     return out
 
 
+def _carries_power(net, ps, parts):
+    """Does a net of many pads carry current?  A supply-like name, two capacitors to ground, a coil or ferrite, or one pad of power size
+    (POWER_PAD_MM2; connectors and test points do not count, their pads are large on every net).  Without any of these it is a reset, a
+    shared clock, an enable: a logic line that fans out, which a trace serves and no plane or via at each pin."""
+    if _RAILNAME.search(net):
+        return True
+    caps = set()
+    for p in ps:
+        ref, part = p["ref"], parts[p["ref"]]
+        if re.match(r"^(L|FB)\d", ref):
+            return True
+        if ref.startswith("C") and any(q["net"] != net and is_ground(q["net"] or "") for q in part["pads"]):
+            caps.add(ref)
+        if not re.match(r"^(TP|J|P|CN|X|H|MH)\d", ref) and p.get("w", 0) * p.get("h", 0) >= POWER_PAD_MM2:
+            return True
+    return len(caps) >= 2
+
+
 def classify(B, cons=None, spec=None):
     """{net: {class, weight, budget, reason, partner, pads}} for nets with >= 2 pads."""
     cons = cons or {}
@@ -253,8 +272,10 @@ def classify(B, cons=None, spec=None):
                     sw = True
             if sw:
                 cls, why = "switch_node", "regulator SW pin to inductor"
-            elif len(ps) >= RAIL_PADS:
+            elif len(ps) >= RAIL_PADS and _carries_power(net, ps, parts):
                 cls, why = "rail", f"{len(ps)} pads"
+            elif len(ps) >= RAIL_PADS:
+                cls, why = "slow", f"{len(ps)} pads, logic fan-out"
             elif _CLK.search(net) or (len(ps) <= 4 and any(re.match(r"^(Y|X|XO|OSC)\d", r) for r in refs)):
                 cls = "clock"
                 why = "crystal/oscillator" if any(re.match(r"^(Y|X|XO|OSC)\d", r) for r in refs) \

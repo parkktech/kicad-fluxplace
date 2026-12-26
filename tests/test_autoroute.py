@@ -388,7 +388,7 @@ def test_areas_on_a_plane_layer_that_would_be_lost_are_refused(tmp_path):
 @needs_rust
 @needs_cli
 def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
-    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    b, one, two = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
     assert AR.command(b, one, cons()) == 0 and "the board was routed" not in capsys.readouterr().out
     assert AR.command(one, two, cons()) == 0                           # as good as it gets already
     rec = json.load(open(tmp_path / "two.route.json"))
@@ -484,8 +484,13 @@ def test_the_bar_of_a_net_tie_belongs_to_its_two_nets(tmp_path):
 
 @needs_rust
 @needs_cli
-def test_the_route_command_lays_the_board_and_lets_kicad_judge(tmp_path):
+def test_the_route_command_lays_the_board_and_lets_kicad_judge(tmp_path, capsys):
     b, out = crossing(tmp_path), str(tmp_path / "laid.kicad_pcb")
+    if os.path.exists(b[:-len("kicad_pcb")] + "kicad_pro"):
+        os.remove(b[:-len("kicad_pcb")] + "kicad_pro")
+    assert AR.command(b, out, cons()) == 1 and not os.path.exists(out)             # no project file: its rules are not known
+    assert "no project file" in capsys.readouterr().out
+    rules(b)
     assert AR.command(b, out, cons()) == 0
     rec = json.load(open(tmp_path / "laid.route.json"))
     assert rec["engine"]["status"] == "ran" and rec["kicad"]["unconnected"] == 0 and not rec["kicad"]["error"]
@@ -504,7 +509,7 @@ def test_the_count_form_of_signal_layers(tmp_path):
 @needs_rust
 @needs_cli
 def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
-    b, one, two = crossing(tmp_path), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    b, one, two = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
     assert AR.command(b, one, cons()) == 0
     t = open(one).read()
     w = re.search(r"\(width (0\.[12]\d*)\)", t[t.index("(segment"):]).group(1)
@@ -514,7 +519,7 @@ def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
     got = AR.widths(pcbnew.LoadBoard(out))
     assert r["status"] == "ran" and all(v["usual"] == pytest.approx(0.45) for v in got.values()), got
     thin = str(tmp_path / "thin.kicad_pcb")
-    open(thin, "w").write(t)
+    open(rules(thin), "w").write(t)
     assert "thinner" in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0})
 
 
@@ -544,6 +549,12 @@ def test_the_best_of_several_tries_stays(tmp_path, monkeypatch):
     assert r["seed"] == 2 and r["tries"] == [9, 5, 2] and " 5 0 " in open(sol).read() and sorted(ran) == [1, 2, 3]
     ran.clear()
     assert "tries" not in AR.solve(str(txt), sol, {"seed": 1}) and ran == [1]
+    ran.clear()
+    made[None] = made[1]
+    txt.write_text("RULE 0.1 0\n" + "PAD U1 1 A 1 0 0 0 0\n" * AR.LARGE)    # a large board gets one try with every processor
+    got = []
+    monkeypatch.setattr(AR, "_run", lambda exe, txt, sol, cfg, budget_s, log: got.append(cfg["threads"]) or fake(exe, txt, sol, cfg, budget_s, log))
+    assert "tries" not in AR.solve(str(txt), sol, {}) and ran == [None] and got == [7]
 
 
 @needs_rust
@@ -1191,3 +1202,12 @@ def test_pairs_carry_their_return_distance_into_the_engine(tmp_path):
     b = rules(make(tmp_path, PG.two("R1", 3, 2, "D+", "D-") + PG.two("R2", 10, 8, "D+", "D-") + PG.two("R3", 3, 8, "A", "A"), (14, 10), layers=2))
     rows = {w[1]: w for w in lines(b, tmp_path, dict(cons(), review={"return_via_mm": 1.5}), "NET")[1]}
     assert float(rows["D+"][8]) == float(rows["D-"][8]) == 1.5 and float(rows["A"][8]) == 0
+
+
+def test_loads_that_add_up_to_more_than_their_supply_are_named():
+    c = {"power": {"VA": {"max_current_ma": 3000, "source": "U1"}, "VB": {"max_current_ma": 3000}},
+         "dcdrop": [{"net": "VA", "from": "U1.1", "to": ["L1.1"], "current_a": 3.0},         # the source's own coil: the whole current, no load
+                    {"net": "VA", "from": "U1.1", "to": ["U2.1"], "current_a": 2.0}, {"net": "VA", "from": "U1.1", "to": ["U3.1", "U4.1"], "current_a": 1.2},
+                    {"net": "VB", "from": "U1.2", "to": ["U5.1"], "current_a": 3.0}]}
+    assert PW.overcommitted(c) == [("VA", 3.0, pytest.approx(3.2))]
+    assert [f["value"] for f in PW.check({}, c) if f["code"] == "POWER_OVERCOMMIT"] == [0.2]

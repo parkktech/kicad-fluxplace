@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.33.1 - 2026-12-26
+
+- `route --out` refuses a board without its project file (`.kicad_pro`): its widths, clearances and vias are in there, and KiCad's own defaults were used
+  without a word.
+- The whole-board router names the nets and pads that are shut in every five rounds, not only at the end.
+- A net of eight pads or more is a supply only with a supply-like name, two capacitors to ground, a coil or a pad of power size. Resets, enables and
+  shared clocks were asked for a way to a plane at each pin, and the board was refused.
+- Boards of 4,000 pads and more get one try with all processors instead of three tries that share them.
+- The AI finish has five more rules, from a board finished by hand: joining a track along its length, split supply copper, who leaves a bundle first, long doglegs, feeds that double back.
+- The router prints a line at least every 10 seconds or at the next round, with the time left.
+- Power check: loads in `[[dcdrop]]` that add up to more than `[power]` gives their net are a warning, POWER_OVERCOMMIT.
+
 ## 0.33.0 - 2026-12-26
 
 - `route --out` on a board that is routed already keeps the better routing: the new one is taken only when KiCad finds no more opens and no new

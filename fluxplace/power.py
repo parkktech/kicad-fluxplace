@@ -563,6 +563,25 @@ def _rail_sources(cons, net, tot):
     return srcs, src, drows
 
 
+def overcommitted(cons):
+    """[(net, amps [power] gives it, amps its [[dcdrop]] loads add up to)] for the nets whose loads ask for more than there is.  The row of the
+    source's own series element carries the whole current and is no load."""
+    out = []
+    for net, p in sorted(((cons or {}).get("power") or {}).items()):
+        have = current_a(p) if isinstance(p, dict) else None
+        if not have:
+            continue
+        asked = 0.0
+        srcs, _, rows = _rail_sources(cons, net, have)
+        for d in rows:
+            to = d["to"] if isinstance(d.get("to"), list) else [d.get("to")]
+            if d.get("current_a") and not (len(to) == 1 and str(to[0]).split(".")[0] in srcs):
+                asked += float(d["current_a"])
+        if asked > have * 1.001:
+            out.append((net, have, asked))
+    return out
+
+
 def unknown_loads(board, cons, layers=None):
     """Kickoff check: {rail net: [refs]} of the loads on each [power] rail with a current figure whose draw is not known
     (`_pad_amps` has no figure: no [[dcdrop]] row, not a capacitor / gate / resistor / the source). The route-stage run current
@@ -837,6 +856,10 @@ def check(facts, cons, dc=None, board=None, detail=None):
             out.append({"level": "FAIL", "code": "POWER_VIAS", "refs": [net], "value": nvn - nv,
                         "msg": f"{net}: {nv} via(s) carry {r['current_a']:g} A, needs {nvn} x {r['via_drill_mm']:g} mm "
                                f"({r['via_amps']:g} A each, dT {r['rise_c']:g} C)"})
+    for net, have, asked in overcommitted(cons):
+        out.append({"level": "WARN", "code": "POWER_OVERCOMMIT", "refs": [net], "value": round(asked - have, 3),
+                    "msg": f"{net}: its loads in [[dcdrop]] add up to {asked:.2f} A, [power] gives it {have:.2f} A: raise the supply, correct a load, "
+                           "or say that they do not run together"})
     unk = unknown_rails(cons, facts.get("net_pads"))
     if unk:
         out.append({"level": "WARN", "code": "POWER_CURRENT_UNKNOWN", "refs": [n for n, _v, _w in unk],

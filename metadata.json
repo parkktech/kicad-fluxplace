@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.33.1",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "A board without its project file is refused instead of routed with default rules; nets that are shut in are named during the run; loads that exceed their supply are a warning."
+    },
+    {
       "version": "0.33.0",
       "status": "development",
       "kicad_version": "10.0",

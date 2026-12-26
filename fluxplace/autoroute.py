@@ -452,6 +452,7 @@ FINEST_MM = 0.05
 
 
 TRIES = 3
+LARGE = 4000                  # pads from which one try gets all processors: side by side none of them would come to an end
 
 
 def measure(rows):
@@ -504,13 +505,18 @@ def drawn_on(board):
 def solve(txt, sol, cfg, budget_s=None, log=None):
     """Run the engine. -> the numbers of its result line as a dict, or None without a compiler.
     The order in which nets start is drawn by lot, and the lot decides much of how neat a board gets: without a `seed` of its own several
-    tries run side by side, one per processor that is free (TRIES at most, one is left to the machine), and the best stays.
+    tries run side by side, one per processor that is free (TRIES at most, one is left to the machine), and the best stays.  A LARGE board gets one try with all of them.
     Pins that fall between the grid points (`blind`) ask for a finer grid: half the step is tried and the better result stays."""
     exe = binary()
     if not exe:
         return None
     bad = lambda r: (r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"], r["open"])     # noqa: E731
-    n = 1 if cfg.get("seed") else max(1, min(TRIES, len(os.sched_getaffinity(0)) - 1 if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2) - 1))
+    cpus = max(1, (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2) - 1)
+    with open(txt) as f:
+        large = sum(ln.startswith("PAD ") and ln[4] != "@" for ln in f) >= LARGE
+    if large:
+        cfg = dict(cfg, threads=cfg.get("threads") or cpus)
+    n = 1 if cfg.get("seed") or large else min(TRIES, cpus)
     if n == 1:
         best = _run(exe, txt, sol, cfg, budget_s, log)
     else:
@@ -765,6 +771,10 @@ def command(board, out, cons):
         return 1
     if os.path.exists(out):                                            # an older result must not pass for this one
         os.remove(out)
+    if not os.path.exists(os.path.splitext(board)[0] + ".kicad_pro"):
+        print(f"route: {os.path.basename(board)} has no project file (.kicad_pro) beside it. The widths, clearances and vias of a board are in that file; "
+              "without it KiCad's own defaults would be used. Copy it, and the .kicad_dru, beside the board")
+        return 1
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
         before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))

@@ -57,3 +57,17 @@ def test_mst_and_budget():
     assert abs(NC.mst_length([(0, 0), (3, 0), (3, 4)]) - 7) < 1e-9
     assert NC.effective_budget({"budget": 10, "pads": 4}) == 20
     assert NC.effective_budget({"budget": None, "pads": 4}) is None
+
+
+def test_a_logic_line_of_many_pads_is_no_supply(tmp_path):
+    b = ""
+    for i in range(9):
+        b += g.two(f"R{10+i}", 5 + 3 * i, 20, "LOAD_N", "a%d" % i) + g.two(f"R{30+i}", 5 + 3 * i, 30, "LAMP1", "b%d" % i)
+        b += g.two(f"R{50+i}", 5 + 3 * i, 40, "MID2", "c%d" % i)
+    b += g.two("C1", 40, 40, "MID2", "GND") + g.two("C2", 45, 40, "MID2", "GND") + g.two("C3", 40, 20, "LOAD_N", "GND")
+    path = g.board(tmp_path, b)
+    B = RD.load(path)
+    next(p for p in B["parts"]["R30"]["pads"] if p["net"] == "LAMP1").update(w=3.0, h=4.0)      # the tab of the transistor that drives it
+    c = NC.classify(B)
+    assert c["LOAD_N"]["class"] == "slow" and c["LOAD_N"]["budget"] is None and c["LOAD_N"]["weight"] > 0
+    assert c["LAMP1"]["class"] == "rail" and c["MID2"]["class"] == "rail"
