@@ -576,6 +576,30 @@ def engine(tmp_path, text, seconds=900, log=None, threads=1):
     return r, w, collections.Counter(ln.split()[1] for ln in open(sol) if ln.startswith("VIA "))
 
 
+@needs_rust
+def test_filled_holes_let_a_shut_in_pad_leave_through_the_board(tmp_path):
+    """Two pads walled in on the front, everything of net W: the only way out is a via in the pad itself.  With open holes the
+    net stays open; the row INPAD (`[route] via_in_pad = true`, holes filled and capped) allows it, the hole wholly inside the pad.
+    A pad too small to hold the hole gets none."""
+    def box(ref, x, y, size):
+        w, g = 0.5, size / 2 + 0.2
+        return [f"PAD {ref} {i} W 1 0 0 {a} {b} {rect(a, b, c, d)}" for i, (a, b, c, d) in enumerate(
+            [(x, y - g - w / 2, 2 * g + 2 * w, w), (x, y + g + w / 2, 2 * g + 2 * w, w), (x - g - w / 2, y, w, 2 * g), (x + g + w / 2, y, w, 2 * g)], 1)]
+
+    def run(size, *more):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", *more, "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+        t += ["NET A S 0.2 0.13 0 - 0", "NET W S 0.2 0.13 0 - 0"]
+        t += [f"PAD {r} 1 A 1 0 0 {x} 10 {rect(x, 10, size, size)}" for r, x in (("R1", 8), ("R2", 22))]
+        r, _, _ = engine(tmp_path, "\n".join(t + box("F1", 8, 10, size) + box("F2", 22, 10, size)) + "\n")
+        return r, [tuple(map(float, ln.split()[2:4])) for ln in open(tmp_path / "h.sol") if ln.startswith("VIA A ")]
+
+    assert not run(1.0)[1]
+    r, vias = run(1.0, "INPAD")
+    assert len(vias) == 2 and r["conflicts"] == r["rule_errors"] == 0
+    assert all(min(max(abs(x - p), abs(y - 10)) for p in (8, 22)) <= 0.5 - 0.1 for x, y in vias)
+    assert not run(0.25, "INPAD")[1]
+
+
 TWO = [("Q1", 6, 8, 4, 3, "VP"), ("Q2", 34, 8, 4, 3, "VP")]
 
 
@@ -1391,6 +1415,19 @@ def dense(n, size, seed, apart=()):
     net = lambda k: f"N{k // 2}" + "b" * (k % 2 and k // 2 in apart)                              # noqa: E731
     nets = {net(k): (0.2, 0.2, 0) for k in range(2 * n)}
     return two((size, size), nets, [(f"R{k}", net(k), *seats[k], 0.8, 0.8) for k in range(2 * n)]), seats
+
+
+@needs_rust
+def test_the_time_limit_holds_inside_a_round_too(tmp_path):
+    """On a large board one round takes minutes.  The limit was looked at between two rounds only, the caller took the engine for
+    one that hangs and ended it, and nothing was left of the run."""
+    text, log = dense(150, 44, 1)[0], []
+    first = engine(tmp_path, text, seconds=0)[0]
+    r = engine(tmp_path, text, seconds=1.5 * first["time"], log=log.append)[0]
+    assert first["rounds"] == 1 and r["stopped"] == 1 and r["tracks"] > 0
+    said = [re.search(r"the time limit fell inside this round, (\d+) of (\d+)", ln) for ln in log]
+    said = [m for m in said if m]
+    assert len(said) == 1 and int(said[0][1]) < int(said[0][2]), log
 
 
 def as_planned(sol):

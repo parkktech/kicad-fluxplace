@@ -40,6 +40,7 @@ const MESH: usize = 80_000;    // a supply's finished copper is checked on block
 const REACH_MM: f32 = 8.;       // the most room a pad keeps for its own supply
 const BACK_MOST: f32 = 3.0;       // a return is never asked more than this many times the barrels of its current
 const BACK_NET: &str = "@return";  // in the name the returns to a ground are measured under
+const PAD_WEB: f32 = 0.05;       // a filled via in a pad keeps its hole this far inside the pad's edge
 const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the input has no layer heights
 
 #[derive(Default)]
@@ -49,7 +50,7 @@ struct Net { name: String, kind: u8, cl: f32, gap: f32, amps: f32, mate: usize, 
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
-struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
+struct Input { grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, in_pad: bool, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>,
     src: Vec<(usize, String)>, load: Vec<(usize, String, Option<f32>, Option<f32>)>, hints: Vec<(usize, P2)>, peaks: Vec<(usize, f32, f32)>, wider: Vec<(usize, String, f32)>, tight: Vec<(usize, f32)>, back: Vec<(usize, String, f32, f32, f32)>, back_tight: Vec<(usize, String, f32)>,
     planes: Vec<(usize, u8)>, plane_net: Vec<(usize, usize)>, ground: Option<usize>, gives: Vec<usize>, kept: Vec<[f32; 5]> }
 
@@ -145,6 +146,7 @@ fn load(path: &str) -> Input {
         match w[0] {
             "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)) }
             "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: w[2].as_bytes()[0], oz: w[3].parse().unwrap_or(0.) }),
+            "INPAD" => q.in_pad = true,
             "OZ" => if let Some(y) = q.layers.iter_mut().find(|y| y.name == w[1]) { y.oz = f(w[2]) },
             "LOOP" => q.loops.push(poly(&w[1..])),
             "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], cl: f(w[4]), gap: 0., amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
@@ -273,7 +275,9 @@ fn statics(q: &Input, cell: f32, only: Option<usize>) -> Board {
                 if (d.mask >> l & 1 == 1 && dd < c + half) || (d.hole > 0. && cd < d.hole / 2. + q.hc + half) { put(&mut b.blk[l][k], id); b.who[l][k] = pi as u32 }
             }
             if d.hole > 0. && cd < d.hole / 2. + rh + q.hh { b.via[k] = WALL }
-            else if d.hole == 0. && dd < rv + 0.1 { b.via[k] = WALL }       // no via in a pad, the net's own included
+            else if d.hole == 0. && dd < rv + 0.1 {       // no via in a pad, the net's own included, unless the board fills and caps them
+                if q.in_pad && inside(&d.poly, p) && rim(&d.poly, p) >= rh + PAD_WEB { put(&mut b.via[k], id) } else { b.via[k] = WALL }
+            }
             else if dd < rv + clmax + half { put(&mut b.via[k], id) }
         } }
     }
@@ -333,7 +337,13 @@ fn escapes(q: &Input, b: &mut Board, skip: &[bool]) -> usize {
         if n < 1e-3 { (ux, uy) = (1., 0.) } else { (ux, uy) = (ux / n, uy / n) }
         let (hw, hh) = ((d.bb[2] - d.bb[0]) / 2., (d.bb[3] - d.bb[1]) / 2.);
         let mut found = None;
-        'look: for step in 0..9 {
+        if q.in_pad {           // filled holes: the pad itself is the first place looked at
+            let p = snap(d.c, b.site_o);
+            let k = g.at(p);
+            let (x0, y0, x1, y1) = g.window([p[0], p[1], p[0], p[1]], apart);
+            if far(g.xy(k), p) <= g.h && b.via[k] == id && inside(&d.poly, p) && !(y0..=y1).any(|y| (x0..=x1).any(|x| { let t = taken[y * g.nx + x]; t > 0 && far(places[t as usize - 1], p) < apart - 1e-3 })) { found = Some((p, k)) }
+        }
+        'look: for step in 0..if found.is_some() { 0 } else { 9 } {
             for turn in [0f32, 45., -45., 90., -90., 135., -135., 180.] {
                 let (s, co) = turn.to_radians().sin_cos();
                 let (vx, vy) = (ux * co - uy * s, ux * s + uy * co);

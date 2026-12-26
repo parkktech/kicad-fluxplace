@@ -1343,3 +1343,18 @@ def test_a_small_load_beside_a_large_one_does_not_ask_for_the_peak_of_the_whole_
         return [e["need"] for e in branches(solve(tmp_path / name, (board, c))[0])]
 
     assert needs("bias", True) == pytest.approx(needs("plain", False), abs=0.05)
+
+
+@needs_cli
+def test_filled_holes_may_stand_in_the_pads_of_a_supply_when_the_board_has_them(tmp_path):
+    """Two tabs whose whole surroundings are taken: only the tabs themselves have room for vias.  With open holes nothing goes
+    down there (the solder would run off); with filled and capped ones the supply is carried, every hole wholly inside its tab."""
+    tabs = [(3.4, 11.5, 9.4, 18.5), (43.4, 11.5, 49.4, 18.5)]
+    body = SB.power("U1", 10, 15, "VP") + SB.power("U2", 50, 15, "VP") + SB.keepout(29, 0.2, 31, 29.8, layers="F.Cu", vias="allowed")
+    made = SB.make(tmp_path, body + "".join(SB.vias_only_in(t, far=20.0) for t in tabs), (60, 30)), SB.cons({"VP": ("U1", {"U2": 12.0})})
+    assert solve(tmp_path, made)[0]["short"]
+    made[1]["route"] = {"via_in_pad": True}
+    p, _ = fitted(tmp_path, made)
+    assert not p["short"] and not p["fail"] and p["measured"]["VP"]["met"]
+    vias = [ln.split() for ln in open(tmp_path / "in.txt") if ln.startswith("INPAD")]
+    assert len(vias) == 1 and not kicad(str(tmp_path / "fit.kicad_pcb"))[0]

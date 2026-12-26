@@ -22,6 +22,9 @@ Supplies from 1.5 A on are measured after the last step: the narrowest cut of th
 (areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
 result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
 
+`[route] via_in_pad = true` (a board whose vias are filled and capped) lets a via stand in a pad of its own net, its hole wholly
+inside the pad; planner and router both use it.  Off by default: an open hole draws the solder off the pad.
+
 Planned ways (repair(..., traces=...), TRACE rows of the input) are a start, never a lock: a net whose plan joins all its pads over
 free ground is laid as planned and is from then on a track like any other, searched anew where it lies across another net; a plan
 that does not leads the first search of its net.  Ends of a plan that reach no pad are cut off before it is laid; a plan with a
@@ -229,6 +232,8 @@ def export(board, txt, cons, traces=None):
     lines = [f"RULE {cfg.get('grid_mm', 0.1)} {mm(vd):.4f} {mm(vh):.4f} {mm(ds.m_HoleClearance):.4f} {mm(ds.m_HoleToHoleMin):.4f} "
              f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g} "
              f"{ds.m_MinResolvedSpokes}"]
+    if ((cons or {}).get("route") or {}).get("via_in_pad"):
+        lines.append("INPAD")                                 # filled and capped: a via may stand in a pad of its own net
     for i, n in enumerate(names):
         lines.append(f"LAYER {n} {'P' if n in planes else 'S' if n in signal else 'X'} {oz.get(n, 1)}")
     out = pcbnew.SHAPE_POLY_SET()
@@ -431,7 +436,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
 def _run(exe, txt, sol, cfg, budget_s, log):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
     p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(19))
-    stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
+    stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
     res, notes = None, []
