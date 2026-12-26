@@ -201,7 +201,9 @@ struct Eng { hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows:
     vcl: Vec<(f32, f32, f32)>, nvk: Vec<usize>, dtv: Vec<Vec<Vec<(i32, i32)>>>, dvv: Vec<Vec<Vec<(i32, i32)>>>, dvh: Vec<Vec<Vec<(i32, i32)>>> }
 #[derive(Default, Clone)] struct Unit { track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
-    warm: u8 }
+    warm: u8,
+    /// laid as planned and not searched since: no later step draws it another way; and: this search is led by a plan
+    plan: bool, lead: bool }
 struct Thr { g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, lax: bool, missed: usize }
 impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, lax: false, missed: 0 } } }
 const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]; const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
@@ -294,7 +296,7 @@ impl Eng {
     }
     /// `dear`: times the cost of a via; infinite = no via at all
     fn search(&self, t: &mut Thr, u: &Unit, dear: f32) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
-        let via = self.via*(1.+u.via_bias); let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let tidy = !self.lanes.is_empty() && !near2; let hs = if near2 { 0.52f32 } else if tidy { self.hug.max(0.86) } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u16] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.neck_cls[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
+        let via = self.via*(1.+u.via_bias); let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let tidy = !self.lanes.is_empty() && !near2; let hs = if u.lead { 0.15f32 } else if near2 { 0.52f32 } else if tidy { self.hug.max(0.86) } else if area { 0.5 } else { 1. }; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u16] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.neck_cls[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
         let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
         let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
         let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
@@ -318,7 +320,7 @@ impl Eng {
                     if !self.soft.is_empty() { c += 1.5 * foreign(self.soft[m].load(Relaxed), id) as f32 } if !self.bias.is_empty() && !(ids == self.gnd && self.land.is_empty()) { c += self.bias[m] as f32 * 0.125 }
                     if u.crowded == Some(l) { c += self.reserve*1.4 }
                     if !self.hard && !self.escape.is_empty() && self.escape[m] != FREE && self.escape[m] != ids { c += self.reserve * 1.5 }
-                    if near2 { c -= self.pair_discount(u,q,m,d) } if area && f == 0 && o > 0 { c *= 0.3 } let mut ng = g + step * c + if from < 8 { self.turn(from as usize, d) } else { 0. };
+                    if near2 { c -= self.pair_discount(u,q,m,d) } if area && f == 0 && o > 0 { c *= 0.3 } let mut ng = g + step * c + if from < 8 { self.turn(from as usize, d) * if u.lead { 0.1 } else { 1. } } else { 0. };
                     if self.hard && self.jog > 0. && from < 8 && d != from as usize {      // turning again too soon after the last turn or a via
                         let need = if from % 2 == 0 { (0.5 / self.p - 0.01).ceil() as usize } else { (0.5 / (self.p * 1.414214) - 0.01).ceil() as usize };
                         let back = DY[from as usize] as i64 * self.nx as i64 + DX[from as usize] as i64; let (mut r, mut c, mut free) = (q as i64 - back, 1, false);
@@ -423,7 +425,7 @@ impl Eng {
     }
     fn pair_discount(&self, u: &Unit, a: usize, b: usize, d: usize) -> f32 {
         let beside = if self.lanes.is_empty() { 0. } else { self.discount(a,b,d) };
-        if u.pull.contains(&(b as u32)) { 0.6 + 0.35*beside } else { 0.5*beside }
+        if u.lead && u.pull.contains(&(b as u32)) { 0.85 } else if u.pull.contains(&(b as u32)) { 0.6 + 0.35*beside } else { 0.5*beside }
     }
     fn run_cost(&self, u: &Unit, path: &[u32]) -> f32 {
         let mut cost = 0.;
@@ -720,7 +722,7 @@ impl Eng {
         }
         let was = (self.bend, self.via, self.hug); self.bend = bend; self.via = via; self.hug = hug; self.hard = true; let t0 = Instant::now(); let mut t = Thr::new(self);
         for round in 0..rounds {
-            let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && us[i].sealed == 0 && !us[i].paths.is_empty() && !(self.late && (us[i].plane || self.hold.contains(&us[i].net)))).collect();
+            let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].plan && us[i].sealed == 0 && !us[i].paths.is_empty() && !(self.late && (us[i].plane || self.hold.contains(&us[i].net)))).collect();
             let sd = self.seed + 31 * round as u32; order.sort_by(|&a, &b| (us[b].len * (1. + 0.6 * jitter(sd, b))).partial_cmp(&(us[a].len * (1. + 0.6 * jitter(sd, a)))).unwrap());
             let (mut n, mut gain, mut v) = (0, 0f32, 0i32);
             for i in order { if Instant::now() > until { break } if self.clash(&us[i], false) > 0 { continue }
@@ -759,7 +761,7 @@ impl Eng {
     fn pad_ends(&mut self, us: &mut [Unit], leave: &std::collections::HashSet<usize>) {
         let mut t = Thr::new(self); let n = self.n; let (mut done, mut tried, mut moved) = (0, 0, 0);
         for i in 0..us.len() {
-            if us[i].fixed || us[i].sealed > 0 || us[i].paths.is_empty() || us[i].mate != usize::MAX || leave.contains(&us[i].net) || self.clash(&us[i], false) > 0 { continue }
+            if us[i].fixed || us[i].plan || us[i].sealed > 0 || us[i].paths.is_empty() || us[i].mate != usize::MAX || leave.contains(&us[i].net) || self.clash(&us[i], false) > 0 { continue }
             for pi in 0..us[i].paths.len() { for tail in [false, true] {
                 let old = us[i].clone(); let id = (old.net + 1) as u16;
                 let p: Vec<u32> = if tail { old.paths[pi].iter().rev().copied().collect() } else { old.paths[pi].clone() }; if p.len() < 4 { continue }
@@ -982,10 +984,10 @@ impl Eng {
                 let mut u = slots[order[i]].lock().unwrap();
                 if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
                 // a net laid as planned is on the maps already; a plan that only leads does so for this one search
-                let led = if it == 0 && !on { std::mem::take(&mut u.warm) } else { 0 }; if led == 1 { continue }
+                let led = if it == 0 && !on { std::mem::take(&mut u.warm) } else { 0 }; if led == 1 { continue } u.plan = false; u.lead = led == 2;
                 done.fetch_add(1, Relaxed);
                 // without a way a unit is tried again one step narrower; the tries are counted anew at every step, so the last step gets its own
-                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.down(a, u.net).filter(|_| !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear() } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
+                match e.route(t, &u) { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { u.paths.clear(); u.vias.clear(); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.down(a, u.net).filter(|_| !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear(); u.lead = false } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
             let mut bad = vec![]; let mut sealed = 0; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
             // every unit, not only those just laid: a route laid this round may have hit a previously clear neighbour
             for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if us[i].sealed > 0 && moved[i] { sealed += 1 } if k > 0 && !(us[i].stay && us[i].sealed == 0) { bad.push(i) } }
@@ -1121,7 +1123,7 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
             for j in pad.get(&m).copied().into_iter().chain(rows_at[&m].iter().map(|&j| np + j)) { let (a, b) = (root(&mut up, np + i), root(&mut up, j)); up[a] = b }
         } }
         let one = (1..up.len()).all(|i| root(&mut up, i) == root(&mut up, 0));
-        if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; laid += 1 }
+        if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; u.plan = true; laid += 1 }
         else { u.pull = lead; u.warm = 2; led += 1 }
     }
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
