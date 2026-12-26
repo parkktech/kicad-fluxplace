@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import pcbgen as g
 from fluxplace import fastplace as F, routediag as RD
-from fastkit import checked, chip, circuit, cons_of, faults, needs_rust, one_engine, planned, sheet   # noqa: F401  (one_engine: a fixture)
+from fastkit import checked, chip, circuit, cons_of, faults, needs_rust, one_engine, planned, quad, sheet   # noqa: F401  (one_engine: a fixture)
 
 
 @needs_rust
@@ -407,3 +407,73 @@ def test_a_pad_that_only_needs_a_via_gets_one(tmp_path):
         assert len(pts) >= 2, pts
         ends.setdefault(pts[-1][1:], set()).add(net)
     assert all(len(v) == 1 for v in ends.values()) and len(taps) / 2 <= len(ends) <= s["plan"]["vias"], ends
+
+
+def lattice(n=12, m=9, step=7.0, seed=3):
+    """`n` x `m` locked 12-pin parts, every pin joined to a pin of a part one to three places away, each part with a supply and a ground pin."""
+    import random
+    rng = random.Random(seed)
+    pins = {(i, j): ["VDD", "GND"] + [None] * 10 for i in range(n) for j in range(m)}
+    k = 0
+    for at in sorted(pins):
+        while None in pins[at]:
+            to = (at[0] + rng.randint(-3, 3), at[1] + rng.randint(-3, 3))
+            if to == at or None not in pins.get(to, ()):
+                if rng.random() < 0.05:
+                    pins[at][pins[at].index(None)] = ""
+                continue
+            pins[at][pins[at].index(None)] = pins[to][pins[to].index(None)] = f"S{k}"
+            k += 1
+    body = "".join(quad(f"U{i + j * n + 1}", step * (i + 0.5), step * (j + 0.5), v, locked=True) for (i, j), v in sorted(pins.items()))
+    return body + chip("R1", step * n + 3, 3, "VDD", "GND"), (0, 0, step * n + 6, step * m)
+
+
+@needs_rust
+def test_a_plan_is_the_same_with_one_thread_and_with_many(tmp_path):
+    """Traces are laid side by side only where they cannot reach each other's cells, and the work is added up in the order of the jobs:
+    the threads change the time and nothing else.  The log says that they were used."""
+    body, box = lattice()
+    B = RD.load(g.board(tmp_path, body, outline=box))
+    got, said = {}, {}
+    for n in (1, 2):
+        cons = cons_of(fast={"seconds": 0, "starts": 1, "threads": n, "plan": 6_000_000})
+        text, refs = F.export(B, cons, starts=[(0, 1.0, 0.0, 1.0)])
+        said[n] = []
+        got[n] = F.solve(text, refs, F.config(cons), str(tmp_path), tag=f"t{n}", log=said[n].append)[0][0]
+    assert got[1]["plan"] == got[2]["plan"] and got[1]["laid"] == got[2]["laid"]
+    assert got[1]["plan"]["rounds"] >= 2 and got[1]["plan"]["work"] > 200_000, got[1]["plan"]
+    assert any("up to 2 threads laid traces" in ln for ln in said[2]) and not any("threads laid traces" in ln for ln in said[1]), said
+
+
+@needs_rust
+def test_the_way_from_a_pad_to_its_plane_is_measured_at_the_width_it_is_laid_with(tmp_path):
+    """The supply pads reach their plane through a via each, by a trace of the least width; the net itself is 1.2 mm wide, as a heavy
+    supply is.  A grid without a fault was said to have faults, because the check measured those short ways at 1.2 mm: the jam loop
+    then moved parts that stood well."""
+    B = RD.load(g.board(tmp_path, circuit(), outline=(0, 0, 50, 40)))
+    cons = cons_of(fast={"seconds": 0, "threads": 1, "plan": 3_000_000})
+    tapped = set()
+
+    def wide(text):
+        rows = text.split("\n")
+        pads = [ln.split() for ln in rows if ln.startswith("PAD ")]
+        tapped.update(int(pads[int(ln.split()[1])][-1]) for ln in rows if ln.startswith("TAP "))
+        k = -1
+        for i, ln in enumerate(rows):
+            if ln.startswith("NET "):
+                k, v = k + 1, ln.split()
+                rows[i] = " ".join(v[:2] + ["1.4000"] + v[3:]) if k in tapped else ln
+        return "\n".join(rows)
+
+    s = planned(B, cons, tmp_path, (3,), text=wide)[0]
+    assert tapped and s["plan"]["jammed"] == 0 and s["plan"]["exact"] == 0 and s["plan"]["stop"] == "clean", s["plan"]
+
+
+def test_as_many_threads_as_named_but_never_more_than_eight_copies(monkeypatch):
+    """The engine takes the threads it is given, up to the cores there are; the copies of this process that judge placements hold a
+    whole board each and stay at eight."""
+    monkeypatch.setattr(F.os, "cpu_count", lambda: 32)
+    assert [F.threads(c) for c in ({}, {"threads": 1}, {"threads": 20}, {"threads": 99})] == [8, 1, 20, 32]
+    assert [F.copies(c) for c in ({}, {"threads": 2}, {"threads": 20})] == [8, 2, 8]
+    monkeypatch.setattr(F.os, "cpu_count", lambda: 4)
+    assert F.threads({}) == 1 and F.threads({"threads": 20}) == 4

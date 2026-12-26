@@ -26,7 +26,7 @@ See also [templates.md](templates.md) (`[placement.template.*]`, chain detection
 at the net weights, channel demand at the true track widths, support and loop distances, and near / away / region intent. Its result replaces the placement
 only when PLAN_SCORE is lower and no rule (legality, collision gate, preroute findings, intent, support limits, fan-out) is worse; otherwise the board stays
 and the line `fastplace: ...` says why. Optional: `seconds` (20, search effort per start, turned into a number of moves so a result repeats), `threads`
-(at most 8, a quarter of the cores), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
+(up to the cores; default a quarter of them, at most 8; with fewer starts than threads the rest lay the traces of `plan` side by side, with the same result), `starts` (8), `seed` (1), `smallest = true` (report the smallest outline the parts fit in; the outline is never changed).
 Held in place: fixed and locked parts, edge connectors, rigid groups, parts that carry a rule area. Record: `<board>.fastplace.json`.
 
 **Held parts before the search.** A part with a `[lock.at]` row that stands elsewhere in the board given (another place, face or angle: a

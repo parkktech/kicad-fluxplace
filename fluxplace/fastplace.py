@@ -10,7 +10,8 @@ board only when PLAN_SCORE is lower and no rule is worse; otherwise the board st
   [flow.fastplace]
   enable = true
   seconds = 20      # search effort per start.  It sets a number of moves, not a clock, so a result can be repeated
-  threads = 4       # how many starts run at once (at most 8, default a quarter of the cores); never changes the result
+  threads = 4       # how many run at once, up to the cores (default a quarter of them, at most 8); never changes the result.  With
+                    # fewer starts than threads the rest lay the traces of `plan` side by side
   starts = 8        # start 0 improves the placement on the board, the others begin warm or scattered
   seed = 1
   smallest = true   # also report the smallest outline the parts fit in (the board outline is never changed)
@@ -751,7 +752,15 @@ def tidy(cfg):
 
 
 def threads(cfg):
-    return max(1, min(8, int(cfg.get("threads") or max(1, (os.cpu_count() or 4) // 4))))
+    """`threads` of `[flow.fastplace]`: as many as named, up to the cores there are; without it a quarter of them, at most 8."""
+    cores = os.cpu_count() or 4
+    return max(1, min(cores, int(cfg["threads"]))) if cfg.get("threads") else max(1, min(8, cores // 4))
+
+
+def copies(cfg):
+    """How many copies of this process judge placements at once, and how many placements a tournament keeps: each copy holds the board
+    model, so never more than 8."""
+    return min(8, threads(cfg))
 
 
 def cut_short(sols, res):
@@ -1162,10 +1171,10 @@ def place(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None,
         cands = [(s, mv) for s in (legal or sols)[:JUDGED] if (mv := poses(B, s["at"]))]
         # the cheap checks first, on all of them at once; the slow ones only for what these let through (the verdict is the same:
         # a rule that is worse in the cheap part is worse in the whole)
-        first = grades(B, cons, spec, [mv for _s, mv in cands], threads(cfg), quick=True, log=log)
+        first = grades(B, cons, spec, [mv for _s, mv in cands], copies(cfg), quick=True, log=log)
         crowded = lambda g: [k for k in g["rules"] if k.startswith("legality")]                   # noqa: E731
         stay = [k for k, g in enumerate(first) if not crowded(g) and not worse(g, old)]
-        full = dict(zip(stay, grades(B, cons, spec, [cands[k][1] for k in stay], threads(cfg), log=log)))
+        full = dict(zip(stay, grades(B, cons, spec, [cands[k][1] for k in stay], copies(cfg), log=log)))
         for k, (s, mv) in enumerate(cands):
             new = full.get(k) or first[k]
             crowd = crowded(new)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Trace plan of the native placer (`plan`): traces that cannot reach each other are laid side by side, a job that no longer collides is
+  left alone, later rounds lift only the pieces that collide, and a net with many taps to a plane is one job per part. The plan is the same
+  with any number of threads, but not the one an earlier version gave. About four times sooner on 900 parts.
+- `[flow.fastplace] threads` may be as large as the number of cores (it was cut to 8); the copies that judge placements stay at 8. With
+  fewer starts than threads the rest lay the traces of `plan`.
+- The exact check of the plan measures the short way from a pad to the via of its plane at the least track width, as it is laid. It was
+  measured at the width of the supply: clean plans were called faulty and the jam loop (`jam`) moved parts for it.
+- A move of the native placer is priced against its neighbours only: the same placements, sooner on large boards.
 - Judged step (`tournament`): every short track of a supply counts, not only its worst. A candidate carries them as `branches`, and `lack` is
   the sum over all of them. A smaller outline is refused when the tracks of a supply lack more together, or when it has more short widths
   than the best clean board. What the plain step inside the tournament logs is no longer dropped.

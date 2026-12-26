@@ -408,8 +408,69 @@ impl Board {
     }
 }
 
+/// The parts by the squares of the board their box covers, so that a move is priced against the parts around it and not against all.
+struct Mesh {
+    at: (f64, f64),
+    d: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+    lies: Vec<Option<[usize; 4]>>, // per part: the squares it is noted in, both ends included
+}
+
+impl Mesh {
+    fn new(b: &Board) -> Mesh {
+        let (n, r) = (b.parts.len(), &b.bbox);
+        let (w, h) = ((r[2] - r[0]).max(1.0), (r[3] - r[1]).max(1.0));
+        let d = (2.0 * w * h / n.max(1) as f64).sqrt().max(0.5).max(w.max(h) / 400.0);
+        let (nx, ny) = ((w / d) as usize + 1, (h / d) as usize + 1);
+        Mesh { at: (r[0], r[1]), d, nx, ny, cells: vec![vec![]; nx * ny], lies: vec![None; n] }
+    }
+
+    /// The squares under a box; what lies off the board counts to the squares at its edge.
+    fn under(&self, r: &Rect) -> [usize; 4] {
+        let f = |v: f64, at: f64, n: usize| (((v - at) / self.d).max(0.0) as usize).min(n - 1);
+        [f(r[0], self.at.0, self.nx), f(r[1], self.at.1, self.ny), f(r[2], self.at.0, self.nx), f(r[3], self.at.1, self.ny)]
+    }
+
+    fn put(&mut self, i: usize, r: &Rect) {
+        let new = self.under(r);
+        if self.lies[i] == Some(new) {
+            return;
+        }
+        if let Some(q) = self.lies[i].replace(new) {
+            for y in q[1]..=q[3] {
+                for c in &mut self.cells[y * self.nx + q[0]..=y * self.nx + q[2]] {
+                    let k = c.iter().position(|&j| j as usize == i).expect("a part is noted where it lies");
+                    c.swap_remove(k);
+                }
+            }
+        }
+        for y in new[1]..=new[3] {
+            self.cells[y * self.nx + new[0]..=y * self.nx + new[2]].iter_mut().for_each(|c| c.push(i as u32));
+        }
+    }
+
+    /// Every part whose box may share area with `r`, each once and in the order of their numbers: a sum over them is the same to
+    /// the last bit as one over all parts that leaves out those apart from `r`.
+    fn find(&self, r: &Rect) -> Vec<usize> {
+        let q = self.under(r);
+        let mut out = vec![];
+        for y in q[1]..=q[3] {
+            for c in &self.cells[y * self.nx + q[0]..=y * self.nx + q[2]] {
+                out.extend(c.iter().map(|&j| j as usize));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 struct State<'a> {
     b: &'a Board,
+    mesh: Mesh,  // by all a part takes and its copper with its clearance (`all` and `span`)
+    rooms: Mesh, // the parts with needs, by the room they ask for (`watch`)
     pose: Vec<Pose>,
     court: Vec<Rect>,
     room: Vec<Rect>,
@@ -459,6 +520,8 @@ impl<'a> State<'a> {
         let n = b.parts.len();
         let mut s = State {
             b,
+            mesh: Mesh::new(b),
+            rooms: Mesh::new(b),
             pose: pose.clone(),
             court: vec![[0.0; 4]; n],
             room: vec![[0.0; 4]; n],
@@ -542,6 +605,11 @@ impl<'a> State<'a> {
         self.all[i] = [r[0].min(e[0] - g), r[1].min(e[1] - g), r[2].max(e[2] + g), r[3].max(e[3] + g)];
         self.span[i] = placed(&q.span, p);
         self.watch[i] = placed(&q.watch, p);
+        let (a, c) = (&self.all[i], &self.span[i]);
+        self.mesh.put(i, &[a[0].min(c[0]), a[1].min(c[1]), a[2].max(c[2]), a[3].max(c[3])]);
+        if !q.needs.is_empty() {
+            self.rooms.put(i, &self.watch[i]);
+        }
         for &k in &q.needs {
             let d = &self.b.needs[k];
             for (s, r) in d.rects.iter().enumerate() {
@@ -684,7 +752,7 @@ impl<'a> State<'a> {
         }
         let mut shade = std::mem::take(&mut self.shade);
         shade.clear();
-        for j in 0..b.parts.len() {
+        for j in self.mesh.find(&wb) {
             if !(fixed && !b.parts[j].fixed) {
                 self.shadow(w, j, |lo, hi| shade.push((lo, hi)));
             }
@@ -926,7 +994,7 @@ impl<'a> State<'a> {
             for s in 0..q.rects.len() {
                 let r = self.spot[q.at + s];
                 let mut c = (b.outside(&r) > 0.0) as i32 + lanes.iter().filter(|l| Self::inside(l, &r)).count() as i32;
-                for j in 0..b.parts.len() {
+                for j in self.mesh.find(&r) {
                     c += (j != q.part && self.blocks(k, &r, j)) as i32;
                 }
                 self.blocked[q.at + s] = c;
@@ -964,16 +1032,18 @@ impl<'a> State<'a> {
         for (n, m) in moves.iter().enumerate() {
             let (i, (w, e)) = (m.0, (self.watch[m.0], self.span[m.0]));
             self.fenced(i, sign);
-            for &j in &b.needy {
+            let mut near = if b.parts[i].needs.is_empty() { vec![] } else { self.mesh.find(&w) };
+            let mut needy: Vec<usize> = near.iter().copied().filter(|&j| !b.parts[j].needs.is_empty()).chain(self.rooms.find(&e)).collect();
+            needy.sort_unstable();
+            needy.dedup();
+            for j in needy {
                 if j != i && (meet(&w, &self.span[j]) || meet(&e, &self.watch[j])) && !moves[..n].iter().any(|x| x.0 == j) {
                     self.tally(i, j, sign);
                 }
             }
-            if b.parts[i].needs.is_empty() {
-                continue;
-            }
-            for j in 0..b.parts.len() {
-                if j != i && b.parts[j].needs.is_empty() && meet(&w, &self.span[j]) && !moves[..n].iter().any(|x| x.0 == j) {
+            near.retain(|&j| b.parts[j].needs.is_empty());
+            for j in near {
+                if j != i && meet(&w, &self.span[j]) && !moves[..n].iter().any(|x| x.0 == j) {
                     self.tally(i, j, sign);
                 }
             }
@@ -1096,7 +1166,8 @@ impl<'a> State<'a> {
             }
         }
         let me = self.all[i];
-        for (j, o) in self.all.iter().enumerate() {
+        for j in self.mesh.find(&me) {
+            let o = &self.all[j];
             let apart = (me[0] >= o[2]) | (me[2] <= o[0]) | (me[1] >= o[3]) | (me[3] <= o[1]);
             if apart || j == i || (q.fixed && self.b.parts[j].fixed) || done.iter().any(|d| d.0 == j) {
                 continue;
@@ -1696,7 +1767,7 @@ impl<'a> State<'a> {
                     if hard == 0.0 {
                         hard += b.outside(&placed(&b.parts[i].edge, at));
                         hard += b.parts[i].forbid[at.flip as usize].iter().map(|r| clash(&self.court[i], r)).sum::<f64>();
-                        for j in 0..b.parts.len() {
+                        for j in self.mesh.find(&me) {
                             if j != i && meet(&me, &self.all[j]) {
                                 let h = self.pair(i, j).hard;
                                 if stays(self, held, j) {
@@ -1717,7 +1788,7 @@ impl<'a> State<'a> {
             self.step(&[(i, at)]);
             held[i] = 2;
             let me = self.all[i];
-            let mut aside: Vec<usize> = (0..b.parts.len())
+            let mut aside: Vec<usize> = self.mesh.find(&me).into_iter()
                 .filter(|&j| j != i && !stays(self, held, j) && meet(&me, &self.all[j]) && self.pair(i, j).hard > 0.0)
                 .collect();
             aside.sort_by(|&x, &y| self.tight(x).total_cmp(&self.tight(y)).then(area(&self.court[x]).total_cmp(&area(&self.court[y]))).then(x.cmp(&y)));
@@ -1746,7 +1817,7 @@ impl<'a> State<'a> {
                     shut
                 })
             })
-            || b.needy.iter().filter(|&&o| o != i && meet(&self.watch[o], &self.span[i])).any(|&o| {
+            || self.rooms.find(&self.span[i]).into_iter().filter(|&o| o != i && meet(&self.watch[o], &self.span[i])).any(|o| {
                 b.parts[o].needs.iter().any(|&k| {
                     let d = &b.needs[k];
                     self.lack(d.group) > 0.0 && (0..d.rects.len()).any(|s| self.blocks(k, &self.spot[d.at + s], i))
@@ -2093,7 +2164,7 @@ impl Figures {
 
 const TAPS: usize = 8; // up to so many taps of one net are one job
 const PART_FROM: usize = 3; // from this round on only the pieces of a net that collide are laid again
-const HAND: usize = 60_000; // cells to look at that make one more thread worth its start
+const HAND: usize = 16_000; // cells to look at that make one more thread worth its start
 const TILE: usize = 16; // cells: which traces may be laid side by side is decided on tiles of this size
 const GRID_MAX: usize = 12_000_000; // cells of the grid on all layers: above it the planner lays nothing (and `main` says so)
 
@@ -2130,6 +2201,7 @@ struct Planner<'a> {
     end: Instant, // the hard stop of the whole run
     out: u8,      // 0, or why the searches have ended: SPENT or STRUCK
     pf: f32,
+    most: usize,  // the most threads that laid traces of this plan at once
     turns: usize, // jobs laid so far, with `work` the usual cost of one
     crew: Vec<Scratch>, // one for each thread that lays traces of this plan
 }
@@ -2252,6 +2324,7 @@ impl<'a> Planner<'a> {
             end: Instant::now(),
             out: 0,
             pf: 0.5,
+            most: 0,
             crew: (0..crew.max(1)).map(|_| Scratch::new(gx * gy, nl)).collect(),
         })
     }
@@ -2584,7 +2657,7 @@ impl<'a> Planner<'a> {
             let spare = self.limit.saturating_sub(self.work);
             let mut crew = std::mem::take(&mut self.crew);
             let mut done: Vec<Option<(Laid, usize, u8)>> = batch.iter().map(|_| None).collect();
-            {
+            let hands = {
                 let (me, batch, next) = (&*self, &batch, std::sync::atomic::AtomicUsize::new(0));
                 let lay = |sc: &mut Scratch| {
                     let mut got = vec![];
@@ -2611,7 +2684,9 @@ impl<'a> Planner<'a> {
                 for (i, laid, work, out) in all {
                     done[i] = Some((laid, work, out));
                 }
-            }
+                hands
+            };
+            self.most = self.most.max(hands);
             self.crew = crew;
             // taken in the order of the list: the work is added up the same way with any number of threads
             for ((t, _, room), got) in batch.into_iter().zip(done) {
@@ -3015,7 +3090,11 @@ impl<'a> Planner<'a> {
             let net = self.jobs[j].net as i32;
             let ends: Vec<u32> = self.jobs[j].pads.iter().flat_map(|&k| self.spots[k].iter().copied()).collect();
             match old.get_mut(j) {
-                Some(t) if t.missed.is_empty() && !t.runs.is_empty() && t.ends == ends && t.cells.iter().all(|&n| self.own[n as usize] == NOBODY || self.own[n as usize] == net) => {
+                Some(t) if t.missed.is_empty()
+                    && !t.runs.is_empty()
+                    && t.ends == ends
+                    && t.cells.iter().all(|&n| self.own[n as usize] == NOBODY || self.own[n as usize] == net) =>
+                {
                     let t = std::mem::take(t);
                     self.take(j, t)
                 }
@@ -3100,7 +3179,8 @@ impl<'a> Planner<'a> {
         let mut widest: f64 = w.via;
         for (j, t) in self.laid.iter().enumerate() {
             let (job, net) = (&self.jobs[j], self.jobs[j].net as i32);
-            let wide = (b.nets[job.net].width - w.gap).max(w.track);
+            // the short way from a pad to the via of its plane is laid at the least width, and is measured as that
+            let wide = if job.tap { w.track } else { (b.nets[job.net].width - w.gap).max(w.track) };
             let gap = w.gap.max(b.nets[job.net].gap);
             widest = widest.max(wide);
             for run in &t.runs {
@@ -4024,6 +4104,9 @@ fn planned<'a>(b: &'a Board, r: &mut Result, s: State<'a>, seed: u64, end: Insta
     let fig = p.lay(&s, old, work, 100, end);
     let mut rng = Rng::new(seed.wrapping_mul(7_368_787).wrapping_add(r.start as u64)); // its own stream: the search before it is the same with and without
     let (mut left, fig) = unjam(b, s, &mut p, fig, &mut rng, jams, work, fine(1.0), end);
+    if p.most > 1 {
+        println!("start {}: up to {} threads laid traces of the plan at once", r.start, p.most);
+    }
     r.plan = Some(Figures { laid: p.drawn(), ..fig });
     r.read(&mut left);
     left

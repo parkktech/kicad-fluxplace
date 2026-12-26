@@ -609,7 +609,7 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         log("fastplace: " + F._stuck_why(bad))
         old = F.grade(B, cons, spec)
         return dict(rec, before=old, after=old, stuck=bad, why=F._stuck_why(bad))
-    n = F.threads(cfg)
+    n = F.copies(cfg)
     with tempfile.TemporaryDirectory(prefix="tournament-") as wd:
         judge = Judge(board, cons, B, held, wd, pro)
         if judge.why:                                                  # no judge, no tournament: the plain step with its own gate
