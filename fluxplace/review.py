@@ -2553,6 +2553,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     from . import happy as HP                   # B15: kicad-happy EMC pre-compliance (opt-in by a [happy] table; warn-only unless promoted)
     out += HP.check_emc(facts, cons)
     order = {FAIL: 0, WARN: 1, INFO: 2}
+    out = _escaped(out, facts) if ((cons or {}).get("review") or {}).get("open_gate", True) else out
     out = [f for f in out if not _waived(f, waivers)]
     from . import secondlook as SL               # what is a matter of degree is said, with what to watch for, and holds nothing back
     out = SL.grade(out, cons)
@@ -2561,6 +2562,15 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += FC.refused_waivers(waivers)
     out.sort(key=lambda f: (order[f["level"]], f["code"], f["msg"]))
     return out
+
+
+def _escaped(out, facts):
+    """Room for a way out of a pin is asked for while there is none: on a routed board without an open connection the codes that ask
+    for it are INFO."""
+    if not facts.get("tracks") or any(f["code"] in ("UNROUTED", "UNROUTED_SUMMARY") for f in out):
+        return out
+    return [dict(f, level=INFO, msg=f["msg"] + " (every connection is made: no longer asked)")
+            if f["level"] == FAIL and f["code"] in ("PIN_ESCAPE_BLOCKED", "PLACE_ESCAPE_UNRESERVED", "PAIR_ESCAPE_BLOCKED") else f for f in out]
 
 
 AI_WAIVE_MAX = 8                              # w94: FAIL findings the decider is asked about per review ([ai] waive_max)

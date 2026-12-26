@@ -85,3 +85,12 @@ def test_a_track_end_on_a_ring_or_beside_a_via_is_led_on_and_a_scrap_of_area_goe
     ends = {(round(pcbnew.ToMM(q.x), 2), round(pcbnew.ToMM(q.y), 2)) for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" for q in (t.GetStart(), t.GetEnd())}
     assert (5.0, 10.0) in ends and any(9.5 <= x <= 9.8 for x, _y in ends)
     assert AR._seat(b, [t for t in b.GetTracks() if t.GetClass() == "PCB_TRACK"]) == 0                                       # what is joined stays as it is
+
+
+def test_a_way_out_of_a_pin_is_no_longer_asked_for_once_everything_is_connected():
+    from fluxplace import review as RV
+    f = {"level": "FAIL", "code": "PIN_ESCAPE_BLOCKED", "msg": "U1", "refs": ["U1"]}
+    assert RV._escaped([f], {"tracks": {"A": 1}})[0]["level"] == "INFO"
+    assert RV._escaped([f], {"tracks": {}}) == [f]
+    both = [f, dict(f, code="UNROUTED")]
+    assert RV._escaped(both, {"tracks": {"A": 1}}) == both
