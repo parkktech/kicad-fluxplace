@@ -304,13 +304,14 @@ def placement_refusal(cfg, board):
 
 
 def parts_fingerprint(path):
-    """Set of what the parts list and the assembly read of every footprint: reference, value, part number, maker, attributes, 3D bodies."""
+    """Set of what the parts list and the assembly read of every footprint: reference, value, part number, maker, attributes, place of the printed reference, 3D bodies."""
     with open(path, encoding="utf-8") as fh:
         blocks = re.split(r'^\s*\(footprint ', fh.read(), flags=re.M)[1:]
     out = set()
     for b in blocks:
         prop = dict(re.findall(r'\(property "(Reference|Value|MPN|Manufacturer)"\s+"((?:[^"\\]|\\.)*)"', b))
-        out.add((tuple(sorted(prop.items())), tuple(re.findall(r'\(attr ([^)]*)\)', b)[:1]),
+        label = re.search(r'\(property "Reference" "[^"]*"\s*\(at ([^)]*)\)', b)
+        out.add((tuple(sorted(prop.items())), tuple(re.findall(r'\(attr ([^)]*)\)', b)[:1]), label and label.group(1),
                  tuple(re.sub(r"\s+", " ", m) for m in re.findall(r'\(model "[^"]*".*?\(rotate\s*\(xyz [^)]*\)', b, flags=re.S))))
     return out
 

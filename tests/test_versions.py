@@ -463,12 +463,12 @@ def test_measure_uses_the_project_rules_when_the_board_project_drifted(tmp_path,
 
 def test_parts_fingerprint_follows_part_numbers_values_and_bodies(tmp_path):
     """Same copper, another part number: the parts list is made from the board, so the board that carries it must become CURRENT."""
-    def board(name, mpn="A-1", value="10k", off="0 0 0"):
+    def board(name, mpn="A-1", value="10k", off="0 0 0", label="0 0"):
         p = tmp_path / name
-        p.write_text('(kicad_pcb\n\t(footprint "R:R_0402"\n\t\t(property "Reference" "R1" (at 0 0))\n\t\t(property "Value" "%s" (at 0 0))\n'
+        p.write_text('(kicad_pcb\n\t(footprint "R:R_0402"\n\t\t(property "Reference" "R1" (at %s))\n\t\t(property "Value" "%s" (at 0 0))\n'
                      '\t\t(property "MPN" "%s" (at 0 0))\n\t\t(attr smd)\n\t\t(model "r.step" (offset (xyz %s)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n\t)\n)\n'
-                     % (value, mpn, off))
+                     % (label, value, mpn, off))
         return VS.parts_fingerprint(str(p))
     a = board("a")
     assert len(a) == 1 and a == board("b")
-    assert a != board("c", mpn="A-2") and a != board("d", value="11k") and a != board("e", off="3 0 0")
+    assert a != board("c", mpn="A-2") and a != board("d", value="11k") and a != board("e", off="3 0 0") and a != board("f", label="0 9")
