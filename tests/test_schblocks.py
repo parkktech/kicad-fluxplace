@@ -186,3 +186,71 @@ def test_symbols_carry_part_number_and_manufacturer(tmp_path):
     text = "".join(open(f).read() for f in st["files"])
     for field in ('"MPN" "ACME-1"', '"Manufacturer" "Acme"', '"LCSC" "C1"'):
         assert text.count("(property " + field) == 1
+
+
+def _plain_groups(M):
+    """the merge rule spelled out: every pair of groups is scored again after every merge"""
+    import math
+    kinds, comps = I.net_kinds(M), M["comps"]
+    rest = [r for r in sorted(comps, key=I.natkey) if I.two_pin(comps[r]) or len(comps[r]["pins"]) > 2
+            or not all(kinds[i["net"]] == "gnd" for i in comps[r]["pins"].values())]
+    mods, mof = I._modules(M, rest, kinds)
+    nets = {m: set() for m in mods}
+    for n, conns in M["nets"].items():
+        ms = {mof[r] for r, _p in conns if r in mof}
+        if kinds[n] == "sig" and 2 <= len(ms) <= 6:
+            for m in ms:
+                nets[m].add(n)
+    g = {m: [list(rs), nets[m]] for m, rs in mods.items()}
+    lead = lambda rs: I.series(sorted(rs, key=lambda r: (-len(comps[r]["pins"]) - len(comps[r]["nc"]), I.natkey(r)))[0])   # noqa: E731
+    cap = max(24, math.ceil(len(rest) / 10.0))
+    while True:
+        best, pair, keys = 0.0, None, sorted(g, key=I.natkey)
+        for i, a in enumerate(keys):
+            for b in keys[i + 1:]:
+                if len(g[a][0]) + len(g[b][0]) <= cap:
+                    s = len(g[a][1] & g[b][1]) + (1.5 if lead(g[a][0]) and lead(g[a][0]) == lead(g[b][0]) else 0.0)
+                    s /= math.sqrt(len(g[a][0]) * len(g[b][0]))
+                    if s > best + 1e-12:
+                        best, pair = s, (a, b)
+        if not pair or best < 0.08:
+            return g
+        a, b = sorted(pair, key=lambda k: -len(g[k][0]))
+        g[a][0] += g[b][0]
+        g[a][1] |= g.pop(b)[1]
+
+
+def _many(tmp_path, chips, seed):
+    import random
+    rnd = random.Random(seed)
+    comps, nets = [], {"GND": [], "VCC": []}
+    for u in range(1, chips + 1):
+        comps.append({"ref": f"U{u * 7 % (chips * 10)}", "value": "IC", "lib": "", "fp": "", "pinmap": {str(p): str(p) for p in range(1, 9)}})
+        nets["GND"].append([comps[-1]["ref"], "1"])
+        nets["VCC"].append([comps[-1]["ref"], "2"])
+    ics = [c["ref"] for c in comps]
+    for u, ref in enumerate(ics):
+        for p in range(3, 9):
+            r = f"R{u * 10 + p}"
+            comps.append({"ref": r, "value": "1k", "lib": "", "fp": ""})
+            nets[f"A{u}_{p}"] = [[ref, str(p)], [r, "1"]]
+            nets.setdefault(f"S{rnd.randrange(chips * 3)}", []).append([r, "2"])
+    f = tmp_path / f"many{chips}_{seed}.json"
+    f.write_text(json.dumps({"name": "many", "components": comps, "nets": nets}))
+    return I.from_spec(str(f))
+
+
+def test_kept_scores_give_the_same_blocks_as_scoring_every_pair_again(tmp_path):
+    for seed in range(4):
+        M = _many(tmp_path, 18, seed)
+        got = {frozenset(b["refs"]) for b in I.inventory(M, {"schematic": {"min_parts": 0}})["blocks"]}
+        assert {frozenset(rs) for rs, _n in _plain_groups(M).values()} <= got
+
+
+def test_the_blocks_of_a_large_board_are_found_without_scoring_every_pair_after_every_merge(tmp_path, monkeypatch):
+    calls = []
+    real = I.series
+    monkeypatch.setattr(I, "series", lambda r: calls.append(r) or real(r))
+    M = _many(tmp_path, 120, 1)
+    I.inventory(M)
+    assert len(calls) < 40 * len(M["comps"])

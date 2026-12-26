@@ -234,12 +234,21 @@ def inventory(M, cons=None):
                   for m, rs in mods.items()}
 
         def anchor_of(rs):
-            return sorted(rs, key=lambda r: (-len(comps[r]["pins"]) - len(comps[r]["nc"]), natkey(r)))[0]
+            return min(rs, key=lambda r: (-len(comps[r]["pins"]) - len(comps[r]["nc"]), natkey(r)))
+
+        leads = {}
+
+        def lead(m):
+            """the series of the group's anchor, kept until the group grows"""
+            n = len(groups[m]["refs"])
+            if leads.get(m, (0,))[0] != n:
+                leads[m] = (n, series(anchor_of(groups[m]["refs"])))
+            return leads[m][1]
 
         def score(a, b):
             ga, gb = groups[a], groups[b]
             sh = len(ga["nets"] & gb["nets"])
-            sa, sb = series(anchor_of(ga["refs"])), series(anchor_of(gb["refs"]))
+            sa, sb = lead(a), lead(b)
             bonus = 1.5 if sa and sa == sb else 0.0
             if not sh and not bonus:
                 return 0.0
@@ -266,22 +275,41 @@ def inventory(M, cons=None):
             ga["series"] += gb["series"]
             ga["rails"] |= gb["rails"]
 
+        # scores are kept between the merges: only the pairs of the merged group change (on a board of thousands of parts, scoring
+        # every pair again after every merge is the whole run time).  Pairs that score nothing are never merged and are not kept.
+        rank = {m: i for i, m in enumerate(sorted(groups, key=natkey))}
+        kept = {}
+
+        def rescore(m):
+            for o in groups:
+                if o != m:
+                    pr = (m, o) if rank[m] < rank[o] else (o, m)
+                    s = score(*pr)
+                    if s > 0:
+                        kept[pr] = s
+                    else:
+                        kept.pop(pr, None)
+
+        keys = sorted(groups, key=natkey)
+        for i, a in enumerate(keys):
+            for b in keys[i + 1:]:
+                s = score(a, b)
+                if s > 0:
+                    kept[a, b] = s
         while True:
             best, pair = 0.0, None
-            keys = sorted(groups, key=natkey)
-            for i, a in enumerate(keys):
-                for b in keys[i + 1:]:
-                    if len(groups[a]["refs"]) + len(groups[b]["refs"]) > max_parts:
-                        continue
-                    s = score(a, b)
-                    if s > best + 1e-12:
-                        best, pair = s, (a, b)
+            for (a, b), s in sorted(kept.items(), key=lambda e: (rank[e[0][0]], rank[e[0][1]])):
+                if s > best + 1e-12 and len(groups[a]["refs"]) + len(groups[b]["refs"]) <= max_parts:
+                    best, pair = s, (a, b)
             if not pair or best < 0.08:
                 break
             a, b = pair
             if len(groups[b]["refs"]) > len(groups[a]["refs"]):
                 a, b = b, a
             merge(a, b)
+            for pr in [pr for pr in kept if b in pr]:
+                del kept[pr]
+            rescore(a)
         # stragglers join their strongest neighbour (cap relaxed by half)
         for k in sorted(groups, key=lambda k: (len(groups[k]["refs"]), natkey(k))):
             if k not in groups or len(groups[k]["refs"]) >= min_parts:

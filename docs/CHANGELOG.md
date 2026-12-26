@@ -10,6 +10,7 @@
 - The exact check of the plan measures the short way from a pad to the via of its plane at the least track width, as it is laid. It was
   measured at the width of the supply: clean plans were called faulty and the jam loop (`jam`) moved parts for it.
 - A move of the native placer is priced against its neighbours only: the same placements, sooner on large boards.
+- The automatic blocks of a board of thousands of parts are found in seconds instead of many minutes; the blocks are the same.
 - Judged step (`tournament`): every short track of a supply counts, not only its worst. A candidate carries them as `branches`, and `lack` is
   the sum over all of them. A smaller outline is refused when the tracks of a supply lack more together, or when it has more short widths
   than the best clean board. What the plain step inside the tournament logs is no longer dropped.
