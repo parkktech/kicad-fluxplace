@@ -81,6 +81,18 @@ def test_p3_drc_errors_and_unconnected_fail(tmp_path, monkeypatch):
     assert r["status"] == "FAIL" and "clearance" in r["reason"] and "unconnected" in r["reason"]
 
 
+def test_p3_reads_the_projects_footprint_libraries_from_the_boards_folder(tmp_path, monkeypatch):
+    c = _ctx(tmp_path); home = os.path.dirname(c["board"])
+    open(os.path.join(home, "fp-lib-table"), "w").write('(uri "${KIPRJMOD}/../lib/x.pretty")')
+    seen = {}
+    def fake(cmd, **k):
+        seen["t"] = open(os.path.join(os.path.dirname(cmd[-1]), "fp-lib-table")).read()
+        json.dump({"violations": [], "unconnected_items": []}, open(cmd[cmd.index("-o") + 1], "w"))
+    monkeypatch.setattr(procs, "run", fake)
+    assert _status(PR.check(c), "P3")["status"] == "PASS"
+    assert seen["t"] == '(uri "%s/../lib/x.pretty")' % os.path.abspath(home)
+
+
 def _rows(*notes):
     return [dict(Refs=[r], Qty="1", Value="", Footprint="", MPN=m, Manufacturer=mf, Notes=n)
             for r, m, mf, n in notes]

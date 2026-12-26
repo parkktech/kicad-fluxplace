@@ -99,6 +99,10 @@ def p3(ctx, W):
         s = os.path.join(os.path.dirname(ctx["board"]), stem + ext)
         if os.path.isfile(s):
             shutil.copy2(s, os.path.join(d, stem + ext))
+    tab = os.path.join(os.path.dirname(ctx["board"]), "fp-lib-table")          # the project's libraries, from where the board stands: without them every
+    if os.path.isfile(tab):                                                     # footprint of the project library is an error that the board does not have
+        home = os.path.dirname(os.path.abspath(ctx["board"])).replace("\\", "/")
+        open(os.path.join(d, "fp-lib-table"), "w").write(open(tab, encoding="utf-8").read().replace("${KIPRJMOD}", home))
     out = os.path.join(tmp, "drc.json")
     try:
         procs.run(["nice", "-n", "10", ctx["kicad_cli"], "pcb", "drc", "--severity-all", "--all-track-errors",
@@ -261,7 +265,7 @@ def p8(ctx, W):
         mods = re.findall(r'\(model "([^"]+)"', fp)
         ref = ref.group(1) if ref else "?"
         if not mods:
-            if re.search(r"\(pad ", fp) and not re.search(r"MountingHole|Fiducial|TestPoint", fp[:200]):
+            if re.search(r"\(pad ", fp) and not re.search(r"MountingHole|Fiducial|TestPoint|NetTie", fp[:200]):
                 probs.append("%s has no 3D model" % ref)
             continue
         fs = [os.path.realpath(p.replace("${KIPRJMOD}", out)) for p in mods]

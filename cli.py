@@ -2144,16 +2144,19 @@ def cmd_tune(a):
     long side, serpentine meanders on the short side, every step accepted
     only if kicad-cli DRC does not get worse. --match NAME|all instead tunes
     [match.*] groups (bumps on the short members, see fluxplace/lengthmatch.py)."""
-    from fluxplace import tune as TU, constraints as C, graph as G
+    from fluxplace import tune as TU, constraints as C, graph as G, autoroute as AR
     from fluxplace import kicad_io as IO
     if a.match:
         return _tune_match(a)
     board = IO.load(a.board)
     names = sorted({t.GetNetname() for t in board.GetTracks() if t.GetNetname()})
-    pairs = G.diff_pairs(names)
+    cons = C.load(a.constraints)
+    pairs = {**{n: p for p, n in AR.declared_pairs(names, cons)}, **G.diff_pairs(names)}      # also pairs only [pairs.*] names (..TXP/..TXN)
     if a.prefix:
         pairs = {s: m for s, m in pairs.items() if m.startswith(tuple(a.prefix))}
-    cons = C.load(a.constraints)
+        if not pairs:
+            print("tune: no differential pair starts with %s: nothing tuned" % ", ".join(a.prefix), flush=True)
+            return 2
     from fluxplace.pairs import guard_limit      # ps limit with no known delay: not graded, never raises
     lim = lambda master: guard_limit(cons, master)
     out = a.out or a.board
