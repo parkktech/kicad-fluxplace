@@ -1211,3 +1211,38 @@ def test_loads_that_add_up_to_more_than_their_supply_are_named():
                     {"net": "VB", "from": "U1.2", "to": ["U5.1"], "current_a": 3.0}]}
     assert PW.overcommitted(c) == [("VA", 3.0, pytest.approx(3.2))]
     assert [f["value"] for f in PW.check({}, c) if f["code"] == "POWER_OVERCOMMIT"] == [0.2]
+
+
+@needs_rust
+def test_a_run_that_is_stuck_says_where(tmp_path):
+    """Two nets that have to cross on one layer: from round 10 on the place, the layer and both nets are named."""
+    txt = tmp_path / "in.txt"
+    pad = lambda ref, net, x, y: f"PAD {ref} 1 {net} 1 0 0 {x} {y} 4 {x - .2} {y - .2} {x + .2} {y - .2} {x + .2} {y + .2} {x - .2} {y + .2}\n"   # noqa: E731
+    txt.write_text("RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02\nLAYER F.Cu S 1\nLOOP 4 0 0 10 0 10 10 0 10\n"
+                   + "".join(f"NET {n} S 0.15 0.15 0 - 0 0\n" for n in ("NA", "NB"))
+                   + pad("U1", "NA", .8, .8) + pad("U2", "NA", 9.2, 9.2) + pad("U3", "NB", .8, 9.2) + pad("U4", "NB", 9.2, .8))
+    said = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "secs=5", "threads=1"], capture_output=True, text=True).stdout
+    jam = next(ln for ln in said.splitlines() if "most overlap" in ln)
+    assert "F.Cu" in jam and "NA NB" in jam
+
+
+@needs_rust
+def test_a_supply_too_wide_for_a_track_is_named_and_never_a_crash(tmp_path):
+    """Two planes only: a 20 A supply is laid as a track of 19 mm across 300 thin nets. More than 255 nets in one place end with a sentence;
+    a large board lays 3 mm and says what is missing."""
+    rng, n = random.Random(1), 300
+    rows = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02"] + [f"LAYER {a} {k} 1" for a, k in (("F.Cu", "S"), ("In1.Cu", "P"), ("In2.Cu", "P"), ("B.Cu", "S"))]
+    rows += ["LOOP 4 0 0 60 0 60 40 0 40", "NET GND G 0.13 0.13 0 - 0 0", "NET VBUS P 0.13 0.13 20 - 0 0"] + [f"NET N{i} S 0.13 0.13 0 - 0 0" for i in range(n)]
+
+    def pad(ref, net, x, y, h=.15):
+        rows.append(f"PAD {ref} 1 {net} 1 0 0 {x:.3f} {y:.3f} 4 " + " ".join(f"{x + a * h:.3f} {y + b * h:.3f}" for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))))
+    for ref, net, x, y in (("Q1", "VBUS", 3, 20), ("Q2", "VBUS", 57, 20), ("Q3", "GND", 3, 30), ("Q4", "GND", 57, 30)):
+        pad(ref, net, x, y, 1)
+    for s in (0, 1):
+        for j, i in enumerate(rng.sample(range(n), n)):
+            pad(f"U{s}_{j}", f"N{i}", (12, 38)[s] + j % 20 * .5, 10 + j // 20 * .9)
+    txt, heard = tmp_path / "in.txt", []
+    txt.write_text("\n".join(rows) + "\n")
+    with pytest.raises(RuntimeError, match="refused: more than 255 nets want the same place"):
+        AR._run(AR.binary(), str(txt), str(tmp_path / "out"), {"threads": 1, "seconds": 5}, None, heard.append)
+    assert any("CHECK: 2 planes" in ln and "VBUS 18.7 mm of 18.7" in ln for ln in heard)

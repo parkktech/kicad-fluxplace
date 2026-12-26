@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.33.2 - 2026-12-26
+
+- The whole-board router needs about a quarter of the search steps per round on large boards, and its rounds no longer get slower as overlap gets dearer.
+- On large boards the neatening step takes at most two fifths of the time that is left. It took all of it, and the pins that the areas cut off stayed open.
+- The time limit is also looked at inside a round, and on large boards a pin that was cut off from its area looks for a way down within 15 mm. Hundreds
+  of such pins searched the whole board, far past the limit.
+- A heavy supply that is laid as a track because the board has only two plane layers is named in a `CHECK:` line, with its width. On large boards the
+  track is at most 3 mm and the rest is reported as missing; more than 255 nets in one place end with a sentence and not with a crash.
+- From round 10 on it names the three 5 mm squares with the most overlap, their layer and their nets, so that a placement can be changed early.
+
 ## 0.33.1 - 2026-12-26
 
 - `route --out` refuses a board without its project file (`.kicad_pro`): its widths, clearances and vias are in there, and KiCad's own defaults were used
