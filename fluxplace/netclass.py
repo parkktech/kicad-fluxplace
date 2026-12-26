@@ -114,6 +114,7 @@ def is_slow(net):
         return "analog audio"
     return ""
 RAIL_PADS = 8
+FAN_OUT = "logic fan-out"   # the reason given to a net of many pads that carries no current
 POWER_PAD_MM2 = 2.0  # a pad this large is there for current or heat (a 1206 or a power tab), not for a logic pin or a 0603
 _RF_TOK = {"RF", "RFIN", "RFOUT", "COAX", "UFL", "LNA", "ANTENNA"}
 _CLK = re.compile(r"(^|_)(X?TAL\d?|CLK|MCLK|REFCLK|OSC\d?|XO\d?|XIN|XOUT)(_|$|\d)", re.I)
@@ -275,7 +276,7 @@ def classify(B, cons=None, spec=None):
             elif len(ps) >= RAIL_PADS and _carries_power(net, ps, parts):
                 cls, why = "rail", f"{len(ps)} pads"
             elif len(ps) >= RAIL_PADS:
-                cls, why = "slow", f"{len(ps)} pads, logic fan-out"
+                cls, why = "slow", f"{len(ps)} pads, {FAN_OUT}"
             elif _CLK.search(net) or (len(ps) <= 4 and any(re.match(r"^(Y|X|XO|OSC)\d", r) for r in refs)):
                 cls = "clock"
                 why = "crystal/oscillator" if any(re.match(r"^(Y|X|XO|OSC)\d", r) for r in refs) \

@@ -676,6 +676,8 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
                 sure, how = False, "bulk"          # bulk storage on an unplanned rail is not per-pin bypass
             elif planned_bulk:
                 how = "bulk"                       # a planned rail's bulk part is graded against its owner's pin
+        if how != "explicit" and dist > lim and re.match(r"^R\d", ref) and _on_a_logic_line(B, cls, pads, o["net"]):
+            sure, how = False, "line"              # any place along the line will do: the length of the net is what counts
         row = PB.support_row(B, cons, spec, ref, o["net"], info, ic=ic_, pad=pad_, facts=facts, mpn_map=mpn_map)
         if row["role"] == "bulk" and how != "explicit" and PB.asks_no_bulk(spec, ic_, facts, mpn_map):
             sure, how = False, "bulk"              # the IC's datasheet asks for no bulk: rail storage near or far is not its part (not graded)
@@ -720,6 +722,18 @@ def graded_supports(cl, waive=(), near=()):
             out.append({"ref": s["ref"], "ic": c["ic"], "pad": s["pad"], "dist": s["dist"], "limit": s["limit"], "cls": s["cls"], "how": s["how"],
                         "kind": "decap" if FM._kind(s["ref"], s["cls"]) == "decap" else "other"})
     return out
+
+
+HELD_UF = 0.01       # a capacitor to ground this large holds a level: the net is a reference and no line that switches
+
+
+def _on_a_logic_line(B, cls, pads, net):
+    """Is `net` a logic line that many chips share (a reset, an enable, a power-good)?  Its pull, series and readback resistors belong to the
+    line and to no single chip.  A net held by a capacitor is a reference: its resistors stay with a chip."""
+    if not (cls.get(net) or {}).get("reason", "").endswith(NC.FAN_OUT):
+        return False
+    caps = {q["ref"] for q in pads[net] if re.match(r"^C\d", q["ref"])}
+    return not any((cap_uf(B["parts"][c]["value"]) or 0) >= HELD_UF and any(NC.is_ground(q["net"] or "") for q in B["parts"][c]["pads"]) for c in caps)
 
 
 def far_supports(cl, waive=(), near=()):

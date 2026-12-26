@@ -631,3 +631,15 @@ def test_a_capacitor_of_a_transistor_stage_belongs_to_its_transistor(tmp_path):
     own, _ = CL.ownership(RD.load(g.board(tmp_path, b)))
     assert (own["C7001"]["ic"], own["C7001"]["how"]) == ("Q7002", "block")
     assert own["C8001"]["ic"] in ("U5001", "U5002") and own["C8001"]["how"] == "spread"        # a block without a transistor on the rail: still a guess
+
+
+def test_a_pull_resistor_of_a_shared_logic_line_belongs_to_the_line(tmp_path):
+    """Nine chips on a reset line: its pull-up far from each of them is no fault. A divided reference on as many chips: its resistors stay near one."""
+    b = "".join(g.ic(f"U{100 * i + 1}", 10 + 12 * i, 20, ["VCC", "CLEAR_N", f"A{i}", "GND", "LEVEL", f"B{i}"], pitch=0.5) for i in range(1, 10))
+    b += "".join(g.two(f"R{i}", 5 + 3 * i, 5, "VCC", f"A{i}") for i in range(10, 20))
+    b += g.two("R102", 60, 60, "CLEAR_N", "VCC") + g.two("R103", 64, 60, "LEVEL", "VCC") + g.two("R104", 68, 60, "LEVEL", "GND")
+    b += g.two("C102", 72, 60, "LEVEL", "GND").replace('(property "Reference" "C102")', '(property "Reference" "C102") (property "Value" "100nF")')
+    cl, _ = CL.build(RD.load(g.board(tmp_path, b)))
+    far = {s["ref"]: s["net"] for _ic, s in CL.far_parts(cl)}
+    assert "R102" not in far, far
+    assert far.get("R103") == "LEVEL" and far.get("R104") == "LEVEL"
