@@ -761,6 +761,22 @@ def dcdrop_row(d, path, rows):
     return row
 
 
+def _solved_drop(board, cons, d, loads):
+    """mV at the worst of `loads` with every load of the net drawing at once (raildrop.solved); None where the net has no source or
+    a load is not one of its solved loads: then the one-path measurement stays."""
+    if not str(board.GetFileName()) or d["net"] not in (cons.get("power") or {}):
+        return None
+    from . import raildrop as RD
+    try:
+        r = RD.solved(str(board.GetFileName()), cons).get(d["net"])
+    except (ImportError, OSError, RuntimeError):
+        return None
+    refs = [str(x).split(".")[0] for x in loads]
+    if not r or not refs or any(x not in r["drop"] and x not in r["source"] for x in refs) or float(d.get("temp_c", 20.0)) != 20.0:
+        return None
+    return max(r["drop"].get(x, 0.0) for x in refs)
+
+
 def dcdrop_rows(board, cons, rows):
     """One row per [[dcdrop]] entry (kind "dc"): DC drop on the routed copper vs its budget. The ONE DC-drop computation
     (evaluate and power.dcdrop_status both call it)."""
@@ -771,6 +787,12 @@ def dcdrop_rows(board, cons, rows):
         for d in dc:
             if d.get("from"):
                 ld = d.get("to") or []
+                got = _solved_drop(board, cons, d, [ld] if isinstance(ld, str) else ld)
+                if got is not None:
+                    m = _metric("dcdrop", "mV", got, d.get("drop_mv_target"), d.get("drop_mv_max"), f"[[dcdrop]] {d.get('source', 'NO SOURCE')}", 1)
+                    m.update(r_mohm=None, current_a=float(d["current_a"]))
+                    out.append({"name": d["net"], "kind": "dc", "legs": [d["net"]], "family": None, "labels": {}, "metrics": [m], "verdict": m["verdict"], "paths": []})
+                    continue
                 ps = measure_src_load(board, d["net"], rows, d["from"], [ld] if isinstance(ld, str) else ld)
                 bad = [p for p in ps if not p["found"]]
                 ps = [p for p in ps if p["found"]]

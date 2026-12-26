@@ -939,7 +939,26 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     if plan:
         _supply_output(txt, sol, plan)
     done = dict(s, **apply(base, sol, out, r["kept"], bool((cons.get("fab") or {}).get("filled_vias"))), status="partial" if s["sealed"] or s["blind"] or s["open"] else "ran")
+    if cons.get("power") and config(cons).get("carry", True):
+        from . import raildrop as RD
+        done["carry"] = RD.cure(out, cons, out, work, log=log)
     return _supply_verdict(done, out, cons, work, plan) if plan else done
+
+
+def _close(out, cons, work, log):
+    """What a routed board needs before it is checked: copper that connects nothing goes, and the openings in the solder mask are
+    cut again round the tracks that are there now.  -> {"pruned", "recut"}"""
+    from . import gaps as GP, launder as LA, thermal as TH
+    res, nxt = {}, os.path.join(work, "closed.kicad_pcb")
+    for key, step in (("pruned", lambda: LA.prune_board(out, nxt, set())["removed"]), ("recut", lambda: TH.recut(out, cons, nxt)["log"])):
+        if os.path.exists(nxt):
+            os.remove(nxt)
+        GP._sidecars(out, nxt)
+        res[key] = step()
+        if os.path.exists(nxt):
+            shutil.copyfile(nxt, out)
+        log(f"{key}: {res[key]}")
+    return res
 
 
 def command(board, out, cons):
@@ -957,7 +976,12 @@ def command(board, out, cons):
         os.remove(out)
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd:
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        if os.path.exists(out) and config(cons).get("close", True):
+            r["closed"] = _close(out, cons, wd, lambda m: print("  " + m.rstrip()[:400], flush=True))
         best = os.path.join(wd, "autoroute.sol")
+        if r["status"] != "not clean" and os.path.exists(best + ".state"):     # a later change goes on from here (`resume`)
+            shutil.copy(best, stem + ".sol")
+            shutil.copy(best + ".state", stem + ".sol.state")
         if r["status"] == "not clean" and os.path.exists(best):
             shutil.copy(best, stem + ".best.sol")
             if os.path.exists(best + ".state"):

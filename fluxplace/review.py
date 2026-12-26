@@ -2527,9 +2527,9 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_slivers(facts, cons)
     out += check_models(facts, bundled=(stage == "deliver"))   # deliver bundles every model into the delivery's lib/3dmodels
     out += check_power(facts, cons)
-    from . import power as PWR
+    from . import power as PWR, raildrop as RD
     out += [_f(x['level'], x['code'], x['msg'], refs=x['refs'])
-            for x in PWR.check(facts, cons, PWR.dcdrop_status(bp, cons), board=bp)]
+            for x in RD.settle(PWR.check(facts, cons, PWR.dcdrop_status(bp, cons), board=bp), bp, cons)]
     out += check_spec_nets(facts, spec)
     out += check_magnetics(facts, spec, cons)
     out += check_part_entry(facts, spec, cons, partdata, ds_dir)

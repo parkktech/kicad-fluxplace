@@ -1287,7 +1287,7 @@ def planned(tmp_path, monkeypatch, plan):
     parts = [("Q1", 6, 15, 4, 3, "VP"), ("Q2", 34, 15, 4, 3, "VP"), ("C2", 20, 3, 1, 0.8, "VA"), ("C3", 12, 26, 1, 0.8, "VA"),
              ("C4", 28, 3, 1, 0.8, "VB"), ("C5", 28, 26, 1, 0.8, "VB")]
     body = "".join(part(*p) for p in parts) + PG.fp("C1", 20, 15, [PG.pad("1", 0, 0, "VA", 1, 0.8)])
-    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True)
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True, carry=False)          # the stand-in solves no voltages
     c["power"]["VP"] = {"load_a": 9.0}
     return run(rules(make(tmp_path, body, (40, 30))), tmp_path, c)
 
