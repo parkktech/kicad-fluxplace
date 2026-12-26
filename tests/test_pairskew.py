@@ -75,8 +75,10 @@ def test_identity_miss_is_measure_disagree_and_ungraded(tmp_path, monkeypatch):
     monkeypatch.setattr(netlen, "pair_lengths", lambda *a, **k: {k_: dict(v, p=v["p"] + 0.2) for k_, v in real(*a, **k).items()})
     r = netlen.pair_skew(B, "USB_DM", "USB_DP", {})
     assert r["status"] == "MEASURE_DISAGREE" and "p " in r["why"]
-    a = PA.audit(B, [("USB_DM", "USB_DP")], {"pairs": {"USB_": {"skew_mm": 9.0}}}, set())[("USB_DM", "USB_DP")]
+    a = PA.audit(B, [("USB_DM", "USB_DP")], {"pairs": {"USB_": {"skew_mm": 1.0}}}, set())[("USB_DM", "USB_DP")]
     assert a["status"] == "unknown" and a["code"] == "MEASURE_DISAGREE"
+    a = PA.audit(B, [("USB_DM", "USB_DP")], {"pairs": {"USB_": {"skew_mm": 9.0}}}, set())[("USB_DM", "USB_DP")]
+    assert a["status"] == "complete" and "room left" in a["note"]          # 0.2 mm cannot decide where 8 mm are left
 
 
 @needs_cli
@@ -251,3 +253,10 @@ def test_a_detour_inside_the_pad_a_leg_ends_on_is_not_counted(tmp_path):
     through = PB.write(tmp_path, body + _seg("ETH_P", (0, 0), (0, 0.4)) + _seg("ETH_P", (0, 0.4), (3, 0.4)) + _seg("ETH_P", (0, 0), (-3, 0)))
     b = pcbnew.LoadBoard(through)
     assert not CH.pad_glue_saving(list(b.GetTracks()), list(b.GetPads()))                              # two exits: no leg end
+
+
+def test_a_small_disagreement_does_not_hold_up_a_pair_far_inside_its_limit():
+    from fluxplace import pairaudit as PA
+    ps = {"skew_mm": 7.639, "recon": {"p": 0.0, "n": -0.171}}
+    assert PA._decided(ps, 12.0)
+    assert not PA._decided(ps, 8.0) and not PA._decided(ps, None)
