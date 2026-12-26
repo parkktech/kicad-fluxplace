@@ -2091,6 +2091,10 @@ impl Figures {
     }
 }
 
+const TAPS: usize = 8; // up to so many taps of one net are one job
+const PART_FROM: usize = 3; // from this round on only the pieces of a net that collide are laid again
+const HAND: usize = 60_000; // cells to look at that make one more thread worth its start
+const TILE: usize = 16; // cells: which traces may be laid side by side is decided on tiles of this size
 const GRID_MAX: usize = 12_000_000; // cells of the grid on all layers: above it the planner lays nothing (and `main` says so)
 
 /// The planner's grid on a board: its pitch (one track and one clearance) and its cells along x, along y and its layers.
@@ -2118,26 +2122,62 @@ struct Planner<'a> {
     jobs: Vec<Job>,
     laid: Vec<Laid>,
     spots: Vec<Vec<u32>>, // per pad: its cells
-    dist: Vec<f32>,
-    prev: Vec<u32>,
-    seen: Vec<u32>,
-    done: Vec<u32>,
-    aim: Vec<u32>,
     mark: Vec<u32>,
     stamp: u32,
-    aims: u32, // the stamp of the cells a trace may end on
-    heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, u32)>,
     jam: usize,
     work: usize,
     limit: usize, // the work this plan may do; a search that reaches it ends without a trace
     end: Instant, // the hard stop of the whole run
     out: u8,      // 0, or why the searches have ended: SPENT or STRUCK
     pf: f32,
+    turns: usize, // jobs laid so far, with `work` the usual cost of one
+    crew: Vec<Scratch>, // one for each thread that lays traces of this plan
+}
+
+/// What one thread needs to search a trace.  Everything else of the planner is only read while traces are searched.
+struct Scratch {
+    dist: Vec<f32>,
+    prev: Vec<u32>,
+    seen: Vec<u32>,
+    done: Vec<u32>,
+    aim: Vec<u32>,
+    stamp: u32,
+    aims: u32, // the stamp of the cells a trace may end on
+    heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, u32)>,
+    dug: Vec<u32>,         // per cell of one layer: the search that asked for the price of a via here last ...
+    toll: Vec<f32>,        // ... and the answer (infinite: none may stand); every layer asks, the answer is one
+    room: [usize; 4],      // the box of cells this search may use
+    work: usize,
+    limit: usize,
+    out: u8,
+}
+
+impl Scratch {
+    fn new(per: usize, nl: usize) -> Scratch {
+        let n = per * nl + 1;
+        Scratch {
+            dist: vec![0.0; n],
+            prev: vec![0; n],
+            seen: vec![0; n],
+            done: vec![0; n],
+            aim: vec![0; n],
+            stamp: 0,
+            aims: 0,
+            heap: Default::default(),
+            dug: vec![0; per],
+            toll: vec![0.0; per],
+            room: [0; 4],
+            work: 0,
+            limit: usize::MAX,
+            out: 0,
+        }
+    }
 }
 
 impl<'a> Planner<'a> {
     /// None when the input has no PLAN record or the board is too large for a grid of one track pitch.
-    fn new(b: &'a Board) -> Option<Planner<'a>> {
+    /// `crew`: how many threads lay traces side by side; the plan is the same with any number.
+    fn new(b: &'a Board, crew: usize) -> Option<Planner<'a>> {
         let w = b.wire?;
         let (p, gx, gy, nl) = grid(b, &w);
         if p <= 0.0 || gx * gy * nl > GRID_MAX {
@@ -2153,11 +2193,16 @@ impl<'a> Planner<'a> {
             .map(|k| Job { net: k, pads: b.nets[k].pads.clone(), tap: false, brush: cells(b.nets[k].width - w.gap + more(k)).max(0), hole: hole(k) })
             .collect();
         let mut taps: Vec<(usize, usize)> = b.taps.iter().filter(|&&k| b.pads[k].net >= 0).map(|&k| (b.pads[k].net as usize, k)).collect();
-        taps.sort();
+        taps.sort_by_key(|&(net, k)| (net, b.pads[k].part, k));
         taps.dedup();
+        // the taps of a net are one job while they are few; a net with many (a ground of a thousand pads) has one job per part,
+        // so that a fault at one pad does not tear up the vias of the whole board.  By part, not by place: the jobs stay the
+        // same when parts move, and an earlier plan can be taken over
+        let mut many = vec![0usize; b.nets.len()];
+        taps.iter().for_each(|t| many[t.0] += 1);
         for (net, k) in taps {
             match jobs.last_mut() {
-                Some(j) if j.tap && j.net == net => j.pads.push(k),
+                Some(j) if j.tap && j.net == net && (many[net] <= TAPS || b.pads[*j.pads.last().unwrap()].part == b.pads[k].part) => j.pads.push(k),
                 _ => jobs.push(Job { net, pads: vec![k], tap: true, brush: cells(w.track + more(net)).max(0), hole: hole(net) }),
             }
         }
@@ -2198,21 +2243,16 @@ impl<'a> Planner<'a> {
             laid: (0..jobs.len()).map(|_| Laid::default()).collect(),
             jobs,
             spots: vec![vec![]; b.pads.len()],
-            dist: vec![0.0; n + 1],
-            prev: vec![0; n + 1],
-            seen: vec![0; n + 1],
-            done: vec![0; n + 1],
-            aim: vec![0; n + 1],
             mark: vec![0; n + 1],
             stamp: 0,
-            aims: 0,
-            heap: Default::default(),
             jam: 0,
             work: 0,
+            turns: 0,
             limit: usize::MAX,
             end: Instant::now(),
             out: 0,
             pf: 0.5,
+            crew: (0..crew.max(1)).map(|_| Scratch::new(gx * gy, nl)).collect(),
         })
     }
 
@@ -2397,96 +2437,268 @@ impl<'a> Planner<'a> {
 
     /// The cheapest trace of `net` from the cells `from` to a cell marked as an aim (within `goal`, a box of cells), or with
     /// no goal to the nearest place for a via.  -> its cells, the first one of `from`; a via is a step to the same cell of
-    /// another layer, or with no goal the end of the trace.
-    fn search(&mut self, net: i32, (brush, hole): (i32, i32), from: &[u32], goal: Option<[usize; 4]>, vias: &[u32]) -> Option<Vec<u32>> {
+    /// another layer, or with no goal the end of the trace.  It stays in the box `room` of its scratch.
+    fn search(&self, sc: &mut Scratch, net: i32, (brush, hole): (i32, i32), from: &[u32], goal: Option<[usize; 4]>, vias: &[u32]) -> Option<Vec<u32>> {
         let (per, sink) = (self.gx * self.gy, (self.gx * self.gy * self.nl) as u32);
-        self.stamp += 1;
-        let stamp = self.stamp;
-        self.heap.clear();
+        sc.stamp += 1;
+        let stamp = sc.stamp;
+        sc.heap.clear();
         let ahead = |x: usize, y: usize| -> f32 {
             let Some(g) = goal else { return 0.0 };
             (g[0].saturating_sub(x).max(x.saturating_sub(g[2])) + g[1].saturating_sub(y).max(y.saturating_sub(g[3]))) as f32
         };
         for &n in from {
             let (_, x, y) = self.at(n);
-            (self.dist[n as usize], self.prev[n as usize], self.seen[n as usize]) = (0.0, u32::MAX, stamp);
-            self.heap.push((std::cmp::Reverse(ahead(x, y).to_bits()), n));
+            (sc.dist[n as usize], sc.prev[n as usize], sc.seen[n as usize]) = (0.0, u32::MAX, stamp);
+            sc.heap.push((std::cmp::Reverse(ahead(x, y).to_bits()), n));
         }
         let mut end = None;
-        while let Some((_, n)) = self.heap.pop() {
-            if self.done[n as usize] == stamp {
+        while let Some((_, n)) = sc.heap.pop() {
+            if sc.done[n as usize] == stamp {
                 continue;
             }
-            self.done[n as usize] = stamp;
-            if n == sink || (goal.is_some() && self.aim[n as usize] == self.aims) {
+            sc.done[n as usize] = stamp;
+            if n == sink || (goal.is_some() && sc.aim[n as usize] == sc.aims) {
                 end = Some(n);
                 break;
             }
             // the limits are read here, cell by cell: one round over all nets of a large board is more than a whole budget
-            if self.out == 0 && self.work >= self.limit {
-                self.out = SPENT;
+            if sc.out == 0 && sc.work >= sc.limit {
+                sc.out = SPENT;
             }
-            if self.out == 0 && self.work % 4096 == 0 && Instant::now() > self.end {
-                self.out = STRUCK;
+            if sc.out == 0 && sc.work % 4096 == 0 && Instant::now() > self.end {
+                sc.out = STRUCK;
             }
-            if self.out != 0 {
+            if sc.out != 0 {
                 return None;
             }
-            self.work += 1;
+            sc.work += 1;
             let (l, x, y) = self.at(n);
-            let d = self.dist[n as usize];
-            let relax = |me: &mut Self, m: u32, cost: f32, h: f32| {
+            let d = sc.dist[n as usize];
+            let relax = |sc: &mut Scratch, m: u32, cost: f32, h: f32| {
                 let i = m as usize;
-                if me.done[i] != stamp && (me.seen[i] != stamp || d + cost < me.dist[i]) {
-                    (me.dist[i], me.prev[i], me.seen[i]) = (d + cost, n, stamp);
-                    me.heap.push((std::cmp::Reverse((d + cost + h).to_bits()), m));
+                if sc.done[i] != stamp && (sc.seen[i] != stamp || d + cost < sc.dist[i]) {
+                    (sc.dist[i], sc.prev[i], sc.seen[i]) = (d + cost, n, stamp);
+                    sc.heap.push((std::cmp::Reverse((d + cost + h).to_bits()), m));
                 }
             };
             for (u, v) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
                 let (ax, ay) = (x as i32 + u, y as i32 + v);
-                if ax < 0 || ay < 0 || ax >= self.gx as i32 || ay >= self.gy as i32 {
+                if ax < sc.room[0] as i32 || ay < sc.room[1] as i32 || ax > sc.room[2] as i32 || ay > sc.room[3] as i32 {
                     continue;
                 }
                 let m = self.node(l, ax as usize, ay as usize);
-                if self.done[m as usize] != stamp && self.free(net, brush, m) {
+                if sc.done[m as usize] != stamp && self.free(net, brush, m) {
                     let cost = self.dear(net, brush, m);
-                    relax(self, m, cost, ahead(ax as usize, ay as usize));
+                    relax(sc, m, cost, ahead(ax as usize, ay as usize));
                 }
             }
             if goal.is_none() || self.nl > 1 {
-                if let Some(cost) = self.via(net, hole, n as usize % per, vias) {
+                let c = n as usize % per;
+                if sc.dug[c] != stamp {
+                    (sc.dug[c], sc.toll[c]) = (stamp, self.via(net, hole, c, vias).unwrap_or(f32::INFINITY));
+                }
+                let cost = sc.toll[c];
+                if cost.is_finite() {
                     if goal.is_none() {
-                        relax(self, sink, cost, 0.0);
+                        relax(sc, sink, cost, 0.0);
                     } else {
                         for k in (0..self.nl).filter(|&k| k != l) {
                             let m = self.node(k, x, y);
                             if self.free(net, brush, m) {
-                                relax(self, m, cost, ahead(x, y));
+                                relax(sc, m, cost, ahead(x, y));
                             }
                         }
                     }
                 }
             }
         }
-        let mut n = if end? == sink { self.prev[sink as usize] } else { end? };
+        let mut n = if end? == sink { sc.prev[sink as usize] } else { end? };
         let mut run = vec![n];
-        while self.prev[n as usize] != u32::MAX {
-            n = self.prev[n as usize];
+        while sc.prev[n as usize] != u32::MAX {
+            n = sc.prev[n as usize];
             run.push(n);
         }
         run.reverse();
         Some(run)
     }
 
-    /// Lays job `j` on what the others have taken and takes its cells.
-    fn route(&mut self, j: usize) {
-        let (net, brush, tap, pads) = (self.jobs[j].net as i32, (self.jobs[j].brush, self.jobs[j].hole), self.jobs[j].tap, self.jobs[j].pads.clone());
+    /// The box of cells job `j` is searched in: its pads (and what is kept of it) with room round them, more in every round.
+    fn room(&self, j: usize, keep: &[Vec<u32>], round: usize, wide: bool) -> [usize; 4] {
+        let whole = [0, 0, self.gx - 1, self.gy - 1];
+        if wide {
+            return whole;
+        }
+        let cells = self.jobs[j].pads.iter().flat_map(|&k| &self.spots[k]).chain(keep.iter().flatten());
+        let r = cells.map(|&n| self.at(n)).fold([usize::MAX, usize::MAX, 0, 0], |r, (_, x, y)| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]);
+        if r[0] == usize::MAX {
+            return whole;
+        }
+        let more = (24 + ((r[2] - r[0]).max(r[3] - r[1]) / 4).min(60)) * (4 + round) / 4;
+        [r[0].saturating_sub(more), r[1].saturating_sub(more), (r[2] + more).min(self.gx - 1), (r[3] + more).min(self.gy - 1)]
+    }
+
+    /// Lays the jobs `list`, those side by side whose boxes do not touch: such a trace reads no cell that another one of its
+    /// batch takes, so which thread lays it, and when, changes nothing.  Never lay traces side by side that cannot see each
+    /// other: most of them collide and the plan stops getting better.  A job that finds no way in its box is laid once more
+    /// alone on the whole board.
+    fn route_all(&mut self, list: &[usize], round: usize, part: bool) {
+        // a job is taken up when its turn comes, not all at once: it then sees where the others lie, those still to be laid as well
+        let mut todo: Vec<(usize, Option<Vec<Vec<u32>>>, bool)> = list.iter().map(|&j| (j, None, false)).collect();
+        let (tx, ty) = (self.gx / TILE + 1, self.gy / TILE + 1);
+        let mut full = vec![0u32; tx * ty];
+        let mut turn = 0;
+        while !todo.is_empty() {
+            turn += 1;
+            let (mut batch, mut rest) = (vec![], vec![]);
+            let mut lots = tx * ty; // tiles still free: a full board ends the look through the list
+            for t in todo {
+                if lots == 0 {
+                    rest.push(t);
+                    continue;
+                }
+                if round > 0 && t.1.is_none() && self.laid[t.0].missed.is_empty() && self.laid[t.0].cells.iter().all(|&n| self.occ[n as usize] < 2) {
+                    continue; // what it collided with has gone elsewhere in this round: it stays
+                }
+                let kept = t.1.clone().unwrap_or_else(|| if part { self.sound(t.0) } else { vec![] });
+                let room = self.room(t.0, &kept, round, t.2);
+                let rim = self.jobs[t.0].brush.max(self.jobs[t.0].hole).max(0) as usize;
+                let (x0, y0) = (room[0].saturating_sub(rim) / TILE, room[1].saturating_sub(rim) / TILE);
+                let (x1, y1) = ((room[2] + rim).min(self.gx - 1) / TILE, (room[3] + rim).min(self.gy - 1) / TILE);
+                if (y0..=y1).any(|y| full[y * tx + x0..=y * tx + x1].iter().any(|&f| f == turn)) {
+                    rest.push(t);
+                    continue;
+                }
+                (y0..=y1).for_each(|y| full[y * tx + x0..=y * tx + x1].fill(turn));
+                lots -= (y1 + 1 - y0) * (x1 + 1 - x0);
+                batch.push(((t.0, kept, t.2), t.1.is_none(), room));
+            }
+            for k in 0..batch.len() {
+                let ((j, keep, _), fresh, _) = &batch[k];
+                if *fresh {
+                    let (j, at) = (*j, self.cells(*j, keep, &self.bored(*j, keep)));
+                    self.lift(j);
+                    self.hold(&at, 1); // what a job keeps stays taken while it is laid again
+                }
+            }
+            let spare = self.limit.saturating_sub(self.work);
+            let mut crew = std::mem::take(&mut self.crew);
+            let mut done: Vec<Option<(Laid, usize, u8)>> = batch.iter().map(|_| None).collect();
+            {
+                let (me, batch, next) = (&*self, &batch, std::sync::atomic::AtomicUsize::new(0));
+                let lay = |sc: &mut Scratch| {
+                    let mut got = vec![];
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(((j, keep, _), _, room)) = batch.get(i) else { return got };
+                        (sc.work, sc.limit, sc.out, sc.room) = (0, spare, me.out, *room);
+                        let laid = me.route(sc, *j, keep);
+                        got.push((i, laid, sc.work, sc.out));
+                    }
+                };
+                // a thread that starts for a few short traces costs more than it lays: as many as the usual job makes worth it
+                let due = batch.len() * (self.work / self.turns.max(1));
+                let hands = crew.len().min(batch.len()).min(1 + due / HAND);
+                let mut all = vec![];
+                if hands < 2 {
+                    all = lay(&mut crew[0]);
+                } else {
+                    std::thread::scope(|scope| {
+                        let run: Vec<_> = crew[..hands].iter_mut().map(|sc| scope.spawn(|| lay(sc))).collect();
+                        all = run.into_iter().flat_map(|h| h.join().expect("a thread that lays traces")).collect();
+                    });
+                }
+                for (i, laid, work, out) in all {
+                    done[i] = Some((laid, work, out));
+                }
+            }
+            self.crew = crew;
+            // taken in the order of the list: the work is added up the same way with any number of threads
+            for ((t, _, room), got) in batch.into_iter().zip(done) {
+                let (j, keep, wide) = t;
+                let (mut laid, work, out) = got.expect("every job of a batch is laid");
+                let whole = wide || room == [0, 0, self.gx - 1, self.gy - 1];
+                self.turns += 1;
+                self.work += work;
+                if self.out == 0 && out != 0 {
+                    self.out = out;
+                }
+                if self.work > self.limit {
+                    (self.work, self.out) = (self.limit, if self.out == 0 { SPENT } else { self.out });
+                    laid = self.unlaid(j); // it was laid with work that was not there any more
+                }
+                if !laid.missed.is_empty() && !whole && self.out == 0 {
+                    rest.push((j, Some(keep), true));
+                    continue;
+                }
+                let at = self.cells(j, &keep, &self.bored(j, &keep));
+                self.hold(&at, -1);
+                self.take(j, laid);
+            }
+            todo = rest;
+        }
+    }
+
+    /// Job `j` without a trace: every pad that needs one is missed.
+    fn unlaid(&self, j: usize) -> Laid {
+        let pads = &self.jobs[j].pads;
+        Laid { ends: pads.iter().flat_map(|&k| self.spots[k].iter().copied()).collect(), missed: pads[if self.jobs[j].tap { 0 } else { 1 }..].to_vec(), ..Laid::default() }
+    }
+
+    /// Counts (`by` 1) or releases (-1) cells that a job keeps while it is laid again.
+    fn hold(&mut self, cells: &[u32], by: i32) {
+        for &n in cells {
+            let o = &mut self.occ[n as usize];
+            if by > 0 {
+                *o += 1;
+                self.jam += (*o == 2) as usize;
+            } else {
+                self.jam -= (*o == 2) as usize;
+                *o -= 1;
+            }
+        }
+    }
+
+    /// The places where the traces `runs` of job `j` change the layer; a tap ends in a via.
+    fn bored(&self, j: usize, runs: &[Vec<u32>]) -> Vec<u32> {
+        let per = self.gx * self.gy;
+        let cell = |n: u32| (n as usize % per) as u32;
+        let mut vias: Vec<u32> = vec![];
+        for run in runs {
+            let last = run.last().map(|&n| cell(n)).filter(|_| self.jobs[j].tap);
+            for v in run.windows(2).filter(|w| cell(w[0]) == cell(w[1])).map(|w| cell(w[0])).chain(last) {
+                if !vias.contains(&v) {
+                    vias.push(v);
+                }
+            }
+        }
+        vias
+    }
+
+    /// The traces of job `j` that share no cell with another net: they stay when the job is laid again.
+    fn sound(&self, j: usize) -> Vec<Vec<u32>> {
+        let runs = &self.laid[j].runs;
+        if runs.len() < 2 {
+            return vec![];
+        }
+        runs.iter().filter(|r| self.cells(j, std::slice::from_ref(r), &self.bored(j, std::slice::from_ref(r))).iter().all(|&n| self.occ[n as usize] < 2)).cloned().collect()
+    }
+
+    /// Finds the traces of job `j` on what the others have taken, beside the traces `keep` it has already.
+    fn route(&self, sc: &mut Scratch, j: usize, keep: &[Vec<u32>]) -> Laid {
+        let (net, brush, tap, pads) = (self.jobs[j].net as i32, (self.jobs[j].brush, self.jobs[j].hole), self.jobs[j].tap, &self.jobs[j].pads);
         let (per, mut out) = (self.gx * self.gy, Laid::default());
         out.ends = pads.iter().flat_map(|&k| self.spots[k].iter().copied()).collect();
+        out.runs = keep.to_vec();
+        out.vias = self.bored(j, keep);
+        // what a trace costs counts the cells of the others: its own kept ones are not in its way, and `dear` would count them.
+        // They are cells of the tree or aims, so a search that meets them ends there or began there
         if tap {
-            for &k in &pads {
-                let from = self.spots[k].clone();
-                match self.search(net, brush, &from, None, &out.vias) {
+            for &k in pads {
+                if keep.iter().any(|r| r.first().is_some_and(|n| self.spots[k].contains(n))) {
+                    continue;
+                }
+                match self.search(sc, net, brush, &self.spots[k], None, &out.vias) {
                     Some(run) => {
                         let v = (*run.last().unwrap() as usize % per) as u32;
                         if !out.vias.contains(&v) {
@@ -2498,49 +2710,155 @@ impl<'a> Planner<'a> {
                 }
             }
         } else {
-            let mut tree = self.spots[pads[0]].clone();
-            let mut left: Vec<usize> = pads[1..].to_vec();
-            let spot = |me: &Self, k: usize| me.spots[k].first().map(|&n| me.at(n)).unwrap_or((0, 0, 0));
-            let mut near: Vec<usize> = left.iter().map(|&k| spot(self, k).1.abs_diff(spot(self, pads[0]).1) + spot(self, k).2.abs_diff(spot(self, pads[0]).2)).collect();
+            // the pieces of the net: every pad, with the kept traces that touch it
+            let mut piece = self.pieces(pads, keep);
+            let mut tree = piece[0].1.clone();
+            let spot = |k: usize| self.spots[k].first().map(|&n| self.at(n)).unwrap_or((0, 0, 0));
+            let apart = |a: &[usize], z: &[usize]| a.iter().flat_map(|&a| z.iter().map(move |&z| (a, z))).map(|(a, z)| spot(a).1.abs_diff(spot(z).1) + spot(a).2.abs_diff(spot(z).2)).min().unwrap_or(0);
+            let first = piece.remove(0).0;
+            let mut left = piece;
+            let mut near: Vec<usize> = left.iter().map(|p| apart(&p.0, &first)).collect();
             while !left.is_empty() {
-                self.stamp += 1;
-                self.aims = self.stamp;
-                for &k in &left {
-                    for &n in &self.spots[k] {
-                        self.aim[n as usize] = self.aims;
-                    }
+                sc.stamp += 1;
+                sc.aims = sc.stamp;
+                for &n in left.iter().flat_map(|p| &p.1) {
+                    sc.aim[n as usize] = sc.aims;
                 }
-                // towards the pad that is nearest to what is joined already; any pad of the net that is met on the way ends the trace
-                let next = left[(0..left.len()).min_by_key(|&i| (near[i], i)).unwrap()];
+                // towards the piece that is nearest to what is joined already; any piece of the net that is met on the way ends the trace
+                let next = (0..left.len()).min_by_key(|&i| (near[i], i)).unwrap();
                 let mut goal = [usize::MAX, usize::MAX, 0, 0];
-                for &n in &self.spots[next] {
+                for &n in &left[next].1 {
                     let (_, x, y) = self.at(n);
                     goal = [goal[0].min(x), goal[1].min(y), goal[2].max(x), goal[3].max(y)];
                 }
-                let Some(run) = self.search(net, brush, &tree, Some(goal), &out.vias) else {
-                    out.missed.extend(&left);
+                let Some(run) = self.search(sc, net, brush, &tree, Some(goal), &out.vias) else {
+                    out.missed.extend(left.iter().flat_map(|p| &p.0));
                     break;
                 };
                 let end = *run.last().unwrap();
-                let k = left.iter().position(|&k| self.spots[k].contains(&end)).unwrap();
+                let k = left.iter().position(|p| p.1.contains(&end)).unwrap();
                 for w in run.windows(2) {
                     if w[0] as usize % per == w[1] as usize % per && !out.vias.contains(&((w[0] as usize % per) as u32)) {
                         out.vias.push((w[0] as usize % per) as u32);
                     }
                 }
-                tree.extend(&run);
-                tree.extend(&self.spots[left[k]]);
-                out.runs.push(run);
-                let got = spot(self, left[k]);
-                left.swap_remove(k);
+                let got = left.swap_remove(k);
                 near.swap_remove(k);
-                for (i, &k) in left.iter().enumerate() {
-                    near[i] = near[i].min(spot(self, k).1.abs_diff(got.1) + spot(self, k).2.abs_diff(got.2));
+                tree.extend(&run);
+                tree.extend(&got.1);
+                out.runs.push(run);
+                for (i, p) in left.iter().enumerate() {
+                    near[i] = near[i].min(apart(&p.0, &got.0));
                 }
+            }
+            if !keep.is_empty() && out.missed.is_empty() {
+                out.runs = self.pruned(&out.runs, &out.ends);
+                out.vias = self.bored(j, &out.runs);
             }
         }
         out.cells = self.cells(j, &out.runs, &out.vias);
-        self.take(j, out);
+        out
+    }
+
+    /// The pads `pads` and the traces `keep`, joined where they share a cell: (pads, cells) of every piece that holds a pad, the
+    /// first pad's first.  A kept trace that touches no pad any more belongs to no piece and is left out by `pruned`.
+    fn pieces(&self, pads: &[usize], keep: &[Vec<u32>]) -> Vec<(Vec<usize>, Vec<u32>)> {
+        let n = pads.len();
+        let mut up: Vec<usize> = (0..n + keep.len()).collect();
+        fn top(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
+            }
+            i
+        }
+        if !keep.is_empty() {
+            let mut who: std::collections::HashMap<u32, usize> = Default::default();
+            for i in 0..n + keep.len() {
+                for &c in if i < n { &self.spots[pads[i]] } else { &keep[i - n] } {
+                    let o = *who.entry(c).or_insert(i);
+                    let (a, z) = (top(&mut up, o), top(&mut up, i));
+                    up[a.max(z)] = a.min(z);
+                }
+            }
+        }
+        let mut out: Vec<(Vec<usize>, Vec<u32>)> = vec![];
+        let mut slot = vec![usize::MAX; up.len()];
+        for i in 0..up.len() {
+            let r = top(&mut up, i);
+            if slot[r] == usize::MAX {
+                if i >= n {
+                    continue; // pads come first: this trace touches none
+                }
+                slot[r] = out.len();
+                out.push((vec![], vec![]));
+            }
+            let o = &mut out[slot[r]];
+            if i < n {
+                o.0.push(pads[i]);
+                o.1.extend(&self.spots[pads[i]]);
+            } else {
+                o.1.extend(&keep[i - n]);
+            }
+        }
+        out
+    }
+
+    /// The traces `runs` of one net without the ends that lead nowhere, cut where they branch and at the cells `ends` of the pads.
+    fn pruned(&self, runs: &[Vec<u32>], ends: &[u32]) -> Vec<Vec<u32>> {
+        let mut next: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for w in runs.iter().flat_map(|r| r.windows(2)) {
+            for (a, z) in [(w[0], w[1]), (w[1], w[0])] {
+                let l = next.entry(a).or_default();
+                if !l.contains(&z) {
+                    l.push(z);
+                }
+            }
+        }
+        let pad: std::collections::HashSet<u32> = ends.iter().copied().collect();
+        let mut loose: Vec<u32> = next.iter().filter(|(n, l)| l.len() == 1 && !pad.contains(n)).map(|(&n, _)| n).collect();
+        while let Some(n) = loose.pop() {
+            let Some(l) = next.remove(&n) else { continue };
+            for m in l {
+                if let Some(o) = next.get_mut(&m) {
+                    o.retain(|&k| k != n);
+                    if o.is_empty() {
+                        next.remove(&m);
+                    } else if o.len() == 1 && !pad.contains(&m) {
+                        loose.push(m);
+                    }
+                }
+            }
+        }
+        let knot = |n: u32, l: &Vec<u32>| l.len() != 2 || pad.contains(&n);
+        let mut gone: std::collections::HashSet<(u32, u32)> = Default::default();
+        let mut out = vec![];
+        for all in [false, true] {
+            for (&n, l) in &next {
+                if !all && !knot(n, l) {
+                    continue; // the second time round: what is left are closed loops
+                }
+                for &m in l {
+                    if gone.contains(&(n, m)) {
+                        continue;
+                    }
+                    let (mut a, mut z, mut run) = (n, m, vec![n]);
+                    loop {
+                        gone.insert((a, z));
+                        gone.insert((z, a));
+                        run.push(z);
+                        let l = &next[&z];
+                        if knot(z, l) || z == n {
+                            break;
+                        }
+                        let k = if l[0] == a { l[1] } else { l[0] };
+                        (a, z) = (z, k);
+                    }
+                    out.push(run);
+                }
+            }
+        }
+        out
     }
 
     /// Every cell the traces `runs` and the vias `vias` of job `j` take, once.
@@ -2586,13 +2904,15 @@ impl<'a> Planner<'a> {
 
     /// The LAID records on this grid; `whole`: only the jobs whose every pad they reach, else every trace that lies along the grid.
     fn given(&self, whole: bool) -> Vec<Laid> {
-        let per = self.gx * self.gy;
         let mut out: Vec<Laid> = (0..self.jobs.len()).map(|_| Laid::default()).collect();
         let mut dead = vec![false; self.jobs.len()];
         let cell = |v: f64, o: f64, n: usize| (((v - o) / self.p).floor().max(0.0) as usize).min(n - 1);
         for (net, tap, pts) in &self.b.laid {
-            let Some(j) = self.jobs.iter().position(|j| j.net == *net && j.tap == *tap) else { continue };
+            let Some(first) = self.jobs.iter().position(|j| j.net == *net && j.tap == *tap) else { continue };
             let at: Vec<[usize; 3]> = pts.iter().map(|&(l, x, y)| [l.min(self.nl - 1), cell(x, self.b.bbox[0], self.gx), cell(y, self.b.bbox[1], self.gy)]).collect();
+            let begin = at.first().map(|a| self.node(a[0], a[1], a[2]));
+            let own = |j: &Job| begin.is_some_and(|n| j.pads.iter().any(|&k| self.spots[k].contains(&n)));
+            let j = (first..self.jobs.len()).take_while(|&j| self.jobs[j].net == *net && self.jobs[j].tap == *tap).find(|&j| *tap && own(&self.jobs[j])).unwrap_or(first);
             if at.is_empty() || at.windows(2).any(|w| (0..3).filter(|&k| w[0][k] != w[1][k]).count() > 1) {
                 dead[j] = true; // not a line along the grid: it was laid on another one
                 continue;
@@ -2614,16 +2934,7 @@ impl<'a> Planner<'a> {
                 *t = Laid::default();
                 continue;
             }
-            let mut vias: Vec<u32> = vec![];
-            for run in &t.runs {
-                let cell = |n: u32| (n as usize % per) as u32;
-                let ends = run.last().map(|&n| cell(n)).filter(|_| job.tap);
-                for v in run.windows(2).filter(|w| cell(w[0]) == cell(w[1])).map(|w| cell(w[0])).chain(ends) {
-                    if !vias.contains(&v) {
-                        vias.push(v);
-                    }
-                }
-            }
+            let vias = self.bored(j, &t.runs);
             t.cells = self.cells(j, &t.runs, &vias);
             t.vias = vias;
             t.ends = job.pads.iter().flat_map(|&k| self.spots[k].iter().copied()).collect();
@@ -2711,9 +3022,7 @@ impl<'a> Planner<'a> {
                 _ => new.push(j),
             }
         }
-        for j in new {
-            self.route(j);
-        }
+        self.route_all(&new, 0, false);
         let mut best = (self.figures(&self.laid, 0, CLEAN), self.laid.clone());
         let (mut last, mut round) = (0, 0);
         let stop = loop {
@@ -2741,10 +3050,7 @@ impl<'a> Planner<'a> {
             if round % 2 == 1 {
                 bad.reverse();
             }
-            for j in bad {
-                self.lift(j);
-                self.route(j);
-            }
+            self.route_all(&bad, round, round >= PART_FROM && round % 8 != 0);
             let now = self.figures(&self.laid, round, CLEAN);
             if now.faults() < best.0.faults() {
                 (best, last) = ((now, self.laid.clone()), round);
@@ -3708,8 +4014,9 @@ fn anneal<'a>(b: &'a Board, start: usize, moves: usize, seed: u64, end: Instant,
 
 /// The traces of the placement a start ended with (`r`, `s`), and with `jams` the jam loop.  A step of its own after every start
 /// has ended and been written: a plan that is stopped from outside does not take the placements with it.
-fn planned<'a>(b: &'a Board, r: &mut Result, s: State<'a>, seed: u64, end: Instant, work: usize, jams: usize) -> State<'a> {
-    let Some(mut p) = Planner::new(b) else { return s };
+#[allow(clippy::too_many_arguments)]
+fn planned<'a>(b: &'a Board, r: &mut Result, s: State<'a>, seed: u64, end: Instant, work: usize, jams: usize, crew: usize) -> State<'a> {
+    let Some(mut p) = Planner::new(b, crew) else { return s };
     let old = (!b.laid.is_empty()).then(|| {
         p.field(&s);
         p.saved()
@@ -3726,7 +4033,7 @@ fn planned<'a>(b: &'a Board, r: &mut Result, s: State<'a>, seed: u64, end: Insta
 /// the placement of the input: one start with the figures of a plan.
 fn check(b: &Board, path: &str) {
     let mut s = State::new(b, b.parts.iter().map(|p| Pose { x: p.x, y: p.y, turn: 0, flip: false }).collect(), PLAIN);
-    let Some(mut p) = Planner::new(b) else {
+    let Some(mut p) = Planner::new(b, 1) else {
         println!("no plan: no rules for traces, or the board is too large for the grid");
         return std::fs::write(path, "").expect("output file");
     };
@@ -3999,6 +4306,7 @@ fn main() {
         if gx * gy * nl > GRID_MAX {
             println!("no plan: a grid of one track pitch has {} cells on this board, more than the {GRID_MAX} the planner takes", gx * gy * nl);
         }
+        let crew = (workers / starts.max(1)).max(1); // fewer starts than threads: the rest lay traces side by side
         let (next, seats): (AtomicUsize, Vec<Mutex<Option<(Result, State)>>>) = (AtomicUsize::new(0), all.into_iter().map(|a| Mutex::new(Some(a))).collect());
         std::thread::scope(|scope| {
             for _ in 0..workers.clamp(1, starts) {
@@ -4008,7 +4316,7 @@ fn main() {
                         break;
                     }
                     let (mut r, s) = seats[k].lock().unwrap().take().unwrap();
-                    let s = planned(&b, &mut r, s, seed, end, work, jams);
+                    let s = planned(&b, &mut r, s, seed, end, work, jams, crew);
                     if let Some(f) = &r.plan {
                         println!("start {}: plan: {} cells shared, {} pads open, {} exact faults, work {}, {:.1} s", r.start, f.jam, f.open, f.exact, f.work, begin.elapsed().as_secs_f64());
                     }
