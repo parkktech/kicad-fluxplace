@@ -462,6 +462,13 @@ def hang(k):
     return HANG[1](k)
 
 
+def copies():
+    """The processes this one has started and that still exist."""
+    import subprocess
+    got = subprocess.Popen(["ps", "-o", "pid=", "--ppid", str(os.getpid())], stdout=subprocess.PIPE, text=True)
+    return {int(v) for v in got.communicate()[0].split()} - {got.pid}
+
+
 def test_a_copy_that_hangs_is_killed_and_its_share_done_here(small, monkeypatch):
     """A loaded board library catches the polite signal, so a copy of the process that hangs is killed outright: grades() comes back
     with every answer and leaves no copy behind."""
@@ -476,9 +483,9 @@ def test_a_copy_that_hangs_is_killed_and_its_share_done_here(small, monkeypatch)
     old = signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError("grades() waits for a copy that hangs")))
     signal.alarm(90)
     try:
+        before = copies()                                              # helpers other tests of this process still keep are not ours
         assert F.grades(B, cons, None, moves, workers=3, quick=True) == one
-        with pytest.raises(ChildProcessError):
-            os.waitpid(-1, os.WNOHANG)                                 # none of the copies is left
+        assert copies() <= before                                      # none of the copies is left
     finally:
         signal.alarm(0), signal.signal(signal.SIGALRM, old)
 
