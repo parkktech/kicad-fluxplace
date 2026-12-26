@@ -96,6 +96,34 @@ def needy(B, cons, spec, cls=None):
     return out
 
 
+def _rim(p, n=8):
+    """points on the edge of a pad (rotated rectangle or circle)."""
+    rad = math.radians(p.get("angle") or 0.0)
+    c, s, w, h = math.cos(rad), math.sin(rad), p["w"] / 2, p["h"] / 2
+    if p.get("shape") == "circle":
+        loc = [(w * math.cos(k * math.pi / n), w * math.sin(k * math.pi / n)) for k in range(2 * n)]
+    else:
+        u = [2 * k / n - 1 for k in range(n + 1)]
+        loc = [(w * t, h * e) for t in u for e in (-1, 1)] + [(w * e, h * t) for t in u for e in (-1, 1)]
+    return [(p["x"] + x * c - y * s, p["y"] + x * s + y * c) for x, y in loc]
+
+
+def _touch(a, b):
+    return any(CL.RC._in_pad(b, x, y, 0.005) for x, y in _rim(a)) or any(CL.RC._in_pad(a, x, y, 0.005) for x, y in _rim(b))
+
+
+def _one_copper(part, pad):
+    """the pads of `part` that are one piece of copper with `pad`: same net, one layer in common, edges that touch (a tab drawn as several pads)."""
+    out, todo = [pad], [pad]
+    while todo:
+        a = todo.pop()
+        for b in part["pads"]:
+            if b["net"] == pad["net"] and all(b is not q for q in out) and set(a["layers"]) & set(b["layers"]) and _touch(a, b):
+                out.append(b)
+                todo.append(b)
+    return out
+
+
 def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
     """-> {reserved: [...], unreserved: [{ref, pin, net, why, crowd}], needy: n}.  `h2h` = the board's hole-to-hole rule (wall to wall):
     two reserved vias of ONE net are still two drilled holes, so their sites keep drill + h2h centre to centre."""
@@ -198,6 +226,9 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
         if got:
             owner[id(got)] = t
             res.append(got)
+            continue
+        piece = _one_copper(B["parts"][t["ref"]], pad)      # one piece of copper needs one way out, not one per pad drawn on it
+        if len(piece) > 1 and any(owner[id(r)]["pad"] is q for r in res if r["ref"] == t["ref"] for q in piece):
             continue
         pocket = CL.analyse_pad(ctx, F, pad, net, {l: np.zeros((F.ny, F.nx), bool) for l in F.copper}, ([], [], []))
         crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \

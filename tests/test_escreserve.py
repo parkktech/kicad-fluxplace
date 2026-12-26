@@ -186,3 +186,24 @@ def test_pins_that_share_a_via_give_way_together(tmp_path, second):
     a = {tuple(x["site"]) for x in r["reserved"] if x["ref"] == "C1"}
     assert len(a) == 1 and abs(min(a)[0] - 50.9) < 0.3
     assert [abs(x["site"][0] - 49.7) < 0.3 for x in r["reserved"] if x["ref"] == "C2"] == [True]
+
+
+@pytest.mark.parametrize("gap, stuck", [(0.0, 0), (0.3, 1)])
+def test_a_tab_drawn_as_several_pads_needs_one_way_out(tmp_path, gap, stuck):
+    """a power tab made of a large and a small touching pad: a via beside the large one serves both. A pad that stands apart still needs its own."""
+    from fluxplace import escres as ER
+    q = G.fp("Q1", 50, 40, [G.pad("5", 0, 0, "VX", 4, 4), G.pad("5", -2.3 - gap, 0, "VX", 0.6, 0.6)], court=(-3.2, -2.2, 2.2, 2.2))
+    wall = G.fp("W1", 46, 40, [G.pad("1", 0, 0, "GND", 11, 9)], side="B")
+    r = ER.plan(load(tmp_path, q + wall), {"power": {"VX": {}}}, None)
+    assert r["needy"] == 2 and len(r["unreserved"]) == stuck and len(r["reserved"]) >= 1
+
+
+def test_touching_pads_are_found_on_a_turned_part():
+    """45 degrees: the extents of two pads overlap although their copper stands apart; _rim and _in_pad turn the same way."""
+    from fluxplace import escres as ER
+    pad = lambda x, y, w, h, a=45.0: {"x": x, "y": y, "w": w, "h": h, "angle": a, "shape": "rect", "net": "VX", "layers": ["F.Cu"]}
+    a = pad(0, 0, 4, 1)
+    assert all(ER.CL.RC._in_pad(a, x, y, 1e-6) for x, y in ER._rim(a))
+    s = 2 ** -0.5
+    along = [pad(k * 2.5 * s, k * 2.5 * s, 1, 1) for k in (1, -1)]                     # beyond the short ends of the long pad
+    assert all(ER._touch(a, b) for b in along) and not any(ER._touch(a, pad(k * 1.3 * s, -k * 1.3 * s, 1, 1)) for k in (1, -1))
