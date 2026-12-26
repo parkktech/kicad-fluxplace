@@ -2552,6 +2552,8 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += HP.check_emc(facts, cons)
     order = {FAIL: 0, WARN: 1, INFO: 2}
     out = [f for f in out if not _waived(f, waivers)]
+    from . import secondlook as SL               # what is a matter of degree is said, with what to watch for, and holds nothing back
+    out = SL.grade(out, cons)
     out = ai_waive(out, facts, cons, ds_dir)
     from . import fpcheck as FC
     out += FC.refused_waivers(waivers)
@@ -2653,6 +2655,9 @@ def summarize(findings, log=print):
         old = f.get("baseline") == "inherited"
         (inh if old else n)[f["level"]] += 1
         log(f"  {f['level']:4s} {'INHERITED ' if old else ''}{f['code']:28s} {f['msg']}")
+    from . import secondlook as SL
+    for line in SL.section(findings):
+        log(line)
     log(f"review: {n[FAIL]} FAIL, {n[WARN]} WARN, {n[INFO]} INFO")
     if any(f.get("baseline") for f in findings):
         log(f"review: vs baseline: {n[FAIL]} FAIL / {n[WARN]} WARN new; INHERITED (listed, not gating) "
