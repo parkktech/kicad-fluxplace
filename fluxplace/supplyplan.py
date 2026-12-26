@@ -33,7 +33,8 @@ Two cases per supply.  `current_a` of `[power.NET]` is the current that lasts.  
 after that many seconds: a trip limit, a start-up or a cranking peak.  The peak comes on copper that is already as warm as the
 lasting current makes it: every branch and every via is sized so that this rise, plus what the peak adds in its time with no heat
 leaving the copper, stays inside the temperature rise of the project (never wider than the peak asks if it lasted).  A peak
-without a time is sized as a current that lasts, and said so.  The whole peak is counted on the way to every load, since a fault
+without a time is sized as a current that lasts, and said so.  `peak_rise_c` of `[power.NET]` allows more rise in that short case than
+the run is sized for (a fault that ends when the fuse opens may heat the copper more than a load does): the peak then counts less.  The whole peak is counted on the way to every load, since a fault
 can sit at one load; less only on the way to loads that every one declare their own `peak_a` in their single-load `[[dcdrop]]`
 row: their sum, never above the supply's.  The plan sizes each branch and the measurement judges it by this one rule.
 
@@ -152,7 +153,7 @@ def heavy(cons, layers=None):
     """{net: rail} of the pour supplies of `[power]` the engine plans."""
     from . import power as PW
     rails = {n: PW.rail(cons, n, layers=layers) or {} for n in (cons or {}).get("power") or {}}
-    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n)[0]) >= HEAVY_A}
+    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n, share=False)[0]) >= HEAVY_A}
 
 
 def _number(v):
@@ -164,12 +165,25 @@ def _number(v):
     return v if math.isfinite(v) else None
 
 
-def peak(cons, net):
-    """(amps, seconds) of the declared peak of a supply; (0, 0) without one or when `peak_a` is no current, seconds 0 when no
+def peak_share(cons, net):
+    """What an ampere of a peak counts in a run that sizes every copper for one rise: 1, or less where `[power.NET]` lets the copper
+    get hotter in that short case (`peak_rise_c`).  IPC-2221: the current a width carries goes with rise^0.44; for a peak
+    too short to lose heat it goes with rise^0.5, so the share errs to more copper there.  Never above 1."""
+    from . import power as PW
+    top = _number((((cons or {}).get("power") or {}).get(net) or {}).get("peak_rise_c"))
+    if not top or top <= 0:
+        return 1.0
+    rises = [float(((cons.get("flow") or {}).get("autoroute") or {}).get("rise_c", PW.DEFAULT_RISE_C))]
+    rises += [r["rise_c"] for r in heavy(cons).values()]
+    return min(1.0, (min(rises) / top) ** 0.44)
+
+
+def peak(cons, net, share=True):
+    """(amps, seconds) of the declared peak of a supply, the amperes times its peak_share() unless `share` is off; (0, 0) without one or when `peak_a` is no current, seconds 0 when no
     usable time is declared (the peak is then sized as a current that lasts)."""
     t = ((cons or {}).get("power") or {}).get(net) or {}
     a, s = _number(t.get("peak_a") or 0.0), _number(t.get("peak_s") or 0.0)
-    return (0.0, 0.0) if a is None or a <= 0 else (a, s if s is not None and s > 0 else 0.0)
+    return (0.0, 0.0) if a is None or a <= 0 else (a * (peak_share(cons, net) if share else 1.0), s if s is not None and s > 0 else 0.0)
 
 
 def _peak_notes(cons, net, lasting):
@@ -180,6 +194,9 @@ def _peak_notes(cons, net, lasting):
     a, s, out = _number(t.get("peak_a")), _number(t.get("peak_s")), []
     if a is None or a < 0:
         return [(net, f"peak_a = {t.get('peak_a')} is not a current: the peak case is not sized", "peak_unknown")]
+    hot, k = t.get("peak_rise_c"), peak_share(cons, net)
+    if hot is not None and k == 1.0:
+        out.append((net, f"peak_rise_c = {hot} is not above the rise the copper is sized for: it changes nothing", None))
     if 0 < a <= lasting:
         out.append((net, f"peak_a of {a:g} A is not above the {lasting:g} A that last: it changes nothing", None))
     if t.get("peak_s") is not None and (s is None or s < 0):
@@ -227,6 +244,7 @@ def _terminals(board, cons, layers=None):
         for ref, a in sorted(draws.items()):
             if a is None or a > 0:
                 own = _load_peak(drows, ref)
+                own = own and max(own * peak_share(cons, net), a or 0.0)
                 if own is None and a and a < SMALL_A and any(_load_peak(drows, r) for r in draws):
                     own = a             # a bias pin beside loads that declare their peaks: no way to it is sized for the peak of the supply
                 rows.append(f"LOAD {name} {ref.replace(' ', '_')} {'?' if a is None else format(a, '.4f')}" + (f" {own:.4f}" if own else ""))
@@ -332,9 +350,10 @@ def _stated(cons, net, r):
     if _number(t.get("max_current_ma")) is not None:
         amps["max_current_ma"] = _number(t["max_current_ma"]) / 1000.0
     key = max(amps, key=amps.get) if amps else None
-    a, s = peak(cons, net)
+    (a, s), k = peak(cons, net, share=False), peak_share(cons, net)
     return ((f"{r['current_a']:g} A that last from [power.{net}] {key}" if key else f"no lasting current in [power.{net}]")
-            + (f", peak {a:g} A" + (f" for {s:g} s" if s else "") + " from peak_a" + (", peak_s" if s else "") if a else ""))
+            + (f", peak {a:g} A" + (f" for {s:g} s" if s else "") + " from peak_a" + (", peak_s" if s else "")
+               + (f"; at peak_rise_c = {t['peak_rise_c']:g} K it counts as {a * k:.1f} A" if k < 1 else "") if a else ""))
 
 
 def _overfed(cons, rails, feeds, drawn, word):

@@ -1358,3 +1358,30 @@ def test_filled_holes_may_stand_in_the_pads_of_a_supply_when_the_board_has_them(
     assert not p["short"] and not p["fail"] and p["measured"]["VP"]["met"]
     vias = [ln.split() for ln in open(tmp_path / "in.txt") if ln.startswith("INPAD")]
     assert len(vias) == 1 and not kicad(str(tmp_path / "fit.kicad_pcb"))[0]
+
+
+def test_a_fault_may_heat_the_copper_more_than_a_load_does(tmp_path):
+    """30 A that last until a fuse opens: at the rise of daily use they ask the copper of a 30 A load.  With `peak_rise_c` the
+    peak is sized for that rise (IPC-2221 reckoned here), never below what the lasting current asks, and the text keeps both figures."""
+    def need(name, **power):
+        (tmp_path / name).mkdir()
+        board, c = SB.two_parts(tmp_path / name)
+        c["power"]["VP"].update(peak_a=30, peak_s=1e4, **power)
+        p = solve(tmp_path / name, (board, c))[0]
+        return branches(p)[0]["need"], SP._terminals(board, c)
+
+    wide = lambda amps, rise: (amps / (0.024 * rise ** 0.44)) ** (1 / 0.725) / (1.378 * 2) * 0.0254                    # noqa: E731
+    cool, hot, least = need("cool")[0], need("hot", peak_rise_c=40.0), need("least", peak_rise_c=4000.0)[0]
+    assert cool == pytest.approx(wide(30, 10), rel=0.01) and hot[0] == pytest.approx(wide(30, 40), rel=0.01)
+    assert least == pytest.approx(wide(12, 10), rel=0.02)
+    assert any("peak 30 A" in text and "at peak_rise_c = 40 K it counts as 16.3 A" in text for _, text in hot[1][2]["currents"])
+    assert any("peak_rise_c = 5" in text and "changes nothing" in text for _, text, _ in need("low", peak_rise_c=5.0)[1][1])
+
+
+def test_a_load_with_its_own_peak_counts_it_by_the_same_rise(tmp_path):
+    board, c = SB.tree(tmp_path)
+    c["power"]["VP"].update(peak_a=25, peak_s=0.1, peak_rise_c=40.0)
+    c["dcdrop"][0]["peak_a"], k = 30.0, (10 / 40) ** 0.44
+    rows = [r.split() for r in SP.terminals(board, c)]
+    assert [float(r[2]) for r in rows if r[0] == "PEAK"] == [pytest.approx(25 * k, abs=0.001)]
+    assert [float(r[4]) for r in rows if r[0] == "LOAD" and len(r) > 4] == [pytest.approx(30 * k, abs=0.001)]
