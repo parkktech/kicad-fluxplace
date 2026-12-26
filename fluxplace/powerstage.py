@@ -13,8 +13,8 @@ from . import netclass as NC
 
 POWER_TAB_MM2 = 3.0      # the drain tab of a power package; an SOT-23 pad is about 1 mm2
 CURRENT_PAD_MM2 = 2.0    # as netclass.POWER_PAD_MM2: 1206, SMB, a power tab
-SMALL_NET = 18           # a stage's nets are short lists; the output may fan out over several connector contacts
-GATE_NET = 8
+SMALL_NET = 12           # parts on a net of a stage; a supply has more
+GATE_NET = 8             # parts on a gate net, and on an output wide enough to be classed as a supply
 # role -> (target, limit) in mm, pad centre to pad centre
 REACH = {"gate": (12.0, 25.0), "driver": (15.0, 30.0), "shunt": (12.0, 25.0), "diode": (15.0, 30.0)}
 _R, _D = re.compile(r"^R\d"), re.compile(r"^D\d")
@@ -38,7 +38,7 @@ def rows(B, cls=None):
         if not re.match(r"^Q\d", q) or tab < POWER_TAB_MM2:
             continue
         for net in sorted({p["net"] for p in part["pads"] if p["net"]}):
-            n = len(nets.get(net, ()))
+            n = len({p["ref"] for p in nets.get(net, ())})
             if NC.is_ground(net) or n > (GATE_NET if (cls.get(net) or {}).get("class") == "rail" else SMALL_NET):
                 continue
             mine = [p for p in nets[net] if p["ref"] == q]
