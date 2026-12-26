@@ -84,4 +84,4 @@ def test_a_track_end_on_a_ring_or_beside_a_via_is_led_on_and_a_scrap_of_area_goe
     assert AR._seat(b, [t]) == 2
     ends = {(round(pcbnew.ToMM(q.x), 2), round(pcbnew.ToMM(q.y), 2)) for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" for q in (t.GetStart(), t.GetEnd())}
     assert (5.0, 10.0) in ends and any(9.5 <= x <= 9.8 for x, _y in ends)
-    assert AR._seat(b, [t]) == 0                                       # what is joined stays as it is
+    assert AR._seat(b, [t for t in b.GetTracks() if t.GetClass() == "PCB_TRACK"]) == 0                                       # what is joined stays as it is
