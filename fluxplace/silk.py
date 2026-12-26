@@ -1303,7 +1303,7 @@ def pin_names(board, out, cons):
         layer = pcbnew.B_SilkS if f.IsFlipped() else pcbnew.F_SilkS
         at = {n: pads[n].GetPosition() for n in names}
         for d in [d for d in b.GetDrawings() if d.GetClass() == "PCB_TEXT" and d.GetLayer() == layer]:
-            if any(d.GetText() == names[n] and (d.GetPosition() - at[n]).EuclideanNorm() < mm(8) for n in names):
+            if any(set(d.GetText().split("\n")) <= set(names[n].split("\n")) and (d.GetPosition() - at[n]).EuclideanNorm() < mm(8) for n in names):
                 b.Delete(d)
         xs, ys = [q.x for q in at.values()], [q.y for q in at.values()]
         flat, mid = max(xs) - min(xs) >= max(ys) - min(ys), f.GetBoundingBox(False).GetCenter()
@@ -1333,6 +1333,93 @@ def pin_names(board, out, cons):
             bad.append((ref, "no room beside its pins"))
         for x in made or []:
             b.Add(x)
+    pcbnew.SaveBoard(out, b)
+    return bad
+
+
+def _gap(a, b):
+    """Distance between two boxes (left, top, right, bottom); 0 when they touch."""
+    return math.hypot(max(b[0] - a[2], a[0] - b[2], 0), max(b[1] - a[3], a[1] - b[3], 0))
+
+
+LABEL_REACH_MM = 6.0       # farther away a name no longer reads as the name of that connector
+
+
+def connector_labels(board, out, cons):
+    """`[silk.labels] REF = "WIFI/BT"`: what a connector is for, as a board text beside it: clear of every part's body, of pads,
+    holes and drawn silk, nearer to its own connector than to any other labelled one. Reference texts may be under it: the fit
+    that follows moves them. `out` is written; labels of an earlier run are replaced. -> [(ref, why)] without room; None without the table."""
+    want = ((cons or {}).get("silk") or {}).get("labels")
+    if not want:
+        return None
+    import pcbnew
+    b, mm, bad, cfg = pcbnew.LoadBoard(board), pcbnew.FromMM, [], settings(cons)
+    low, stroke = cfg["min_height_mm"], max(cfg["min_stroke_mm"], 0.15)
+    clear = max(cfg["pad_clearance_mm"], cfg["hole_clearance_mm"])
+
+    def box(x, by=0.0):
+        r = x.BBox() if hasattr(x, "BBox") else x.GetBoundingBox()
+        return (r.GetLeft() / 1e6 - by, r.GetTop() / 1e6 - by, r.GetRight() / 1e6 + by, r.GetBottom() / 1e6 + by)
+    e = b.GetBoardEdgesBoundingBox()
+    edge = [v / 1e6 for v in (e.GetLeft(), e.GetTop(), e.GetRight(), e.GetBottom())]
+    rim = cfg["edge_clearance_mm"] + 0.1
+    feet = {f.GetReference(): f for f in b.GetFootprints()}
+    for d in [d for d in b.GetDrawings() if d.GetClass() == "PCB_TEXT" and d.GetText() in want.values()]:
+        b.Delete(d)
+
+    def body(f):
+        """what the part covers: its drawn outline on Fab and its pads (the courtyard also holds free room, where a text may stand)"""
+        fab = pcbnew.B_Fab if f.IsFlipped() else pcbnew.F_Fab
+        rows = [box(g) for g in f.GraphicalItems() if g.GetLayer() == fab and g.GetClass() == "PCB_SHAPE"] + [box(q) for q in f.Pads()]
+        return (min(q[0] for q in rows), min(q[1] for q in rows), max(q[2] for q in rows), max(q[3] for q in rows)) if rows else box(f)
+    court = {r: body(f) for r, f in feet.items()}
+    for ref, name in want.items():
+        f = feet.get(ref)
+        if f is None:
+            bad.append((ref, "not on the board"))
+            continue
+        layer, copper = (pcbnew.B_SilkS, pcbnew.B_Cu) if f.IsFlipped() else (pcbnew.F_SilkS, pcbnew.F_Cu)
+        own, others = court[ref], [court[r] for r in want if r != ref and r in feet and feet[r].IsFlipped() == f.IsFlipped()]
+        near = lambda q: _gap(own, q) <= LABEL_REACH_MM + 12                    # noqa: E731
+        hard = [court[r] for r, g in feet.items() if g.IsFlipped() == f.IsFlipped()]
+        hard += [box(q, clear) for q in b.GetPads() if q.IsOnLayer(copper) or q.HasHole()]
+        hard += [box(g, 0.15) for x in b.GetFootprints() for g in x.GraphicalItems() if g.GetLayer() == layer and g.GetClass() == "PCB_SHAPE"]
+        hard += [box(d, 0.15) for d in b.GetDrawings() if d.GetLayer() == layer]
+        hard = [q for q in hard if near(q)]
+        refs = [q for q in (box(x.Reference()) for x in b.GetFootprints() if x.Reference().IsVisible() and x.Reference().GetLayer() == layer) if near(q)]
+        vias = [q for q in (box(v) for v in b.GetTracks() if v.GetClass() == "PCB_VIA") if near(q)]
+        best = None
+        for apart, h in [(m, h) for m in (2.0, 0.8) for h in sorted({low, 1.0, 1.2, 1.5}, reverse=True)]:      # well apart from the next connector if it can be
+            if h < low or (apart < 2 and best):
+                continue
+            for ang in (0, 90):
+                x = pcbnew.PCB_TEXT(b)
+                x.SetText(name); x.SetLayer(layer); x.SetMirrored(f.IsFlipped())                      # noqa: E702
+                x.SetTextSize(pcbnew.VECTOR2I(mm(h), mm(h))); x.SetTextThickness(mm(max(stroke, 0.15 * h)))      # noqa: E702
+                x.SetTextAngleDegrees(ang); x.SetPosition(pcbnew.VECTOR2I(0, 0))                       # noqa: E702
+                q0 = box(x)
+                for i in range(int((own[0] - LABEL_REACH_MM) * 4), int((own[2] + LABEL_REACH_MM) * 4) + 1):
+                    for j in range(int((own[1] - LABEL_REACH_MM) * 4), int((own[3] + LABEL_REACH_MM) * 4) + 1):
+                        q = (q0[0] + i / 4, q0[1] + j / 4, q0[2] + i / 4, q0[3] + j / 4)
+                        if q[0] < edge[0] + rim or q[1] < edge[1] + rim or q[2] > edge[2] - rim or q[3] > edge[3] - rim:
+                            continue
+                        d = _gap(own, q)
+                        off = math.hypot(*(max(0.0, abs((q[k] + q[k + 2]) - (own[k] + own[k + 2])) / 2 - (own[k + 2] - own[k]) / 2) for k in (0, 1)))
+                        cost = d + off + 6 * (1.5 - h) + (3 if ang else 0)
+                        if d > LABEL_REACH_MM or (best and cost >= best[0]) or any(_gap(o, q) < d + apart for o in others) or any(_gap(o, q) == 0 for o in hard):
+                            continue
+                        cost += 1.0 * sum(_gap(o, q) == 0 for o in refs) + 0.1 * sum(_gap(o, q) == 0 for o in vias)
+                        if best is None or cost < best[0]:
+                            best = (cost, h, ang, i / 4, j / 4)
+        if best is None:
+            bad.append((ref, "no room beside it"))
+            continue
+        _, h, ang, x0, y0 = best
+        x = pcbnew.PCB_TEXT(b)
+        x.SetText(name); x.SetLayer(layer); x.SetMirrored(f.IsFlipped())                              # noqa: E702
+        x.SetTextSize(pcbnew.VECTOR2I(mm(h), mm(h))); x.SetTextThickness(mm(max(stroke, 0.15 * h)))    # noqa: E702
+        x.SetTextAngleDegrees(ang); x.SetPosition(pcbnew.VECTOR2I(mm(x0), mm(y0)))                     # noqa: E702
+        b.Add(x)
     pcbnew.SaveBoard(out, b)
     return bad
 

@@ -330,10 +330,11 @@ def _deliver(a):
     _write_house_notes(fc_rep, a.out, a.name)
     # spreadsheet twins of the two CSV uploads — an upload widget that refuses
     # one CSV will take the .xlsx, and mid-order is the wrong time to find out
+    options = pcbway.option_parts(C.load(a.constraints).get("deliver", {}).get("option", ()), os.path.dirname(os.path.abspath(a.constraints or ".")), a.out)
     for slot in ("slot_bom", "slot_centroid"):
         src = os.path.join(a.out, slots[slot])
         if os.path.exists(src):
-            alt = pcbway.to_xlsx(src, os.path.splitext(src)[0] + ".xlsx")
+            alt = pcbway.to_xlsx(src, os.path.splitext(src)[0] + ".xlsx", sheets=options if slot == "slot_bom" else ())
             if alt:
                 print(f"    alt format -> {os.path.basename(alt)}")
     if vctx:
@@ -2696,7 +2697,8 @@ def cmd_silk(a):
     from fluxplace import silk as SK
     cons, spec = _text_ctx(a)
     board, none = a.board, None
-    if a.fix and ((cons or {}).get("silk") or {}).get("pins"):
+    texts = (cons or {}).get("silk") or {}
+    if a.fix and (texts.get("pins") or texts.get("labels")):
         import shutil
         import tempfile
         tmp = tempfile.mkdtemp(prefix="silk-")
@@ -2707,6 +2709,7 @@ def cmd_silk(a):
         if os.path.exists(pro):
             shutil.copy(pro, os.path.splitext(board)[0] + ".kicad_pro")
         none = SK.pin_names(a.board, board, cons)
+        none = (none or []) + (SK.connector_labels(board if none is not None else a.board, board, cons) or [])
     try:
         sc, cfg, before = SK.run_check(board, cons, a.side, spec=spec, title=a.title)
     except RuntimeError as e:
@@ -2718,7 +2721,7 @@ def cmd_silk(a):
         out = a.board if a.in_place else (a.out or os.path.splitext(a.board)[0] + ".silk.kicad_pcb")
         res = SK.fit(sc, cfg, before, side=a.side)
         shown, _ = SK.apply_guarded(board, out, sc, cfg, before, res, a.side)
-        shown += [{"level": "WARN", "code": "SILK_PIN_NAMES", "msg": f"{r}: the names of its pins were not written: {w}", "refs": [r]} for r, w in none or []]
+        shown += [{"level": "WARN", "code": "SILK_PIN_NAMES", "msg": f"{r}: the names were not written: {w}", "refs": [r]} for r, w in none or []]
         shown = SK.settle_titleblock(out, cons, spec, shown)
         label = out
     if a.json:

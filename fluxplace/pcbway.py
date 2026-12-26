@@ -28,6 +28,7 @@ import csv
 import datetime
 import json
 import os
+import shutil
 import re
 
 MIL = 0.0254                      # mm
@@ -840,12 +841,27 @@ def _to_pdf(src, out_dir, log=print):
     return pdf if os.path.exists(pdf) else None
 
 
-def to_xlsx(csv_path, out_path, log=print):
+def option_parts(rows, base_dir, out_dir):
+    """[[deliver.option]] name + parts (csv beside the constraints): parts bought only when an option is built.
+    Each list is copied to OPTION-<name>.csv, kept out of the order's own BOM. -> [(sheet title, path)]"""
+    made = []
+    for r in rows:
+        src = os.path.join(base_dir, r["parts"])
+        if not os.path.isfile(src):
+            raise SystemExit("deliver: [[deliver.option]] %s: no file %s" % (r["name"], src))
+        dst = os.path.join(out_dir, "OPTION-%s.csv" % r["name"])
+        shutil.copy2(src, dst)
+        made.append(("ONLY WITH " + r["name"], dst))
+    return made
+
+
+def to_xlsx(csv_path, out_path, log=print, sheets=()):
     """A spreadsheet twin of a CSV upload. -> path or None.
 
     Belt and braces: PCBWay lists .csv as accepted for the BOM and centroid
     fields, but an upload widget that refuses one CSV will take the .xlsx, and
     finding that out at 11pm mid-order is not the moment to go looking.
+    `sheets`: (title, csv path) of further sheets, for parts that are NOT in this order.
     """
     try:
         import openpyxl
@@ -853,14 +869,16 @@ def to_xlsx(csv_path, out_path, log=print):
         return None
     try:
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = os.path.splitext(os.path.basename(csv_path))[0][:31]
-        for row in csv.reader(open(csv_path, encoding="utf-8")):
-            ws.append(row)
-        for col in ws.columns:
-            width = max((len(str(c.value or "")) for c in col[:60]), default=10)
-            ws.column_dimensions[col[0].column_letter].width = min(60, width + 2)
-        ws.freeze_panes = "A2"
+        for i, (title, path) in enumerate([(os.path.splitext(os.path.basename(csv_path))[0], csv_path), *sheets]):
+            ws = wb.create_sheet() if i else wb.active
+            ws.title = title[:31]
+            with open(path, encoding="utf-8") as fh:
+                for row in csv.reader(fh):
+                    ws.append(row)
+            for col in ws.columns:
+                width = max((len(str(c.value or "")) for c in col[:60]), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(60, width + 2)
+            ws.freeze_panes = "A2"
         wb.save(out_path)
         return out_path
     except Exception as e:
