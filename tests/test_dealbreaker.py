@@ -90,7 +90,7 @@ def test_a_track_end_on_a_ring_or_beside_a_via_is_led_on_and_a_scrap_of_area_goe
 def test_a_way_out_of_a_pin_is_no_longer_asked_for_once_everything_is_connected():
     from fluxplace import review as RV
     f = {"level": "FAIL", "code": "PIN_ESCAPE_BLOCKED", "msg": "U1", "refs": ["U1"]}
-    assert RV._escaped([f], {"tracks": {"A": 1}})[0]["level"] == "INFO"
-    assert RV._escaped([f], {"tracks": {}}) == [f]
+    assert RV._escaped([f], {"net_tracks": {"A": 1}})[0]["level"] == "INFO"
+    assert RV._escaped([f], {"net_tracks": {}}) == [f]
     both = [f, dict(f, code="UNROUTED")]
-    assert RV._escaped(both, {"tracks": {"A": 1}}) == both
+    assert RV._escaped(both, {"net_tracks": {"A": 1}}) == both

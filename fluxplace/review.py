@@ -2567,7 +2567,7 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
 def _escaped(out, facts):
     """Room for a way out of a pin is asked for while there is none: on a routed board without an open connection the codes that ask
     for it are INFO."""
-    if not facts.get("tracks") or any(f["code"] in ("UNROUTED", "UNROUTED_SUMMARY") for f in out):
+    if not facts.get("net_tracks") or any(f["code"] in ("UNROUTED", "UNROUTED_SUMMARY") for f in out):
         return out
     return [dict(f, level=INFO, msg=f["msg"] + " (every connection is made: no longer asked)")
             if f["level"] == FAIL and f["code"] in ("PIN_ESCAPE_BLOCKED", "PLACE_ESCAPE_UNRESERVED", "PAIR_ESCAPE_BLOCKED") else f for f in out]
