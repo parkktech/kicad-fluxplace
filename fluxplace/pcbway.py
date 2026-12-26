@@ -172,6 +172,7 @@ def board_facts(path):
     """Geometry + design floors, straight off the .kicad_pcb (+ .kicad_pro rules)."""
     text = open(path, encoding="utf-8").read()
     f = {"board": os.path.basename(path)}
+    f["filled_vias"] = len(re.findall(r"\(filling yes\)", text))        # vias in solder pads, marked for resin fill and copper cap
 
     cu = set(re.findall(r'"((?:F|B|In\d+)\.Cu)"', text))
     f["layers"] = len(cu) or None
@@ -606,7 +607,9 @@ def worksheet(f, zip_name=None, extra_notes=()):
     A("| Edge connector | %s | No | |" % _opts(OPT_YESNO))
     A("| Surface finish | %s | **%s** — %s | |" % (_opts(OPT_FINISH), finish, finish_why))
     A("| Thickness of Immersion Gold | %s | 1U | |" % _opts(OPT_GOLD_THICKNESS))
-    A("| Via process | %s | Tenting vias — the gerbers already have the vias mask-covered | |" % _opts(OPT_VIA))
+    A("| Via process | %s | Tenting vias — the gerbers already have the vias mask-covered%s | |" % (_opts(OPT_VIA), " (all but those in solder pads: next line)" if f.get("filled_vias") else ""))
+    if f.get("filled_vias"):
+        A("| Vias in pads (Additional Options) | No / filled with resin and capped | **Yes: vias in pads filled with resin and capped** (IPC-4761 type VII) — %d vias stand in solder pads; open, they drain the solder from the joint | |" % f["filled_vias"])
     A("| Finished copper | %s | 1 oz outer | |" % _opts(OPT_COPPER))
     A("| Remove product No. | %s | %s — 'Yes' keeps the board clean; otherwise tell them a spot on the back silk | |"
       % (_opts(OPT_REMOVE_NO), CHOOSE))
@@ -788,6 +791,8 @@ def _assembly_note(f, extra_notes=()):
         bits.append("DO NOT POPULATE: %s — the lands exist by design and are "
                     "deliberately left off the centroid file."
                     % ", ".join(f["dnp_refs"]))
+    if f.get("filled_vias"):
+        bits.append("BARE BOARD: vias in solder pads must be filled with resin and copper-capped (IPC-4761 type VII); %d vias." % f["filled_vias"])
     bits.append("Do not substitute any part on land-pattern fit alone: several "
                 "packages here share an industry-standard land with vendor-specific "
                 "pinouts. If a part cannot be sourced, contact us and we will "

@@ -264,6 +264,12 @@ class TestWorksheet(unittest.TestCase):
                       "Remove product No.", "Impedance control"):
             self.assertIn(field, self.md, "%s missing from the worksheet" % field)
 
+    def test_filled_vias_reach_the_order_form(self):
+        self.assertNotIn("filled with resin", self.md)
+        md = P.worksheet(dict(self.facts, filled_vias=7))
+        self.assertIn("**Yes: vias in pads filled with resin and capped**", md)
+        self.assertIn("BARE BOARD: vias in solder pads must be filled", md)
+
     def test_fine_pitch_board_asks_for_enig(self):
         self.assertIn("**Immersion gold (ENIG)**", self.md)
 
