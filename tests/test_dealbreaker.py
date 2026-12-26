@@ -55,3 +55,33 @@ def test_every_maker_rule_has_a_source_and_the_table_names_the_stricter():
     text = DB.maker_rules(["pcbway-standard", "jlcpcb-standard"], 6)
     row = next(ln for ln in text.splitlines() if ln.strip().startswith("track "))
     assert row.split()[1:] == ["0.1", "0.09", "0.1"] and "not published" in text
+
+
+def test_a_track_end_on_a_ring_or_beside_a_via_is_led_on_and_a_scrap_of_area_goes():
+    pcbnew = pytest.importorskip("pcbnew")
+    from fluxplace import autoroute as AR
+    mm, V = pcbnew.FromMM, lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    b = pcbnew.CreateEmptyBoard()
+    net = pcbnew.NETINFO_ITEM(b, "GND")
+    b.Add(net)
+    f = pcbnew.FOOTPRINT(b)
+    f.SetReference("C1")
+    p = pcbnew.PAD(f)
+    p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetNumber("1")               # noqa: E702
+    p.SetSize(V(1, 1)); p.SetLayerSet(p.SMDMask()); p.SetPosition(V(10, 10)); p.SetNet(net)                 # noqa: E702
+    f.Add(p)
+    b.Add(f)
+    v = pcbnew.PCB_VIA(b)
+    v.SetPosition(V(5, 10)); v.SetWidth(mm(0.46)); v.SetDrill(mm(0.2)); v.SetNet(net)                        # noqa: E702
+    b.Add(v)
+
+    def track(a, c):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(a); t.SetEnd(c); t.SetWidth(mm(0.2)); t.SetLayer(pcbnew.F_Cu); t.SetNet(net)              # noqa: E702
+        b.Add(t)
+        return t
+    t = track(V(5.1, 10), V(9.45, 10))                                 # beside the centre of the via, and 0.05 mm short of the pad
+    assert AR._seat(b, [t]) == 2
+    ends = {(round(pcbnew.ToMM(q.x), 2), round(pcbnew.ToMM(q.y), 2)) for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" for q in (t.GetStart(), t.GetEnd())}
+    assert (5.0, 10.0) in ends and any(9.5 <= x <= 9.8 for x, _y in ends)
+    assert AR._seat(b, [t]) == 0                                       # what is joined stays as it is

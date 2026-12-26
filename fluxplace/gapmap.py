@@ -87,6 +87,8 @@ _X = {
     "SILK_TITLEBLOCK_": ("silk-title", "silk"),
     "VIA_TYPE": (None, OWNER_DATA),
     "FAB_": (None, OWNER_DATA),
+    "VIA_IN_PAD": (None, OWNER_DATA),              # move the via or order it filled: [fab] filled_vias
+    "VIA_IN_PAD_SIZE": (None, OWNER_DATA),
     "TRACK_BELOW_FAB": (None, OWNER_DATA),
     "VIA_BELOW_FAB": (None, OWNER_DATA),
     "DRILL_BELOW_FAB": (None, OWNER_DATA),

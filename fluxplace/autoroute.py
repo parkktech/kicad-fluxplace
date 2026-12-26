@@ -581,6 +581,101 @@ def _spoke(pcbnew, f, p, npth):
     return f" {-(p.GetOrientation().AsDegrees() + p.GetThermalSpokeAngleDegrees()) % 90:.2f}"
 
 
+def _seat(b, tracks):
+    """A track that ends on the rim of a pad is led on until its whole end lies in the pad, and one that ends in a via beside the
+    centre is led to the centre: all of it copper that lies in the pad or the via already.  KiCad does not count every end on a rim
+    as joined.  -> how many ends"""
+    import pcbnew
+    mm, cell, on = pcbnew.ToMM, lambda q: (int(pcbnew.ToMM(q.x)), int(pcbnew.ToMM(q.y))), collections.defaultdict(list)
+    for p in b.GetPads():
+        if p.GetNetname() and not p.HasHole():
+            bb = p.GetBoundingBox()
+            for x in range(int(mm(bb.GetLeft())) - 1, int(mm(bb.GetRight())) + 2):
+                for y in range(int(mm(bb.GetTop())) - 1, int(mm(bb.GetBottom())) + 2):
+                    on[x, y].append(p)
+    vias, n = collections.defaultdict(list), 0
+    for v in b.GetTracks():
+        if v.GetClass() == "PCB_VIA":
+            vias[cell(v.GetPosition())].append(v)
+
+    def lead(t, a, c):
+        s = pcbnew.PCB_TRACK(b)
+        s.SetStart(a); s.SetEnd(c); s.SetWidth(t.GetWidth()); s.SetLayer(t.GetLayer()); s.SetNet(t.GetNet())      # noqa: E702
+        b.Add(s)
+    done, far = set(), collections.defaultdict(list)                   # far: where the tracks that meet at a point lead to
+    for t in tracks:
+        for e, o in ((t.GetStart(), t.GetEnd()), (t.GetEnd(), t.GetStart())):
+            far[e.x, e.y, t.GetLayer(), t.GetNetCode()].append(o)
+    for t in tracks:
+        for e in (t.GetStart(), t.GetEnd()):
+            key = (e.x, e.y, t.GetLayer(), t.GetNetCode())
+            if key in done:
+                continue
+            done.add(key)
+            cx, cy = cell(e)
+            near = [v for x in (-1, 0, 1) for y in (-1, 0, 1) for v in vias.get((cx + x, cy + y), ()) if v.GetNetCode() == t.GetNetCode()]
+            near = [v for v in near if (v.GetPosition() - e).EuclideanNorm() < v.GetWidth(t.GetLayer()) / 2]
+            if near:
+                if all(v.GetPosition() not in (e, *far[key]) for v in near) and t.GetWidth() <= near[0].GetWidth(t.GetLayer()):
+                    lead(t, e, near[0].GetPosition())
+                    n += 1
+                continue
+            for p in on.get((cx, cy), ()):
+                if p.GetNetCode() != t.GetNetCode() or not p.IsOnLayer(t.GetLayer()):
+                    continue
+                shape = p.GetEffectiveShape(t.GetLayer())              # what KiCad joins by; a ring drawn as a polygon is not its whole area
+                joined = lambda q: p.HitTest(q) and shape.Collide(q, t.GetWidth() // 2)                                       # noqa: E731, B023
+                if any(joined(o) for o in (e, *far[key])):
+                    break
+                if not p.HitTest(e, t.GetWidth() // 2):
+                    continue
+                s = pcbnew.SHAPE_POLY_SET()
+                p.TransformShapeToPolygon(s, t.GetLayer(), 0, pcbnew.FromMM(0.005), pcbnew.ERROR_INSIDE)
+                for k in range(1, 13):                                 # as little deeper as makes it count
+                    d = pcbnew.SHAPE_POLY_SET(s)
+                    d.Deflate(k * t.GetWidth() // 6, pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, pcbnew.FromMM(0.005))
+                    if not d.OutlineCount():
+                        break
+                    q = min((d.Outline(i).NearestPoint(e, False) for i in range(d.OutlineCount())), key=lambda q: (q - e).EuclideanNorm())
+                    q = pcbnew.VECTOR2I(q.x, q.y)
+                    if joined(q):
+                        lead(t, e, q)
+                        n += 1
+                        break
+                break
+    return n
+
+
+def _scraps(b):
+    """A piece of an area that touches one pad of its net and nothing else joins nothing, and KiCad may count it as open: the area is
+    kept out of that pad on that layer (the pad has its tracks).  -> how many"""
+    import pcbnew
+    n, pads = 0, [p for p in b.GetPads() if p.GetNetname() and not p.HasHole()]
+    for z in [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname()]:
+        for layer in z.GetLayerSet().CuStack():
+            f = z.GetFilledPolysList(layer)
+            for i in range(f.OutlineCount()):
+                o = f.Outline(i)
+                box = o.BBox()
+                if o.Area() > pcbnew.FromMM(1.5) ** 2 or any(q.GetNetCode() == z.GetNetCode() and q.IsOnLayer(layer) and box.Contains(e) and f.Contains(e, i)
+                                                             for q in b.GetTracks() for e in (q.GetStart(), q.GetEnd())):
+                    continue
+                for p in pads:
+                    if (p.GetNetCode() == z.GetNetCode() and p.IsOnLayer(layer) and p.GetBoundingBox().Intersects(box)
+                            and any(p.HitTest(o.CPoint(k)) for k in range(o.PointCount()))):
+                        a = pcbnew.ZONE(b)
+                        a.SetLayer(layer); a.SetIsRuleArea(True); a.SetZoneName(NOFILL); a.SetDoNotAllowZoneFills(True)      # noqa: E702
+                        for allow in (a.SetDoNotAllowTracks, a.SetDoNotAllowVias, a.SetDoNotAllowPads, a.SetDoNotAllowFootprints):
+                            allow(False)
+                        s = pcbnew.SHAPE_POLY_SET()
+                        p.TransformShapeToPolygon(s, layer, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+                        a.Outline().Append(s)
+                        b.Add(a)
+                        n += 1
+                        break
+    return n
+
+
 def apply(board, sol, out, keep=(), filled=False):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas."""
@@ -595,7 +690,7 @@ def apply(board, sol, out, keep=(), filled=False):
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
         if not (z.IsTeardropArea() and _stays(b, z, keep)):
             b.Delete(z)
-    n = {"tracks": 0, "vias": 0, "areas": 0}
+    n, laid = {"tracks": 0, "vias": 0, "areas": 0}, []
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     for w in rows:
@@ -604,6 +699,7 @@ def apply(board, sol, out, keep=(), filled=False):
             t.SetStart(V(w[3], w[4])); t.SetEnd(V(w[5], w[6])); t.SetWidth(pcbnew.FromMM(float(w[7])))      # noqa: E702
             t.SetLayer(layer[w[2]]); t.SetNet(nets[w[1]])                                                    # noqa: E702
             b.Add(t)
+            laid.append(t)
             n["tracks"] += 1
         elif w[0] == "VIA":
             v = pcbnew.PCB_VIA(b)
@@ -635,6 +731,9 @@ def apply(board, sol, out, keep=(), filled=False):
                 z.Outline().Append(V(x, y))
             b.Add(z)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    n["seated"] = _seat(b, laid)
+    if _scraps(b):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     if filled:
         from . import dealbreaker as DB
         n["filled"] = DB.mark_filled(b)
