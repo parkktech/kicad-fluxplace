@@ -605,17 +605,55 @@ def give_up(notes):
     return out
 
 
+def _stitches(b, areas):
+    """The vias that do nothing but join the drawn areas of a net in `areas` on two layers or more: no track ends on them."""
+    import pcbnew
+    zones = [z for z in b.Zones() if z.GetNetname() in areas and not z.GetIsRuleArea() and not z.IsTeardropArea()]
+    vias = [t for t in b.GetTracks() if t.GetNetname() in areas]
+    used = {(t.GetNetname(), q.x, q.y) for t in vias if t.Type() != pcbnew.PCB_VIA_T for q in (t.GetStart(), t.GetEnd())}
+    out = []
+    for v in (t for t in vias if t.Type() == pcbnew.PCB_VIA_T):
+        q = v.GetPosition()
+        on = {i for z in zones if z.GetNetname() == v.GetNetname() and z.Outline().Contains(q) for i in z.GetLayerSet().CuStack() if v.IsOnLayer(i)}
+        if len(on) > 1 and (v.GetNetname(), q.x, q.y) not in used:
+            out.append(v)
+    return out
+
+
+def _in_the_way(b, vias, laid):
+    """Those of `vias` that stand too near to the tracks and vias in `laid`: copper to copper, copper to hole and hole to hole."""
+    import pcbnew
+    ds, out = b.GetDesignSettings(), []
+    for v in vias:
+        q, r, h = v.GetPosition(), v.GetWidth(pcbnew.F_Cu) // 2, v.GetDrillValue() // 2
+        for t in laid:
+            same, hole = t.GetNetCode() == v.GetNetCode(), t.Type() == pcbnew.PCB_VIA_T
+            need = 0 if same else max(r + max(v.GetOwnClearance(pcbnew.F_Cu), t.GetOwnClearance(t.GetLayer())), h + ds.m_HoleClearance)
+            if hole:
+                far, w, d = math.hypot(t.GetPosition().x - q.x, t.GetPosition().y - q.y), t.GetWidth(pcbnew.F_Cu) // 2, t.GetDrillValue() // 2
+                near = far < max(need + w if need else 0, 0 if same else r + d + ds.m_HoleClearance, h + d + ds.m_HoleToHoleMin)
+            else:
+                near = not same and t.HitTest(q, int(need))
+            if near:
+                out.append(v)
+                break
+    return out
+
+
 def apply(board, sol, out, keep=(), drop=(), areas=()):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out.  areas: nets whose areas on signal
-    layers stay as they are drawn and are filled again round the new tracks, which join these nets without them."""
+    layers stay as they are drawn and are filled again round the new tracks, which join these nets without them. The vias that only stitch
+    such areas together stay as well, but for those in the way of the new copper."""
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
     word = words(str(k) for k in b.GetNetsByName().keys() if str(k))
     nets = {word[str(k)]: v for k, v in b.GetNetsByName().items() if str(k)}
     layer = {str(b.GetStandardLayerName(i)): i for i in b.GetEnabledLayers().CuStack()}
-    for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
+    stitch = [v for v in _stitches(b, areas) if not v.IsLocked() and v.GetNetname() not in keep]
+    stays, laid = {v.m_Uuid.AsString() for v in stitch}, []
+    for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep and t.m_Uuid.AsString() not in stays]:
         b.Delete(t)
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
         if not (z.IsTeardropArea() and _stays(b, z, keep)) and (z.GetNetname() not in areas or z.IsTeardropArea()):
@@ -631,12 +669,14 @@ def apply(board, sol, out, keep=(), drop=(), areas=()):
             t.SetStart(V(w[3], w[4])); t.SetEnd(V(w[5], w[6])); t.SetWidth(pcbnew.FromMM(float(w[7])))      # noqa: E702
             t.SetLayer(layer[w[2]]); t.SetNet(nets[w[1]])                                                    # noqa: E702
             b.Add(t)
+            laid.append(t)
             n["tracks"] += 1
         elif w[0] == "VIA":
             v = pcbnew.PCB_VIA(b)
             v.SetPosition(V(w[2], w[3])); v.SetWidth(pcbnew.FromMM(float(w[4]))); v.SetDrill(pcbnew.FromMM(float(w[5])))       # noqa: E702
             v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu); v.SetNet(nets[w[1]])                                   # noqa: E702
             b.Add(v)
+            laid.append(v)
             n["vias"] += 1
         elif w[0] == "ZONE":
             z = pcbnew.ZONE(b)
@@ -661,6 +701,11 @@ def apply(board, sol, out, keep=(), drop=(), areas=()):
             for x, y in zip(w[3::2], w[4::2]):
                 z.Outline().Append(V(x, y))
             b.Add(z)
+    gone = _in_the_way(b, stitch, laid)
+    for v in gone:
+        b.Delete(v)
+    if stitch:
+        n["stitches"] = len(stitch) - len(gone)
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.Save(out)
     return n

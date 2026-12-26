@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.33.3",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Laying a routed board again keeps the vias that stitch its drawn areas together."
+    },
+    {
       "version": "0.33.2",
       "status": "development",
       "kicad_version": "10.0",

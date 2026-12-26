@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.33.3 - 2026-12-26
+
+- Drawn areas on signal layers keep the vias that stitch them together (counted as `stitches`). The areas stayed and every such via was lost
+  when the whole board was laid. Only a via too near to the new copper goes.
+
 ## 0.33.2 - 2026-12-26
 
 - The whole-board router needs about a quarter of the search steps per round on large boards, and its rounds no longer get slower as overlap gets dearer.
