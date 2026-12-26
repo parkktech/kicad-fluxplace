@@ -47,6 +47,7 @@ import re
 
 from . import connectors as CN
 from . import geom as GM
+from . import refglob as RG
 
 from . import blockdef as _BD
 SIDES = ("left", "right", "top", "bottom")
@@ -77,8 +78,7 @@ def _list(v):
 
 
 def match(parts, globs):
-    gl = _list(globs)
-    return sorted(r for r in parts if any(fnmatch.fnmatch(r, g) for g in gl))
+    return sorted(RG.select(parts, _list(globs)))
 
 
 def height(B, cons, ref):

@@ -17,12 +17,13 @@ Block inventory (board-agnostic, no geometry):
   shield tabs) form one "Mechanical" block. A small block with no signal in common joins the block it shares a rail with.
 Tunables live in `[schematic]` (max_parts, min_parts, bus_modules); nothing here names a board's refs or nets.
 """
-import fnmatch
 import json
 import math
 import os
 import re
 from collections import Counter, defaultdict
+
+from . import refglob as RG
 
 SMALL = re.compile(r"^(C|R|L|FB|Y|X|XO|D|LED|F)\d")
 _RAILX = re.compile(r"^[A-Z0-9]*V(DD|CC|IN|BAT|BATT|BUS)[A-Z0-9_]*$", re.I)
@@ -205,7 +206,8 @@ def inventory(M, cons=None):
     of, blocks = {}, []
     for name, pats in (sc.get("blocks") or {}).items():
         pats = [pats] if isinstance(pats, str) else list(pats)
-        got = [r for r in allrefs if r not in of and any(fnmatch.fnmatchcase(r, p) for p in pats)]
+        hit = RG.select(comps, pats, case=True)
+        got = [r for r in allrefs if r in hit and r not in of] if hit else []
         if got:
             blocks.append({"name": str(name), "refs": got, "how": "constraints"})
             for r in got:
