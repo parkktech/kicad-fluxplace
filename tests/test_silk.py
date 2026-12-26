@@ -587,3 +587,9 @@ def test_a_connector_label_stands_nearest_to_its_own_connector(tmp_path):
         assert set(at) == {"COMM", "RADIO"} and sum(t["kind"] == "board" for t in sc["texts"]) == 2
         assert abs(at["COMM"][0] - 10) < abs(at["COMM"][0] - 24) and abs(at["RADIO"][0] - 24) < abs(at["RADIO"][0] - 10)
         assert not [x for x in found if x["level"] == "FAIL"], found
+
+
+def test_a_connector_label_goes_where_a_person_put_it(tmp_path):
+    f, out = brd(tmp_path, part("J1", 10, 15, w=5.0)), str(tmp_path / "o.kicad_pcb")
+    assert SK.connector_labels(f, out, {"silk": {"labels": {"J1": {"text": "COMM", "at": [20.0, 8.0]}}}}) == []
+    assert [t["pos"] for t in SK.run_check(out, None)[0]["texts"] if t["text"] == "COMM"] == [pytest.approx([20.0, 8.0], abs=0.01)]

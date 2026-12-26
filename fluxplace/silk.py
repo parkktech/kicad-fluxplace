@@ -1348,10 +1348,13 @@ LABEL_REACH_MM = 6.0       # farther away a name no longer reads as the name of 
 def connector_labels(board, out, cons):
     """`[silk.labels] REF = "WIFI/BT"`: what a connector is for, as a board text beside it: clear of every part's body, of pads,
     holes and drawn silk, nearer to its own connector than to any other labelled one. Reference texts may be under it: the fit
-    that follows moves them. `out` is written; labels of an earlier run are replaced. -> [(ref, why)] without room; None without the table."""
+    that follows moves them. A table `{text = "COMM", at = [x, y], height_mm = 0.8, angle = 0}` puts it at the place a person chose; `check`
+    judges it. `out` is written; labels of an earlier run are replaced. -> [(ref, why)] without room; None without the table."""
     want = ((cons or {}).get("silk") or {}).get("labels")
     if not want:
         return None
+    given = {r: v for r, v in want.items() if isinstance(v, dict) and v.get("at")}
+    want = {r: v["text"] if isinstance(v, dict) else v for r, v in want.items()}
     import pcbnew
     b, mm, bad, cfg = pcbnew.LoadBoard(board), pcbnew.FromMM, [], settings(cons)
     low, stroke = cfg["min_height_mm"], max(cfg["min_stroke_mm"], 0.15)
@@ -1373,12 +1376,20 @@ def connector_labels(board, out, cons):
         rows = [box(g) for g in f.GraphicalItems() if g.GetLayer() == fab and g.GetClass() == "PCB_SHAPE"] + [box(q) for q in f.Pads()]
         return (min(q[0] for q in rows), min(q[1] for q in rows), max(q[2] for q in rows), max(q[3] for q in rows)) if rows else box(f)
     court = {r: body(f) for r, f in feet.items()}
-    for ref, name in want.items():
+    for ref, name in sorted(want.items(), key=lambda kv: kv[0] not in given):         # the chosen places first
         f = feet.get(ref)
         if f is None:
             bad.append((ref, "not on the board"))
             continue
         layer, copper = (pcbnew.B_SilkS, pcbnew.B_Cu) if f.IsFlipped() else (pcbnew.F_SilkS, pcbnew.F_Cu)
+        if ref in given:
+            g = given[ref]
+            h, x = max(low, g.get("height_mm", low)), pcbnew.PCB_TEXT(b)
+            x.SetText(name); x.SetLayer(layer); x.SetMirrored(f.IsFlipped())                          # noqa: E702
+            x.SetTextSize(pcbnew.VECTOR2I(mm(h), mm(h))); x.SetTextThickness(mm(max(stroke, 0.15 * h)))     # noqa: E702
+            x.SetTextAngleDegrees(g.get("angle", 0)); x.SetPosition(pcbnew.VECTOR2I(mm(g["at"][0]), mm(g["at"][1])))      # noqa: E702
+            b.Add(x)
+            continue
         own, others = court[ref], [court[r] for r in want if r != ref and r in feet and feet[r].IsFlipped() == f.IsFlipped()]
         near = lambda q: _gap(own, q) <= LABEL_REACH_MM + 12                    # noqa: E731
         hard = [court[r] for r, g in feet.items() if g.IsFlipped() == f.IsFlipped()]

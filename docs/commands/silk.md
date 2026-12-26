@@ -58,7 +58,7 @@ legal spot is hidden on silk (it stays on Fab) and listed as `HIDDEN <ref>`.
     [silk.pins]                  # `--fix` writes these names beside the pins, away from the body; pins in number order
     J3 = ["BAT", "GND", "ACC"]   # or a table: J3 = { 1 = "BAT", 2 = "GND" }
     [silk.labels]                # `--fix` writes what a connector is for beside it, nearer to it than to any other labelled one
-    J4 = "GPS"
+    J4 = "GPS"                   # or at a chosen place: J4 = { text = "GPS", at = [190.0, 42.0], height_mm = 1.0, angle = 0 }
     # [[deliver.option]] name, parts (csv): parts bought only with an option; OPTION-<name>.csv and a second sheet of the BOM .xlsx
 
 #### Title / version text
