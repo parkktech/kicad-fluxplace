@@ -1168,6 +1168,8 @@ def cmd_syncnets(a):
           + (f"; created nets {rep['created_nets'][:8]}" if rep['created_nets'] else ""))
     for ref, n in sorted(rep["refs"].items(), key=lambda kv: -kv[1])[:10]:
         print(f"  {ref}: {n}")
+    if rep["freed"]:
+        print(f"sync-nets: {len(rep['freed'])} pad(s) taken off a net the schematic no longer gives them: {', '.join(rep['freed'][:20])}")
 
 
 def cmd_replacefp(a):

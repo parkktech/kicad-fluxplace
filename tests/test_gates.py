@@ -237,3 +237,28 @@ def test_pad_net_parity_twin_pad_one_pin(tmp_path):
     x.write_text('<export><nets><net name="SW_SETUP"><node ref="SW1" pin="1"/></net>'
                  '<net name="GND"><node ref="SW1" pin="2"/><node ref="SW2" pin="2"/></net></nets></export>')
     assert IO.pad_net_parity(B(), str(x)) == [("SW2", "2", "", "GND"), ("SW2", "2", "", "GND")]
+
+
+def test_sync_nets_takes_a_pin_off_the_net_the_schematic_no_longer_gives_it(tmp_path):
+    """Two outputs on one wire: the module's pin left the net in the schematic and kept it on the board."""
+    import pcbnew
+    from fluxplace import kicad_io as IO
+    b = pcbnew.CreateEmptyBoard()
+    net = pcbnew.NETINFO_ITEM(b, "LAMP")
+    b.Add(net)
+    for ref, names in (("J10", "123"), ("X1", "1")):
+        f = pcbnew.FOOTPRINT(b)
+        f.SetReference(ref)
+        for n in names:
+            p = pcbnew.PAD(f)
+            p.SetNumber(n)
+            if n != "3":
+                p.SetNet(net)
+            f.Add(p)
+        b.Add(f)
+    x = tmp_path / "n.xml"
+    x.write_text('<export><nets><net name="LAMP"><node ref="J10" pin="1"/></net><net name="B"><node ref="J10" pin="3"/></net></nets></export>')
+    rep = IO.sync_pad_nets(b, str(x))
+    assert rep["freed"] == ["J10.2 (LAMP)"] and rep["assigned"] == 1
+    got = {(f.GetReference(), p.GetNumber()): p.GetNetname() for f in b.GetFootprints() for p in f.Pads()}
+    assert got == {("J10", "1"): "LAMP", ("J10", "2"): "", ("J10", "3"): "B", ("X1", "1"): "LAMP"}      # X1 is not in the schematic

@@ -602,12 +602,18 @@ def sync_pad_nets(board, netlist_xml):
     short = bare_names(board, sorted(set(truth.values())))
     truth = {k: short[v] for k, v in truth.items()}
     created, refs = [], {}
+    old = {(r, p) for r, p, _ in pad_undeclared(board, netlist_xml)}      # a pin the schematic no longer connects keeps the net it
+    freed = []                      # had: a module's two lamp outputs stayed on the wires a switch drives now, two outputs on one wire
     assigned = 0
     for fp in board.GetFootprints():
         ref = fp.GetReference()
         for pad in fp.Pads():
             t = truth.get((ref, pad.GetPadName()))
             cur = pad.GetNetname()
+            if (ref, pad.GetPadName()) in old:
+                pad.SetNetCode(0)
+                freed.append(f"{ref}.{pad.GetPadName()} ({cur})")
+                continue
             if t is None or cur == t:
                 continue
             if (t.startswith("unconnected-") and
@@ -621,7 +627,7 @@ def sync_pad_nets(board, netlist_xml):
             pad.SetNet(ni)
             assigned += 1
             refs[ref] = refs.get(ref, 0) + 1
-    return {"assigned": assigned, "created_nets": created, "refs": refs}
+    return {"assigned": assigned, "created_nets": created, "refs": refs, "freed": freed}
 
 
 _STANDIN_TOKENS = ("PROV", "STANDIN", "STAND-IN", "PLACEHOLDER")
