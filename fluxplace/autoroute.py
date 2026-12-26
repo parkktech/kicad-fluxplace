@@ -602,11 +602,13 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
-    res, notes = None, []
+    res, notes, refused = None, [], ""
     for ln in p.stdout:
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
+        if w and w[0] == "refused:":
+            refused = ln.strip()
         if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned") or w[0] == "check" and "/" in w):
             notes.append(ln.strip())
         if w and w[0] == "result":
@@ -614,7 +616,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     code = p.wait()
     stop.cancel()
     if code or res is None:
-        raise RuntimeError(f"autoroute engine failed (exit {p.returncode})")
+        raise RuntimeError(refused or f"autoroute engine failed (exit {p.returncode})")
     return dict(res, notes=notes)
 
 
