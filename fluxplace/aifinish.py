@@ -138,6 +138,8 @@ def request(board, out, d, engine=None, d_in=None, routed=True):
     if had:
         n = collections.Counter(f"{v.get('severity')} {v.get('type')}" for v in had)
         L += ["", f"## In the input already, before routing: {len(had)}"] + [f"- {k} x{v}" for k, v in n.most_common()]
+    if (engine or {}).get("layers"):
+        L += ["", "## Layers, as the router used them"] + [f"- {x}" for x in engine["layers"]] + [f"- **check**: {x}" for x in engine.get("layer_notes") or []]
     L += ["", "## What the router said"] + ([f"- {n}" for n in notes[:SHOW]] or ["nothing to add"])
     L += ["", "## Worth a look: the longest detours"]
     L += [f"- {n}: {a} mm of track where {b} mm joins its pads, {v} vias" for n, a, b, v in far] or ["none over 1.5 times the straight lines"]

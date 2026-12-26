@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.32.1 - 2026-12-26
+
+- Copper layers with a name of their own ("Top" for F.Cu) carry tracks. Before, the whole-board router found no layer on such a board and left
+  every connection open.
+- An error the engine's last check finds on a net costs that net, not the board.
+- Copper weight is read from the board's own stackup when the constraints do not give it (they go first). Before, every layer counted as 1 oz, so
+  supply tracks on thinner inner copper came out too narrow for their current.
+- Every run prints and records what it takes each copper layer for: signal, plane or not used, why, its copper weight, its height and the planes
+  beside it, and names what it had to assume (`docs/commands/route.md`, Layers and stackup). The AI hand-over carries the same list.
+- `[flow.autoroute]` without a `seed`: up to three tries run side by side, one per free processor, and the one with no fault and the least length,
+  vias and corners stays (`tries`, `seed` in the record). On three boards the neatness score rises from 113.7 (mean of single tries) to 117.6
+  in about the same time. A `seed` in the constraints runs that one alone.
+
 ## 0.32.0 - 2026-12-26
 
 - `route --out` and `[flow.autoroute]`: the engine draws neater boards. Tracks that go the same way run as tight bundles, room is kept for the

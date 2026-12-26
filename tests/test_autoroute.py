@@ -472,9 +472,77 @@ def test_the_count_form_of_signal_layers(tmp_path):
     assert r["signal"] == ["F.Cu", "B.Cu"]
 
 
+def test_what_a_result_costs(tmp_path):
+    p = tmp_path / "a.sol"                    # 3 + 0.283 + 1.8 mm, two corners, the piece between them is short, one via
+    p.write_text("SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15\n")
+    assert AR.effort(str(p)) == pytest.approx(3 + 0.2 * 2 ** 0.5 + 1.8 + 2 + 1 + 3 + 4)
+
+
+def test_the_best_of_several_tries_stays(tmp_path, monkeypatch):
+    """Without a seed: no fault before the least effort. With one: that try alone."""
+    made = {1: (0, 9), 2: (0, 5), 3: (1, 2)}                            # seed: faults, mm
+    ran = []
+
+    def fake(exe, txt, sol, cfg, budget_s, log):
+        s = cfg.get("seed")
+        ran.append(s)
+        with open(sol, "w") as f:
+            f.write(f"SEG A F.Cu 0 0 {made[s][1]} 0 .15\n")
+        return {"conflicts": float(made[s][0]), "sealed": 0.0, "rule_errors": 0.0, "blind": 0.0, "open": 0.0, "time": 1.0, "notes": []}
+    monkeypatch.setattr(AR, "_run", fake)
+    monkeypatch.setattr(AR, "binary", lambda: "x")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    txt, sol = tmp_path / "a.txt", str(tmp_path / "a.sol")
+    txt.write_text("RULE 0.1 0\n")
+    r = AR.solve(str(txt), sol, {})
+    assert r["seed"] == 2 and r["tries"] == [9, 5, 2] and " 5 0 " in open(sol).read() and sorted(ran) == [1, 2, 3]
+    ran.clear()
+    assert "tries" not in AR.solve(str(txt), sol, {"seed": 1}) and ran == [1]
+
+
+@needs_rust
+@needs_cli
+@pytest.mark.parametrize("pre", [None, {"plane_layers": []}, {"signal_layers": ["Top", "B.Cu"]}])
+def test_layers_with_names_of_their_own_carry_tracks(tmp_path, pre):
+    b = crossing(tmp_path)
+    t = open(b).read()
+    assert '"F.Cu" signal)' in t and '"B.Cu" signal)' in t
+    open(b, "w").write(t.replace('"F.Cu" signal)', '"F.Cu" signal "Top")', 1).replace('"B.Cu" signal)', '"B.Cu" signal "Solder side")', 1))
+    c = cons()
+    if pre is not None:
+        c["preroute"] = pre
+    r, out, _ = run(b, tmp_path, c)
+    assert r["status"] == "ran" and violations(out) == ({}, 0)
+
+
+def test_layers_are_named_with_their_role_and_what_was_assumed():
+    six = ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"]
+    rows, notes = AR.layer_table(six, ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"], ["In1.Cu"], {"In1.Cu": 0.5}, {}, "constraints")
+    assert rows[0] == "F.Cu: signal (constraints), 1 oz, refers to In1.Cu" and rows[1] == "In1.Cu: plane (constraints), 0.5 oz"
+    assert [n.split()[0] for n in notes] == ["In3.Cu", "B.Cu", "the"] and "1 oz" in notes[-1]
+    assert any("none is a plane" in n for n in AR.layer_table(six, six, [], {}, {}, "")[1])
+    assert AR.layer_table(["F.Cu", "B.Cu"], ["F.Cu", "B.Cu"], [], {"F.Cu": 1, "B.Cu": 1}, {"F.Cu": (0, 0.035), "B.Cu": (1.5, 1.535)}, "")[1] == []
+
+
+def test_the_copper_weight_comes_from_the_board_unless_the_constraints_say(tmp_path):
+    b = crossing(tmp_path)
+    t = open(b).read()
+    stack = "".join(f'(layer "{n}" (type "{ty}") (thickness {th}))\n' for n, ty, th in (("F.Cu", "copper", 0.07), ("dielectric 1", "core", 1.5), ("B.Cu", "copper", 0.0175)))
+    i = t.index("(setup") + 6 if "(setup" in t else None
+    t = t[:i] + "\n(stackup\n" + stack + ")\n" + t[i:] if i else t.replace("(net 0", "(setup\n(stackup\n" + stack + "))\n(net 0", 1) if "(net 0" in t else \
+        t.replace("(footprint", "(setup\n(stackup\n" + stack + "))\n(footprint", 1)
+    open(b, "w").write(t)
+    oz = lambda c: [ln.split()[3] for ln in lines(b, tmp_path, c, "LAYER")[1] and [" ".join(w) for w in lines(b, tmp_path, c, "LAYER")[1]]]   # noqa: E731
+    assert oz(cons()) == ["2.0", "0.5"]
+    c = cons()
+    c["stackup"] = {"layers": [{"name": "F.Cu", "type": "copper", "weight_oz": 3}, {"name": "B.Cu", "type": "copper"}]}
+    assert oz(c) == ["3", "0.5"]
+
+
 def test_the_fewest_nets_are_given_up_for_the_conflicts():
     assert AR.give_up(["conflict A B at 1,1 F.Cu", "conflict B C at 2,1 F.Cu", "conflict D D at 3,1 F.Cu", "pair A B: 1 / 1 mm"]) == ["B", "D"]
     assert AR.give_up(["open A"]) == []
+    assert AR.give_up(["check hole-copper C / - gap 0.112 at 1,1", "check clearance - / - gap 0 at 1,1", "check {}"]) == ["C"]
 
 
 @needs_rust

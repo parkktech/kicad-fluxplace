@@ -14,6 +14,9 @@ apply it to each `lay`. A change that breaks it is undone at once, not repaired 
 - Render the board and each copper layer and look at them. Hold all connections of an area in mind at once; do not route by trial.
   Then write the plan, one line for every net you will draw or move: layer, gap, place in the order of its neighbours, via positions.
   Plan all opens together; the first one drawn must not close the gap the third one needs.
+- Know the stack: read the layer list below. Tracks go on the signal layers only; a cut through a plane takes the return path of everything
+  above and below it. Pairs, clocks and RF stay on a layer with a plane beside it, and a change to a layer with another plane needs a
+  ground via next to it.
 - Read exact pad positions, sizes and sides from the tool before you write points, and copy net names, never type them from memory.
 - Work out each point by arithmetic. Parallel tracks lie width + clearance apart; on a 45-degree run x+y (or x-y) differs by 1.41 times
   that. Keep 0.03 mm spare: a gap planned to the last hundredth is refused. The check confirms the plan, it does not find it.

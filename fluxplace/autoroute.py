@@ -195,19 +195,65 @@ def unread_rules(board, least, floors=None):
     return names
 
 
+def own_layers(cons, std):
+    """The constraints with [preroute]'s layers by their standard names; they may be written with the names the board shows."""
+    pre = {k: [v if v in std.values() else std.get(v, v) for v in w] if isinstance(w, list) else w for k, w in (cons.get("preroute") or {}).items()}
+    return dict(cons, preroute=pre) if pre else cons
+
+
+def heights(board, names):
+    """{copper layer: (top, bottom) in mm from the top} by the stackup in the board file; {} when it has none for every layer."""
+    try:
+        with open(board, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(200000)
+    except OSError:
+        return {}
+    i = head.find("(stackup")
+    rows = re.findall(r'\(layer "([^"]+)"[^\n]*?\n?\s*\(type "([^"]+)"\)(?:(?!\(layer ).)*?\(thickness ([\d.]+)', head[i:i + 8000], re.S) if i > 0 else []
+    z, at = 0.0, {}
+    for nm, ty, th in rows:
+        if ty == "copper":
+            at[nm] = (z, z + float(th))
+        if ty in ("copper", "core", "prepreg"):
+            z += float(th)
+    return at if all(n in at for n in names) else {}
+
+
+def layer_table(names, signal, planes, oz, at, by):
+    """What the engine takes each copper layer for -> (one text per layer, what had to be assumed or looks wrong)."""
+    rows, notes = [], []
+    for i, n in enumerate(names):
+        role = "plane" if n in planes else "signal" if n in signal else "not used"
+        why = by or ("one area covers it" if role == "plane" else "outer" if i in (0, len(names) - 1) else "no area covers 90 % of the board")
+        beside = [m for m in names[max(0, i - 1):i + 2] if m != n and m in planes]
+        rows.append(f"{n}: {role} ({why}), {oz.get(n, 1):g} oz" + (f", {at[n][0]:.3f} mm down" if at else "")
+                    + (f", refers to {' and '.join(beside)}" if role == "signal" and beside else ""))
+        if role == "signal" and not beside and planes:
+            notes.append(f"{n} carries signals and has no plane beside it: keep pairs, clocks and RF off it")
+    if len(names) > 2 and not planes:
+        notes.append(f"{len(names)} copper layers and none is a plane: supplies are laid as tracks; name the planes in [preroute] plane_layers")
+    if not at:
+        notes.append("the board file has no stackup: heights are not known" + ("" if all(n in oz for n in names) else " and copper is taken as 1 oz"))
+    return rows, notes
+
+
 def export(board, txt, cons):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}."""
     import pcbnew
     cfg, mm = config(cons), pcbnew.ToMM
     b = pcbnew.LoadBoard(board)
     ids = list(b.GetEnabledLayers().CuStack())
-    names = [b.GetLayerName(i) for i in ids]
+    names = [str(b.GetStandardLayerName(i)) for i in ids]              # as the file has them: the designer may have given a layer another name
+    cons = own_layers(cons, {str(b.GetLayerName(i)): str(b.GetStandardLayerName(i)) for i in ids})
     from . import constraints as C, graph as G, lockpolicy as LP, power as PW, preroute as PR, returnpath as RP, routediag as RD
     signal, planes = PR.layer_split(RD.load(board), cons)
     pre = cons.get("preroute") or {}
     if isinstance(pre.get("plane_layers"), list):                    # a layer in neither list carries nothing of ours
         planes = [n for n in names if n in pre["plane_layers"]]
-    oz = {r.get("name"): r.get("weight_oz", 1) for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
+    at = heights(board, names)
+    oz = {n: round((b_ - a) / 0.035, 2) or 1 for n, (a, b_) in at.items()}           # the board's own stackup; the constraints' goes first
+    oz.update({r.get("name"): r["weight_oz"] for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper" and r.get("weight_oz")})
+    table = layer_table(names, signal, planes, oz, at, "constraints" if pre.get("signal_layers") or pre.get("plane_layers") else "")
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
@@ -274,23 +320,8 @@ def export(board, txt, cons):
                      + (f" {mm(own[0]):.4f} {mm(own[1]):.4f}" if own != (vd, vh) else ""))
         if floor > mm(ds.m_TrackMinWidth) + 1e-6:
             lines.append(f"LEAST {word[n]} {floor:.4f}")
-    # where each copper layer lies in the board, from the stackup in the file: KiCad counts a via by the layers it joins
-    zs = ""
-    try:
-        with open(board) as fh:
-            head = fh.read(200000)
-        i = head.find("(stackup")
-        rows = re.findall(r'\(layer "([^"]+)"[^\n]*?\n?\s*\(type "([^"]+)"\)(?:(?!\(layer ).)*?\(thickness ([\d.]+)', head[i:i + 8000], re.S) if i > 0 else []
-        z, at = 0.0, {}
-        for nm, ty, th in rows:
-            if ty == "copper":
-                at[nm] = (z, z + float(th))
-            if ty in ("copper", "core", "prepreg"):
-                z += float(th)
-        if all(n in at for n in names):
-            zs = "zs=" + ",".join(f"{at[n][0]:.4f}:{at[n][1]:.4f}" for n in names) + " "
-    except OSError:
-        pass
+    # where each copper layer lies in the board: KiCad counts a via by the layers it joins
+    zs = "zs=" + ",".join(f"{at[n][0]:.4f}:{at[n][1]:.4f}" for n in names) + " " if at else ""
     if cons.get("match"):
         from . import lengthmatch
         for group in lengthmatch.groups(cons):
@@ -369,7 +400,7 @@ def export(board, txt, cons):
     lines[first:] = sorted(lines[first:])
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
-    return {"nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
+    return {"layers": table[0], "layer_notes": table[1], "nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
             "kept": sorted(fixed), "hard_laid": sorted(n for n in hard - laid if size(n) > 1), "word": word}
 
 
@@ -414,14 +445,59 @@ def words(names):
 FINEST_MM = 0.05
 
 
+TRIES = 3
+
+
+def effort(sol):
+    """What the tracks of a result cost, in mm: their length, 3 for a via, 1 for a corner and 1 more for a piece under half a mm between two
+    corners.  Compares tries of one board."""
+    ends, total = {}, 0.0
+    with open(sol) as f:
+        for w in (ln.split() for ln in f):
+            if w and w[0] == "VIA":
+                total += 3
+            elif w and w[0] == "SEG":
+                a, b = (round(float(w[3]), 3), round(float(w[4]), 3)), (round(float(w[5]), 3), round(float(w[6]), 3))
+                d = math.dist(a, b)
+                total += d
+                for p, q in ((a, b), (b, a)):
+                    ends.setdefault((w[1], w[2], p), []).append((q, d))
+    turn, short = set(), {}
+    for k, v in ends.items():
+        if len(v) == 2:
+            (p, d), (q, e) = v
+            if d > 0 and e > 0 and ((p[0] - k[2][0]) * (q[0] - k[2][0]) + (p[1] - k[2][1]) * (q[1] - k[2][1])) / d / e > -0.999:
+                turn.add(k)
+                for other, n in v:
+                    if n < 0.5:
+                        s = k[:2] + (frozenset((k[2], other)),)
+                        short[s] = short.get(s, 0) + 1
+    return total + len(turn) + sum(n == 2 for n in short.values())
+
+
 def solve(txt, sol, cfg, budget_s=None, log=None):
     """Run the engine. -> the numbers of its result line as a dict, or None without a compiler.
+    The order in which nets start is drawn by lot, and the lot decides much of how neat a board gets: without a `seed` of its own several
+    tries run side by side, one per processor that is free (TRIES at most, one is left to the machine), and the best stays.
     Pins that fall between the grid points (`blind`) ask for a finer grid: half the step is tried and the better result stays."""
     exe = binary()
     if not exe:
         return None
     bad = lambda r: (r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"], r["open"])     # noqa: E731
-    best = _run(exe, txt, sol, cfg, budget_s, log)
+    n = 1 if cfg.get("seed") else max(1, min(TRIES, len(os.sched_getaffinity(0)) - 1 if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2) - 1))
+    if n == 1:
+        best = _run(exe, txt, sol, cfg, budget_s, log)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(n) as ex:               # the first one is the one that is heard
+            runs = [ex.submit(_run, exe, txt, f"{sol}.{i}", dict(cfg, seed=i + 1), budget_s, None if i else log) for i in range(n)]
+            runs = [f.result() for f in runs]
+        costs = [(bad(x), effort(f"{sol}.{i}")) for i, x in enumerate(runs)]
+        i = costs.index(min(costs))
+        best = dict(runs[i], seed=i + 1, tries=[round(c, 1) for _, c in costs])
+        os.replace(f"{sol}.{i}", sol)
+        if log:
+            log(f"autoroute: try {i + 1} of {n} stays: " + ", ".join(f"{c:.0f} mm" + (f" and {b[0]:.0f} faults" if b[0] else "") for b, c in costs))
+        cfg = dict(cfg, seed=i + 1)
     left = (budget_s or 1e9) - best["time"]
     with open(txt) as f:
         rule, rest = f.read().split("\n", 1)
@@ -441,7 +517,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
 
 def _run(exe, txt, sol, cfg, budget_s, log):
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
-    p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(19))
+    p = subprocess.Popen(["nice", "-n", "19", exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
@@ -450,7 +526,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
-        if w and w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped"):
+        if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped") or w[0] == "check" and "/" in w):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -486,6 +562,8 @@ def give_up(notes):
     """The fewest nets whose tracks have to go so that no conflict in `notes` is left (the net in most conflicts first), as words of the
     engine's files."""
     left, out = {frozenset(ln.split()[1:3]) for ln in notes if ln.startswith("conflict ")}, []
+    for w in (ln.split() for ln in notes if ln.startswith("check ")):               # "check KIND NET / NET ...": what its last check found
+        left |= {frozenset({w[2], w[4]} - {"-"})} - {frozenset()} if len(w) > 4 and w[3] == "/" else set()
     while left:
         names = sorted(n for c in left for n in c)
         out.append(max(sorted(set(names)), key=names.count))
@@ -501,7 +579,7 @@ def apply(board, sol, out, keep=(), drop=()):
     b = pcbnew.LoadBoard(board)
     word = words(str(k) for k in b.GetNetsByName().keys() if str(k))
     nets = {word[str(k)]: v for k, v in b.GetNetsByName().items() if str(k)}
-    layer = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
+    layer = {str(b.GetStandardLayerName(i)): i for i in b.GetEnabledLayers().CuStack()}
     for t in [t for t in b.GetTracks() if not t.IsLocked() and t.GetNetname() not in keep]:
         b.Delete(t)
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
@@ -564,10 +642,13 @@ def repair(base, out, cons, work, budget_s=None, log=None):
     r = export(base, txt, cons)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
+    if log:
+        for ln in r["layers"] + ["CHECK: " + n for n in r["layer_notes"]]:
+            log("layer " + ln)
     s = solve(txt, sol, cfg, budget_s, log)
     if s is None:
         return {"status": "no Rust compiler"}
-    s.update({k: r[k] for k in ("kept", "hard_laid") if r[k]})
+    s.update({k: r[k] for k in ("kept", "hard_laid", "layers", "layer_notes") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
     drop = give_up(s["notes"])

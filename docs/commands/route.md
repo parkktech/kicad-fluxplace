@@ -228,6 +228,23 @@ needed ones, the engine reports what does not fit.
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
 and a clean board gets its review request beside it. Without `--out`, or without the switch, `route` stays the estimate it was.
 
+### Layers and stackup
+
+The engine routes on every signal layer of the board at once, two or eight. Each run prints, and writes to `engine.layers` in `O.route.json`
+and to the AI hand-over, what it takes each copper layer for; read it before you trust a result, on boards of four layers and more above all.
+
+- **Which layers are planes**: `[preroute] plane_layers = [...]` or `signal_layers = [...]`; else `[stackup] planes`; else an inner layer is a plane
+  when one copper area of the board covers 90 % of it. Layer names may be KiCad's (`In1.Cu`) or the board's own.
+- **Copper weight** (track width for a current; inner layers need more): `weight_oz` of `[[stackup.layers]]`, else the thickness in the board's
+  own stackup, else 1 oz.
+- **Heights** (length of vias in matched groups): the board's stackup.
+- `CHECK:` lines name what was assumed or looks wrong: no plane on a board of more than two layers, a signal layer without a plane beside it, no
+  stackup in the file.
+- **Not done**: widths and gaps for an impedance are those of the net classes (`netclass` computes them from the stackup, the engine does not), and
+  nothing says yet whether another number of layers would do.
+
+For eight layers, for example: `[preroute] plane_layers = ["In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"]`, signals on F, In2, In5 and B, each beside a plane.
+
 What the run does about KiCad's findings, before it hands the board over:
 - **Custom rules** (`.kicad_dru` beside the board). A least `track_width` of a net class, a net or of every track is kept by every piece the
   engine draws, necks at pads and planes included. Rules for silkscreen, courtyards, text, length, skew and uncoupled pair length do not stop
