@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Supply plan: small pads step aside for the heavy supplies. The supplies are planned first; a small pad keeps its hole through all layers
+  beside them, and in their way only when it could not get out otherwise. Pads that stay shut in are named. `turns` sets how long the
+  order of the supplies is searched; the option `alone=1` of the program shows what each supply lacks with the board to itself.
 - Trace plan of the native placer (`plan`): traces that cannot reach each other are laid side by side, a job that no longer collides is
   left alone, later rounds lift only the pieces that collide, and a net with many taps to a plane is one job per part. The plan is the same
   with any number of threads, but not the one an earlier version gave. About four times sooner on 900 parts.

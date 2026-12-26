@@ -362,3 +362,18 @@ def pair_over(tmp_path, is_laid=True):
     if is_laid:
         c["route"] = {"controlled": ["USB_P", "USB_N"]}
     return make(tmp_path, body, (60, 30)), c
+
+
+def field(tmp_path, amps=12.0, cols=6, pitch=1.0, boxed=False):
+    """Between source and load stands a field of small signal pads over the whole width of the board, each with its partner half a
+    board away.  A hole kept for every one of them leaves the supply no way on any layer; led out on their own layer they leave all.
+    `boxed`: one more small pad inside the field, with a ring of a bare pad's copper round it: it has no way out but a hole."""
+    rows = int(28 / pitch) // 2 * 2
+    pads = [PG.pad(str(1 + r * cols + c), (c - (cols - 1) / 2) * pitch, (r - (rows - 1) / 2) * pitch, f"F{r % (rows // 2)}_{c}", 0.4, 0.4)
+            for r in range(rows) for c in range(cols)]
+    more = ""
+    if boxed:
+        ring = [PG.pad("2", 0, -1.4, "", 3.2, 0.4), PG.pad("3", 0, 1.4, "", 3.2, 0.4), PG.pad("4", -1.4, 0, "", 0.4, 3.2), PG.pad("5", 1.4, 0, "", 0.4, 3.2)]
+        more = PG.fp("U5", 42, 15, [PG.pad("1", 0, 0, "BOX", 0.4, 0.4)] + ring) + PG.fp("U6", 42, 25, [PG.pad("1", 0, 0, "BOX", 0.4, 0.4)])
+    body = power("U1", 10, 15, "VP") + power("U2", 56, 15, "VP") + PG.fp("U3", 32, 15, pads) + more
+    return make(tmp_path, body, (66, 30)), cons({"VP": ("U1", {"U2": amps})})

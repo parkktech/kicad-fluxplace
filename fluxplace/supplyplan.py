@@ -474,7 +474,7 @@ def _fields(words):
 
 def read(path):
     """The engine's answer as a dict."""
-    p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "ground": [], "secs": 0.0,
+    p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "walled": [], "ground": [], "secs": 0.0,
          "roles": {}, "ground_measured": [], "fail": [], "returns": []}
     num = lambda d, keys: {k: (float(v) if k in keys else v) for k, v in d.items()}      # noqa: E731
     with open(path) as f:
@@ -504,6 +504,9 @@ def read(path):
             elif w[0] == "RESORT":
                 d = _fields(w[1:])
                 p["last_resort"].append(dict(d, text=d.get("text", "").replace("_", " ")))
+            elif w[0] == "WALLED":
+                d = _fields(w[1:])
+                p["walled"].append((d["part"], d["net"], *map(float, d["at"].split(","))))
             elif w[0] == "MISSING":
                 d = _fields(w[1:])
                 p["missing"].append((d["net"], d["text"].replace("_", " ")))
@@ -1125,6 +1128,9 @@ def report(p):
     lines += [f"current {net}: {text}" for net, text in p.get("currents") or []]
     lines += [f"WARN {net}: {text}" for net, text in p.get("doubts") or []]
     lines += [f"missing {net}: {text}" for net, text in p["missing"]]
+    if p.get("walled"):
+        lines.append(f"WARN {len(p['walled'])} small pad(s) have no way out of the supplies' copper: "
+                     + ", ".join(f"{part} {net} at {x:.1f}, {y:.1f}" for part, net, x, y in p["walled"][:12]) + (" ..." if len(p["walled"]) > 12 else ""))
     lines += [f"move {m['ref']} by {m['dx']:.1f}, {m['dy']:.1f} mm ({m['why'].replace('_', ' ')}, {m['net']})" for m in p["moves"]]
     lines += [f"held {m['ref']}: may not move ({m['why'].replace('_', ' ')}, {m['net']}), " + (f"{math.hypot(m['dx'], m['dy']):.1f} mm too far from {m['toward']}"
               if m["toward"] != "-" else f"{m['limit']:.1f} mm of width stay lacking") for m in p.get("held") or []]

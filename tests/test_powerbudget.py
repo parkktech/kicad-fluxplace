@@ -168,6 +168,19 @@ def test_role_needs_a_ground_side_and_a_pin_capacitor_keeps_the_class_budget(tmp
     assert (PBG.support_row(B, PB.CONS, None, "C1", "VOUT", None)["max"]) == 5.0
 
 
+def test_a_coil_in_the_path_of_a_planned_supply_is_not_a_sense_part(tmp_path):
+    B = RD.load(PB.board(tmp_path))
+    cons = {"power": {"VIN": {"max_current_ma": 5000}}}
+    coil = {"value": "4.7uH", "pads": [{"net": "VIN"}, {"net": "OUT"}]}
+    assert PBG.role_of(coil, "L1", "VIN", None, cons) == "choke"
+    assert PBG.role_of(coil, "FB2", "VIN", None, cons) == "choke"
+    assert PBG.role_of(coil, "L1", "OUT", None, cons) == "sense"                                     # no planned supply: the old limit stands
+    assert PBG.role_of(coil, "R1", "VIN", None, cons) == "sense"                                     # a sense resistor stays close
+    B["parts"]["L1"] = coil
+    assert PBG.support_row(B, cons, None, "L1", "VIN", None)["max"] == PBG.BULK_MM[1]
+    assert PBG.support_row(B, cons, None, "L1", "OUT", None)["max"] == PBG.SENSE_MM
+
+
 def _proj(tmp_path, with_ds=True):
     proj = tmp_path / "proj"
     (proj / "W" / "copy").mkdir(parents=True)

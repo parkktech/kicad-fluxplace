@@ -884,9 +884,43 @@ def test_no_planned_copper_without_a_pad_or_via_of_its_supply(tmp_path):
     """A single cell of a supply left between the via places of small parts is a loose piece of the net: the router has to reach
     it, and nothing can.  Such copper goes back to the board, however small."""
     said = []
-    p, _, _ = solve(tmp_path, SB.mid(tmp_path), log=said.append)
+    p, _, _ = solve(tmp_path, SB.big(tmp_path), log=said.append)
     assert len(p["rows"]) > 1000 and loose(p, str(tmp_path / "in.txt")) == []
     assert any("without a pad or via of their supply given back" in ln for ln in said), "this board no longer makes such a piece"
+
+
+def _open_through(p, x0, y0, x1, y1, need):
+    """Is there a place in the box where a hole through all layers stands `need` mm clear of every planned supply?"""
+    g = p["grid"]
+    near = [(g["x0"] + a * g["cell"], g["x0"] + b * g["cell"], g["y0"] + y * g["cell"]) for _, _, y, a, b in p["rows"]
+            if y0 - need <= g["y0"] + y * g["cell"] <= y1 + need]
+    steps = lambda a, b: [a + 0.1 * i for i in range(int((b - a) / 0.1) + 1)]                                   # noqa: E731
+    return any(all(max(a - x, x - b, 0) ** 2 + (y - v) ** 2 >= need ** 2 for a, b, v in near) for x in steps(x0, x1) for y in steps(y0, y1))
+
+
+def test_a_field_of_small_pads_does_not_close_the_way_of_a_supply(tmp_path):
+    """A hole kept for every small pad between source and load leaves no copper on any layer.  The supply comes first: those pads are led
+    out on their own layer, and only what the supply would wall in keeps a hole in its way."""
+    made = SB.field(tmp_path)
+    kept, _, _ = solve(tmp_path, made, aside=0)
+    assert kept["short"] == ["VP"] and branches(kept)[0]["got"] < 0.1 * branches(kept)[0]["need"]
+    p, _, _ = solve(tmp_path, made)
+    assert not p["short"] and not p["walled"]
+
+
+def test_a_small_pad_shut_in_by_its_neighbours_keeps_a_hole_through_the_supply(tmp_path):
+    """The pad in the ring cannot leave on its own layer: the supply that takes the others' places leaves this one open."""
+    p, _, _ = solve(tmp_path, SB.field(tmp_path, amps=24.0, boxed=True))
+    assert branches(p)[0]["got"] > 15.0 and not p["walled"]
+    assert _open_through(p, 41.0, 14.0, 43.0, 16.0, 0.3 + 0.15)
+
+
+def test_a_pad_the_supplies_wall_in_is_named(tmp_path):
+    f = tmp_path / "o.txt"
+    f.write_text("GRID x0=0 y0=0 cell=0.25 nx=4 ny=4\nWALLED part=U5 net=BOX at=42.00,5.00\n")
+    p = SP.read(str(f))
+    assert p["walled"] == [("U5", "BOX", 42.0, 5.0)]
+    assert any("U5 BOX at 42.0, 5.0" in ln and ln.startswith("WARN 1 small pad") for ln in SP.report(p))
 
 
 def test_the_verdict_comes_from_the_copper_of_the_board_it_is_given(tmp_path):
