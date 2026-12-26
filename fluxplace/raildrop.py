@@ -399,6 +399,7 @@ def cure(board, cons, out, work, rounds=4, log=print, temp_c=20.0):
     import shutil
     import pcbnew
     from . import autoroute as AR, dealbreaker as DB, power as PW, supplyplan as SP
+    log = log or (lambda *_a: None)
     filled = bool((cons.get("fab") or {}).get("filled_vias"))
     oz = {r.get("name"): r.get("weight_oz") for r in SP._copper_rows(cons)}
     planes = {n for n, r in (((cons.get("stackup") or {}).get("planes")) or {}).items()} if isinstance((cons.get("stackup") or {}).get("planes"), dict) else set()

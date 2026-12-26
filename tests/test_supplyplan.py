@@ -30,7 +30,7 @@ def engine(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def _built_once(monkeypatch, engine):
     """The tests' cache is a new folder per test: the programs are built once per session instead."""
-    monkeypatch.setattr(SP, "binary", lambda cache=None, src=SP.SRC: engine[src])
+    monkeypatch.setattr(SP, "binary", lambda cache=None, src=SP.SRC: engine.get(src) or BUILD(cache=cache, src=src))
 
 
 def solve(tmp_path, made, **opts):
