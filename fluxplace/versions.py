@@ -10,7 +10,7 @@ NOW block, rewritten before and after every step.
   versions step "what starts now"           write NOW "Step in progress" (before a step), commit
   versions accept BOARD --note N [--next X] [--allow-worse]
                                             measure (DRC), refuse if opens/shorts/errors rose, set CURRENT, NOW, commit
-                                            exit 4: "no change" (same copper and stored zone fills as CURRENT); nothing is written
+                                            exit 4: "no change" (same copper, stored zone fills and part data as CURRENT); nothing is written
   versions reject BOARD --note N            record a tried-and-rejected board, commit
   versions new VERSION --from BOARD --reason R [--decisions a,b]
                                             new version folder (+ config links), start board, RESUME file, old one closed
@@ -303,6 +303,18 @@ def placement_refusal(cfg, board):
     return KO.gate_refusal(board, C.load(os.path.join(ROOT, cpath)), spec)
 
 
+def parts_fingerprint(path):
+    """Set of what the parts list and the assembly read of every footprint: reference, value, part number, maker, attributes, 3D bodies."""
+    with open(path, encoding="utf-8") as fh:
+        blocks = re.split(r'^\s*\(footprint ', fh.read(), flags=re.M)[1:]
+    out = set()
+    for b in blocks:
+        prop = dict(re.findall(r'\(property "(Reference|Value|MPN|Manufacturer)"\s+"((?:[^"\\]|\\.)*)"', b))
+        out.add((tuple(sorted(prop.items())), tuple(re.findall(r'\(attr ([^)]*)\)', b)[:1]),
+                 tuple(re.sub(r"\s+", " ", m) for m in re.findall(r'\(model "[^"]*".*?\(rotate\s*\(xyz [^)]*\)', b, flags=re.S))))
+    return out
+
+
 def cmd_accept(a):
     r = load()
     cfg = config(r)
@@ -312,8 +324,9 @@ def cmd_accept(a):
         sys.exit("refused: %s is not inside the active version %s/" % (rel(b), v))
     cur = e.get("current")
     if cur and os.path.exists(os.path.join(ROOT, cur)) and \
-            copper_fingerprint(b) == copper_fingerprint(os.path.join(ROOT, cur)):
-        print("no change: %s has the same copper and zone fills as CURRENT (%s)" % (rel(b), cur))
+            copper_fingerprint(b) == copper_fingerprint(os.path.join(ROOT, cur)) and \
+            parts_fingerprint(b) == parts_fingerprint(os.path.join(ROOT, cur)):
+        print("no change: %s has the same copper, zone fills and parts as CURRENT (%s)" % (rel(b), cur))
         sys.exit(4)
     m = measure(b, os.path.join(ROOT, v, "start.kicad_pro"))
     islands = m.pop("islands", None)
@@ -501,7 +514,7 @@ def add_subparsers(pv):
     p = vs.add_parser("accept", parents=[common], help="measure, refuse if worse, set CURRENT, NOW, commit")
     p.add_argument("board"); p.add_argument("--note", required=True); p.add_argument("--next")
     p.add_argument("--allow-worse", action="store_true"); p.set_defaults(f=cmd_accept)
-    p.epilog = "exit 4: no change (the board has the same copper and stored zone fills as CURRENT); nothing is recorded or moved"
+    p.epilog = "exit 4: no change (the board has the same copper, stored zone fills and part data as CURRENT); nothing is recorded or moved"
     p = vs.add_parser("reject", parents=[common], help="record a rejected board")
     p.add_argument("board"); p.add_argument("--note", required=True); p.set_defaults(f=cmd_reject)
     p = vs.add_parser("new", parents=[common], help="new board version from a board file")
