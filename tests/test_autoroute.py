@@ -378,6 +378,22 @@ def test_an_area_on_a_signal_layer_stays_and_is_filled_round_the_new_tracks(tmp_
     assert r["status"] == "ran" and r["areas_kept"] == ["A"] and open(out).read().count("(zone") == 1 and violations(out)[1] == 0
 
 
+@needs_rust
+def test_the_vias_that_stitch_drawn_areas_stay_but_for_those_in_the_way(tmp_path):
+    """Ground is drawn on both sides of a two-layer board and stitched. The areas stay, so the stitching stays too; one via stands
+    between the two pads of B and gives way, and a via at the end of a ground track goes with its track."""
+    zone = "".join(f'(zone (net "GND") (layer "{s}") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 19 1) (xy 19 11) (xy 1 11))))\n' for s in ("F.Cu", "B.Cu"))
+    body = PG.two("R1", 5, 6, "GND", "B") + PG.two("R2", 15, 6, "B", "GND") + zone
+    at = [(3, 3), (10, 3), (17, 3), (3, 9), (10, 9), (17, 9), (10, 6)]
+    body += "".join(f'(via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))\n' for x, y in at + [(7, 10)])
+    body += '(segment (start 7 10) (end 8 10) (width 0.2) (layer "F.Cu") (net "GND"))\n'
+    r, out, _ = run(make(tmp_path, body, (20, 12), layers=2), tmp_path, cons())
+    import pcbnew
+    have = {(round(pcbnew.ToMM(v.GetPosition().x), 3), round(pcbnew.ToMM(v.GetPosition().y), 3)) for v in pcbnew.LoadBoard(out).GetTracks() if v.GetClass() == "PCB_VIA"}
+    assert r["status"] == "ran" and r["stitches"] == 6 and set(at[:6]) <= have and not {(10, 6), (7, 10)} & have, (r, have)
+    assert violations(out) == ({}, 0)
+
+
 def test_areas_on_a_plane_layer_that_would_be_lost_are_refused(tmp_path):
     zone = '(zone (net "A") (layer "In1.Cu") (hatch edge 0.5) (polygon (pts (xy 1 1) (xy 13 1) (xy 13 9) (xy 1 9))))\n'
     b = make(tmp_path, PG.two("R1", 3, 2, "A", "B") + PG.two("R2", 3, 8, "B", "A") + zone, (14, 10))

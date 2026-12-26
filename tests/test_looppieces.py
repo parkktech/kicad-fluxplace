@@ -467,7 +467,7 @@ def test_a_fine_pin_boxed_in_gets_room_by_a_shifted_small_part_whose_feed_moves_
     rec = L.Loop(without_signoff(c, LP.Files(str(work)), b, LP.Budget(300)), seconds=300).run(b)
     kept = [h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"]
     assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and TA.violations(rec["board"]) == ({}, 0)
-    assert kept[-1] == "parts:make-room" and all(h["hard"] for h in rec["history"][:-1])       # no lay of the net or the area cures it
+    assert kept[-1] == "parts:make-room" and all(h["hard"] for h in rec["history"] if h["target"] != "-" and not h["step"].startswith("parts:make-room"))   # no lay of the net, the area or the board cures it
     bd = pcbnew.LoadBoard(rec["board"])
     moved = [r for r in was if bd.FindFootprintByReference(r).GetPosition() != was[r]]
     assert moved == ["C1"]

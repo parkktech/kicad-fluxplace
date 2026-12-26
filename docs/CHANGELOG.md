@@ -82,6 +82,11 @@
   the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
   report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
   ground planes, less what the plated holes of its own pads carry`.
+## 0.33.3 - 2026-12-26
+
+- Drawn areas on signal layers keep the vias that stitch them together (counted as `stitches`). The areas stayed and every such via was lost
+  when the whole board was laid. Only a via too near to the new copper goes.
+
 ## 0.33.2 - 2026-12-26
 
 - The whole-board router needs about a quarter of the search steps per round on large boards, and its rounds no longer get slower as overlap gets dearer.
