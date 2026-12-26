@@ -145,7 +145,7 @@ def within(area, pts):
     return area is None or all(area[0] <= x <= area[2] and area[1] <= y <= area[3] for x, y in pts)
 
 
-def prepare(board, cons, work, free=None, area=None, rip=False, log=None):
+def prepare(board, cons, work, free=None, area=None, rip=False, log=None, traces=None):
     """Export `board` (read only) for a scoped run: the copper to lay again is left out, every other track and via is copper that
     stays.  -> {"rows", "free", "ripped": keys, "signal", "skipped": {net: why}, "word": {net: its word in the rows}} or
     {"refuse": why}."""
@@ -173,7 +173,7 @@ def prepare(board, cons, work, free=None, area=None, rip=False, log=None):
     tmp, txt = os.path.join(work, "scope.kicad_pcb"), os.path.join(work, "scope.txt")
     GP._sidecars(board, tmp)
     b.Save(tmp)
-    r = AR.export(tmp, txt, cons)
+    r = AR.export(tmp, txt, cons, traces=traces)
     if r.get("refuse"):
         return r
     skipped.update({n: "hard-locked copper" for n in want & set(r["kept"])})
@@ -212,8 +212,9 @@ def items(sol, names):
     return out
 
 
-def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None, keep=False, leave=()):
+def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, budget_s=None, log=None, keep=False, leave=(), traces=None):
     """The scope of `board` (read only) laid by the engine.
+    traces: planned ways of free nets, [(net, width, [(layer, x, y), ...])]: a start, never a lock.
     -> {"status": "ran" (every connection of the scope made) | "partial" | "not clean" (the engine's own check found a rule error:
         no items; with `keep` they are given all the same, for a caller that uses a part of them and checks it itself) | "off" | "not applicable" | "no Rust compiler", the engine's numbers, items, ripped, free, skipped}."""
     import tempfile
@@ -223,7 +224,7 @@ def lay(board, cons, nets=None, area=None, rip=False, layers=None, work=None, bu
     if not AR.binary():
         return {"status": "no Rust compiler"}
     with tempfile.TemporaryDirectory(prefix="scoperoute-", dir=work) as wd:
-        sc = prepare(board, cons, wd, nets, area, rip, log)
+        sc = prepare(board, cons, wd, nets, area, rip, log, traces)
         s = sc if sc.get("refuse") else solve(sc, wd, cfg, area, layers, budget_s, log, leave=leave)
     if s is None:
         return {"status": "no Rust compiler"}

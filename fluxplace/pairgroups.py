@@ -74,16 +74,40 @@ def _faults(board):
     return sum(v.get("severity") == "error" and v.get("type") in COPPER for v in DG.drc_json(board).get("violations") or [])
 
 
-def pins_near(B, ends, more=(), near=NEAR_MM):
+def ways(board, nets):
+    """The copper of `nets` as planned ways [(net, width, [(layer, x, y), ...])]: one per track, and one per via from layer to layer."""
+    import pcbnew
+    b, mm = pcbnew.LoadBoard(board), pcbnew.ToMM
+    out, on, vias = [], {}, []
+    for t in b.GetTracks():
+        n = t.GetNetname()
+        if n not in nets:
+            continue
+        if t.Type() == pcbnew.PCB_VIA_T:
+            vias.append(t)
+            continue
+        ends = [(t.GetLayerName(), mm(p.x), mm(p.y)) for p in (t.GetStart(), t.GetEnd())]
+        out.append((n, mm(t.GetWidth()), ends))
+        for p in (t.GetStart(), t.GetEnd()):
+            on.setdefault((n, p.x, p.y), {"w": mm(t.GetWidth()), "la": set()})["la"].add((t.GetLayer(), t.GetLayerName()))
+    for v in vias:
+        p, n = v.GetPosition(), v.GetNetname()
+        m = on.get((n, p.x, p.y))
+        la = [name for _, name in sorted(m["la"])] if m else []
+        out += [(n, m["w"], [(a, mm(p.x), mm(p.y)), (z, mm(p.x), mm(p.y))]) for a, z in zip(la, la[1:])]
+    return out
+
+
+def pins_near(B, ends, more=(), near=NEAR_MM, every=False):
     """"REF.PIN" of the other nets' pins that pair copper may shut in: within `near` of a pin of the nets `ends`, and every pin of
-    the nets `more` that were shut in before.  Of pins of one net side by side one is asked: one via serves both."""
+    the nets `more` that were shut in before (`every`: of those with many pins too).  Of pins of one net side by side one is asked: one via serves both."""
     size, out, taken = {}, set(), {}
     for q in B["pads"]:
         size[q["net"]] = size.get(q["net"], 0) + 1
     at = [(q["x"], q["y"]) for q in B["pads"] if q["net"] in ends]
     for q in sorted((q for q in B["pads"] if q["net"] and q["net"] not in ends and size[q["net"]] > 1 and not q.get("drill")), key=lambda q: (q["ref"], q["num"])):
         x, y, n = q["x"], q["y"], q["net"]
-        if not ((n in more and size[n] <= 12) or any(abs(x - a) < near and abs(y - b) < near for a, b in at)):
+        if not ((n in more and (every or size[n] <= 12)) or any(abs(x - a) < near and abs(y - b) < near for a, b in at)):
             continue
         if any(abs(x - a) < SAME_MM and abs(y - b) < SAME_MM for a, b in taken.get(n, ())):
             continue
@@ -100,8 +124,10 @@ def one(job):
     flow["autoroute"] = dict(flow.get("autoroute") or {}, seed=job["seed"], grid_mm=job["grid"], threads=job["threads"], seconds=job["seconds"], supplies=False)
     pairs = [tuple(p) for p in job["pairs"]]
     cons, own, along = dict(cons, flow=flow), {n for p in pairs for n in p}, set(job.get("along") or ())
-    leave = pins_near(RD.load(job["board"]), {n for p in job.get("ends") or pairs for n in p}, along)
-    r = SR.lay(job["board"], cons, nets=sorted(own), budget_s=job["seconds"], keep=True, leave=leave)
+    whole = set(job.get("whole") or ())
+    leave = pins_near(RD.load(job["board"]), {n for p in job.get("ends") or pairs for n in p}, along, every=bool(job.get("plan")))
+    plan = ways(job["plan"], own - set(job.get("anew") or ())) if job.get("plan") else None
+    r = SR.lay(job["board"], cons, nets=sorted(own | whole), budget_s=job["seconds"], keep=True, leave=leave, traces=plan)
     rec = {"seed": job["seed"], "status": r["status"], "why": r.get("why") or (f"{r['conflicts']:.0f} places in conflict after {r['time']:.0f} s" if r.get("conflicts") else None), "time": r.get("time")}
     good = r["status"] == "ran"
     if good or r["status"] in ("partial", "not clean"):          # what is open or in conflict may be the way out of a pin, which is not written
@@ -224,6 +250,46 @@ def _starts(board, g, k, cfg, cons, cons_path, wd, log, later=(), known=(), alon
     return best
 
 
+def _room(cur, pairs, state, cfg, cons, cons_path, wd, known, log):
+    """All pairs once more, with their copper as the plan: the nets they shut in are laid along (the small ones whole, of the others every
+    pin a way out), pairs over their limit are laid anew, and the engine works only where they meet.  A round counts only when the whole
+    set is better by the same score.  -> the board to go on with."""
+    from . import autoroute as AR, gaps as GP, pairaudit as PA, routediag as RD
+    n = int(cfg.get("starts_room", 8))
+    if not n or not pairs or not all(state[p] for p in pairs):
+        return cur
+    own = {n for p in pairs for n in p}
+    base = os.path.join(wd, "bare.kicad_pcb")
+    _without(cur, base, own)
+    GP._sidecars(cur, base)
+    for turn in range(int(cfg.get("rounds_room", 3))):
+        B = RD.load(cur)
+        shut, audit = AR.walled(cur, cons) - set(known), PA.audit(B, pairs, cons, {})
+        now = score(audit, shut)
+        over = [p for p in pairs if (audit[p].get("skew") or 0) > (audit[p].get("limit") or float("inf"))]
+        if now[:2] == (0, 0):
+            break
+        size = {}
+        for q in B["pads"]:
+            size[q["net"]] = size.get(q["net"], 0) + 1
+        nets = {s.split(" ")[0] for s in shut}
+        jobs = [{"board": base, "plan": cur, "out": os.path.join(wd, f"r{turn}-s{s}.kicad_pcb"), "rec": os.path.join(wd, f"r{turn}-s{s}.rec"), "pairs": pairs, "seed": s + n * turn,
+                 "grid": 0.05, "threads": max(1, (os.cpu_count() or 4) * 3 // (4 * n)), "seconds": float(cfg.get("seconds", 120)), "constraints": cons_path,
+                 "cons": None if cons_path else cons, "known": sorted(known), "along": sorted(m for m in nets if size[m] > 12), "whole": sorted(m for m in nets if size[m] <= 12),
+                 "anew": sorted(m for p in over for m in p)} for s in range(1, n + 1)]
+        best = None
+        for job, rec in _run_jobs(jobs):
+            log(f"pairs, room for others, start {job['seed']}: {rec['status']} {rec.get('score') or rec.get('why') or ''}")
+            if rec.get("score") and (best is None or tuple(rec["score"]) < best[0]):
+                best = (tuple(rec["score"]), job["out"])
+        if best is None or best[0] >= now:
+            log(f"pairs, room for others: no start is better than {now}")
+            break
+        log(f"pairs, room for others: {now} -> {best[0]}")
+        cur = best[1]
+    return cur
+
+
 def run(board, cons, out, cons_path=None, only=None, log=lambda m: None):
     """`board` with its pairs laid and locked -> `out`; the report has the form of pairs.run."""
     import shutil
@@ -251,6 +317,7 @@ def run(board, cons, out, cons_path=None, only=None, log=lambda m: None):
             state.update({p: best is not None for p in g})
             cur = best[2] if best else cur
             log(f"pair group {k} of {len(todo)} ({len(g)} pairs): " + (f"start {best[1]} kept, {best[0]}" if best else "no clean lay, left open"))
+        cur = _room(cur, pairs, state, cfg, cons, cons_path, wd, known, log)
         shutil.copyfile(cur, out)
         shut = sorted(AR.walled(cur, cons, out={n for p in pairs if not state[p] for n in p}) - known)
         GP._sidecars(board, out)

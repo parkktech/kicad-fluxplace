@@ -213,6 +213,21 @@ def rf_rules(board, cons, nets, outer, home):
     return out
 
 
+UNEVEN_MOST = 5.0                       # mm, also where the limit allows more
+PS_PER_MM = 7.0                          # a slow inner layer: a limit in ps is never taken for too much length
+
+
+def _uneven_mm(cons, net):
+    """How much the legs of a pair may differ in length on the board (mm), a tenth below its hard limit; None without one."""
+    from . import constraints as C, pairaudit as PA
+    ps = PA.ps_budget(cons, net)
+    try:
+        most = ps[1] / PS_PER_MM if ps else C.skew_max_source(cons or {}, net)[0]
+    except ValueError:
+        return None
+    return None if most is None else min(UNEVEN_MOST, 0.9 * most)
+
+
 def declared_pairs(names, cons):
     """[(P net, N net)] of the nets under a `[pairs.PREFIX]` table whose names differ in the last P / N only."""
     from . import constraints as C
@@ -308,6 +323,9 @@ def export(board, txt, cons, traces=None):
             via = f"{via or ' 0 0'} {rf[n][1]} {sum(1 << names.index(k) for k in rf[n][2])}"
         lines.append(f"NET {word[n]} {kind} {w:.4f} {cl:.4f} {amps:.3f} {word[pairs[n]] if n in pairs else '-'} {gap:.4f} "
                      f"{RP.return_via_limit(cons) if kind == 'S' and n in back else 0:g}" + via)
+    for n in sorted(set(pairs) & set(word)):
+        if (mm_even := _uneven_mm(cons, n)) is not None:
+            lines.append(f"EVEN {word[n]} {mm_even:.3f}")
     big_min, first = 2 * vd, len(lines)
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
