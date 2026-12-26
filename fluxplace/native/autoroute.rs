@@ -504,12 +504,12 @@ const LET: f32 = 3.;
 /// searched anew, and nothing of it is locked. A plan that does not (a gap, a wall in its way, a via too many) leads the first
 /// search of its net along its points and is forgotten after it. Nets of areas, fixed nets and nets that are laid first keep no plan.
 /// -> the share of the nets that are laid as planned.
-fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
+fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], resume: bool) -> f32 {
     if q.traces.is_empty() { return 0. }
     let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64); let (mut laid, mut led, mut all) = (0, 0, 0);
     let cell = |p: P2| (((p[0] - e.o[0]) / e.p).round() as i64, ((p[1] - e.o[1]) / e.p).round() as i64);
     let mut of: HashMap<usize, Vec<&Trace>> = HashMap::new(); for t in &q.traces { of.entry(t.net).or_default().push(t) }
-    for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { all += 1;
+    for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && (!u.stay || resume)) { all += 1;
         let Some(rows) = of.get(&u.net) else { continue };
         // every row as a path over the grid points nearest to its line, a change of layer as a via; a row that leaves the track
         // layers or the board is no path, and its net is not laid as planned
@@ -560,7 +560,9 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
         for w in paths.iter().flat_map(|p| p.windows(2)) { let (a, b) = (key(w[0]), key(w[1])); vs.insert(a); vs.insert(b); if a != b { es.insert((a.min(b), a.max(b))); } }
         let ring = es.len() >= vs.len();
         // a plan narrower than the class of its net was made for other rules: it leads, and the search lays the width asked for now
-        let wide = rows.iter().fold(0f32, |m, t| m.max(t.w)); let c = u.cls; let narrow = wide + EPS < e.cls[c].0 * 2.;
+        let wide = rows.iter().fold(0f32, |m, t| m.max(t.w)); // a run that goes on from an earlier one keeps the narrower class a net had come down to there
+        while resume && wide + EPS < e.cls[u.cls].0 * 2. { let Some(a) = u.alt.take() else { break }; u.cls = a; u.alt = e.lower.get(a).copied().filter(|&b| b != a) }
+        let c = u.cls; let narrow = wide + EPS < e.cls[c].0 * 2.;
         // free ground: the same questions the search asks at every step and at every via
         let id = (u.net + 1) as u16; let free = |s: u16| s == FREE || s == id; let vk = e.vk(u.net); let dvh = &e.dvh[vk][vk];
         let apart = |a: u32, b: u32| { let (a, b) = (a as i64, b as i64); a == b || dvh.len() < 2 || !dvh.contains(&((a % nx - b % nx) as i32, (a / nx - b / nx) as i32)) };
@@ -573,7 +575,8 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
             for j in pad.get(&m).copied().into_iter().chain(rows_at[&m].iter().map(|&j| np + j)) { let (a, b) = (root(&mut up, np + i), root(&mut up, j)); up[a] = b }
         } }
         let one = (1..up.len()).all(|i| root(&mut up, i) == root(&mut up, 0));
-        if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; laid += 1 }
+        if u.stay { if legal && one && !narrow { let mut t = Thr::new(e); e.count(u, false); u.paths = paths; u.vias = vias; e.stamp(&mut t, u); laid += 1 } }
+        else if legal && one && (!ring || resume) && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; laid += 1 }
         else { u.pull = lead; u.warm = 2; led += 1 }
     }
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
@@ -740,7 +743,7 @@ fn main() {
     println!("units {} blind pads {blind}", us.len());
     ruled_first(&mut e, &mut us, threads, if opt("probe", 0.) > 0. { 400 } else { iters }, until);
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
-    let share = planned(&q, &e, &mut us, &sl); e.pres += (LET - e.pres) * share;
+    let share = planned(&q, &e, &mut us, &sl, opt("resume", 0.) > 0.); e.pres += (LET - e.pres) * share;
     let left = e.negotiate(&mut us, threads, iters, u64::MAX, until, "route", None);
     if left > 0 { jams(&e, &us, &q, &sl) }
     if opt("probe", 0.) > 0. {      // the question was only which nets the fixed copper leaves no way

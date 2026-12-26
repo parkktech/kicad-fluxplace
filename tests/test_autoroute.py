@@ -1837,3 +1837,14 @@ def test_a_supply_fills_what_the_tracks_leave_free_of_a_layer(tmp_path):
     assert len(z) == 1 and z[0].GetFilledArea() / 1e12 > 100
     with pytest.raises(ValueError, match="no such net"):
         AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(fill=[{"net": "V9", "layers": ["B.Cu"]}]), str(tmp_path))
+
+
+@needs_rust
+@needs_cli
+def test_a_run_goes_on_from_what_an_earlier_one_reached(tmp_path):
+    """A run that ended with ten conflicts left threw its whole board away; the next one began with nothing."""
+    b = rules(make(tmp_path, "".join(PG.two(f"R{i}", 5 + 3 * i, 5, f"N{i}", f"N{(i + 1) % 4}") for i in range(4)), (24, 16)))
+    (tmp_path / "one").mkdir(); (tmp_path / "two").mkdir()                                                            # noqa: E702
+    assert AR.repair(b, str(tmp_path / "o.kicad_pcb"), cons(), str(tmp_path / "one"))["status"] == "ran"
+    r = AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(resume=str(tmp_path / "one" / "autoroute.sol")), str(tmp_path / "two"))
+    assert r["status"] == "ran" and any(re.match(r"planned 4 nets: 4 laid as planned", s) for s in r["notes"]), r["notes"]

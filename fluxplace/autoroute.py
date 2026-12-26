@@ -19,6 +19,7 @@ Every number comes from the board file and the constraints:
                                               at 19 gets no time and ends unfinished
   [flow.autoroute] share_supply_layers = true      a layer the supply plan uses stays open to tracks round the plan's copper
   [flow.autoroute] starts = 3                 so many searches side by side, each with a seed of its own; the first clean one is taken
+  [flow.autoroute] resume = "FILE.sol"        go on from what an earlier run reached; `route` leaves OUT.best.sol when it ends unclean
   [flow.autoroute] loosen = true              pairs an earlier stage laid lead the search but may move; the pair check judges them again
   [[flow.autoroute.fill]] net / layers / rect / clearance_mm      a supply that fills what the tracks leave free of a signal layer
   [flow.autoroute] supply_from_a = 1.5        a pour supply of this current or more is planned
@@ -524,7 +525,7 @@ def walled(board, cons, out=(), work=None):
 def _run(exe, txt, sol, cfg, budget_s, log, end=None):
     """One start of the engine -> its result; None when `end` (an Event) was set before it was done."""
     args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
-    args += [f"{k}={cfg[k]}" for k in ("probe", "iters") if cfg.get(k)]
+    args += [f"{k}={cfg[k]}" for k in ("probe", "iters") if cfg.get(k)] + (["resume=1"] if cfg.get("resume") else [])
     p = subprocess.Popen([exe, txt, sol] + args, stdout=subprocess.PIPE, text=True, preexec_fn=lambda: os.nice(int(cfg.get("nice", 19))))
     stop = threading.Timer(float(args[0][5:]) + 120, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
@@ -757,6 +758,26 @@ def _loosened(base, cons, work):
     return bare, PG.ways(base, own)
 
 
+def _resumed(sol, real):
+    """The ways of an engine solution as planned ways to start from.  Ground is left out: the engine lays it anew."""
+    on, out, vias = {}, [], []
+    with open(sol) as f:
+        for w in (ln.split() for ln in f):
+            if w and w[0] in ("SEG", "VIA") and not is_ground(real.get(w[1], w[1])):
+                n = real.get(w[1], w[1])
+                if w[0] == "VIA":
+                    vias.append((n, w[2], w[3]))
+                    continue
+                ends = [(w[2], float(w[3]), float(w[4])), (w[2], float(w[5]), float(w[6]))]
+                out.append((n, float(w[7]), ends))
+                for x, y in ((w[3], w[4]), (w[5], w[6])):
+                    on.setdefault((n, x, y), {})[w[2]] = float(w[7])
+    for n, x, y in vias:
+        la = sorted(on.get((n, x, y), {}).items())
+        out += [(n, wd, [(a, float(x), float(y)), (z, float(x), float(y))]) for (a, wd), (z, _) in zip(la, la[1:])]
+    return out
+
+
 def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=None, caps=None):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
     some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
@@ -770,6 +791,10 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
     if cfg.get("loosen") and traces is None:                           # laid pairs lead, and make room where another net needs it
         base, traces = _loosened(base, cons, work)
+    if cfg.get("resume"):                                              # not finished last time: on from what it reached
+        import pcbnew
+        real = {w: n for n, w in words(str(k) for k in pcbnew.LoadBoard(base).GetNetsByName().keys() if str(k)).items()}
+        traces = _resumed(cfg["resume"], real)
     r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
@@ -819,6 +844,10 @@ def command(board, out, cons):
         os.remove(out)
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd:
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        best = os.path.join(wd, "autoroute.sol")
+        if r["status"] == "not clean" and os.path.exists(best):
+            shutil.copy(best, stem + ".best.sol")
+            print(f"route: not clean yet; what it reached is in {stem}.best.sol, [flow.autoroute] resume = goes on from there")
     rec = {"engine": r, "kicad": None}
     if os.path.exists(out):
         d = DG.drc_json(out)
