@@ -186,3 +186,23 @@ class TestAlternates(_CacheCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_digikey_price_steps_come_from_the_packaging_on_hand():
+    """The keyword search has no top-level StandardPricing: every DigiKey row was 'no price breaks', stock in the thousands or not."""
+    from fluxplace import sourcing as S
+    tr = {"PackageType": {"Name": "Tape & Reel (TR)"}, "MinimumOrderQuantity": 10000, "QuantityAvailableforPackageType": 0,
+          "StandardPricing": [{"BreakQuantity": 10000, "UnitPrice": 0.03}]}
+    ct = {"PackageType": {"Name": "Cut Tape (CT)"}, "MinimumOrderQuantity": 1, "QuantityAvailableforPackageType": 5653,
+          "StandardPricing": [{"BreakQuantity": 100, "UnitPrice": 0.08}, {"BreakQuantity": 1, "UnitPrice": 0.21}]}
+    dr = dict(ct, PackageType={"Name": "Digi-Reel\u00ae"}, StandardPricing=[{"BreakQuantity": 1, "UnitPrice": 9.0}])
+    assert S._breaks_dk({"ProductVariations": [tr, dr, ct]}) == [[1, 0.21], [100, 0.08]]
+    assert S._breaks_dk({"ProductVariations": [dict(ct, MarketPlace=True)]}) == [] == S._breaks_dk({})
+
+
+def test_a_consigned_part_is_known_without_its_hyphen_but_not_as_another_part():
+    import time
+    from fluxplace import lcsc as L
+    row = lambda listed: {"checked": time.time(), "digikey": [15317, "Active", 2.14, "", "", [[1, 2.14]], listed], "mouser": None}
+    assert L.consignment("RJHSE-5384", 125, row("RJHSE5384"))["result"] == "OK"
+    assert L.consignment("RJHSE-5384", 125, row("RJHSE5384-02"))["result"] == "unknown"

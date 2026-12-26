@@ -348,6 +348,11 @@ def describe(rows, boards, src):
     return lines
 
 
+def _plain(mpn):
+    """An MPN without case, spaces and hyphens: distributors list RJHSE-5384 as RJHSE5384."""
+    return re.sub(r"[\s-]", "", mpn).casefold()
+
+
 def consignment(mpn, need, evidence):
     """Require a fresh distributor row including the actual catalog MPN and quantity breaks."""
     import math
@@ -364,7 +369,7 @@ def consignment(mpn, need, evidence):
         if not isinstance(data, (tuple, list)) or len(data) < 7 or not data[5]:
             continue
         stock, lifecycle, _, _, variant, tiers, listed = data[:7]
-        if not mpn or not isinstance(listed, str) or listed.strip().casefold() != mpn.strip().casefold() or variant:
+        if not mpn or not isinstance(listed, str) or _plain(listed) != _plain(mpn) or variant:
             continue
         if type(stock) is not int or stock < 0 or not lifecycle or lifecycle == "?":
             continue
