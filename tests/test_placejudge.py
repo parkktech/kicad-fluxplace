@@ -481,3 +481,61 @@ def test_a_copy_that_hangs_is_killed_and_its_share_done_here(small, monkeypatch)
             os.waitpid(-1, os.WNOHANG)                                 # none of the copies is left
     finally:
         signal.alarm(0), signal.signal(signal.SIGALRM, old)
+
+
+def said(n, **more):
+    return dict({"faults": 0, "unconnected": 0, "errors": {"clearance": n} if n else {}, "bad": n, "vias": 0, "length_mm": 0.0,
+                 "why": f"KiCad's check of the routed board: 0 unconnected, {n} clearance"}, **more)
+
+
+@pytest.mark.parametrize("own,stays", [(0, True), (2, True), (3, False)])
+def test_no_placement_kicad_fails_replaces_a_board_that_is_no_worse(small, tmp_path, monkeypatch, own, stays):
+    """KiCad finds two errors in every candidate: the board as it came is read by the same measure and only a worse one is replaced."""
+    board, cons = fresh(small, tmp_path)
+    B0 = RD.load(board)
+    monkeypatch.setattr(T, "kicad_check", lambda judge, cand, *a: said(own if F.same_placement(RD.load(cand), B0) else 2))
+    rec = F.stage_step(board, cons)
+    w = rec["tournament"]["winner"]
+    assert (w["name"] == "the board as it is") == stays and F.same_placement(RD.load(board), B0) == stays, rec["line"]
+    assert w["kicad"]["bad"] == (own if stays else 2)
+
+
+def test_a_smaller_outline_is_refused_when_its_full_route_leaves_a_supply_shorter(small, tmp_path, monkeypatch):
+    """The short run gives every size the same widths; the full route in a smaller outline leaves a supply at a quarter: no smaller board."""
+    board, cons = fresh(small, tmp_path)
+    before = RD.load(board)["bbox"]
+
+    def check(judge, cand, *a):
+        less = RD.load(cand)["bbox"] != before
+        return said(0, widths=int(less), lacks={"VIN": 0.75} if less else {}, branches={"VIN": [0.75]} if less else {}, worst=0.75 * less, lack=0.75 * less)
+    monkeypatch.setattr(T, "kicad_check", check)
+    tn = F.stage_step(board, G.cons(fast=dict(FAST, smallest=True)))["tournament"]
+    assert RD.load(board)["bbox"] == before and any(s["routed_clean"] for s in tn["sizes"][1:])
+    assert any("VIN lacks 0.75 of its width against 0" in x["reason"] for x in tn["losers"])
+
+
+def test_the_full_check_carries_what_the_supplies_lack(small, tmp_path, monkeypatch):
+    board, cons = fresh(small, tmp_path)
+    monkeypatch.setattr(AR, "repair", lambda *a, **k: {"status": "partial", "width_short": 1, "notes": ["width VIN needs 4.0 mm, has 1.0 mm SHORT"]})
+    judge = type("J", (), {"cons": cons, "cfg": {}})()
+    r = T.kicad_check(judge, str(tmp_path / "cand.kicad_pcb"), 1, 1)
+    assert r["widths"] == 1 and set(r["lacks"]) == set(r["branches"]) == {"VIN"} and r["worst"] == r["lack"] == r["lacks"]["VIN"] > 0
+
+
+def test_a_check_without_an_answer_loses_one_candidate_and_not_the_run(small, tmp_path, monkeypatch):
+    board, cons = fresh(small, tmp_path)
+    calls = []
+
+    def check(judge, cand, *a):
+        calls.append(cand)
+        if len(calls) == 1:
+            raise RuntimeError("no report")
+        return said(0)
+    monkeypatch.setattr(T, "kicad_check", check)
+    tn = F.stage_step(board, cons)["tournament"]
+    assert len(calls) == 2 and tn["winner"]["kicad"]["bad"] == 0
+    assert sum("gave no answer" in x["reason"] for x in tn["losers"]) == 1
+
+
+def test_an_engine_that_dies_in_its_plan_gives_no_repeatable_result():
+    assert "the engine ended in it" in F.cut_short([], {"cut": 0, "unplanned": "killed"}) and F.cut_short([], {"cut": 0}) == ""

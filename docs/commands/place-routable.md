@@ -176,7 +176,7 @@ by their size and the room asked for, and the draw gets stronger step by step un
 them by the rules and searches, cooler and with shorter moves than after a scattered start, so the layout found is kept. It is not among the
 beginnings a tournament takes when it names none (`board`, `fresh`): measured against `fresh` on the same five seeds and search work at 64
 synthetic parts, its winner had fewer vias in two seeds and more in three (all ten routed clean and passed KiCad); the search alone ends with a
-lower price from it, the more so the larger the board (697 parts: about 40 % lower, a third of the crossings).
+lower price from it, the more so the larger the board (on several hundred parts about 40 % lower, with a third of the crossings).
 
 With `smallest = true` the outline is made smaller, only when it is one rectangle along the axes: sizes between the outline as it is and the smallest
 box that still holds everything that may not move (held parts with their copper and the edge clearances, keep-outs, regions, height regions, rule

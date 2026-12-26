@@ -765,9 +765,11 @@ def copies(cfg):
 
 def cut_short(sols, res):
     """What the time limit of the run ended early, in words ("" = nothing): a search (`cut` of the result line) or the plan of a
-    start's traces with its jam loop, which moves parts too (`stop` of the plan).  Either way another run need not give this result."""
+    start's traces with its jam loop, which moves parts too (`stop` of the plan), and an engine that died in its plan (`unplanned`).
+    Either way another run need not give this result."""
     n = sum(1 for s in sols if (s.get("plan") or {}).get("stop") == STOPS[5])
-    return "; ".join(t for t in (f"{int(res['cut'])} search(es)" if res.get("cut") else "", f"the plan of {n} start(s)" if n else "") if t)
+    return "; ".join(t for t in (f"{int(res['cut'])} search(es)" if res.get("cut") else "", f"the plan of {n} start(s)" if n else "",
+                                 "the plan of all starts (the engine ended in it)" if res.get("unplanned") else "") if t)
 
 
 def plan_work(cfg, parts):
@@ -1242,7 +1244,7 @@ def stage_step(board, cons, spec=None, fixed=None, check=None, refuse=None, proj
         rec["line"] = (f"fastplace: PLAN_SCORE {a['score']:.1f} -> {b['score']:.1f}, wire {a['hpwl_mm']:g} -> {b['hpwl_mm']:g} mm, {rec['moved']} part(s) moved, "
                        f"{len(rec['flipped'])} to the other side, start {rec['start']}, {rec['total_s']:g} s")
     else:
-        rec["line"] = f"fastplace: {rec['status']} ({rec['why']}); the placement is unchanged, {rec['total_s']:g} s"
+        rec["line"] = f"fastplace: {rec['status']} ({rec['why']}); " + ("nothing else was moved" if rec.get("seated") else "the placement is unchanged") + f", {rec['total_s']:g} s"
     if rec.get("seated"):
         rec["line"] += "; moved back to the [lock.at] row first: " + ", ".join(b["ref"] for b in rec["seated"])
     if rec.get("tournament"):

@@ -446,7 +446,7 @@ def kicad_check(judge, cand, seconds, threads, again=0):
     r = AR.repair(cand, out, cons, os.path.dirname(cand), budget_s=seconds)
     m = measured(r, os.path.dirname(cand))
     faults = m["faults"]
-    more = {"status": r.get("status"), "widths": m["widths"], **{k: m[k] for k in ("stopped", "supplies", "supply_fail", "unmet") if k in m}}
+    more = {"status": r.get("status"), **{k: m[k] for k in ("widths", "lacks", "branches", "worst", "lack", "stopped", "supplies", "supply_fail", "unmet") if k in m}}
     also = "; " + said_of(m) if said_of(m) else ""
     if not os.path.exists(out):
         return dict(more, faults=faults, unconnected=None, errors={}, bad=max(1, faults), why=f"the router lays no clean board ({r.get('status')}, {faults} fault(s)){also}")
@@ -724,7 +724,12 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         log(f"tournament: the plain step: {step.get('status')}, routed with {plain['routed']['faults']} fault(s), {time.time() - t0:.0f} s")
         got, rounds = [], 0
         while rounds < max(1, int(tc.get("rounds", 3))):               # until a placement is routed clean and passes the whole gate
-            more = contest(full, False, rounds)
+            try:
+                more = contest(full, False, rounds)
+            except RuntimeError as e:                                  # the search or the router gave up: the board and the plain step still stand
+                sizes[-1]["why"] = str(e)[:200]
+                log(f"tournament: round {rounds + 1} ended without candidates ({str(e)[:120]}), {time.time() - t0:.0f} s")
+                break
             rounds += 1
             got += more
             clean = gate(more, full)
@@ -779,6 +784,20 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
         rec["search_s"] = round(time.time() - t0, 1)
         cand, spare = os.path.join(wd, "cand.kicad_pcb"), os.path.join(wd, "spare.kicad_pcb")
         winner, second, ranked, kept = None, None, list(judged), None
+        best = min((c for c in judged if c["box"] == full and key(c)[0] == 0), key=lambda c: (key(c), c["name"]), default=None)   # what a smaller outline is measured against
+
+        def read(c, again=0):
+            """KiCad's word on the written candidate; None when it could not be read: that is no reason to lose the others."""
+            try:
+                return kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1, *([again] if again else []))
+            except Exception as e:                                     # a time limit, or a check that wrote no report
+                log(f"tournament: {c['name']}: KiCad's check gave no answer ({str(e)[:120]}), {time.time() - t0:.0f} s")
+                return None
+
+        def supplies_shorter(c, r):
+            """why the smaller outline of `c`, routed with the numbers `r`, is no gain: its supplies are shorter than on the best clean one in full"""
+            return ["its supplies are shorter in the smaller outline: " + "; ".join(s)] if best and (s := shorter({"routed": r}, best)) else []
+
         while judged:
             c = judged[0]
             if c is here:
@@ -809,6 +828,8 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
                     c["judged_again"] = True
                     if box and c["routed"]["faults"]:
                         why = [f"the written board does not route clean: {c['routed']['faults']} fault(s)"]
+                    elif box and supplies_shorter(c, c["routed"]):
+                        why = supplies_shorter(c, c["routed"])
                     elif key(c) > key(here):
                         why = ["the written board routes worse than the board as it is"]
             if not why and check:
@@ -817,16 +838,24 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             if not why and refuse:
                 why = [w for w in [refuse(board, cand)] if w]
             if not why and tc.get("kicad", True) and (box or c["routed"]["faults"] == 0):   # every clean one in turn: none wins unread
-                c["kicad"] = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1)
+                k0 = read(c)
+                if k0 is None:                                         # not read: it cannot win, and the next one is tried
+                    lost(c, "refused as written: KiCad's check of its routed board gave no answer")
+                    continue
+                c["kicad"] = k0
                 for k in range(1, max(1, int(tc.get("route_tries", 3)))):   # an error of the route alone: the same placement is routed again
                     k0 = c["kicad"]
                     if not (k0["bad"] and not k0["faults"] and not k0["unconnected"] and set(k0["errors"]) <= OF_THE_ROUTE):
                         break
-                    k1 = kicad_check(judge, cand, float(tc.get("check_seconds", 3 * secs)), 1, k)
+                    k1 = read(c, k)
+                    if k1 is None:
+                        break
                     c["kicad"] = dict(k1 if k1["bad"] < k0["bad"] else k0, routes=k + 1)
                 log(f"tournament: {c['name']}: {c['kicad']['why']}, {time.time() - t0:.0f} s")
                 if c["kicad"]["bad"] and box:                          # a smaller outline is only taken when KiCad passes its routed board
                     why = [c["kicad"]["why"]]
+                elif box and supplies_shorter(c, c["kicad"]):          # the full route has the last word on the supplies too
+                    why = supplies_shorter(c, c["kicad"])
                 elif c["kicad"]["bad"]:                                # the outline as it is: the one with the fewest findings is kept in reserve
                     if second is None or c["kicad"]["bad"] < second[0]["kicad"]["bad"]:
                         second = (c, as_written)
@@ -841,7 +870,11 @@ def run(board, cons, spec=None, fixed=None, check=None, refuse=None, log=None, p
             if c.get("kicad") and not c["kicad"]["bad"] and os.path.exists(os.path.splitext(cand)[0] + ".routed.kicad_pcb"):
                 kept = os.path.splitext(cand)[0] + ".routed.kicad_pcb"
             break
-        if second and (winner is None or winner is here):              # KiCad passed none: the one with the fewest findings, on record
+        if second and winner is here:                                  # KiCad passed no other: the board as it came is read by the same measure
+            written(board, cand, {}, None, pro)
+            here["kicad"] = read(here) or {"bad": None, "why": "KiCad's check of the board as it is gave no answer"}
+            log(f"tournament: {here['name']}: {here['kicad']['why']}, {time.time() - t0:.0f} s")
+        if second and (winner is None or winner is here and (here["kicad"]["bad"] or 0) > second[0]["kicad"]["bad"]):   # the fewest findings win, on record; a tie leaves the board alone
             winner, as_written = second
             shutil.copyfile(spare, board)
             winner["grade"] = as_written
