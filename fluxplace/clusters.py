@@ -141,6 +141,15 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
         cand = ics_on[net]
         same = [c for c in cand if block(c) == block(ref)] if block(ref) else []
         how = "block"
+        stage = [] if same or not block(ref) or not ref.startswith("C") else [
+            q for q in pads[net] if re.match(r"^Q\d", q["ref"]) and block(q["ref"]) == block(ref)]
+        if stage:
+            # no chip of its block is on the rail but a transistor of the block is: the capacitor closes that transistor's current loop,
+            # and a chip elsewhere on the board that happens to share the rail has nothing to do with it
+            tgt = min(stage, key=lambda q: (abs(number(q["ref"]) - number(ref)), q["ref"], str(q["num"])))
+            tgt = nearest_pad(tgt["ref"], net, p)
+            own[ref] = {"ic": tgt["ref"], "net": net, "pad": tgt["num"], "via": p["num"], "how": "block"}
+            continue
         if not same:
             same, how = cand, "spread"      # flat numbering / no IC in the block: guess
         cand = same

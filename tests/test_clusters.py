@@ -622,3 +622,12 @@ def test_a_capacitor_with_the_number_of_its_chip_keeps_it(tmp_path):
     own, _ = CL.ownership(B)
     assert (own["C5002"]["ic"], own["C5003"]["ic"]) == ("U5002", "U5003")
     assert {own["C5012"]["ic"], own["C5013"]["ic"]} == {"U5001", "U5004"}
+
+
+def test_a_capacitor_of_a_transistor_stage_belongs_to_its_transistor(tmp_path):
+    """The stage's block has no chip on the rail: the capacitor is not dealt to a chip at the other end of the board."""
+    b = g.ic("U5001", 20, 20, ["VBAT", "A", "B", "GND", "C", "D"], pitch=0.5) + g.ic("U5002", 40, 20, ["VBAT", "E", "F", "GND", "G", "H"], pitch=0.5)
+    b += g.ic("Q7002", 90, 60, ["GATE", "SRC", "VBAT"], pitch=0.95) + g.two("C7001", 90, 64, "VBAT", "GND") + g.two("C8001", 60, 64, "VBAT", "GND")
+    own, _ = CL.ownership(RD.load(g.board(tmp_path, b)))
+    assert (own["C7001"]["ic"], own["C7001"]["how"]) == ("Q7002", "block")
+    assert own["C8001"]["ic"] in ("U5001", "U5002") and own["C8001"]["how"] == "spread"        # a block without a transistor on the rail: still a guess
