@@ -2549,6 +2549,44 @@ def cmd_clusters(a):
           + (" -- " + "; ".join(f"{k}: {', '.join(v[:6])}" for k, v in new.items() if v) if LGL.count(new) else ""))
 
 
+def cmd_seat(a):
+    """Put named parts at exact positions on a board that may be routed: REF=X,Y[,ANGLE]. Nothing else moves."""
+    from fluxplace import routediag as RD, legality as LGL, boardwrite as BW, placechecks as PCK
+    cons, _ = _text_ctx(a)
+    B = RD.load(a.board)
+    moves = {}
+    for item in a.at:
+        ref, _, xy = item.partition("=")
+        try:
+            v = [float(t) for t in xy.split(",")]
+        except ValueError:
+            v = []
+        if ref not in B["parts"] or len(v) not in (2, 3):
+            raise SystemExit(f"seat: {item!r}: " + ("want REF=X,Y[,ANGLE] in mm and degrees" if ref in B["parts"] else "no such part"))
+        moves[ref] = (v[0], v[1], v[2] if len(v) == 3 else B["parts"][ref]["angle"])
+    before = LGL.issue_set(B, cons)
+    tmp = a.out + ".seat.tmp"
+    try:
+        BW.move_file(a.board, tmp, moves, post=False)
+        new = sorted(LGL.issue_set(RD.load(tmp), cons) - before)
+        for x in new:
+            print(f"  NEW {x}")
+        if new and not a.force:
+            raise SystemExit(f"seat: refused, {len(new)} new placement issue(s); nothing written (--force writes anyway)")
+        text, n = open(tmp, errors="surrogateescape").read(), 0
+        if a.strip_stale:
+            was, now = PCK.stale_items(B), PCK.stale_items(RD.load(tmp))       # only what this move left loose: same item order
+            dead = [set(x) - set(y) for x, y in zip(now, was)]
+            text, n = BW.strip_indexed(text, *dead), sum(map(len, dead))
+        with open(a.out, "w", errors="surrogateescape") as fh:
+            fh.write(text)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    BW.run_post_write(a.out, list(moves))
+    print(f"seat: moved {len(moves)} part(s), {len(new)} new placement issue(s), {n} loose track/via item(s) removed; wrote {a.out}")
+
+
 def cmd_templates(a):
     """[placement.template.*] structure templates (tree / chain): place them, print the lengths."""
     from fluxplace import routediag as RD, templates as TP, legality as LGL, routable as RB, boardwrite as BW
@@ -4221,6 +4259,15 @@ def build_parser():
     pfc.add_argument("--json", default=None)
     pfc.set_defaults(fn=cmd_floorplan_check)
 
+    pst = sub.add_parser("seat", help="put named parts at exact positions on a (routed) board; nothing else moves")
+    pst.add_argument("--board", required=True)
+    pst.add_argument("--at", action="append", required=True, metavar="REF=X,Y[,ANGLE]")
+    pst.add_argument("--out", required=True)
+    pst.add_argument("--constraints", default=None)
+    pst.add_argument("--strip-stale", action="store_true", help="remove tracks/vias left without a connection by the move")
+    pst.add_argument("--force", action="store_true", help="write even with new overlaps or keep-out hits (they are listed)")
+    pst.set_defaults(fn=cmd_seat)
+
     ptp = sub.add_parser("templates", help="place [placement.template.NAME] structure templates "
                                            "(kind = tree | chain) and report the net lengths achieved")
     ptp.add_argument("board")
@@ -4697,7 +4744,7 @@ def build_parser():
     return ap
 
 
-_SILK_HOOK_CMDS = ("place", "clusters", "templates", "anchor-check", "fit-sheet", "repair", "auto", "refine",
+_SILK_HOOK_CMDS = ("place", "seat", "clusters", "templates", "anchor-check", "fit-sheet", "repair", "auto", "refine",
                    "route", "stall")
 
 

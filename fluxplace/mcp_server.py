@@ -145,6 +145,7 @@ POLICY = {
     "session":           ("write", "Hand-routing session: begin / undo / status / ledger / commit (whole-set acceptance)."),
     "floorplan-check":   ("read",  "Area budget before placing: per block and side, courtyard demand vs free region area "
                                    "(REGION_OVERFULL); exit 1 on FAIL."),
+    "seat":              ("write", "Put named parts at exact positions on a (routed) board."),
     "templates":         ("write", "Place [placement.template.*] structure templates (tree/chain); out writes the board."),
     "clusters":          ("write", "IC support clusters; apply=true re-seats far support parts to out (input kept)."),
     "anchor-check":      ("write", "Per-anchor rotation table; apply=true rotates misoriented ones to out."),

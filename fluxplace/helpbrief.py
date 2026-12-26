@@ -12,7 +12,7 @@ MAX_LINES = 15
 CMD_DOC = {
     "pipeline": "../AGENT-PIPELINE", "schematic": "schematic",
     "review": "review", "route-ready": "route-ready", "route-diagnose": "route-diagnose",
-    "clusters": "clusters", "floorplan-check": "floorplan-check", "templates": "templates", "anchor-check": "anchor-check", "place": "place",
+    "clusters": "clusters", "floorplan-check": "floorplan-check", "templates": "templates", "seat": "templates", "anchor-check": "anchor-check", "place": "place",
     "bom-opt": "bom-opt", "magnetics": "magnetics", "fit-sheet": "fit-sheet", "flex-board": "flex-board", "auto": "auto", "compact": "auto",
     "route-status": "route-wait", "route-wait": "route-wait", "drc-scope": "audit",
     "stackup": "audit", "stackup-define": "audit", "netlist": "audit",
