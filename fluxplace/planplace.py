@@ -114,7 +114,8 @@ class PlanState:
         plan = self.plan
         taken = {ij for ij, k in plan.used.items() if k[0] not in A}
         sub = EP.plan_escapes(B, self.cons, self.cls, self.pr, ignore_routing=True, only_refs=A, phase=self.phase,
-                              taken=taken, pnets=plan.plane)
+                              taken=taken, pnets=plan.plane,
+                              others={k: v for k, v in plan.pins.items() if k[0] not in A})
         plan.pins = {k: v for k, v in plan.pins.items() if k[0] not in A}
         plan.used = {ij: k for ij, k in plan.used.items() if k[0] not in A}
         plan.pins.update(sub.pins)

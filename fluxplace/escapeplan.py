@@ -15,7 +15,8 @@ Per pin of a part with pitch <= 0.65 mm or >= 16 pads (and per signal pin that h
 
 Plane nets (GND, +5V, any net with an inner plane or a `pour = true` power entry, rails of >= `pour_pads`
 pads) need a via site within `plane_radius` of EVERY pad (PLAN_NO_VIA_SITE).  A via may sit in an exposed
-thermal pad of a plane net, never in a signal pad.  A pad of a net that has a pour on the pad's own layer
+thermal pad of a plane net, never in a signal pad.  A pin the lattice leaves over is searched for once more over
+every place around its pad, and two neighbouring pads of a plane may share a via (`_beside_the_lattice`).  A pad of a net that has a pour on the pad's own layer
 and a free lane counts as served by the pour ("pour").
 
 Floors come from `[plan]` in the constraints (track_mm, clearance_mm, via_mm, drill_mm, ...) and default to
@@ -355,9 +356,10 @@ class Plan:
 
 
 def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs=None, skip_nets=(), routed_nets=(),
-                 phase=None, taken=(), pnets=None):
+                 phase=None, taken=(), pnets=None, others=None):
     """Plan every escape. `only_refs`: restrict the analysed parts (their pins still compete for shared sites
-    only with each other). `routed_nets`: nets already complete on the board (default mode): not planned."""
+    only with each other). `routed_nets`: nets already complete on the board (default mode): not planned.
+    `others`: {(ref, pad): record} of the pins planned earlier that stay as they are (an update after a move)."""
     cons = cons or {}
     pr = pr or plan_params(cons)
     cls = cls if cls is not None else NC.classify(B, cons, None)
@@ -480,6 +482,8 @@ def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs
         return ok, owner
 
     cand = {}
+    others = others or {}
+    off = [r["via"] for r in others.values() if r.get("off") and r.get("via")]      # vias beside the lattice: no lattice number tells that they are there
     R_sig, R_pl = pr["reach_mm"], pr["plane_radius_mm"]
     phases = range(4) if phase is None else (phase,)
     for ph in phases:
@@ -493,7 +497,7 @@ def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs
                 gap = _rect_gap_pt(rc, x, y)
                 if gap > R + via_r:
                     continue
-                if ij in taken:
+                if ij in taken or any(math.hypot(v[0] - x, v[1] - y) < pr["via_mm"] + clr - 1e-9 for v in off):
                     continue
                 ok, owner = site_ok(ph, ij, (x, y))
                 if not ok:
@@ -569,6 +573,7 @@ def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs
             rec["kind"] = "no_site" if kind == "plane" else "sealed"
             rec["cands"] = len(cand[(best_ph, key)])
     _stub_conflicts(plan, needs, pr)
+    _beside_the_lattice(B, pr, plan, needs, ob, others, lh)
     plan.stats = {"phase": best_ph, "sites_tested": len(site_cache), "needs": len(needs)}
     from . import hdi as HD
     micro = HD.escape(B, cons, pr, plan, ob)
@@ -606,7 +611,9 @@ def _oversubscribed(B, pr, plan, parts, ob, fine_refs, site_ok, phase):
                 d = exit_dirs(part, q, cx, cy)[0]
             rows[(d, rec["layer"], round((q["y"] if d[1] else q["x"]) / 0.3))].append((q, d))
         for (d, layer, _k), items in rows.items():
-            n = len(items)
+            line = sorted(items, key=lambda t: t[0]["y"] if t[1][0] else t[0]["x"])
+            # neighbours of one net are joined at their pads: one escape serves them (a high-current line on several contacts of a connector)
+            n = sum(1 for i, t in enumerate(line) if i == 0 or line[i - 1][0]["net"] != t[0]["net"])
             if n < 4:
                 continue
             qs = [q for q, _d in items]
@@ -711,6 +718,108 @@ def _stub_conflicts(plan, needs, pr):
                 del plan.used[ij]
         rec.update(kind="sealed", blocker="stub conflict", cands=0)
         rec.pop("via", None)
+
+
+SHARE_PINS = 2                                         # pads one via of a plane may serve
+FINE_STEP = 0.05
+
+
+def _beside_the_lattice(B, pr, plan, needs, ob, others, lanes):
+    """A second search for the pins the lattice left without a via.  The lattice stands where its phase puts it: in a pin field of another
+    pitch, or in a gap little wider than a via, none of its points fits although a via does.  Here every place around the pad is tried
+    (FINE_STEP, and the middle of each gap between two pads), nearest first, against the pads, the lanes, the vias and the stubs that are
+    there already.  A pin of a plane may also share the via of a neighbouring pin of its net (SHARE_PINS pads on one via)."""
+    left = [n for n in needs if plan.pins[n[1]].get("kind") in ("no_site", "sealed") and not n[2]["tht"]]
+    if not left:
+        return
+    import numpy as np
+    via, clr, tw = pr["via_mm"], pr["clearance_mm"], pr["track_mm"]
+    vr, allc = via / 2, frozenset(B["copper"])
+    vias, pins_on = GM.Hash(2.0), Counter()
+
+    def put(key, rec, rc, layers):
+        v = tuple(rec["via"])
+        a = (min(max(v[0], rc[0]), rc[2]), min(max(v[1], rc[1]), rc[3]))
+        vias.add(key, (min(a[0], v[0]) - vr, min(a[1], v[1]) - vr, max(a[0], v[0]) + vr, max(a[1], v[1]) + vr), "x")
+        there[key] = (rec["net"], a, v, frozenset(layers))
+        pins_on[(rec["net"], v)] += 1
+
+    there = {}
+    pads = {(ref, q["num"]): q for ref in {k[0] for k in others} for q in B["parts"][ref]["pads"]}
+    layers_of = {n[1]: n[4] for n in needs}
+    pads.update({n[1]: n[2] for n in needs})
+    for src in (others, {n[1]: plan.pins[n[1]] for n in needs}):
+        for key, rec in src.items():
+            if rec.get("kind") == "via" and rec.get("via") and key in pads:
+                put(key, rec, prect(pads[key]), layers_of.get(key, pads[key]["layers"]))
+
+    def stub_fits(key, net, a, v, layers, new):
+        box = (min(a[0], v[0]) - 0.3, min(a[1], v[1]) - 0.3, max(a[0], v[0]) + 0.3, max(a[1], v[1]) + 0.3)
+        if any(_seg_rect_gap(a, v, r) < clr + tw / 2 - 1e-9 for _k, r, _n, _r, _p in ob.hits(box, 0.0, layers, net, ignore=(key,))):
+            return False
+        for k in vias.hits(box, "x", via + clr):
+            n2, a2, v2, l2 = there[k]
+            if n2 == net:
+                if new and math.hypot(v2[0] - v[0], v2[1] - v[1]) < via:
+                    return False
+                continue
+            if RD_seg_dist(v2, a, v) < vr + clr + tw / 2 - 1e-9:
+                return False
+            if new and (math.hypot(v2[0] - v[0], v2[1] - v[1]) < via + clr - 1e-9 or RD_seg_dist(v, a2, v2) < vr + clr + tw / 2 - 1e-9):
+                return False
+            if (l2 & layers) and _seg_seg_gap(a, v, a2, v2) < tw + clr - 1e-9:
+                return False
+        return True
+
+    for kind, key, q, part, layers, _cx, _cy in sorted(left, key=lambda n: n[1]):
+        rec, net, rc = plan.pins[key], q["net"], prect(q)
+        reach = pr["plane_radius_mm"] if kind == "plane" else pr["reach_mm"]
+        edge = lambda v: (min(max(v[0], rc[0]), rc[2]), min(max(v[1], rc[1]), rc[3]))
+        layers = frozenset(layers)
+        big = (rc[0] - reach - via, rc[1] - reach - via, rc[2] + reach + via, rc[3] + reach + via)
+        got = None
+        xs, ys = np.arange(big[0] + vr, big[2] - vr, FINE_STEP), np.arange(big[1] + vr, big[3] - vr, FINE_STEP)
+        near = ob.hits(big, 0.0, allc, "")
+        bx, by = sorted({v for h in near for v in (h[1][0], h[1][2])}), sorted({v for h in near for v in (h[1][1], h[1][3])})
+        xs = np.concatenate([xs, [(a + b) / 2 for a, b in zip(bx, bx[1:]) if b - a >= FINE_STEP]])
+        ys = np.concatenate([ys, [(a + b) / 2 for a, b in zip(by, by[1:]) if b - a >= FINE_STEP]])
+        X, Y = np.meshgrid(xs, ys)
+        gap = lambda r: np.hypot(np.maximum(np.maximum(r[0] - X, X - r[2]), 0.0), np.maximum(np.maximum(r[1] - Y, Y - r[3]), 0.0))
+        own = gap(rc)
+        ok = own <= reach + vr
+        for r in [rc] + [h[1] for h in near]:
+            ok &= gap(r) >= vr + clr - 1e-9
+        order = np.argsort(np.where(ok, own, np.inf), axis=None, kind="stable")[:int(ok.sum())]
+        n_ok, last = len(order), []
+        for o in order:
+            v = (round(float(X.flat[o]), 3), round(float(Y.flat[o]), 3))
+            if any(abs(v[0] - w[0]) < 0.12 and abs(v[1] - w[1]) < 0.12 for w in last):         # beside a place that just failed
+                continue
+            vb = (v[0] - vr, v[1] - vr, v[0] + vr, v[1] + vr)
+            if (GM.in_outline(B, vb, pr["edge_clr_mm"]) and not ob.keepout_hit(v[0], v[1], allc, vias=True, r=vr)
+                    and not any(k != key and GM.rect_gap(lanes.r[k][0], vb) < clr + tw / 2 for k in lanes.hits(vb, "x", 0.3))
+                    and stub_fits(key, net, edge(v), v, layers, True)):
+                got = v
+                break
+            last = (last + [v])[-40:]
+        shared = None
+        if got is None and kind == "plane":
+            same = sorted((_rect_gap_pt(rc, *there[k][2]), k) for k in vias.hits(big, "x", 0.0) if there[k][0] == net)
+            for g, k in same:
+                v = there[k][2]
+                if g <= reach + vr and pins_on[(net, v)] < SHARE_PINS and stub_fits(key, net, edge(v), v, layers, False):
+                    got, shared = v, f"{k[0]}.{k[1]}"
+                    break
+        if got is None:
+            rec["cands"] = max(rec.get("cands") or 0, n_ok)
+            continue
+        rec.pop("blocker", None)
+        rec.update(kind="via", via=[got[0], got[1]], stub=round(_rect_gap_pt(rc, *got), 2), cands=n_ok, off=True)
+        if shared:
+            rec["shared"] = shared
+        else:
+            plan.used[("off",) + key] = key
+        put(key, rec, rc, layers)
 
 
 def rebuild_findings(B, pr, plan, ignore_routing=True):
