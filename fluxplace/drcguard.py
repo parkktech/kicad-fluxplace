@@ -89,7 +89,7 @@ CANARY_RULE = ("(rule \"fxcanary\" (condition \"A.Type == 'Footprint' || A.Type 
                "(constraint assertion \"A.Type == 'Nothing'\"))")
 
 
-def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_rules=None, complete=True, pro_edit=None, refill=True):
+def drc_json(board_path, kicad_cli="kicad-cli", timeout=None, rules=None, only_rules=None, complete=True, pro_edit=None, refill=True):
     """THE kicad-cli DRC runner (all severities, zones always refilled). Runs on a temp COPY of the board (never refills or
     rewrites the original) with its .kicad_pro/.kicad_dru beside it, and a unique report path (concurrent calls never collide).
     rules: .kicad_dru text that replaces the board's rule file. only_rules: list of rule-severity keys left on, every other
@@ -97,11 +97,13 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
     pro_edit(dict): edits the temp project (e.g. a tuning profile). A syntax error anywhere in a .kicad_dru silently disables EVERY
     rule (kicad-cli still exits 0): the always-firing fxcanary rule missing from the report raises RuntimeError("rule file ignored").
     A caller's own rule that does not fire (a net with no copper) is NOT a rule-file failure: its absence means "nothing to report".
-    refill=False skips the zone refill (a length / skew rule reads only copper: no zone changes it).
+    refill=False skips the zone refill (a length / skew rule reads only copper: no zone changes it; a board just filled needs none).
+    timeout: seconds; None = ten minutes and one more for every megabyte of the board file.
     Raises RuntimeError when kicad-cli writes no report.  Never saves a board (BOARD.Save() would rewrite a neighbouring .kicad_pro)."""
     import shutil
     import tempfile
     stem = os.path.splitext(os.path.abspath(board_path))[0]
+    timeout = timeout or 600 + 60 * os.path.getsize(board_path) / 1e6
     with tempfile.TemporaryDirectory(prefix="fxdrc-") as td:
         b = os.path.join(td, "b.kicad_pcb")
         shutil.copy(board_path, b)
@@ -138,7 +140,7 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
                                     *(["--refill-zones"] if refill else []), "--output", out, b], capture_output=True, text=True, timeout=timeout,
                                env=drclibs.env())
             except subprocess.TimeoutExpired as e:
-                raise RuntimeError(f"DRC timed out after {timeout} s") from e
+                raise RuntimeError(f"DRC timed out after {timeout:.0f} s") from e
             rc = getattr(r, "returncode", 0)
             if os.path.isfile(out) and os.path.getsize(out):
                 break
@@ -155,11 +157,11 @@ def drc_json(board_path, kicad_cli="kicad-cli", timeout=600, rules=None, only_ru
         drclibs.without_checks(d)                      # the copy has no library table beside it: the two library checks say nothing about the board
         if complete:
             from . import drcfull as DF
-            d = DF.complete(b, d, fill=True)
+            d = DF.complete(b, d, fill=refill)
         return d
 
 
-def drc_keys(board_path, kicad_cli="kicad-cli", timeout=600, keep=None, unconnected=True):
+def drc_keys(board_path, kicad_cli="kicad-cli", timeout=None, keep=None, unconnected=True):
     """Run kicad-cli DRC (all severities, zones refilled) -> (keys, (violations, unconnected))."""
     return keys_from_report(drc_json(board_path, kicad_cli, timeout), keep, unconnected)
 

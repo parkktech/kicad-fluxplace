@@ -2151,3 +2151,29 @@ def test_a_slanted_track_keeps_off_the_corner_of_a_forbidden_area(tmp_path):
                 x1, y1, x2, y2 = map(float, ln.split()[3:7])
                 near = min(math.hypot(max(e - x1 - (x2 - x1) * k / 200, 0), max(e - y1 - (y2 - y1) * k / 200, 0)) for k in range(201))
                 assert near >= 0.05 - 1e-3, (e, ln)
+
+
+@needs_rust
+def test_a_grid_that_wastes_room_is_named(tmp_path):
+    """Tracks of 0.13 mm with gaps of 0.13 mm on a grid of 0.05 mm take 0.30 mm each: slow, and a seventh of the board is lost."""
+    for grid, said in ((0.05, 1), (0.1, 1), (0.13, 0), (0.065, 0)):
+        log = []
+        engine(tmp_path, wall("-1 0").replace("RULE 0.1 ", f"RULE {grid} ", 1).replace(" S 0.2 0.2 ", " S 0.13 0.13 "), seconds=5, log=log.append)
+        named = [ln for ln in log if "CHECK: grid_mm" in ln]
+        assert len(named) == said and all("grid_mm 0.13 wastes nothing" in ln for ln in named), (grid, log[:4])
+
+
+def test_a_board_with_much_left_open_is_not_fitted_and_its_check_does_not_fill_again():
+    """Every full check of a large board fills all its areas again, a quarter of an hour each on one of 5,000 parts."""
+    assert AR.many_open({"open": 101}) and not AR.many_open({"open": 100}) and not AR.many_open({})
+
+
+@needs_rust
+@needs_cli
+def test_tracks_keep_off_the_copper_ring_of_a_hole_that_is_not_plated(tmp_path):
+    """A mounting hole of 1 mm in a copper ring of 5 mm: only the hole was known, and the straight way ran over the ring."""
+    ring = PG.fp("H1", 12, 8, ['(pad "" np_thru_hole circle (at 0 0) (size 5 5) (drill 1) (layers "*.Cu" "*.Mask"))']).replace('"Reference" "H1"', '"Reference" "H1" (at 0 0) (layer "F.Fab")')
+    one = lambda ref, x: PG.fp(ref, x, 9.5, [PG.pad("1", 0, 0, "A", 0.6, 0.6)])                            # noqa: E731
+    b = rules(make(tmp_path, ring + one("R1", 4) + one("R2", 20), (24, 16), layers=2))
+    r, out, _ = run(b, tmp_path, cons())
+    assert r["status"] == "ran" and violations(out) == ({}, 0)

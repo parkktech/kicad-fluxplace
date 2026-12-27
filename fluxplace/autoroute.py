@@ -402,8 +402,12 @@ def export(board, txt, cons, traces=None):
         if not mask and not max(hole):
             continue
         if npth:
-            r, q = max(hole) / 2, p.GetPosition()
+            r, q = max(hole) / 2 / math.cos(math.pi / 24), p.GetPosition()                  # its sides touch the hole, no corner of it is cut off
             pts = [(mm(q.x) + r * math.cos(a * math.pi / 12), mm(q.y) + r * math.sin(a * math.pi / 12)) for a in range(24)]
+            on = sum(1 << i for i, l in enumerate(ids) if p.IsOnLayer(l))
+            if on and max(mm(v) for v in (p.GetSize().x - p.GetDrillSize().x, p.GetSize().y - p.GetDrillSize().y)) > 0.001:      # copper round a hole that is not plated
+                p.TransformShapeToPolygon(ps, next(l for i, l in enumerate(ids) if on >> i & 1), 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+                lines.append(f"PAD @copper _ - {on} 0 0 {mm(q.x):.4f} {mm(q.y):.4f} " + _poly(ring(ps.Outline(0))))
         else:
             l = next(l for i, l in enumerate(ids) if mask >> i & 1)
             p.TransformShapeToPolygon(ps, l, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
@@ -935,9 +939,18 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         if not {kind for kind, _ in DG.new_keys(had, got)} <= FITS:
             os.remove(out)
             return dict(s, status="not clean")
-    s["fit"] = _fit(out, cons, work)
-    done("lengths, widths and spokes fitted to KiCad's check")
+    # a board with this much left to do is routed again: what fitting costs, several checks of the whole board, is spent on that
+    if many_open(s):
+        s["fit"] = {"kept": False, "nets": [], "why": f"{s['open']:.0f} connections are open; the board is fitted when it is nearly done"}
+    else:
+        s["fit"] = _fit(out, cons, work)
+        done("lengths, widths and spokes fitted to KiCad's check")
     return _supply_verdict(s, out, cons, work, plan) if plan else s
+
+
+def many_open(r):
+    from . import trackfit as TW
+    return (r.get("open") or 0) > TW.MANY_OPEN
 
 
 def _fit(out, cons, work):
@@ -1034,7 +1047,7 @@ def command(board, out, cons):
             GP._sidecars(board, out)
     if os.path.exists(out):
         t0 = time.monotonic()
-        d = DG.drc_json(out)
+        d = DG.drc_json(out, refill=not (many_open(r) and rec.get("taken") != "old"))      # apply() has just filled it
         print(f"  KiCad's check of the finished board, {time.monotonic() - t0:.0f} s", flush=True)
         kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
         rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),

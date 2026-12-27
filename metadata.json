@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.36.2",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Whole-board router: names a grid that wastes room, the repair always gets its time, far shorter steps after the search on large boards."
+    },
+    {
       "version": "0.36.1",
       "status": "development",
       "kicad_version": "10.0",

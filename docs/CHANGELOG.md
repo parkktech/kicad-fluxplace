@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.36.2 - 2026-12-27
+
+- The log names a grid that wastes room: tracks and gaps of 0.13 mm take 0.30 mm on a grid of 0.05 mm and 0.26 on one of 0.13. On a public board with
+  these rules, four minutes each: 410 connections open with 0.05, 145 with 0.1, 131 with 0.13 (counted by the router).
+- The search ends in time also in the middle of a net, so the repair gets its share on a board whose rounds take minutes. The repair starts with a few
+  nets and sizes its next group by how long the last one took.
+- Large maps lie on huge pages: 10 to 20 % faster on large boards.
+- With more than 100 connections open the fitting of lengths and widths is left for a later run, and the check at the end does not fill the areas a
+  second and third time: same findings in 6 s instead of 29 on one public board. The time limit of KiCad's check grows with the board file.
+- Tracks, vias and areas keep off the copper ring round a hole that is not plated; only the hole was known.
+- Clearances are kept to 0.0002 mm. A track could lie 0.0005 mm too near, which KiCad reports.
+
 ## 0.36.1 - 2026-12-27
 
 - An area keeps 5 um off the mask window of a pad of another net. It ended exactly on the edge of the window where that is a hair wider than the
