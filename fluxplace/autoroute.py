@@ -789,6 +789,8 @@ def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None):
             z.Outline().NewOutline()
             for x, y in zip(w[3::2], w[4::2]):
                 z.Outline().Append(V(x, y))
+            # an area that ends on the very edge of a mask window counts as bare in it
+            z.Outline().Inflate(pcbnew.FromMM(0.005), pcbnew.CORNER_STRATEGY_CHAMFER_ALL_CORNERS, pcbnew.FromMM(0.001))
             b.Add(z)
     gone = _in_the_way(b, stitch, laid)
     for v in gone:

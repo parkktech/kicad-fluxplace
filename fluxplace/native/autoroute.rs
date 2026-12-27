@@ -1394,7 +1394,7 @@ fn main() {
                 over(d, r.max(rh2), &mut |k, p, dd| { let hole = d.hole > 0. && {      // a thin ring does not keep a track off the hole in it
                     let (lim, w) = (qr.hc + h - EPS, drill(d, p, p)); w < lim || w < lim + qr.grid && (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; drill(d, t, t) >= lim && drill(d, p, t) < lim }) }; let near = dd < r0 - EPS || dd < r - EPS && pinch(p);
                     for (l, &g) in slr.iter().enumerate() { if (d.mask >> g & 1 == 1 && near) || hole { Eng::put(&mut m[l * n + k], id) } } }) }
-            for a in &qr.areas { if a.notrack { each(a.bb, h, &mut |k, p| if dist(&a.poly, p) < h { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } }
+            for a in &qr.areas { if a.notrack { let c = h.hypot(0.7072 * q.grid); /* a slanted step cuts a corner between two points */ each(a.bb, c, &mut |k, p| if dist(&a.poly, p) < h || a.poly.iter().any(|v| (v[0] - p[0]).hypot(v[1] - p[1]) < c) { for (l, &g) in slr.iter().enumerate() { if a.mask >> g & 1 == 1 { m[l * n + k] = WALL } } }) } }
             // a window in the mask: no copper of another net may lie bare in it, so no track of another net reaches into it
             for o in &qr.opens { let id = if o.net == usize::MAX { WALL } else { (o.net + 1) as u16 }; let r = (h * h + diag).sqrt();
                 let pinch = |p: P2| (0..8).any(|i| { let t = [p[0] + DX[i] as f32 * qr.grid, p[1] + DY[i] as f32 * qr.grid]; dist(&o.poly, t) >= h - EPS && poly_seg(&o.poly, p, t) < h - EPS });
