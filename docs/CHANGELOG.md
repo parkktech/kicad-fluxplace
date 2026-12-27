@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.34.0 - 2026-12-27
+
+- Large and slow boards of the whole-board router: on a public board of ten layers, 4,862 pads and 144 pairs, 24 to 35 pieces of 2,586 are left in
+  conflict after three minutes on two threads. 0.33.3 left 543 after four minutes. What does it:
+  - a place the search has settled is not searched again (seven of ten steps went there);
+  - one net of a pair looks for its way beside the other, not on the whole board;
+  - the price of an overlap is no longer let down every few rounds. A jam that has settled gets room from the best state so far;
+  - a run that ends on its time limit hands over its best round, not its last one.
+- Smaller boards on which a round takes long are searched the same way: a board of 825 pads that was left with 81 conflicts is routed without any.
+- Boards with two planes: the first is ground and the second carries areas of the supplies. They were laid as tracks. With one plane they still are,
+  and a `CHECK:` line says so.
+- One net with a wide clearance no longer takes the fine pins of all other nets their way out: every net keeps its own clearance to pads, tracks and vias.
+- A net laid as planned stays as planned, limits of vias and layers of a net are kept, and a net keeps the width it needs at its neck.
+
 ## 0.33.3 - 2026-12-26
 
 - Drawn areas on signal layers keep the vias that stitch them together (counted as `stitches`). The areas stayed and every such via was lost
