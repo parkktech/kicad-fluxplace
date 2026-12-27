@@ -1630,8 +1630,8 @@ def test_the_time_limit_holds_inside_a_round_too(tmp_path):
     r = engine(tmp_path, text, seconds=1.5 * first["time"], log=log.append)[0]
     assert first["rounds"] == 1 and r["stopped"] == 1 and r["tracks"] > 0
     said = [re.search(r"the time limit fell inside this round, (\d+) of (\d+)", ln) for ln in log]
-    said = [m for m in said if m]
-    assert len(said) == 1 and int(said[0][1]) < int(said[0][2]), log
+    said = [m for m in said if m]                                          # the repair that follows may meet the limit as well
+    assert said and int(said[0][1]) < int(said[0][2]), log
 
 
 def as_planned(sol):
@@ -1744,6 +1744,24 @@ def test_planned_traces_of_a_board_are_the_start_of_its_laying(tmp_path):
     ys = [float(ln.split()[4]) for ln in open(tmp_path / "autoroute.sol") if ln.startswith("SEG ")]
     assert r["status"] == "ran" and clean(r) and r["notes"] == ["planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used"]
     assert min(ys) == pytest.approx(4, abs=0.06) and violations(out) == ({}, 0)
+
+
+@needs_rust
+@needs_cli
+def test_the_rules_file_starts_from_an_earlier_result_and_limits_the_rounds(tmp_path):
+    """[flow.autoroute] start and iters: the tracks and vias of an earlier board are planned ways, a layer change among them."""
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, net, w=0.8, h=0.8).replace('"F.Cu"', la)]) for ref, net, x, la in
+                   (("R1", "A B", 5, '"F.Cu"'), ("R2", "A B", 25, '"B.Cu"'), ("R3", "C", 15, '"F.Cu"')))
+    b, c, heard = rules(make(tmp_path, body, (30, 20), layers=2)), cons(), []
+    first, again = str(tmp_path / "first.kicad_pcb"), str(tmp_path / "again.kicad_pcb")
+    assert AR.repair(b, first, c, str(tmp_path))["status"] == "ran"
+    c["flow"]["autoroute"].update(start=first, iters=3)
+    r = AR.repair(b, again, c, str(tmp_path), log=heard.append)
+    assert r["status"] == "ran" and r["notes"][0].startswith("planned 1 nets: 1 laid as planned"), r
+    assert violations(again) == ({}, 0) and AR.ways(again) == AR.ways(first) and any(len({x[0] for x in w}) == 2 for _, _, w in AR.ways(first))
+    assert any("its areas are not filled yet" in ln for ln in heard) and any("areas filled" in ln for ln in heard)
+    c["flow"]["autoroute"]["start"] = str(tmp_path / "none.kicad_pcb")
+    assert AR.repair(b, again, c, str(tmp_path))["status"] == "not applicable"
 
 
 def crossed():
@@ -2054,6 +2072,28 @@ def test_a_large_board_gets_no_worse_from_the_room_it_gives_a_jam(tmp_path):
     out = [int(m.group(1)) for ln in heard for m in [re.search(r"lifted: (\d+) connections", ln)] if m]
     assert len(left) > 1 and out and r["conflicts"] == r["rule_errors"] == 0, (r, left)
     assert out[0] <= min([c + s for i, c, s in left if i >= 10] or [1000]), (out, left)
+    # what was taken out is searched anew, with leave to push the others aside
+    was, now = next(tuple(map(int, m.groups())) for ln in heard for m in [re.search(r"repair: \d+ nets with (\d+) open connections, \d+ with (\d+) after", ln)] if m)
+    assert now < was and r["open"] <= now + 5, (was, now, r)
+
+
+@needs_rust
+def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
+    """A search that has settled in a jam went on to its last second. It ends when a quarter of its time brought less than three in a
+    hundred, and what is left of the time goes to the connections taken out."""
+    rng, rows = random.Random(5), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(170, 8, 340, 16)}"]
+    rows += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(1020)]
+    for b in range(17):
+        for s, x in enumerate((2, 14)):
+            for j, i in enumerate(rng.sample(range(60), 60)):
+                px, py = 20 * b + x + (j % 2) * 0.9 * (1 - 2 * s), 1.2 + j // 2 * 0.46
+                rows.append(f"PAD U{b}_{s} {j} N{b * 60 + i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
+    txt = tmp_path / "in.txt"
+    txt.write_text("\n".join(rows) + "\n")
+    p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=90", "settle=5", "seed=1"], capture_output=True, text=True).stdout
+    assert "settled: the last quarter" in p and " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+    was, now = map(int, re.search(r"repair: \d+ nets with (\d+) open connections, \d+ with (\d+) after", p).groups())
+    assert now <= was, p[-3000:]
 
 
 @needs_rust

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.36.0 - 2026-12-27
+
+- What is taken out at the end because it overlaps is searched anew in small groups, with leave to push others aside, for as long as time is left. A
+  turn that leaves more connections open than before is undone. Branches of a net that lie well stay, only what is missing is searched. The log says `repair: 206 nets with 260 open connections, 59 with 119 after 8 turns`.
+- A net with many pins of which one cannot be reached is joined as far as it goes. It lost all its branches when one was in the way.
+- Measured against 0.35.0 on public boards with signal layers taken away, same time and processors: 103 and 25 connections open, 55 and 50, 274 and 218.
+  These three were counted by the router itself, not by KiCad.
+- The search on a large or slow board ends when it gains no more: from three fifths of its time on when the last quarter of the time took less than a
+  tenth of the conflicts away, and after ten minutes when it took less than 3 in 100. A fifth of the time is kept for the repair in any case. The rest of the time goes to the repair (`settled: ...`).
+- Supplies with twelve pads or more get their trunks between the parts before the tracks are laid, and the tracks go round them.
+- A connection whose end is walled in is recognised by a look around that end. The search saw the whole board before it gave up.
+- A connection that took a narrower width in the last moment is checked against the ground of its new width: 31 clearance errors on one public board.
+- The board is written before its areas are filled, and the log has the seconds of each part after the search. On boards with more than 100
+  connections open loose track ends stay: taking them away costs a full KiCad check per step, which was most of the time after the result.
+- `[flow.autoroute] iters` (rounds at most) and `start = "earlier.kicad_pcb"` (begin with the tracks and vias of an earlier result) in the rules file.
+  A start saves time on a board whose parts stand where they stood; what comes out is about as good as what went in.
+- A track that a later via for the layer change of a supply lands on is taken out and laid again. It stayed in conflict to the end.
+
 ## 0.35.0 - 2026-12-27
 
 - A board that cannot be finished in its time now comes out clean, with a list of what is open. What still overlaps at the end is taken out, looks

@@ -13,6 +13,8 @@ Every number comes from the board file and the constraints:
                                               layers, at the width of its impedance, with at most that many vias, or it is left open
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
+  [flow.autoroute] iters = N                  at most N rounds of the search; what is open or in conflict then goes to the repair
+  [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
@@ -42,8 +44,9 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
-SRC =os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "autoroute.rs")
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "autoroute.rs")
 GROUND = re.compile(r"^((GND|AGND|PGND|DGND|VSS|EARTH)\w*|0V(_\w*)?)$", re.I)         # leaf name; 0V9 is a supply
 
 
@@ -606,7 +609,7 @@ def _take(a, b):
 
 
 def _run(exe, txt, sol, cfg, budget_s, log):
-    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed"))) if v is not None]
+    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters"))) if v is not None]
     p = subprocess.Popen(["nice", "-n", "19", exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
@@ -702,11 +705,35 @@ def _in_the_way(b, vias, laid):
     return out
 
 
-def apply(board, sol, out, keep=(), drop=(), areas=()):
+def ways(board):
+    """The tracks and vias of a routed board as planned ways (`traces` of export): one per track, and one per via through the layers
+    on which its net has a track end there."""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    mm, at, rows, holes = pcbnew.ToMM, collections.defaultdict(set), [], []
+    order = {str(b.GetStandardLayerName(i)): k for k, i in enumerate(b.GetEnabledLayers().CuStack())}
+    for t in b.GetTracks():
+        n = str(t.GetNetname())
+        if t.Type() == pcbnew.PCB_VIA_T:
+            holes.append((n, t.GetPosition().x, t.GetPosition().y, mm(t.GetDrillValue())))
+        elif n:
+            la, ends = str(b.GetStandardLayerName(t.GetLayer())), [(p.x, p.y) for p in (t.GetStart(), t.GetEnd())]
+            for e in ends:
+                at[(n, *e)].add(la)
+            rows.append((n, mm(t.GetWidth()), [(la, mm(x), mm(y)) for x, y in ends]))
+    for n, x, y, w in holes:
+        las = sorted(at.get((n, x, y), ()), key=order.get)
+        if len(las) > 1:
+            rows.append((n, 0.0, [(la, mm(x), mm(y)) for la in las]))
+    return sorted(rows)
+
+
+def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out.  areas: nets whose areas on signal
     layers stay as they are drawn and are filled again round the new tracks, which join these nets without them. The vias that only stitch
-    such areas together stay as well, but for those in the way of the new copper."""
+    such areas together stay as well, but for those in the way of the new copper.  The board is written before its areas are filled: that can
+    take long on a large one, and the tracks are there to look at.  done: told after each part, for the log."""
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
@@ -768,8 +795,11 @@ def apply(board, sol, out, keep=(), drop=(), areas=()):
         b.Delete(v)
     if stitch:
         n["stitches"] = len(stitch) - len(gone)
+    b.Save(out)
+    done("tracks, vias and areas put on the board, which is written; its areas are not filled yet")
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.Save(out)
+    done("areas filled")
     return n
 
 
@@ -852,6 +882,10 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
+    if cfg.get("start") and traces is None:
+        if not os.path.exists(cfg["start"]):
+            return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}"}
+        traces = ways(cfg["start"])
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
     r = export(base, txt, cons, traces)
     if r.get("refuse"):
@@ -867,7 +901,14 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     if log:
         for ln in r["layers"] + ["CHECK: " + n for n in r["layer_notes"]]:
             log("layer " + ln)
-    s = solve(txt, sol, cfg, budget_s, log)
+    s, t0 = solve(txt, sol, cfg, budget_s, log), time.monotonic()
+
+    def done(what):
+        nonlocal t0
+        now = time.monotonic()
+        if log:
+            log(f"autoroute: {what}, {now - t0:.0f} s")
+        t0 = now
     if s is None:
         return {"status": "no Rust compiler"}
     full = os.path.splitext(out)[0] + ".autoroute.txt"               # every open pin, conflict and error; the log has the first ones only
@@ -883,7 +924,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     GP._sidecars(base, out)
     if plan:
         _supply_output(txt, sol, plan)
-    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"]), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
     if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
         from . import drcguard as DG
         s["given_up"] = drop
@@ -893,6 +934,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
             os.remove(out)
             return dict(s, status="not clean")
     s["fit"] = _fit(out, cons, work)
+    done("lengths, widths and spokes fitted to KiCad's check")
     return _supply_verdict(s, out, cons, work, plan) if plan else s
 
 
@@ -989,7 +1031,9 @@ def command(board, out, cons):
             shutil.copyfile(board, out)
             GP._sidecars(board, out)
     if os.path.exists(out):
+        t0 = time.monotonic()
         d = DG.drc_json(out)
+        print(f"  KiCad's check of the finished board, {time.monotonic() - t0:.0f} s", flush=True)
         kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
         rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),
                         **{sev: {t: n for (s, t), n in sorted(kinds.items()) if s == sev} for sev in ("error", "warning")}}

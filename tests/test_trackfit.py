@@ -65,3 +65,18 @@ def test_no_track_is_widened_into_its_neighbour(tmp_path):
     TF.fit(b, out, {}, {})
     had, got = (DG.keys_from_report(DG.drc_json(x), unconnected=False)[0] for x in (b, out))
     assert not any("clearance" in str(k) for k in DG.new_keys(had, got)), DG.new_keys(had, got)
+
+
+@needs_cli
+def test_loose_ends_are_left_on_a_board_with_many_connections_open(tmp_path, monkeypatch):
+    """Every step of taking loose ends away costs a full check. On a large board with thousands of connections open that took half an hour,
+    for tracks that the next run lays again. With few open they are still taken away."""
+    from fluxplace import tracefinish as TX
+    b, out, said = board(tmp_path, [seg(5, 5, 8, 5, 0.3, "B")]), str(tmp_path / "fit.kicad_pcb"), []
+    was = TX.clean
+    monkeypatch.setattr(TX, "clean", lambda *a, **k: (said.append(1), was(*a, **k))[1])
+    TF.fit(b, out, {}, {})
+    assert said == [1]
+    monkeypatch.setattr(TF, "MANY_OPEN", 0)                               # B and C are open on this board
+    TF.fit(b, out, {}, {})
+    assert said == [1]

@@ -12,6 +12,7 @@ import re
 
 CHAMFER = 0.1                    # mm, corner cut of a length bump
 NUDGE = 0.05                     # mm, furthest a narrow track is moved to reach the board's own minimum
+MANY_OPEN = 100              # open connections from which loose ends stay for the next run
 OWN = 0.15                       # mm, copper to copper inside one net's bump
 _NET = re.compile(r"\[([^\]]*)\]")
 
@@ -223,7 +224,9 @@ def fit(board, out, cls, cons, kicad_cli="kicad-cli", cons_path=None):
     else:
         shutil.copyfile(board, out)
         return dict(res, kept=False, why="the DRC got worse: " + why)
-    if any(v.get("type") in TF.DANGLING_TYPES for v in d1.get("violations") or []):
+    # each step of taking loose ends away costs a full check of the board, minutes on a large one; with this many connections open the
+    # next run lays these nets again
+    if len(d1.get("unconnected_items") or []) <= MANY_OPEN and any(v.get("type") in TF.DANGLING_TYPES for v in d1.get("violations") or []):
         tmp = os.path.splitext(out)[0] + ".clean.kicad_pcb"
         GP._sidecars(out, tmp)
         TF.clean(out, tmp, kicad_cli=kicad_cli, cats=("dangling",))
