@@ -405,9 +405,11 @@ def export(board, txt, cons, traces=None):
             l = next(l for i, l in enumerate(ids) if mask >> i & 1)
             p.TransformShapeToPolygon(ps, l, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
             pts = ring(ps.Outline(0))
+        turn = math.radians(p.GetOrientation().AsDegrees() + (0 if hole[0] >= hole[1] else 90))      # an oval hole: its width and which way it lies
+        oval = f":{min(hole):.3f}:{math.cos(turn):.4f}:{-math.sin(turn):.4f}" if max(hole) - min(hole) > 0.001 else ""
         big = not max(hole) and f.GetPadCount() >= 5 and min(p.GetSize(ids[0] if mask & 1 else ids[-1])) >= big_min
         lines.append(f"PAD {f.GetReference().replace(' ', '_') or '?'} {(p.GetNumber() or '_').replace(' ', '_')} {name(p.GetNetname())} {mask} "
-                     f"{max(hole):.3f} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts) + _spoke(pcbnew, f, p, npth))
+                     f"{max(hole):.3f}{oval} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts) + _spoke(pcbnew, f, p, npth))
     for z in list(b.Zones()) + [z for f in b.GetFootprints() for z in f.Zones()]:
         if z.GetIsRuleArea() and z.GetZoneName() != NOFILL:
             m = sum(1 << i for i, l in enumerate(ids) if z.IsOnLayer(l))
@@ -559,7 +561,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
     exe = binary()
     if not exe:
         return None
-    bad = lambda r: (r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"], r["open"])     # noqa: E731
+    bad = lambda r: (r["conflicts"] + r["rule_errors"] + max(r["sealed"] + r["blind"], r["open"]), r["open"])     # noqa: E731
     cpus = max(1, (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2) - 1)
     with open(txt) as f:
         large = sum(ln.startswith("PAD ") and ln[4] != "@" for ln in f) >= LARGE
@@ -575,7 +577,7 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
         costs = [(bad(x), effort(measure(_rows(f"{sol}.{i}")))) for i, x in enumerate(runs)]
         i = costs.index(min(costs))
         best = dict(runs[i], seed=i + 1, tries=[round(c, 1) for _, c in costs])
-        os.replace(f"{sol}.{i}", sol)
+        _take(f"{sol}.{i}", sol)
         if log:
             log(f"autoroute: try {i + 1} of {n} stays: " + ", ".join(f"{c:.0f} mm" + (f" and {b[0]:.0f} faults" if b[0] else "") for b, c in costs))
         cfg = dict(cfg, seed=i + 1)
@@ -592,8 +594,15 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
         left -= r["time"]
         if bad(r) < bad(best):
             best = dict(r, grid_mm=step)
-            os.replace(fine[sol], sol)
+            _take(fine[sol], sol)
     return best
+
+
+def _take(a, b):
+    """A solution and the full report beside it take the place of another."""
+    for end in ("", ".report.txt"):
+        if os.path.exists(a + end):
+            os.replace(a + end, b + end)
 
 
 def _run(exe, txt, sol, cfg, budget_s, log):
@@ -861,10 +870,14 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     s = solve(txt, sol, cfg, budget_s, log)
     if s is None:
         return {"status": "no Rust compiler"}
+    full = os.path.splitext(out)[0] + ".autoroute.txt"               # every open pin, conflict and error; the log has the first ones only
+    if os.path.exists(sol + ".report.txt"):
+        shutil.copyfile(sol + ".report.txt", full)
+        s["report"] = full
     s.update({k: r[k] for k in ("kept", "hard_laid", "areas_kept", "layers", "layer_notes") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
-    drop = give_up(s["notes"])
+    drop = give_up(s["notes"] + (open(full).read().splitlines() if s.get("report") else []))
     if (s["conflicts"] or s["rule_errors"]) and not drop:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
@@ -1008,6 +1021,8 @@ def command(board, out, cons):
         print("route: the new routing is better and is taken" if rec["taken"] == "new" else f"route: the old routing stays: {rec['why']}")
     if routed and rec["kicad"]["error"] and not rec["kicad"]["router_errors"]:
         print("route: every error KiCad reports was in the input already; the router added none")
+    if r.get("report"):
+        print(f"route: every shut-in pin, conflict and error, counted per net: {r['report']}")
     print(f"route: last step, the AI finish: {todo}")
     print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1

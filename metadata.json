@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.35.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Whole-board router: a board that cannot be finished comes out clean with a list of what is open; pins in a jam keep their way down."
+    },
+    {
       "version": "0.34.0",
       "status": "development",
       "kicad_version": "10.0",

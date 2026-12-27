@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.35.0 - 2026-12-27
+
+- A board that cannot be finished in its time now comes out clean, with a list of what is open. What still overlaps at the end is taken out, looks
+  for a way on free ground once more, and is named if it finds none; branches of a net that were not in the way stay. Overlaps used to stay in the
+  result, and with more than a few of them no board was written. A public board with half its signal layers taken away: 0 conflicts and 0 errors with
+  219 connections open, before 468 conflicts and 3,000 errors. The smoothing that waits for a board without overlaps now runs on such boards too.
+  Boards of 2,000 pads and more keep 15 % of the search time for this.
+- A pin on its way to its area gives up by distance (15 mm) and not by price. In a jam the price of a single via passed the limit, and after three rounds
+  the pin was never tried again. Pins without a way are tried again every fifth round on large and slow boards.
+- The best round is the one with the fewest conflicts and shut-in pins together, and the line of a round counts all shut-in pins, not those of that round.
+- A jam gets room when the count falls by less than one in a hundred for six rounds. It waited for six rounds without any gain.
+- Tracks keep the hole clearance to the drill of a plated pad, also where its ring is thin. An oval hole is checked as an oval and not as a circle of its
+  length: on one public board that was 44 errors that were none.
+- A supply whose copper is in two pieces says where each piece ends and how far apart they are, not "reaches 0.0 mm, narrowest around 0.0,0.0".
+- `<out>.autoroute.txt`: every open connection, shut-in pin, conflict and error with its place, counted per kind and net. The log shows the first ones.
+
 ## 0.34.0 - 2026-12-27
 
 - Large and slow boards of the whole-board router: on a public board of ten layers, 4,862 pads and 144 pairs, 24 to 35 pieces of 2,586 are left in

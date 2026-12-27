@@ -968,7 +968,7 @@ def test_a_wide_track_gives_up_its_width_one_step_at_a_time(tmp_path, gap, least
 def test_a_result_cut_by_the_time_limit_says_so(tmp_path):
     r, _, _ = engine(tmp_path, gate(2.2), seconds=0)
     said = [ln for ln in r["notes"] if ln.startswith("stopped ")]
-    assert r["stopped"] == 1 and r["conflicts"] > 0 and len(said) == 1 and "time limit of 0 s" in said[0], r
+    assert r["stopped"] == 1 and r["conflicts"] == 0 and r["open"] > 0 and len(said) == 1 and "time limit of 0 s" in said[0], r
     r, _, _ = engine(tmp_path, gate(2.2))
     assert r["stopped"] == 0 and clean(r) and not any(ln.startswith("stopped") for ln in r["notes"]), r
 
@@ -2049,6 +2049,49 @@ def test_a_large_board_gets_no_worse_from_the_room_it_gives_a_jam(tmp_path):
                 rows.append(f"PAD U{b}_{s} {j} N{b * 50 + i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.18)}")
     txt, out, heard = tmp_path / "in.txt", tmp_path / "out", []
     txt.write_text("\n".join(rows) + "\n")
-    r = AR._run(AR.binary(), str(txt), str(out), {"threads": 1, "seconds": 25}, None, heard.append)
-    left = [int(m.group(1)) for ln in heard for m in [re.search(r"route \d+: laid \d+ in conflict (\d+)", ln)] if m]
-    assert len(left) > 3 and r["conflicts"] <= min(left[3:]), (r, left)
+    r = AR._run(AR.binary(), str(txt), str(out), {"threads": 1, "seconds": 50}, None, heard.append)
+    left = [tuple(map(int, m.groups())) for ln in heard for m in [re.search(r"route (\d+): laid \d+ in conflict (\d+) .*shut in (\d+)", ln)] if m]
+    out = [int(m.group(1)) for ln in heard for m in [re.search(r"lifted: (\d+) connections", ln)] if m]
+    assert len(left) > 1 and out and r["conflicts"] == r["rule_errors"] == 0, (r, left)
+    assert out[0] <= min([c + s for i, c, s in left if i >= 10] or [1000]), (out, left)
+
+
+@needs_rust
+def test_a_board_without_room_for_all_nets_comes_out_clean_with_some_left_open(tmp_path):
+    """Overlaps that were left at the end of the time stood in the result, and no board was written."""
+    rng = random.Random(5)
+    t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(8, 8, 16, 16)}"]
+    t += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(60)]
+    for s, x in enumerate((2, 14)):
+        for j, i in enumerate(rng.sample(range(60), 60)):
+            px, py = x + (j % 2) * 0.9 * (1 - 2 * s), 1.2 + j // 2 * 0.46
+            t.append(f"PAD U{s} {j} N{i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
+    txt, out = tmp_path / "in.txt", tmp_path / "out"
+    txt.write_text("\n".join(t) + "\n")
+    r = AR._run(AR.binary(), str(txt), str(out), {"threads": 2, "seconds": 8}, None, None)
+    assert r["conflicts"] == 0 and r["rule_errors"] == 0 and 0 < r["open"] < 50, r
+    full = open(str(out) + ".report.txt").read().splitlines()
+    assert sum(ln.startswith("sealed N") and " at " in ln for ln in full) == r["sealed"] and full[0].startswith("#")
+
+
+@needs_rust
+def test_a_track_keeps_off_the_hole_of_a_pad_with_a_thin_ring_and_an_oval_hole_is_oval(tmp_path):
+    base = ["RULE 0.1 0.45 0.2 0.25 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", f"LOOP {rect(10, 5, 20, 10)}", "NET A S 0.13 0.1 0 - 0", "NET G S 0.13 0.1 0 - 0",
+            f"PAD R1 1 A 1 0 0 2 5 {rect(2, 5, 0.6, 0.6)}", f"PAD R2 1 A 1 0 0 18 5 {rect(18, 5, 0.6, 0.6)}"]
+    near = lambda: min(math.hypot(10 - x, 4.285 - y) for ln in open(tmp_path / "h.sol") if ln.startswith("SEG A ") for w in [list(map(float, ln.split()[3:7]))]     # noqa: E731
+                       for k in range(201) for x, y in [(w[0] + (w[2] - w[0]) * k / 200, w[1] + (w[3] - w[1]) * k / 200)])
+    r = engine(tmp_path, "\n".join(base + [f"PAD J1 1 G 1 1.000 0 10 4.285 {rect(10, 4.285, 1.1, 1.1)}"]) + "\n")[0]
+    assert clean(r) and near() >= 0.5 + 0.25 + 0.065 - 0.002, (r, near())
+    # 1.65 mm long and 0.65 mm wide: beside its long side there is room
+    r = engine(tmp_path, "\n".join(base + [f"PAD J1 1 G 1 1.650:0.650:1.0000:0.0000 0 10 4.285 {rect(10, 4.285, 2.05, 1.05)}"]) + "\n")[0]
+    assert clean(r) and near() < 1.1, (r, near())
+
+
+@needs_rust
+def test_a_supply_in_two_pieces_says_where_the_gap_is(tmp_path):
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET GND G 0.13 0.13 0 - 0", "NET VS P 0.13 0.13 4 - 0", f"AREA 1 1 15 {rect(24, 10, 8, 8)}"]
+    for p, n, x, y in (("U1", "VS", 5, 8), ("U1", "VS", 5, 12), ("U2", "VS", 24, 8.6), ("U2", "VS", 24, 11.4), ("R1", "GND", 5, 4), ("R2", "GND", 12, 4)):
+        t.append(f"PAD {p} {y} {n} 1 0 0 {x} {y} {rect(x, y, 2, 2)}")
+    said = [ln for ln in engine(tmp_path, "\n".join(t) + "\n")[0]["notes"] if ln.startswith("width VS")]
+    assert said and "TORN" in said[0] and "U2" in said[0] and "around 0.0,0.0" not in said[0], said
