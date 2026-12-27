@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.36.1 - 2026-12-27
+
+- An area keeps 5 um off the mask window of a pad of another net. It ended exactly on the edge of the window where that is a hair wider than the
+  clearance, and KiCad calls that a bridge: 32 errors on one public board, none after.
+- A slanted track keeps off the corner of an area that forbids tracks. It could pass over the corner between two grid points.
+
 ## 0.36.0 - 2026-12-27
 
 - What is taken out at the end because it overlaps is searched anew in small groups, with leave to push others aside, for as long as time is left. A

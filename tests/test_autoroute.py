@@ -329,10 +329,11 @@ def test_a_window_in_the_mask_is_shut_for_the_tracks_and_vias_of_other_nets(tmp_
 
 @needs_rust
 @needs_cli
-def test_no_area_is_filled_in_the_mask_window_of_a_pad_of_another_net(tmp_path):
+@pytest.mark.parametrize("margin", [0.6, 0.202])                # by far, and by a hair more than the clearance
+def test_no_area_is_filled_in_the_mask_window_of_a_pad_of_another_net(tmp_path, margin):
     """Ground on the front was filled up to the clearance of every pad, also where the pad's window in the mask reaches further:
     bare ground beside a bare pad, a bridge for KiCad. One pad without a net and one of a net that is laid as tracks."""
-    body = window("X1", 8, 8, "") + window("X2", 8, 4, "A")
+    body = window("X1", 8, 8, "", margin) + window("X2", 8, 4, "A", margin)
     body += PG.fp("J2", 12, 8, [PIN.format(i + 1, 2.54 * i, 0, "GND") for i in range(4)])
     b = rules(make(tmp_path, body + PG.two("R1", 5, 13, "A", "B") + PG.two("R2", 19, 13, "B", "A"), (24, 16)))
     r, out, _ = run(b, tmp_path, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu")))
@@ -2135,3 +2136,18 @@ def test_a_supply_in_two_pieces_says_where_the_gap_is(tmp_path):
         t.append(f"PAD {p} {y} {n} 1 0 0 {x} {y} {rect(x, y, 2, 2)}")
     said = [ln for ln in engine(tmp_path, "\n".join(t) + "\n")[0]["notes"] if ln.startswith("width VS")]
     assert said and "TORN" in said[0] and "U2" in said[0] and "around 0.0,0.0" not in said[0], said
+
+
+@needs_rust
+def test_a_slanted_track_keeps_off_the_corner_of_a_forbidden_area(tmp_path):
+    """The two points of a slanted step both kept their distance and the step between them passed over the corner."""
+    for e in (10.06, 10.07):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", f"LOOP {rect(10, 10, 20, 20)}", "NET A S 0.1 0.1 0 - 0", f"AREA 0 1 1 4 {e} {e} {e} 19 19 19 19 {e}"]
+        t += [f"PAD A{k} 1 A 1 0 0 {x} {y} {rect(x, y, 0.4, 0.4)}" for k, (x, y) in enumerate(((16.1, 4), (4, 16.1)))]
+        r = engine(tmp_path, "\n".join(t) + "\n")[0]
+        assert clean(r) and segs(tmp_path, "A"), r
+        for ln in open(tmp_path / "h.sol"):
+            if ln.startswith("SEG "):
+                x1, y1, x2, y2 = map(float, ln.split()[3:7])
+                near = min(math.hypot(max(e - x1 - (x2 - x1) * k / 200, 0), max(e - y1 - (y2 - y1) * k / 200, 0)) for k in range(201))
+                assert near >= 0.05 - 1e-3, (e, ln)
