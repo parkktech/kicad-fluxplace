@@ -1,0 +1,294 @@
+"""`fluxplace via-room`: small parts step aside for the pins that cannot take a via (docs/commands/via-room.md).
+
+A through via needs its place on both sides of the board. A part behind a ball grid, or a row of small parts back to back, can take the last
+place a pin has, and no router brings that pin to an inner layer. The step counts the via places within reach of every pin from the pads of
+both sides alone, and moves the small parts that take them: a little if that is enough, else to the nearest free seat.
+
+A move is kept only if it is legal, the pins it helps weigh more than those it harms and its nets get no longer than the gain is worth. At the
+end the rules of the constraints are measured on the written board; a part whose move broke one goes back to where it was."""
+import collections
+import fnmatch
+import json
+import math
+import os
+import re
+
+CELL = 0.1                 # mm, grid of the via places
+FEW = 12                   # places (cells) that count as enough
+FAR = 12.0                 # mm a part may go when a small step does not help
+LONG = 0.03                # what 1 mm of longer nets costs, in pins without a place
+GRID = 100                 # pads: such a part is one the pins of which cannot all leave on their own side
+BIG = 40.0                 # mm2 of courtyard: larger parts keep their place
+MANY = 16                  # pads: so do parts with more of them
+
+
+class Room:
+    """Via places over the board: `cov` counts the pads (grown by half a via and the clearance) over each cell."""
+
+    def __init__(self, B, cons, via, clr, edge):
+        import numpy as np
+        self.np, self.P, self.r = np, B["parts"], via / 2 + clr - 0.002
+        x0, y0, x1, y1 = B["bbox"]
+        self.x0, self.y0 = x0 - 2, y0 - 2
+        self.w, self.h = int((x1 - x0 + 4) / CELL) + 1, int((y1 - y0 + 4) / CELL) + 1
+        self.cov = np.zeros((self.h, self.w), np.int16)
+        m = int(math.ceil((2 + edge + via / 2) / CELL))
+        for a in (self.cov[:m], self.cov[-m:], self.cov[:, :m], self.cov[:, -m:]):
+            a += 1000
+        for z in B.get("zones", ()):
+            if z.get("no_vias") and z["pts"]:
+                self._area(z["pts"])
+        n = collections.Counter(q["net"] for p in self.P.values() for q in p["pads"] if q["net"])
+        self.live = {k for k, v in n.items() if v > 1}
+        self.near = collections.defaultdict(lambda: collections.defaultdict(set))      # square of 2 mm -> part -> pads
+        for r in self.P:
+            self._stamp(r, 1)
+
+    def _area(self, pts):
+        np = self.np
+        xs, ys = np.meshgrid(self.x0 + CELL * np.arange(self.w), self.y0 + CELL * np.arange(self.h))
+        ins = np.zeros(xs.shape, bool)
+        for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+            if ay != by:
+                ins ^= ((ay > ys) != (by > ys)) & (xs < (bx - ax) * (ys - ay) / (by - ay) + ax)
+        self.cov[ins] += 1000
+
+    def mask(self, q):
+        """(row, column, cells): where no via of another net may stand because of pad `q`."""
+        np = self.np
+        w, h = q["w"], q["h"]
+        k = min(w, h) / 2 if q.get("shape") in ("circle", "oval") else 0.0
+        a, b, r = w / 2 - k, h / 2 - k, self.r + k
+        t = math.radians(q.get("angle", 0.0))
+        c, s = math.cos(t), math.sin(t)
+        ex, ey = abs(a * c) + abs(b * s) + r, abs(a * s) + abs(b * c) + r
+        i0, i1 = int(math.ceil((q["x"] - ex - self.x0) / CELL)), int((q["x"] + ex - self.x0) / CELL) + 1
+        j0, j1 = int(math.ceil((q["y"] - ey - self.y0) / CELL)), int((q["y"] + ey - self.y0) / CELL) + 1
+        i0, j0, i1, j1 = max(i0, 0), max(j0, 0), min(i1, self.w), min(j1, self.h)
+        dx = self.x0 + CELL * np.arange(i0, max(i0, i1)) - q["x"]
+        dy = (self.y0 + CELL * np.arange(j0, max(j0, j1)) - q["y"])[:, None]
+        u, v = np.abs(dx * c - dy * s), np.abs(dx * s + dy * c)
+        return j0, i0, np.maximum(u - a, 0) ** 2 + np.maximum(v - b, 0) ** 2 < r * r
+
+    def _squares(self, q):
+        d = max(q["ex"], q["ey"]) + 2.0
+        for i in range(int((q["x"] - d) // 2), int((q["x"] + d) // 2) + 1):
+            for j in range(int((q["y"] - d) // 2), int((q["y"] + d) // 2) + 1):
+                yield i, j
+
+    def _stamp(self, ref, sign):
+        for k, q in enumerate(self.P[ref]["pads"]):
+            j, i, m = self.mask(q)
+            self.cov[j:j + m.shape[0], i:i + m.shape[1]] += (sign * m).astype(self.np.int16)
+            for s in self._squares(q):
+                (self.near[s][ref].add if sign > 0 else self.near[s][ref].discard)(k)
+
+    def pins(self, pads):
+        """The (ref, index) of the pads beside `pads`, those the places of which may change with them."""
+        out = set()
+        for q in pads:
+            for r, ks in self.near[(int(q["x"] // 2), int(q["y"] // 2))].items():
+                out.update((r, k) for k in ks)
+        return out
+
+    def places(self, ref, k):
+        """Cells within reach of pad `k` of `ref` where a via of its net may stand; None: the pin needs none."""
+        np, q = self.np, self.P[ref]["pads"][k]
+        if q["net"] not in self.live or q["tht"] or q.get("np"):
+            return None
+        reach = min(max(0.6, max(q["ex"], q["ey"]) + 0.3), 1.5)
+        n = int(reach / CELL)
+        i, j = int(round((q["x"] - self.x0) / CELL)), int(round((q["y"] - self.y0) / CELL))
+        i0, j0 = max(i - n, 0), max(j - n, 0)
+        c = self.cov[j0:j + n + 1, i0:i + n + 1].copy()
+        for r, ks in self.near[(int(q["x"] // 2), int(q["y"] // 2))].items():        # a pad of its own net is no wall
+            for m in ks:
+                o = self.P[r]["pads"][m]
+                if o["net"] == q["net"] and abs(o["x"] - q["x"]) < 3 and abs(o["y"] - q["y"]) < 3:
+                    b, a, s = self.mask(o)
+                    t, l = max(b, j0), max(a, i0)
+                    d, e = min(b + s.shape[0], j0 + c.shape[0]), min(a + s.shape[1], i0 + c.shape[1])
+                    if d > t and e > l:
+                        c[t - j0:d - j0, l - i0:e - i0] -= s[t - b:d - b, l - a:e - a]
+        return int((c <= 0).sum())
+
+    def cost(self, ref, k):
+        n = self.places(ref, k)
+        if n is None:
+            return 0.0
+        return (2.0 if len(self.P[ref]["pads"]) >= GRID else 1.0) * (1.0 if n == 0 else 0.3 * max(0.0, 1 - n / FEW))
+
+
+def _spread(P, nets, of):
+    """Half the way round the box of each net, summed."""
+    t = 0.0
+    for n in nets:
+        xs, ys = zip(*((P[r]["pads"][k]["x"], P[r]["pads"][k]["y"]) for r, k in of[n]))
+        t += max(xs) - min(xs) + max(ys) - min(ys)
+    return t
+
+
+def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=print):
+    """Writes `out`; -> {"before", "after", "moves", "back"}."""
+    from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
+    text = open(board, errors="surrogateescape").read()
+    if re.search(r"^\s*\((segment|via|arc)\s", text, re.M):
+        raise SystemExit("via-room: the board has tracks or vias; run it on the placement, before the fanout")
+    B = RD.load(board)
+    P, cfg = B["parts"], (cons or {}).get("via_room") or {}
+    fab, rt = (cons or {}).get("fab") or {}, (cons or {}).get("route") or {}
+    via = via or cfg.get("via_mm") or fab.get("min_via_dia_mm") or 0.45
+    clr = clearance or rt.get("min_clearance_mm") or B.get("clearance") or 0.13
+    L = LGL.Legal(B, cons)
+    room = Room(B, cons, via, clr, LGL.copper_edge_mm(B, cons))
+    rigid = set()
+    if IT.enabled(cons):
+        rigid = {x for g in IT.items(B, cons)["group"] if g["rigid"] for x in g["refs"]}
+    owned = ST._owned(B, cons, spec)
+    serves = collections.defaultdict(list)
+    for ic, x in owned:
+        serves[x["ref"]].append((ic, x))
+    area = lambda r: (P[r]["court"][2] - P[r]["court"][0]) * (P[r]["court"][3] - P[r]["court"][1])
+    movable = {r for r, p in P.items() if not p.get("locked") and r not in rigid and r not in L.edge and not EP.is_mech(r) and not r.startswith("J")
+               and area(r) <= float(cfg.get("big_mm2", BIG)) and len(p["pads"]) <= MANY and not any(q["tht"] or q.get("np") for q in p["pads"])
+               and not any(fnmatch.fnmatch(r, g) for g in cfg.get("hold", []))}
+    of = collections.defaultdict(list)
+    for r, p in P.items():
+        for k, q in enumerate(p["pads"]):
+            of[q["net"]].append((r, k))
+    signal = {n for n, v in of.items() if n and 1 < len(v) <= 12}
+    all_pins = [(r, k) for r in sorted(P) for k in range(len(P[r]["pads"]))]
+    none = lambda: [x for x in all_pins if room.places(*x) == 0]
+    pose = lambda r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"])
+    start = {r: pose(r) for r in P}
+    first = none()
+    was = ST._broken(B, cons, spec, owned)
+    log(f"via-room: vias of {via:g} mm, {clr:g} mm clear; {len(first)} pins without a place for one, {len(movable)} of {len(P)} parts may move, {len(was)} rule(s) broken before")
+
+    def seat(r, to):
+        room._stamp(r, -1)
+        GM.place(P[r], *to)
+        L.refresh(r)
+        room._stamp(r, 1)
+
+    def support(r, pads):
+        t = 0.0
+        for ic, x in serves.get(r, ()):
+            a = next(q for q in pads if q["num"] == x["via"])
+            z = next(q for q in P[ic]["pads"] if q["num"] == x["pad"])
+            d = max(CL.support_dist(x, a, z, CL.HALO_MM if CL._pitch(P[ic]) <= 0.5 else 0.0), math.hypot(a["x"] - z["x"], a["y"] - z["y"]) if x["how"] == "near" else 0.0)
+            t = max(t, d - x["limit"])
+        return max(t, 0.0)
+
+    held = set()
+    for turn in range(1, rounds + 1):
+        blame = collections.Counter()
+        for r, k in none():
+            q = P[r]["pads"][k]
+            for o, ks in room.near[(int(q["x"] // 2), int(q["y"] // 2))].items():
+                if o == r or o not in movable or o in held:
+                    continue
+                d = min((math.hypot(max(abs(P[o]["pads"][m]["x"] - q["x"]) - P[o]["pads"][m]["ex"], 0), max(abs(P[o]["pads"][m]["y"] - q["y"]) - P[o]["pads"][m]["ey"], 0)) for m in ks), default=9)
+                if d < 0.6 + room.r:
+                    blame[o] += room.cost(r, k)
+            if r in movable and r not in held:
+                blame[r] += room.cost(r, k)
+        n = 0
+        for r, _b in sorted(blame.items(), key=lambda x: (-x[1], x[0])):
+            p, at = P[r], pose(r)
+            nets = sorted({q["net"] for q in p["pads"]} & signal)
+            long0, bad0, sup0 = _spread(P, nets, of), set(L.part_issues(r)), support(r, p["pads"])
+            here = room.pins(p["pads"])
+
+            def worth(to):
+                pads, court = GM.moved(p, *to)
+                if set(L.part_issues(r, court, pads)) - bad0 or support(r, pads) > sup0 + 1e-6:
+                    return None
+                pins = here | room.pins(pads)
+                a = sum(room.cost(*x) for x in pins)
+                seat(r, to)
+                b = sum(room.cost(*x) for x in pins)
+                grown = _spread(P, nets, of) - long0
+                seat(r, at)
+                return a - b - LONG * grown - 0.004 * math.hypot(to[0] - at[0], to[1] - at[1])
+
+            best = (0.2, None)
+            step = [(round(at[0] + dx * 0.25, 4), round(at[1] + dy * 0.25, 4), at[2] + t) for dx in range(-4, 5) for dy in range(-4, 5) for t in (0, 90)
+                    if (dx or dy or t) and (dx == 0 or dy == 0 or abs(dx) == abs(dy))]
+            for to in step:
+                g = worth(to)
+                if g is not None and g > best[0] + 1e-9:
+                    best = (g, to)
+            if best[0] < 0.7 * blame[r] and blame[r] >= 1.5:          # a small step leaves most of them shut in: the nearest free seats further off
+                seen = 0
+                for ring in range(3, int(far / 0.5) + 1):
+                    for e in range(8 * ring):
+                        side, k = divmod(e, 2 * ring)
+                        u, v = ((-ring + k, -ring), (ring, -ring + k), (ring - k, ring), (-ring, ring - k))[side]
+                        for t in (0, 90):
+                            to = (round(at[0] + u * 0.5, 4), round(at[1] + v * 0.5, 4), at[2] + t)
+                            g = worth(to)
+                            if g is not None:
+                                seen += 1
+                                if g > best[0] + 1e-9:
+                                    best = (g, to)
+                    if seen > 60:
+                        break
+            if best[1]:
+                seat(r, best[1])
+                n += 1
+        left = none()
+        log(f"  turn {turn}: {len(blame)} parts looked at, {n} moved, {len(left)} pins without a place")
+        if not n:
+            break
+    # the rules of the constraints, on the written board: what broke one goes back, with whatever took its seat meanwhile
+    back = set()
+    while True:
+        moves = {r: pose(r) for r in P if pose(r) != start[r]}
+        new, _ = BW.apply_moves(text, moves)
+        with open(out, "w", errors="surrogateescape") as fh:
+            fh.write(new)
+        bad = {k: v for k, v in ST._broken(RD.load(out), cons, spec, owned).items() if k not in was or v[0] > was[k][0] + 0.02}
+        if not bad:
+            break
+        go = {r for v in bad.values() for r in v[1] if r in moves}
+        if not go:
+            os.remove(out)
+            raise SystemExit("via-room: a rule breaks although the parts it names have not moved: " + "; ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:12]))
+        log(f"  {len(bad)} rule(s) newly broken, {len(go)} parts go back: " + ", ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:6]))
+        while go:
+            r = go.pop()
+            if pose(r) == start[r]:
+                continue
+            seat(r, start[r])
+            back.add(r)
+            go |= {d for kind, d in L.part_issues(r) if kind == "overlap" and pose(d) != start[d]}
+    last = none()
+    return {"via_mm": via, "clearance_mm": clr, "before": len(first), "after": len(last), "back": sorted(back),
+            "moves": {r: {"from": [round(v, 3) for v in start[r]], "to": [round(v, 3) for v in m]} for r, m in sorted(moves.items())},
+            "left": sorted(f"{r}.{P[r]['pads'][k]['num']}" for r, k in last)}
+
+
+def cmd_via_room(a):
+    from . import plancli as PC
+    cons, spec = PC._ctx(a)
+    if os.path.abspath(a.out) == os.path.abspath(a.board):
+        raise SystemExit("via-room never overwrites its input: give another --out")
+    r = run(a.board, cons, spec, a.out, rounds=a.rounds, far=a.far, via=a.via)
+    with open(os.path.splitext(a.out)[0] + ".via-room.json", "w") as fh:
+        json.dump(r, fh, indent=1)
+    d = [math.dist(m["from"][:2], m["to"][:2]) for m in r["moves"].values()]
+    print(f"via-room: OK (exit 0) - pins without a place for a via {r['before']} -> {r['after']}, {len(d)} parts moved"
+          + (f", {sum(d) / len(d):.2f} mm on average, {max(d):.1f} mm at most" if d else "") + (f", {len(r['back'])} went back for a rule" if r["back"] else ""))
+
+
+def add_parser(sub):
+    p = sub.add_parser("via-room", help="small parts step aside for pins that cannot take a via (placement without copper)")
+    p.add_argument("board")
+    p.add_argument("--constraints", default=None)
+    p.add_argument("--spec", default=None)
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--far", type=float, default=FAR, help="mm a part may go when a small step does not help (12)")
+    p.add_argument("--via", type=float, default=None, help="diameter of the via, mm (default: the smallest the constraints allow)")
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_via_room)

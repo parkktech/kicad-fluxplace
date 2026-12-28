@@ -1,0 +1,77 @@
+"""`fluxplace via-room`: small parts step aside for pins that cannot take a via."""
+import re
+import pytest
+from fluxplace import legality as LGL, routediag as RD, viaroom as V
+import pcbgen as G
+
+Q = dict(log=lambda *_: None)
+
+
+def grid_part(ref, x, y, n=7, pitch=0.8, d=0.4):
+    """A ball grid on the front; every ball has a net of its own."""
+    k = (n - 1) / 2 * pitch
+    balls = [G.pad(f"{chr(65 + j)}{i + 1}", round(i * pitch - k, 3), round(j * pitch - k, 3), f"N{j}_{i}", d, d).replace(" rect ", " circle ") for j in range(n) for i in range(n)]
+    return G.fp(ref, x, y, balls, court=(-k - 0.6, -k - 0.6, k + 0.6, k + 0.6))
+
+
+def far_ends(n=7):
+    """The other pin of every net, well away and with room."""
+    return "".join(G.fp(f"TP{10 * j + i}", 40 + 3 * i, 4 + 3 * j, [G.pad("1", 0, 0, f"N{j}_{i}")], court=(-0.6, -0.6, 0.6, 0.6)) for j in range(n) for i in range(n))
+
+
+def under(ref, x, y, **kw):
+    """A part with one large pad, on the back."""
+    return G.fp(ref, x, y, [G.pad("1", 0, 0, "X1", 2.6, 2.0)], side="B", court=(-1.5, -1.2, 1.5, 1.2), **kw)
+
+
+def shut(board, cons=None):
+    B = RD.load(board)
+    room = V.Room(B, cons or {}, 0.45, 0.13, 0.2)
+    return {f"{r}.{q['num']}" for r, p in B["parts"].items() for k, q in enumerate(p["pads"]) if room.places(r, k) == 0}
+
+
+def test_a_part_behind_a_ball_grid_leaves_the_pins_their_vias(tmp_path):
+    body = grid_part("U1", 15, 15) + far_ends() + G.fp("TP99", 70, 40, [G.pad("1", 0, 0, "X1")], court=(-0.6, -0.6, 0.6, 0.6))
+    free = G.board(tmp_path, body, name="free.kicad_pcb")
+    b = G.board(tmp_path, body + under("Q1", 15, 15), name="b.kicad_pcb")
+    assert not shut(free) and len(shut(b)) >= 4
+    out = str(tmp_path / "o.kicad_pcb")
+    r = V.run(b, {}, None, out, via=0.45, clearance=0.13, **Q)
+    A, B = RD.load(b), RD.load(out)
+    assert r["before"] == len(shut(b)) and r["after"] == 0 and not shut(out)
+    assert list(r["moves"]) == ["Q1"] and B["parts"]["U1"]["pos"] == A["parts"]["U1"]["pos"]
+    assert not LGL.Legal(B, {}).issues()["overlap"]
+
+
+def test_a_part_that_serves_the_pin_stays_within_its_limit(tmp_path):
+    """The rule of the constraints wins over the via."""
+    body = grid_part("U1", 15, 15) + far_ends() + under("Q1", 15, 15)
+    b = G.board(tmp_path, body.replace('"X1"', '"N3_3"'))
+    cons = {"intent": {"near": [{"part": "Q1", "to": "U1", "max_mm": 1.5}]}}
+    out = str(tmp_path / "o.kicad_pcb")
+    V.run(b, cons, None, out, via=0.45, clearance=0.13, **Q)
+    B = RD.load(out)["parts"]
+    from fluxplace import intent as IT
+    assert all(x["met"] is not False for x in IT.check(RD.load(out), cons, None, only_kinds=("near",)))
+    assert B["Q1"]["pos"] != pytest.approx((60, 60))
+
+
+def test_a_locked_part_and_one_told_to_hold_stay(tmp_path):
+    body = grid_part("U1", 15, 15) + far_ends()
+    out = str(tmp_path / "o.kicad_pcb")
+    b = G.board(tmp_path, body + under("Q1", 15, 15, locked=True), name="l.kicad_pcb")
+    assert not V.run(b, {}, None, out, via=0.45, clearance=0.13, **Q)["moves"]
+    b = G.board(tmp_path, body + under("Q1", 15, 15), name="h.kicad_pcb")
+    assert not V.run(b, {"via_room": {"hold": ["Q*"]}}, None, out, via=0.45, clearance=0.13, **Q)["moves"]
+
+
+def test_nothing_moves_when_every_pin_has_its_place(tmp_path):
+    b = G.board(tmp_path, grid_part("U1", 15, 15) + far_ends())
+    r = V.run(b, {}, None, str(tmp_path / "o.kicad_pcb"), via=0.45, clearance=0.13, **Q)
+    assert r["before"] == r["after"] == 0 and not r["moves"]
+
+
+def test_a_board_with_copper_is_refused(tmp_path):
+    b = G.board(tmp_path, grid_part("U1", 15, 15) + '(segment (start 30 30) (end 31 30) (width 0.2) (layer "F.Cu") (net "N0_0"))\n')
+    with pytest.raises(SystemExit, match="tracks or vias"):
+        V.run(b, {}, None, str(tmp_path / "o.kicad_pcb"), **Q)
