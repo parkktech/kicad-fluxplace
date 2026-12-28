@@ -76,3 +76,16 @@ def test_a_board_with_copper_is_refused(tmp_path):
     b = G.board(tmp_path, grid_part("U1", 15, 15) + '(segment (start 30 30) (end 31 30) (width 0.2) (layer "F.Cu") (net "N0_0"))\n')
     with pytest.raises(SystemExit, match="tracks or vias"):
         V.run(b, {}, None, str(tmp_path / "o.kicad_pcb"), **Q)
+
+
+def test_no_part_comes_to_stand_in_front_of_a_fine_pitch_pin(tmp_path):
+    """The nearest free seat ends 0.1 mm from the fine-pitch part, in the way out of its pins: another one is taken."""
+    from fluxplace import preroute as PR
+    pads = [G.pad(str(i + 1), 2.0, round((i - 5) * 0.4, 3), f"F{i}", 0.6, 0.2) for i in range(11)]
+    ends = "".join(G.fp(f"TP{200 + i}", 70, 4 + 3 * i, [G.pad("1", 0, 0, f"F{i}")], court=(-0.6, -0.6, 0.6, 0.6)) for i in range(11))
+    fine = G.fp("U5", 7, 11, pads, side="B", locked=True, court=(-2.4, -2.6, 2.4, 2.6))
+    b = G.board(tmp_path, grid_part("U1", 15, 15) + far_ends() + fine + ends + under("Q1", 15, 15))
+    out = str(tmp_path / "o.kicad_pcb")
+    blocked = lambda f: {p for x in PR.pin_escape_blocked(RD.load(f)) for p in x["pins"]}
+    r = V.run(b, {}, None, out, via=0.45, clearance=0.13, **Q)
+    assert r["moves"] and not blocked(b) and not blocked(out)

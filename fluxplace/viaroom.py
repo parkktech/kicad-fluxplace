@@ -162,6 +162,49 @@ def _ties(B, cons):
     return out
 
 
+class Lanes:
+    """The way out in front of every fine-pitch pin (preroute.pin_escape_blocked): no other part's courtyard may come to stand in it."""
+
+    def __init__(self, B):
+        from . import clusters as CL, netclass as NC, preroute as PR
+        self.B, self.P, self.lane = B, B["parts"], PR._lane
+        self.size = (B["track"] + B["clearance"], B["track"])
+        self.fine = {r for r, p in self.P.items() if NC.is_ic(r, p, 3) and p["n_pads"] >= 5 and CL._pitch(p) <= 0.5}
+        self.of, self.at = {}, collections.defaultdict(set)
+        for r in self.fine:
+            self.put(r)
+
+    def boxes(self, r, pads):
+        p = dict(self.P[r], pads=pads)
+        return [self.lane(q, p, *self.size) for q in pads if q["net"] and q["w"] * q["h"] <= 1.5]
+
+    @staticmethod
+    def squares(b):
+        return [(i, j) for i in range(int(b[0] // 4), int(b[2] // 4) + 1) for j in range(int(b[1] // 4), int(b[3] // 4) + 1)]
+
+    def put(self, r):
+        """Part `r` stands somewhere else now."""
+        if r not in self.fine:
+            return
+        for b in self.of.get(r, ()):
+            for s in self.squares(b):
+                self.at[s].discard(r)
+        self.of[r] = self.boxes(r, self.P[r]["pads"])
+        for b in self.of[r]:
+            for s in self.squares(b):
+                self.at[s].add(r)
+
+    def shut(self, r, court, pads, near):
+        """Pins without their way out because of `r` standing there, and pins of `r` itself; `near`: the parts round it."""
+        over = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+        side = self.P[r]["side"]
+        n = sum(over(b, court) for o in {o for s in self.squares(court) for o in self.at[s]} if o != r and self.P[o]["side"] == side for b in self.of[o])
+        if r in self.fine:
+            walls = [self.P[o]["court"] for o in near if o != r and self.P[o]["side"] == side]
+            n += sum(any(over(b, c) for c in walls) for b in self.boxes(r, pads))
+        return n
+
+
 def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
     from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
@@ -183,7 +226,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     for ic, x in owned:
         serves[x["ref"]].append((ic, x))
         serves[ic].append((ic, x))
-    ties = _ties(B, cons)
+    ties, lanes = _ties(B, cons), Lanes(B)
     area = lambda r: (P[r]["court"][2] - P[r]["court"][0]) * (P[r]["court"][3] - P[r]["court"][1])
     movable = {r for r, p in P.items() if not p.get("locked") and r not in rigid and r not in L.edge and not EP.is_mech(r) and not r.startswith("J")
                and area(r) <= float(cfg.get("big_mm2", BIG)) and len(p["pads"]) <= MANY and not any(q["tht"] or q.get("np") for q in p["pads"])
@@ -206,6 +249,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
         GM.place(P[r], *to)
         if stays:
             L.refresh(r)
+            lanes.put(r)
         room._stamp(r, 1)
 
     def beyond(r, pads):
@@ -240,6 +284,8 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
             nets = sorted({q["net"] for q in p["pads"]} & signal)
             long0, bad0, far0 = _spread(P, nets, of), set(L.part_issues(r)), beyond(r, p["pads"])
             here, now = room.pins(p["pads"]), {}
+            around = lambda pads: {o for q in pads for o, ks in room.near[(int(q["x"] // 2), int(q["y"] // 2))].items() if ks}
+            shut0 = lanes.shut(r, p["court"], p["pads"], around(p["pads"]))
 
             def before(x):
                 if x not in now:
@@ -251,6 +297,8 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
             def worth(to):
                 pads, court = GM.moved(p, *to)
                 if any(d > e + 1e-6 for d, e in zip(beyond(r, pads), far0)) or set(L.part_issues(r, court, pads)) - bad0:
+                    return None
+                if lanes.shut(r, court, pads, around(pads)) > shut0:
                     return None
                 pins = here | room.pins(pads)
                 a = sum(before(x) for x in pins)

@@ -9,7 +9,7 @@ sides and moves the small parts that take them: by up to 1 mm if that is enough,
 
 A move is kept only if it is legal, helps more pins than it harms and does not make the nets of the part much longer.  Pins of parts with 100
 pads or more count double.  At the end the rules of the constraints (near, edge, group, support) are measured on the written board; a part
-whose move broke one goes back.
+whose move broke one goes back.  No part comes to stand in the way out of a fine-pitch pin (`PIN_ESCAPE_BLOCKED` of `route-ready`).
 
 Runs on a placement without tracks and vias; set the first vias afterwards.  Parts that never move: locked ones, connectors, parts at the
 edge, holes, parts with drilled pads, more than 16 pads or a courtyard above `big_mm2`, and members of rigid groups.
