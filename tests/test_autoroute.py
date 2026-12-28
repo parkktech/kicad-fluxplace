@@ -2551,18 +2551,18 @@ def waist(net, kind, amps, neck, source, loads, more=()):
 
 
 SMALL = [f"PAD LOAD {i + 1} SUP1 1 0 0 {25 + i % 4} {4 + i // 4 * 2} {rect(25 + i % 4, 4 + i // 4 * 2, 0.5, 0.6)}" for i in range(12)]
-PIN = [f"PAD J1 1 SUP1 9 1 0 4 6 {rect(4, 6, 1.7, 1.7)}", f"PAD J1 2 GND 9 1 0 4 10 {rect(4, 10, 1.7, 1.7)}", f"PAD LOAD 13 GND 1 0 0 31 6 {rect(31, 6, 1, 1)}"]
+CONNECTOR = [f"PAD J1 1 SUP1 9 1 0 4 6 {rect(4, 6, 1.7, 1.7)}", f"PAD J1 2 GND 9 1 0 4 10 {rect(4, 10, 1.7, 1.7)}", f"PAD LOAD 13 GND 1 0 0 31 6 {rect(31, 6, 1, 1)}"]
 
 
 @needs_rust
 def test_a_supply_whose_load_has_many_small_pads_is_measured(tmp_path):
     """5 A from one drilled pin to twelve pads of 0.3 mm2 on one part: no pad of the load is large, all of them together are.  It was
     'not measured' and counted as clean, whatever the copper between them was."""
-    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, SMALL))
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, SMALL))
     assert "SUP1" in w, r["notes"]
     need, got, _, line = w["SUP1"]
     assert 0 < got < 3 < need and "J1" in line and "LOAD" in line and "SHORT" in line and r["width_short"] == 1 and r["width_unmeasured"] == 0, line
-    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 11, PIN, SMALL))
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 11, CONNECTOR, SMALL))
     assert w["SUP1"][1] >= w["SUP1"][0] - 0.05 and r["width_short"] == 0 and clean(r), w
 
 
@@ -2572,9 +2572,9 @@ def test_the_stated_ends_of_a_supply_are_the_ones_measured(tmp_path):
     current flows, with the current of that path."""
     cap = [f"PAD C1 1 SUP1 1 0 0 8 4 {rect(8, 4, 3, 3)}", f"PAD C1 2 GND 1 0 0 8 9 {rect(8, 9, 3, 3)}"]
     few = SMALL[:3]                                     # 0.9 mm2: too little to be taken for an end by itself
-    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, few, cap))
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, few, cap))
     assert "LOAD" not in w["SUP1"][3] and "SHORT" not in w["SUP1"][3], w
-    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, few, cap + ["ENDS SUP1 4 J1.1 LOAD"]))
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, few, cap + ["ENDS SUP1 4 J1.1 LOAD"]))
     assert "width SUP1 4.0 A" in w["SUP1"][3] and "from J1.1 to LOAD" in w["SUP1"][3] and "SHORT" in w["SUP1"][3], w
 
 
