@@ -63,6 +63,8 @@
   (0.5) around their pads, no longer with its whole courtyard. Mounting holes, stand-offs and footprints with a courtyard on both faces count whole as before.
 - Router: a supply that runs as tracks has a width for each layer, what its current needs in the copper there. The width of the thinnest copper inside was
   asked on every layer before, and where that had no room the track stayed thin. New log line `track widths by layer, as the current needs them: ...`.
+- Router: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper, and a weight that is not used is named in a `CHECK:` line with its reason.
+  The layers there may have the names the board shows, as in `[preroute]`.
 
 ## 0.37.1 - 2026-12-28
 

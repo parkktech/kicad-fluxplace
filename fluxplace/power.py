@@ -73,6 +73,27 @@ def _ceil05(x):
     return math.ceil(x / 0.05 - 1e-9) * 0.05
 
 
+def stated_oz(cons, names):
+    """The copper weights [[stackup.layers]] states for the copper layers `names` -> ({layer: oz}, [(name, why)] of every weight that is
+    not used).  A row that carries a weight and no type is copper."""
+    oz, unused = {}, []
+    for r in ((cons or {}).get("stackup") or {}).get("layers") or []:
+        if not isinstance(r, dict) or r.get("weight_oz") is None:
+            continue
+        n, kind = r.get("name"), str(r.get("type", "copper"))
+        try:
+            v = float(r["weight_oz"])
+        except (TypeError, ValueError):
+            v = 0.0
+        why = f"the type of the row is {kind}, not copper" if kind != "copper" else "the board has no copper layer of this name" if n not in names else \
+            "" if 0 < v < math.inf else "it is no weight"
+        if why:
+            unused.append((str(n), f"weight_oz = {r['weight_oz']} of {n} in [[stackup.layers]] is not used: {why}"))
+        else:
+            oz[n] = v
+    return oz, unused
+
+
 def _ozs(cons, layers):
     """-> (outer_oz, inner_oz, source)."""
     sl = [l for l in (((cons or {}).get("stackup") or {}).get("layers") or []) if isinstance(l, dict)

@@ -253,7 +253,11 @@ def rf_rules(board, cons, nets, outer, home):
 
 
 def own_layers(cons, std):
-    """The constraints with [preroute]'s layers by their standard names; they may be written with the names the board shows."""
+    """The constraints with the layers of [preroute] and [[stackup.layers]] by their standard names; they may be written with the names the board shows."""
+    rows = (cons.get("stackup") or {}).get("layers")
+    if isinstance(rows, list):
+        cons = dict(cons, stackup=dict(cons["stackup"], layers=[dict(r, name=std[r["name"]]) if isinstance(r, dict) and r.get("name") in std and
+                                                                r["name"] not in std.values() else r for r in rows]))
     pre = {k: [v if v in std.values() else std.get(v, v) for v in w] if isinstance(w, list) else w for k, w in (cons.get("preroute") or {}).items()}
     return dict(cons, preroute=pre) if pre else cons
 
@@ -310,8 +314,10 @@ def export(board, txt, cons, traces=None):
         planes = [n for n in names if n in pre["plane_layers"]]
     at = heights(board, names)
     oz = {n: round((b_ - a) / 0.035, 2) or 1 for n, (a, b_) in at.items()}           # the board's own stackup; the constraints' goes first
-    oz.update({r.get("name"): r["weight_oz"] for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper" and r.get("weight_oz")})
+    said, unused = PW.stated_oz(cons, names)
+    oz.update(said)
     table = layer_table(names, signal, planes, oz, at, "constraints" if pre.get("signal_layers") or pre.get("plane_layers") else "")
+    table[1].extend(why for _, why in unused)
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)

@@ -692,7 +692,18 @@ def test_the_copper_weight_comes_from_the_board_unless_the_constraints_say(tmp_p
     assert oz(cons()) == ["2.0", "0.5"]
     c = cons()
     c["stackup"] = {"layers": [{"name": "F.Cu", "type": "copper", "weight_oz": 3}, {"name": "B.Cu", "type": "copper"}]}
-    assert oz(c) == ["3", "0.5"]
+    assert [float(v) for v in oz(c)] == [3, 0.5]
+
+
+def test_a_copper_weight_needs_no_type_and_one_that_is_not_used_is_named(tmp_path):
+    """A stackup row with a weight and no type is copper.  A weight on a row of another type, or of a layer the board does not have, is named."""
+    b = crossing(tmp_path)
+    c = cons()
+    c["stackup"] = {"layers": [{"name": "F.Cu", "weight_oz": 3}, {"name": "B.Cu", "type": "core", "weight_oz": 2}, {"name": "In9.Cu", "type": "copper", "weight_oz": 4}]}
+    r, rows = lines(b, tmp_path, c, "LAYER")
+    assert [float(w[3]) for w in rows] == [3, 1]
+    said = [n for n in r["layer_notes"] if "is not used" in n]
+    assert len(said) == 2 and "of B.Cu" in said[0] and "core" in said[0] and "of In9.Cu" in said[1] and "no copper layer of this name" in said[1]
 
 
 def test_the_fewest_nets_are_given_up_for_the_conflicts():
