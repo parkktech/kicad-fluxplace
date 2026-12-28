@@ -224,7 +224,7 @@ fn nearby(e: &Eng, poly: &[P2], bb: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P
 // a start of its own per seed: 0 for seed 1, else a fixed value in 0..1 per unit
 fn jitter(seed: u32, i: usize) -> f32 { if seed < 2 { return 0. } let mut h = (i as u32 + 1).wrapping_mul(0x9E3779B1) ^ seed.wrapping_mul(0x85EBCA6B); h ^= h >> 15; h = h.wrapping_mul(0xC2B2AE35); h ^= h >> 13; (h % 1000) as f32 / 1000. }
 struct Eng { calm: usize, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
-    hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU64>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, land: Vec<Vec<u16>>, neck: Vec<Vec<u16>>, neck_cls: Vec<usize>, shared_neck: std::collections::HashSet<(usize,usize,u16)>, land0: Vec<Vec<u16>>, lower: Vec<usize>, least: Vec<f32>, thin: usize, turn: Option<Instant>, ahead: f32, far: f32, names: Vec<String>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>,
+    hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU64>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, dive: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u16>>, neck_cls: Vec<usize>, shared_neck: std::collections::HashSet<(usize,usize,u16)>, land0: Vec<Vec<u16>>, lower: Vec<usize>, least: Vec<f32>, thin: usize, turn: Option<Instant>, ahead: f32, far: f32, names: Vec<String>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>,
     /// the via sizes on the board (half via, half drill), the size each net takes, and per size the maps `sv`, `ov`, `oh` and the
     /// discs: `dtv[v][b]` a via of size v against a track of class b, `dvv[a][b]` and `dvh[a][b]` via against via and hole against hole
     vcl: Vec<(f32, f32, f32)>, nvk: Vec<usize>, dtv: Vec<Vec<Vec<(i32, i32)>>>, dvv: Vec<Vec<Vec<(i32, i32)>>>, dvh: Vec<Vec<Vec<(i32, i32)>>>,
@@ -277,7 +277,7 @@ impl Eng {
         let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1.max(v.2), p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32, f32), (f32, f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
         let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + a.2.max(b.2)).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
         Eng { calm: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
-            soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, land: vec![], neck: vec![], neck_cls: vec![], shared_neck: Default::default(), land0: vec![], lower: vec![], least: vec![], thin: 0, turn: None, kept: Default::default(), ahead: 1., far: f32::INFINITY, names: vec![], gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
+            soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, dive: 1., land: vec![], neck: vec![], neck_cls: vec![], shared_neck: Default::default(), land0: vec![], lower: vec![], least: vec![], thin: 0, turn: None, kept: Default::default(), ahead: 1., far: f32::INFINITY, names: vec![], gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
     }
     /// the via size of a net (the board's where nothing else is said)
     fn vk(&self, net: usize) -> usize { self.nvk.get(net).copied().unwrap_or(0) }
@@ -415,6 +415,17 @@ impl Eng {
         if !u.plane || self.far >= (self.nx + self.ny) as f32 { return all } let r = self.far as i32;
         [(b[0] - r).max(0), (b[1] - r).max(0), (b[2] + r).min(all[2]), (b[3] + r).min(all[3])]
     }
+    /// What the rest of the way costs at least, from each layer: along this layer, or down to another one, along there and up again. Out on
+    /// a dear layer the way past the pins looks short but is not: told only the distance, the search sees all the ground around the pin
+    /// before it takes the via that every good way begins with.
+    fn aims(&self, u: &Unit, on: u32, via: f32) -> Vec<Vec<(f32, [f32; 2], f32)>> {
+        let ends = |l: usize| if on >> l & 1 == 1 { 0. } else { via };
+        (0..self.nl).map(|l| { let mut w: Vec<(f32, [f32; 2], f32)> = vec![];
+            for j in 0..self.nl { if j != l && (on == u32::MAX || u.lay != 0 && u.lay >> j & 1 == 0) { continue }
+                let (d, base) = (self.dir[j], ends(j) + if j == l { 0. } else { via }); let one = (base, d, 0.7071 * (d[0] + d[1]));
+                if let Some(o) = w.iter_mut().find(|o| o.1 == d) { if base < o.0 { *o = one } } else { w.push(one) } }
+            w }).collect()
+    }
     /// `close`: only in the room beside the partner of the pair. `dear`: times the cost of a via; infinite = no via at all
     fn search(&self, t: &mut Thr, u: &Unit, dear: f32, close: bool) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
         let hard = self.hard || t.hard; let who = if self.kept[0].is_empty() { 0 } else { t.who };
@@ -426,10 +437,11 @@ impl Eng {
         loop {
             let goal = if u.plane { usize::MAX } else { match left.iter().enumerate().min_by_key(|(_, &k)| near[k]) { None => break, Some((i, _)) => left.swap_remove(i) } };
             t.next(); let cur = t.cur; let now = cur << 7; let began = t.pops; t.heap.clear(); let gb = if u.plane { [0; 4] } else { for &q in &u.terms[goal] { t.goal[q as usize] = cur } tb[goal] };
-            let h = |k: usize| -> f32 { if u.plane { return 0. } let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); let dx = (gb[0] - x).max(x - gb[2]).max(0) as f32; let dy = (gb[1] - y).max(y - gb[3]).max(0) as f32; (dx.max(dy) + 0.4142 * dx.min(dy)) * hs };
             // on a layer where the pin it looks for has no copper at least one via is still to come
-            let on = if u.plane || u.track_only || dear == f32::INFINITY { u32::MAX } else { u.terms[goal].iter().fold(0u32, |b, &q| b | 1 << (q as usize / n)) }; let more = dear * via;
-            let h = |m: usize| -> f32 { h(m % n) + if on >> (m / n) & 1 == 0 { more } else { 0. } };
+            let on = if u.plane || u.track_only || dear == f32::INFINITY { u32::MAX } else { u.terms[goal].iter().fold(0u32, |b, &q| b | 1 << (q as usize / n)) };
+            let aims = self.aims(u, on, dear * via * self.dive);
+            let h = |m: usize| -> f32 { if u.plane { return 0. } let k = m % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); let dx = (gb[0] - x).max(x - gb[2]).max(0) as f32; let dy = (gb[1] - y).max(y - gb[3]).max(0) as f32; let (a, both) = (dx.max(dy) - dx.min(dy), dx.min(dy)); let flat = (dx <= dy) as usize;
+                aims[m / n].iter().fold(f32::INFINITY, |b, w| b.min(w.0 + (w.1[flat] * a + w.2 * both) * hs)) };
             for &q in &tree { let q = q as usize; t.at[q] = Spot { g: 0., tag: now | START as u32 }; t.heap.push((std::cmp::Reverse((h(q) * 256.) as u32), q as u32)) }
             let mut end = usize::MAX; let win = self.window_of(u, tb[0]); let enough = t.pops.saturating_add(if u.plane || t.near || t.most == u64::MAX { t.most } else { self.look(t.most, near[goal]) });
             while let Some((std::cmp::Reverse(fq), q)) = t.heap.pop() { if t.pops > enough { break } if t.pops & 0xffff == 0xffff && t.end.map_or(false, |x| Instant::now() > x) { t.late = true; break }
@@ -1709,7 +1721,7 @@ fn main() {
             }
         }
     }
-    e.bend = opt("bend", 1.8) as f32; e.jog = opt("jog", 5.) as f32;
+    e.bend = opt("bend", 1.8) as f32; e.dive = opt("dive", 1.) as f32; e.jog = opt("jog", 5.) as f32;
     ruled_first(&mut e, &mut us, threads, iters, until);
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
     let share = planned(&q, &e, &mut us, &sl); e.pres += (LET - e.pres) * share;
