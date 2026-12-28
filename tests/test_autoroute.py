@@ -323,6 +323,9 @@ def test_a_window_in_the_mask_is_shut_for_the_tracks_and_vias_of_other_nets(tmp_
     b = rules(make(tmp_path, body, (24, 20), layers=2), track_width=0.2, clearance=0.2)
     _, rows = lines(b, tmp_path, cons(), "OPEN")
     assert sorted(w[1:3] for w in rows) == [["*", "1"], ["-", "1"], ["A", "1"]]
+    # a window that is cut again round the finished copper stands in nobody's way before
+    _, rows = lines(b, tmp_path, dict(cons(), thermal={"T": {"rect": [7, 14, 9, 17], "side": "F", "mask_open": True}}), "OPEN")
+    assert sorted(w[1:3] for w in rows) == [["-", "1"], ["A", "1"]]
     r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
 
@@ -1588,7 +1591,7 @@ def planned(tmp_path, monkeypatch, plan):
     parts = [("Q1", 6, 15, 4, 3, "VP"), ("Q2", 34, 15, 4, 3, "VP"), ("C2", 20, 3, 1, 0.8, "VA"), ("C3", 12, 26, 1, 0.8, "VA"),
              ("C4", 28, 3, 1, 0.8, "VB"), ("C5", 28, 26, 1, 0.8, "VB")]
     body = "".join(part(*p) for p in parts) + PG.fp("C1", 20, 15, [PG.pad("1", 0, 0, "VA", 1, 0.8)])
-    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True)
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True, carry=False)          # the stand-in solves no voltages
     c["power"]["VP"] = {"load_a": 9.0}
     return run(rules(make(tmp_path, body, (40, 30))), tmp_path, c)
 
@@ -2377,6 +2380,63 @@ def test_a_board_with_much_left_open_is_not_fitted_and_its_check_does_not_fill_a
 
 
 @needs_rust
+def test_a_pin_the_fixed_copper_shuts_in_is_said_and_a_movable_one_is_not(tmp_path):
+    """walled() asks what no router can make: a pin inside a ring of locked copper, not one inside a ring that is laid again."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    ring = [(4.2, 4.2), (5.8, 4.2), (5.8, 5.8), (4.2, 5.8), (4.2, 4.2)]
+    body = one("R1", 5, 5, "SIG") + one("R2", 12, 5, "SIG") + one("R3", 5, 4.2, "W") + one("R4", 12, 8, "W")
+    for lock in ("(locked yes) ", ""):
+        wall = "".join(f'(segment (start {a} {b}) (end {c} {d}) (width 0.2) {lock}(layer "{la}") (net "W"))\n'
+                       for (a, b), (c, d) in zip(ring, ring[1:]) for la in ("F.Cu", "B.Cu"))
+        b = make(tmp_path, body + wall, (16, 10), layers=2)
+        assert AR.walled(b, cons()) == ({"SIG"} if lock else set())
+        assert AR.walled(b, cons(), out=["SIG"]) == set()
+
+
+@needs_rust
+def test_an_rf_net_is_laid_at_its_very_width(tmp_path):
+    """0.178 mm for 50 ohm was laid as 0.2 mm, the next step of the width ladder, and no longer fitted between its neighbours."""
+    c = cons()
+    b = crossing(tmp_path)
+    txt, sol = str(tmp_path / "in.txt"), str(tmp_path / "out.sol")
+    AR.export(b, txt, c)
+    with open(txt) as f:
+        rows = [ln.split() for ln in f]
+    for w in rows:
+        if w[:2] == ["NET", "A"]:
+            w[3:] = ["0.2780", *w[4:9], "0", "0", "2", "3"]                              # at most 2 vias, on both layers
+    with open(txt, "w") as f:
+        f.write("\n".join(" ".join(w) for w in rows) + "\n")
+    AR.solve(txt, sol, AR.config(c))
+    with open(sol) as f:
+        assert {w[7] for w in map(str.split, f) if w[:2] == ["SEG", "A"]} == {"0.2780"}
+
+
+@needs_rust
+def test_twins_with_the_same_ends_do_not_take_the_same_way_for_ever(tmp_path):
+    """Twins at one corner settle within a few rounds. A guard only: the older engine passes it too. The fault (two nets on one way
+    for 70 mm, laid at the same moment round after round) was seen and measured on a crowded real board, see the ledger."""
+    one = lambda ref, x, y, net: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.3, 0.3)])                               # noqa: E731
+    body, wall = "", ""
+    for i in range(24):                                  # 24 lanes, in each two nets that both want the inner corner of one gap
+        y = 2 + 3.0 * i
+        body += "".join(one(f"{s}{i}{k}", x, y + 0.6 * k, f"N{i}{k}") for s, x in (("L", 3), ("R", 57)) for k in (0, 1))
+        wall += "".join(f'(segment (start 30 {y - 0.9:.2f}) (end 30 {y + 0.75:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n'
+                        f'(segment (start 3 {y - 0.9:.2f}) (end 57 {y - 0.9:.2f}) (width 0.2) (locked yes) (layer "{la}") (net "W"))\n' for la in ("F.Cu", "B.Cu"))
+    b = make(tmp_path, body + one("W1", 30, 1.1, "W") + one("W2", 40, 1.1, "W") + wall, (60, 76), layers=2)
+    r, _, _ = run(b, tmp_path, dict(cons(), flow={"autoroute": {"enable": True, "threads": 8, "seconds": 40}}))
+    assert r["status"] == "ran" and r["conflicts"] == 0 and r["rounds"] < 30
+
+
+def test_a_declared_pair_without_an_underscore_is_laid_as_a_pair(tmp_path):
+    """LINK_RXP / LINK_RXN under [pairs.LINK_] went to the engine as two nets of their own and came back with uneven legs."""
+    b = make(tmp_path, PG.two("R1", 3, 3, "LINK_RXP", "LINK_RXN") + PG.two("R2", 12, 3, "LINK_RXP", "LINK_RXN"), (16, 8), layers=2)
+    for c, mate in ((cons(), "-"), (dict(cons(), pairs={"LINK_": {"gap_mm": 0.25}}), "LINK_RXN")):
+        _, rows = lines(b, tmp_path, c, "NET")
+        assert next(w[6] for w in rows if w[1] == "LINK_RXP") == mate
+
+
+@needs_rust
 @needs_cli
 def test_tracks_keep_off_the_copper_ring_of_a_hole_that_is_not_plated(tmp_path):
     """A mounting hole of 1 mm in a copper ring of 5 mm: only the hole was known, and the straight way ran over the ring."""
@@ -2493,3 +2553,53 @@ def test_a_kept_via_place_can_be_worth_a_way_round(tmp_path):
         assert re.search(r"via places kept for \d+ pins, 0 have none", said), said
         return max(abs(float(t.split()[k]) - 9.5) for t in sol.splitlines() if t.startswith("SEG X ") for k in (4, 6))
     assert off() < 1 and off("guard=100") > 3
+
+
+@needs_rust
+@needs_cli
+def test_fourteen_shuffled_lanes_between_two_fine_rows_end_clean(tmp_path):
+    n, o = 14, list(range(14))
+    random.Random(1).shuffle(o)
+    rows = "".join(PG.fp(ref, x, 1.5, [PG.pad(str(i + 1), 0, i * 0.5, f"N{k}", 0.6, 0.25) for i, k in enumerate(nets)])
+                   for ref, x, nets in (("U1", 2, range(n)), ("U2", 10, o)))
+    r, out, _ = run(rules(make(tmp_path, rows, (12, 9.5), layers=2)), tmp_path, cons())
+    assert r["status"] == "ran" and violations(out) == ({}, 0)
+
+
+@needs_rust
+@needs_cli
+def test_the_number_of_starts_and_their_first_seed_can_be_set(tmp_path):
+    """One seed of the search ends clean, another goes round in circles: several run side by side and the best stays."""
+    b = rules(make(tmp_path, "".join(PG.two(f"R{i}", 5 + 3 * i, 5, f"N{i}", f"N{(i + 1) % 4}") for i in range(4)), (24, 16)))
+    said = []
+    c = cons()
+    c["flow"]["autoroute"].update(starts=3, seed=5)
+    r = AR.repair(b, str(tmp_path / "o.kicad_pcb"), c, str(tmp_path), log=said.append)
+    assert r["status"] == "ran" and r["seed"] in (5, 6, 7) and any(f"try {r['seed'] - 4} of 3 stays" in s for s in said), (r, said[-4:])
+    assert violations(str(tmp_path / "o.kicad_pcb"))[1] == 0
+
+
+@needs_rust
+@needs_cli
+def test_a_supply_fills_what_the_tracks_leave_free_of_a_layer(tmp_path):
+    """A 1.2 A supply was laid as a thin track and the inner signal layers stayed bare beside it."""
+    b = rules(make(tmp_path, "".join(PG.two(f"R{i}", 5 + 6 * i, 5 + 3 * i, "VCC", f"N{i}") + PG.two(f"C{i}", 5 + 6 * i, 14, f"N{i}", "VCC") for i in range(3)), (24, 18)))
+    c = cons(fill=[{"net": "VCC", "layers": ["B.Cu"], "rect": [1, 1, 23, 17]}])
+    r = AR.repair(b, str(tmp_path / "o.kicad_pcb"), c, str(tmp_path))
+    assert r["status"] == "ran"
+    z = [z for z in pcbnew.LoadBoard(str(tmp_path / "o.kicad_pcb")).Zones() if z.GetNetname() == "VCC"]
+    assert len(z) == 1 and z[0].GetFilledArea() / 1e12 > 100
+    with pytest.raises(ValueError, match="no such net"):
+        AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(fill=[{"net": "V9", "layers": ["B.Cu"]}]), str(tmp_path))
+
+
+@needs_rust
+@needs_cli
+def test_a_run_goes_on_from_what_an_earlier_one_reached(tmp_path):
+    """A run that ended with ten conflicts left threw its whole board away; the next one began with nothing."""
+    b = rules(make(tmp_path, "".join(PG.two(f"R{i}", 5 + 3 * i, 5, f"N{i}", f"N{(i + 1) % 4}") for i in range(4)), (24, 16)))
+    (tmp_path / "one").mkdir(); (tmp_path / "two").mkdir()                                                            # noqa: E702
+    assert AR.repair(b, str(tmp_path / "o.kicad_pcb"), cons(), str(tmp_path / "one"))["status"] == "ran"
+    r = AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(resume=str(tmp_path / "one" / "autoroute.sol")), str(tmp_path / "two"))
+    assert r["status"] == "ran" and any(re.match(r"state: (\d+) of \1 units as they lay", s) for s in r["notes"]), r["notes"]
+

@@ -1684,6 +1684,10 @@ def run(board, cons=None, spec=None, out=None, plan_only=False, only=None, log=l
     """plan (and with `out`, write) -> report dict: complete / total, per pair length, skew, vias, layers, reasons."""
     from . import routediag as RD, pairaudit as PA, routeconn as RC, constraints as C, routerules as RR
     cons = cons or {}
+    from . import pairgroups as PGR
+    if out and not plan_only and PGR.on(cons):
+        path = cs_args[cs_args.index("--constraints") + 1] if "--constraints" in (cs_args or []) else None
+        return dict(PGR.run(board, cons, out, path, only, log), board=board, out=out)
     P0, cons_plan = params(cons), cons
     if P0["budget_s"] > 0 and not P0["deadline"] and not plan_only and out and fallback:      # B11: one wall budget for plan + ladder; the main pass gets 60 %
         from . import pairfb as FB0
@@ -1785,6 +1789,9 @@ def laid_count(rep):
 
 
 def format_text(rep, top=None):
+    if rep.get("engine") == "native":
+        from . import pairgroups as PGR
+        return PGR.format_text(rep, top)
     out = [f"pairs: {rep['verdict']} - {rep['complete']}/{rep['total']} {'planned' if rep['plan_only'] else 'complete'}; "
            f"signal layers {' '.join(l[:-3] for l in rep['signal_layers'])}; {rep['secs']} s"
            + (f", negotiation {rep['negotiation']['passes']} pass(es) {rep['negotiation']['secs']} s on {rep['negotiation']['workers']} worker(s)" if rep.get("negotiation") else "")

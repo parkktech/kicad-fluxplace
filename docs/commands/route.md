@@ -325,3 +325,19 @@ It does not close every time; try another `seed`. A clean result is kept in the 
 same (a silkscreen edit does not cost it; delete `~/.cache/fluxplace/negotiate-*.sol` to search anew). Keys: head of `fluxplace/negotiate.py`.
 On a board that is still unrouted run it alone: `pipeline B --from close --to close` (all nets are laid together; the route stage before it
 would lay them one by one first).
+
+## The last steps of a clean route: supplies and closing
+
+With the engine on (`[flow.autoroute]`) a clean route goes on by itself (`raildrop.cure`, then `autoroute._close`):
+
+1. **Supplies** (`carry = false` switches it off). Every net of `[power]` with a source and declared loads is solved on all of its copper with
+   all loads drawing at once: areas and pads as sheet resistance, tracks, vias and holes as resistors (`fluxplace/raildrop.py`,
+   `native/spdsolve.rs`). A track that carries more than its width may at 20 C rise gets an area of its net on its own layer; a via that does
+   gets others beside it, in solder pads of the net only with `[fab] filled_vias = true`. KiCad fills, the net is solved again, up to four
+   rounds, while that gains. Signals and ground planes are not touched.
+2. **Closing** (`close = false` switches it off). Copper that connects nothing goes; the solder mask openings of `[thermal.NAME]` are cut again
+   round the tracks that are there now.
+
+The review judges a solved net by the same currents: `POWER_WIDTH` / `POWER_VIAS` FAIL only above the laminate's sourced limit (the target of
+20 C is a WARN), `POWER_SOLVED` says that all is within, and a `[[dcdrop]]` row reads the solved drop instead of one path. The way back through
+the ground, solder joints and the heating of the copper itself are not in it.

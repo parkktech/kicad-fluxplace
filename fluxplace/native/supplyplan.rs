@@ -23,7 +23,7 @@ const SINGLE_MM: f32 = 20.;    // a branch this narrow on one plane tries one pl
 const WEB_MM: f32 = 2.;        // how far round a via's hole the ground is followed to see that it stays joined
 const PAIR_MM: f32 = 1.;       // ground kept this far beside the tracks of a laid pair
 const RING_MM: f32 = 3.;       // ground kept whole along the board edge on a plane that gives area to a supply
-const SMALL_A: f32 = 0.3;      // a load below this is fed by the copper of the nearest larger one
+const SMALL_A: f32 = 0.3;      // a load below this is fed by the copper of the nearest larger one, and one the net's own track carries on any layer
 const MAIN_PAD: f32 = 1.2;     // mm2: pads from this size on make a part a terminal when no source or load is declared
 const RHO: f64 = 1.72e-5;      // ohm mm, copper at 20 C
 const MM_OZ: f32 = 0.035;
@@ -46,7 +46,7 @@ const BOARD_MM: f32 = 1.6;     // assumed for the length of a via barrel: the in
 #[derive(Default)]
 struct Pad { part: String, net: usize, mask: u32, hole: f32, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
-struct Net { name: String, kind: u8, cl: f32, gap: f32, amps: f32, mate: usize, pads: Vec<usize> }
+struct Net { name: String, kind: u8, w: f32, cl: f32, gap: f32, amps: f32, mate: usize, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 #[derive(Default)]
@@ -149,7 +149,7 @@ fn load(path: &str) -> Input {
             "INPAD" => q.in_pad = true,
             "OZ" => if let Some(y) = q.layers.iter_mut().find(|y| y.name == w[1]) { y.oz = f(w[2]) },
             "LOOP" => q.loops.push(poly(&w[1..])),
-            "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], cl: f(w[4]), gap: 0., amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
+            "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: w[2].as_bytes()[0], w: f(w[3]), cl: f(w[4]), gap: 0., amps: f(w[5]), mate: usize::MAX, pads: vec![] }) }
             "PAD" => {
                 let p = poly(&w[9..]);
                 let n = id.get(w[3]).copied().unwrap_or(usize::MAX);
@@ -539,7 +539,8 @@ fn job(q: &Input, net: usize, ref_oz: f32) -> Job {
         let rim: f32 = x.pads.iter().map(|&p| perimeter(&q.pads[p].poly)).sum();
         x.amps = a.unwrap_or(bound.min(amps_of(rim, q.layers[0].oz, false, q.rise)));
         x.own = *own;
-        if x.amps >= SMALL_A { j.terms.push(x) } else if x.amps > 0. { small.push(x) }
+        let track = need_mm(x.amps, (own.unwrap_or(0.), j.peak.1), ref_oz, true, q.rise) <= q.nets[net].w;       // the router's plain track to the area does it
+        if x.amps >= SMALL_A && !track { j.terms.push(x) } else if x.amps > 0. { small.push(x) }
     }
     if !j.terms.iter().any(|t| !t.src) && !small.is_empty() {
         let i = (0..small.len()).max_by(|&a, &b| small[a].amps.partial_cmp(&small[b].amps).unwrap().then(b.cmp(&a))).unwrap();
@@ -1891,7 +1892,7 @@ fn main() {
     let t0 = Instant::now();
     let q = load(&av[1]);
     let mut out = String::new();
-    let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= HEAVY_A).collect();
+    let heavy: Vec<usize> = (0..q.nets.len()).filter(|&i| q.nets[i].kind == b'P' && q.nets[i].amps.max(q.peaks.iter().filter(|p| p.0 == i).map(|p| p.1).fold(0., f32::max)) >= opt("heavy", HEAVY_A)).collect();
     let asked: std::collections::BTreeSet<usize> = heavy.iter().copied().chain(q.back.iter().filter(|k| k.2 > 0.).map(|k| k.0)).collect();
     if asked.is_empty() || q.loops.is_empty() || !q.layers.iter().any(|l| l.kind == b'P') {
         let why = if q.loops.is_empty() { "the board has no outline" } else { "the board has no plane layer" };

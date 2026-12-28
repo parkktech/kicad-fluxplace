@@ -264,6 +264,12 @@ class TestWorksheet(unittest.TestCase):
                       "Remove product No.", "Impedance control"):
             self.assertIn(field, self.md, "%s missing from the worksheet" % field)
 
+    def test_filled_vias_reach_the_order_form(self):
+        self.assertNotIn("filled with resin", self.md)
+        md = P.worksheet(dict(self.facts, filled_vias=7))
+        self.assertIn("**Yes: vias in pads filled with resin and capped**", md)
+        self.assertIn("BARE BOARD: vias in solder pads must be filled", md)
+
     def test_fine_pitch_board_asks_for_enig(self):
         self.assertIn("**Immersion gold (ENIG)**", self.md)
 
@@ -332,6 +338,22 @@ class TestUploadSlots(unittest.TestCase):
         ws = openpyxl.load_workbook(out).active
         self.assertEqual([c.value for c in ws[1]], ["Refs", "Qty", "MPN"])
         self.assertEqual(ws["C2"].value, "TLV320AIC3104IRHBR")
+
+    @unittest.skipUnless(HAVE_OPENPYXL, 'openpyxl not installed')
+    def test_parts_of_an_option_stay_out_of_the_order_bom(self):
+        import openpyxl
+        import tempfile
+        tmp, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for name, row in (("m.csv", "J9,1"), ("2-BOM.csv", "U5,1")):
+            with open(os.path.join(tmp, name), "w") as fh:
+                fh.write("Refs,Qty\n" + row + "\n")
+        made = P.option_parts([{"name": "modem", "parts": "m.csv"}], tmp, out)
+        self.assertTrue(os.path.exists(os.path.join(out, "OPTION-modem.csv")))
+        wb = openpyxl.load_workbook(P.to_xlsx(os.path.join(tmp, "2-BOM.csv"), os.path.join(out, "b.xlsx"), sheets=made))
+        self.assertEqual([ws.title for ws in wb], ["2-BOM", "ONLY WITH modem"])
+        self.assertEqual((wb.active["A2"].value, wb["ONLY WITH modem"]["A2"].value), ("U5", "J9"))
+        with self.assertRaises(SystemExit):
+            P.option_parts([{"name": "x", "parts": "none.csv"}], tmp, out)
 
     def test_worksheet_names_every_slot_and_its_accepted_formats(self):
         import tempfile

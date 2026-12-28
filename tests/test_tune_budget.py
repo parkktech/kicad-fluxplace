@@ -351,3 +351,22 @@ def test_tune_finish_nonzero_when_a_tuned_pair_got_worse(tmp_path):
     res = {"stopped": None, "pairs": [{"pair": "E_P/E_N", "status": "over", "skew": 1.2, "before": 0.9}]}
     assert len(cli.tune_worse(res)) == 1
     assert cli._tune_finish(SimpleNamespace(report=str(tmp_path / "r.json")), str(tmp_path / "o"), res, cli.tune_worse(res), "pair") == 1
+
+
+def test_declared_pairs_without_an_underscore_are_pairs():
+    """`tune --prefix` skipped a pair named ..TXP/..TXN in silence and reported success; only the [pairs.*] table names it."""
+    from fluxplace import autoroute as AR, graph as G
+    names = ["LINK_TXP", "LINK_TXN", "TEMP", "TEMN"]
+    assert G.diff_pairs(names) == {}
+    assert AR.declared_pairs(names, {"pairs": {"LINK_": {"skew_mm": 0.3}}}) == [("LINK_TXP", "LINK_TXN")]
+
+
+def test_tune_says_so_when_no_pair_matches_the_prefix(monkeypatch, capsys):
+    import argparse, cli
+    from fluxplace import kicad_io as IO
+    class B:
+        def GetTracks(self): return []
+    monkeypatch.setattr(IO, "load", lambda p: B())
+    a = argparse.Namespace(match=None, board="x", out=None, prefix=["NOPE"], constraints=None, budget=None)
+    assert cli.cmd_tune(a) == 2
+    assert "nothing tuned" in capsys.readouterr().out

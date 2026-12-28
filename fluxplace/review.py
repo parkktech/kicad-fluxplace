@@ -100,6 +100,7 @@ import re
 from . import bomopt as BO
 from . import modelpaths as MP
 from . import constraints as C
+from . import dealbreaker as DB
 from . import graph as G
 from . import si as SI
 from . import stackup as ST
@@ -2521,13 +2522,14 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     out += check_pads(facts)
     out += check_via_types(facts, cons)
     out += check_fab_capability(facts, cons)
+    out += DB.check_via_in_pad(facts, cons)
     out += check_acid_traps(facts, cons)
     out += check_slivers(facts, cons)
     out += check_models(facts, bundled=(stage == "deliver"))   # deliver bundles every model into the delivery's lib/3dmodels
     out += check_power(facts, cons)
-    from . import power as PWR
+    from . import power as PWR, raildrop as RD
     out += [_f(x['level'], x['code'], x['msg'], refs=x['refs'])
-            for x in PWR.check(facts, cons, PWR.dcdrop_status(bp, cons), board=bp)]
+            for x in RD.settle(PWR.check(facts, cons, PWR.dcdrop_status(bp, cons), board=bp), bp, cons)]
     out += check_spec_nets(facts, spec)
     out += check_magnetics(facts, spec, cons)
     out += check_part_entry(facts, spec, cons, partdata, ds_dir)
@@ -2551,12 +2553,24 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     from . import happy as HP                   # B15: kicad-happy EMC pre-compliance (opt-in by a [happy] table; warn-only unless promoted)
     out += HP.check_emc(facts, cons)
     order = {FAIL: 0, WARN: 1, INFO: 2}
+    out = _escaped(out, facts) if ((cons or {}).get("review") or {}).get("open_gate", True) else out
     out = [f for f in out if not _waived(f, waivers)]
+    from . import secondlook as SL               # what is a matter of degree is said, with what to watch for, and holds nothing back
+    out = SL.grade(out, cons)
     out = ai_waive(out, facts, cons, ds_dir)
     from . import fpcheck as FC
     out += FC.refused_waivers(waivers)
     out.sort(key=lambda f: (order[f["level"]], f["code"], f["msg"]))
     return out
+
+
+def _escaped(out, facts):
+    """Room for a way out of a pin is asked for while there is none: on a routed board without an open connection the codes that ask
+    for it are INFO."""
+    if not facts.get("net_tracks") or any(f["code"] in ("UNROUTED", "UNROUTED_SUMMARY") for f in out):
+        return out
+    return [dict(f, level=INFO, msg=f["msg"] + " (every connection is made: no longer asked)")
+            if f["level"] == FAIL and f["code"] in ("PIN_ESCAPE_BLOCKED", "PLACE_ESCAPE_UNRESERVED", "PAIR_ESCAPE_BLOCKED") else f for f in out]
 
 
 AI_WAIVE_MAX = 8                              # w94: FAIL findings the decider is asked about per review ([ai] waive_max)
@@ -2646,13 +2660,18 @@ def knowledge_lines(findings, cons=None, facts=None, per_code=3):
     return out
 
 
-def summarize(findings, log=print):
+def summarize(findings, log=print, cons=None):
     n = {FAIL: 0, WARN: 0, INFO: 0}
     inh = {FAIL: 0, WARN: 0, INFO: 0}
     for f in findings:
         old = f.get("baseline") == "inherited"
         (inh if old else n)[f["level"]] += 1
         log(f"  {f['level']:4s} {'INHERITED ' if old else ''}{f['code']:28s} {f['msg']}")
+    from . import secondlook as SL
+    for line in SL.section(findings):
+        log(line)
+    for line in DB.lines(findings, cons):
+        log(line)
     log(f"review: {n[FAIL]} FAIL, {n[WARN]} WARN, {n[INFO]} INFO")
     if any(f.get("baseline") for f in findings):
         log(f"review: vs baseline: {n[FAIL]} FAIL / {n[WARN]} WARN new; INHERITED (listed, not gating) "
@@ -3025,6 +3044,7 @@ def _facts_swig(board_path, mpn_map=None, plane_track_max_mm=200.0):
         "mpn_map_path": path,
         "dup_bare_pads": sorted(dup_bare),
         "vias": vias,
+        "via_in_pad": [{k: x for k, x in v.items() if k != "via"} for v in DB.vias_in_pads(board)],
         "via_type_counts": dict(via_type_counts),
         "track_geom": track_geom,
         "track_segs": track_segs,

@@ -556,3 +556,40 @@ def test_the_fit_goes_further_out_before_it_uses_the_own_outline(tmp_path):
     q = str(tmp_path / "o.kicad_pcb")
     SK.fix_board(p, q)
     assert _kicad(q) == 0
+
+
+def test_the_names_of_a_connectors_pins_stand_beside_them(tmp_path):
+    """`[silk.pins]`: one name per pin, off the pads, once however often the command runs; a wrong count is said."""
+    f = brd(tmp_path, part("J3", 20, 15, w=8.0) + part("R1", 20, 12, ref_at=(0, -1.5)))
+    cli = os.path.join(os.path.dirname(__file__), "..", "cli.py")
+    c = tmp_path / "c.toml"
+    c.write_text('[silk.pins]\nJ3 = ["BAT", "ACC"]\nR1 = ["A"]\n')
+    for src, out in ((f, tmp_path / "o1.kicad_pcb"), (tmp_path / "o1.kicad_pcb", tmp_path / "o2.kicad_pcb")):
+        r = subprocess.run([SK.PY, cli, "silk", str(src), "--constraints", str(c), "--fix", "--out", str(out)], capture_output=True, text=True)
+        assert "SILK_PIN_NAMES" in r.stdout and "R1: the names" in r.stdout, r.stdout + r.stderr[-600:]
+        sc, _, found = SK.run_check(str(out), None)
+        names = {t["text"] for t in sc["texts"] if t["kind"] == "board"}
+        assert names == {"BAT", "ACC"} and sum(t["kind"] == "board" for t in sc["texts"]) == 2
+        assert not [x for x in found if x["level"] == "FAIL"], found
+
+
+def test_a_connector_label_stands_nearest_to_its_own_connector(tmp_path):
+    """`[silk.labels]`: once however often it runs, off pads and parts, nearer to its own connector than to the neighbour; a wrong reference is said."""
+    f = brd(tmp_path, part("J1", 10, 15, w=5.0) + part("J2", 24, 15, w=5.0))
+    cli = os.path.join(os.path.dirname(__file__), "..", "cli.py")
+    c = tmp_path / "c.toml"
+    c.write_text('[silk.labels]\nJ1 = "COMM"\nJ2 = "RADIO"\nJ9 = "X"\n')
+    for src, out in ((f, tmp_path / "o1.kicad_pcb"), (tmp_path / "o1.kicad_pcb", tmp_path / "o2.kicad_pcb")):
+        r = subprocess.run([SK.PY, cli, "silk", str(src), "--constraints", str(c), "--fix", "--out", str(out)], capture_output=True, text=True)
+        assert "J9: the names" in r.stdout, r.stdout + r.stderr[-600:]
+        sc, _, found = SK.run_check(str(out), None)
+        at = {t["text"]: t["pos"] for t in sc["texts"] if t["kind"] == "board"}
+        assert set(at) == {"COMM", "RADIO"} and sum(t["kind"] == "board" for t in sc["texts"]) == 2
+        assert abs(at["COMM"][0] - 10) < abs(at["COMM"][0] - 24) and abs(at["RADIO"][0] - 24) < abs(at["RADIO"][0] - 10)
+        assert not [x for x in found if x["level"] == "FAIL"], found
+
+
+def test_a_connector_label_goes_where_a_person_put_it(tmp_path):
+    f, out = brd(tmp_path, part("J1", 10, 15, w=5.0)), str(tmp_path / "o.kicad_pcb")
+    assert SK.connector_labels(f, out, {"silk": {"labels": {"J1": {"text": "COMM", "at": [20.0, 8.0]}}}}) == []
+    assert [t["pos"] for t in SK.run_check(out, None)[0]["texts"] if t["text"] == "COMM"] == [pytest.approx([20.0, 8.0], abs=0.01)]

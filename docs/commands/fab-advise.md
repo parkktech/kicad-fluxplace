@@ -33,3 +33,11 @@ Power: `[power."NET"]` (`max_current_ma | load_a | current_a`, `max_v`, `pour`, 
 `peak_a` with `peak_s` is a short case (trip limit, start-up); `peak_rise_c` lets the copper of a supply get hotter in that case than
 `temp_rise_c` (default: the same). It holds for the supply plan and its measurement; returns on a ground do not use it.
 Review: `POWER_WIDTH`, `POWER_VIAS` (FAIL), `POWER_CURRENT_UNKNOWN` (WARN, lists rails with no current).
+
+**What each maker can and cannot do.** `fab-advise --rules [--layers 6] [--profiles a,b]` prints the published limits of the makers side
+by side with the strictest, then every other rule on file (`rules` in `fab_capabilities.json`): tolerances, filled vias, test, assembly,
+cost steps, and what a maker does not publish. Each carries its page and the day it was read.
+
+**Filled vias.** `[fab] filled_vias = true` says that vias in solder pads are ordered filled with resin and capped. Only then does
+`[flow.autoroute] via_in_pad = ["U1.C*"]` let the router put a via of the net into those pads; `route` marks each such via filled and
+capped on the board, and review lists them (`VIA_IN_PAD_ORDER`). Without it a via hole in a solder pad is a FAIL (`VIA_IN_PAD`).

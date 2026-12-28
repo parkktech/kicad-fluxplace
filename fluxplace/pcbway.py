@@ -28,6 +28,7 @@ import csv
 import datetime
 import json
 import os
+import shutil
 import re
 
 MIL = 0.0254                      # mm
@@ -172,6 +173,7 @@ def board_facts(path):
     """Geometry + design floors, straight off the .kicad_pcb (+ .kicad_pro rules)."""
     text = open(path, encoding="utf-8").read()
     f = {"board": os.path.basename(path)}
+    f["filled_vias"] = len(re.findall(r"\(filling yes\)", text))        # vias in solder pads, marked for resin fill and copper cap
 
     cu = set(re.findall(r'"((?:F|B|In\d+)\.Cu)"', text))
     f["layers"] = len(cu) or None
@@ -606,7 +608,9 @@ def worksheet(f, zip_name=None, extra_notes=()):
     A("| Edge connector | %s | No | |" % _opts(OPT_YESNO))
     A("| Surface finish | %s | **%s** — %s | |" % (_opts(OPT_FINISH), finish, finish_why))
     A("| Thickness of Immersion Gold | %s | 1U | |" % _opts(OPT_GOLD_THICKNESS))
-    A("| Via process | %s | Tenting vias — the gerbers already have the vias mask-covered | |" % _opts(OPT_VIA))
+    A("| Via process | %s | Tenting vias — the gerbers already have the vias mask-covered%s | |" % (_opts(OPT_VIA), " (all but those in solder pads: next line)" if f.get("filled_vias") else ""))
+    if f.get("filled_vias"):
+        A("| Vias in pads (Additional Options) | No / filled with resin and capped | **Yes: vias in pads filled with resin and capped** (IPC-4761 type VII) — %d vias stand in solder pads; open, they drain the solder from the joint | |" % f["filled_vias"])
     A("| Finished copper | %s | 1 oz outer | |" % _opts(OPT_COPPER))
     A("| Remove product No. | %s | %s — 'Yes' keeps the board clean; otherwise tell them a spot on the back silk | |"
       % (_opts(OPT_REMOVE_NO), CHOOSE))
@@ -788,6 +792,8 @@ def _assembly_note(f, extra_notes=()):
         bits.append("DO NOT POPULATE: %s — the lands exist by design and are "
                     "deliberately left off the centroid file."
                     % ", ".join(f["dnp_refs"]))
+    if f.get("filled_vias"):
+        bits.append("BARE BOARD: vias in solder pads must be filled with resin and copper-capped (IPC-4761 type VII); %d vias." % f["filled_vias"])
     bits.append("Do not substitute any part on land-pattern fit alone: several "
                 "packages here share an industry-standard land with vendor-specific "
                 "pinouts. If a part cannot be sourced, contact us and we will "
@@ -835,12 +841,27 @@ def _to_pdf(src, out_dir, log=print):
     return pdf if os.path.exists(pdf) else None
 
 
-def to_xlsx(csv_path, out_path, log=print):
+def option_parts(rows, base_dir, out_dir):
+    """[[deliver.option]] name + parts (csv beside the constraints): parts bought only when an option is built.
+    Each list is copied to OPTION-<name>.csv, kept out of the order's own BOM. -> [(sheet title, path)]"""
+    made = []
+    for r in rows:
+        src = os.path.join(base_dir, r["parts"])
+        if not os.path.isfile(src):
+            raise SystemExit("deliver: [[deliver.option]] %s: no file %s" % (r["name"], src))
+        dst = os.path.join(out_dir, "OPTION-%s.csv" % r["name"])
+        shutil.copy2(src, dst)
+        made.append(("ONLY WITH " + r["name"], dst))
+    return made
+
+
+def to_xlsx(csv_path, out_path, log=print, sheets=()):
     """A spreadsheet twin of a CSV upload. -> path or None.
 
     Belt and braces: PCBWay lists .csv as accepted for the BOM and centroid
     fields, but an upload widget that refuses one CSV will take the .xlsx, and
     finding that out at 11pm mid-order is not the moment to go looking.
+    `sheets`: (title, csv path) of further sheets, for parts that are NOT in this order.
     """
     try:
         import openpyxl
@@ -848,14 +869,16 @@ def to_xlsx(csv_path, out_path, log=print):
         return None
     try:
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = os.path.splitext(os.path.basename(csv_path))[0][:31]
-        for row in csv.reader(open(csv_path, encoding="utf-8")):
-            ws.append(row)
-        for col in ws.columns:
-            width = max((len(str(c.value or "")) for c in col[:60]), default=10)
-            ws.column_dimensions[col[0].column_letter].width = min(60, width + 2)
-        ws.freeze_panes = "A2"
+        for i, (title, path) in enumerate([(os.path.splitext(os.path.basename(csv_path))[0], csv_path), *sheets]):
+            ws = wb.create_sheet() if i else wb.active
+            ws.title = title[:31]
+            with open(path, encoding="utf-8") as fh:
+                for row in csv.reader(fh):
+                    ws.append(row)
+            for col in ws.columns:
+                width = max((len(str(c.value or "")) for c in col[:60]), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(60, width + 2)
+            ws.freeze_panes = "A2"
         wb.save(out_path)
         return out_path
     except Exception as e:

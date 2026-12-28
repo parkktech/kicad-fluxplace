@@ -153,12 +153,12 @@ def rebind_swapped(board_path, fp_name, models, log=print):
     if not models or not bad:
         return {"bound": None, "line": "3D model: resolves" if models else "3D model: the library footprint names none"}
     name = fp_name.split(":")[-1]
-    hit, lib = None, None
+    hit, lib, own = None, None, None
     for lib in MP.project_libs(bd):                     # every library up the tree: the source project's, not only the nearest
         src = find_sources(lib)
         row = ((json.load(open(src)).get("bindings") or {}).get(name)) if src else None
         if row and os.path.isfile(os.path.join(lib, row["file"])):
-            hit = os.path.join(lib, row["file"])
+            hit, own = os.path.join(lib, row["file"]), row
         files = [os.path.join(r, f) for r, _d, fs in os.walk(lib) for f in fs if f.lower().endswith((".step", ".stp", ".wrl"))]
         base = os.path.basename(bad[0][0]).lower()
         if not hit:
@@ -171,6 +171,8 @@ def rebind_swapped(board_path, fp_name, models, log=print):
     if not hit:
         return {"bound": None, "line": f"WARNING 3D model {bad[0][0]} does not resolve and the project library has no match: run `fluxplace ready` model start"}
     _p, off, sc, rot = bad[0]
+    if own:                                             # another maker's drawing has another origin: the seat written with the file is its own
+        off, sc, rot = (tuple(own.get(k, d)) for k, d in (("offset", off), ("scale", sc), ("rotate", rot)))
     bind_board(board_path, {name: (kiprjmod_path(hit, lib, bd), off, sc, rot)})
     return {"bound": hit, "line": f"3D model: {os.path.basename(bad[0][0])} unresolved -> project library {os.path.relpath(hit, lib)}"}
 

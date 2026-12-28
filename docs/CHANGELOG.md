@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `raildrop`: every supply with a source and declared loads is solved on all of its copper with all loads at once. After a clean route it gets the areas
+  and vias it lacks; the review and `[[dcdrop]]` judge by the solved currents (`docs/commands/route.md`).
+- `[flow.pairs] engine = "native"` lays the pairs group by group, keeps the best of several starts and keeps the pins beside them reachable.
+- `fluxplace jam show` / `jam try`: the places where a route is stuck, every way there in a form that can be drawn anew, kept only when better.
+- A route that ends unclean leaves `OUT.best.sol` and its state; `[flow.autoroute] resume = FILE` goes on from exactly that. New settings beside it:
+  `nice`, `starts`, `share_supply_layers`, `loosen`, `[[flow.autoroute.fill]]`, `via_in_pad = [pads]` with `[fab] filled_vias = true`.
+- `review` ends with the deal breakers in three groups (cannot be built, will not work as drawn, not shown yet) and grades matters of degree under
+  "Worth a second look"; the delivery text says the same.
+- `silk`: `[silk.pins]` and `[silk.labels]` name the pins of a connector and the connector; `[[deliver.option]]` lists the parts of an option apart.
+- `sync-nets` takes a pin off its net when the schematic no longer connects it; `tune` finds pairs named only in `[pairs.*]`; `versions accept` sees
+  other part numbers, values, 3D bodies and a moved reference; `sourcing` reads price steps from the packaging on hand; `seat` puts named parts at
+  exact positions on a routed board.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
 - The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The

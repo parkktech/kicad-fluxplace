@@ -725,6 +725,8 @@ def _verify_line(findings, fab_dir, baseline=None):
             c = Counter(lv(f) for f in findings)
             lines.append("REVIEW  fluxplace review: %d FAIL, %d WARN, %d INFO (review/REVIEW-*.json)"
                          % (c.get("FAIL", 0), c.get("WARN", 0), c.get("INFO", 0)))
+        from . import secondlook as SL
+        lines += SL.section(findings)
     drc = os.path.join(fab_dir, "drc.json")
     if os.path.isfile(drc):
         try:

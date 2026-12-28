@@ -114,9 +114,15 @@ def _money(v):
 
 
 def _breaks_dk(p):
-    """DigiKey v4 StandardPricing -> sorted [[break_qty, unit_price], ...]."""
-    out = []
-    for b in p.get("StandardPricing") or []:
+    """DigiKey v4 StandardPricing -> sorted [[break_qty, unit_price], ...].  A keyword search gives the price steps per packaging
+    (ProductVariations): the one on hand with the smallest minimum order counts; Digi-Reel (a fee) and marketplace offers do not."""
+    out, steps = [], p.get("StandardPricing")
+    if not steps:
+        own = [v for v in p.get("ProductVariations") or [] if v.get("StandardPricing") and not v.get("MarketPlace")
+               and "digi-reel" not in str((v.get("PackageType") or {}).get("Name", "")).lower()]
+        own.sort(key=lambda v: (not v.get("QuantityAvailableforPackageType"), v.get("MinimumOrderQuantity") or 1))
+        steps = own[0]["StandardPricing"] if own else []
+    for b in steps:
         q, u = b.get("BreakQuantity"), _money(b.get("UnitPrice"))
         if q and u is not None:
             out.append([int(q), u])

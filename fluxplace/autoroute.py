@@ -20,6 +20,17 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
+  [flow.autoroute] nice = 19                  how far the engine steps back for other work (0 = not at all): on a busy machine a start
+                                              at 19 gets no time and ends unfinished
+  [flow.autoroute] share_supply_layers = true      a layer the supply plan uses stays open to tracks round the plan's copper
+  [flow.autoroute] starts = 3                 so many searches side by side, each with a seed of its own; the best one is taken
+  [flow.autoroute] resume = "FILE.sol"        go on from what an earlier run reached; `route` leaves OUT.best.sol when it ends unclean
+  [flow.autoroute] via_in_pad = ["U1.C*"]     pads (REF.PAD) that may hold a via of their net, where no other way is left. The makers must fill
+                                              and cap them: only with [fab] filled_vias = true, and they are marked so on the board
+  [flow.autoroute] loosen = true              pairs an earlier stage laid lead the search but may move; the pair check judges them again
+  [[flow.autoroute.fill]] net / layers / rect / clearance_mm      a supply that fills what the tracks leave free of a signal layer
+  [flow.autoroute] supply_from_a = 1.5        a pour supply of this current or more is planned
+  [flow.autoroute] supply_cell_mm = 0.25      grid of the supply plan; a finer one reaches between the pins of small packages
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
@@ -40,6 +51,7 @@ them nothing changes.
 """
 import collections
 import concurrent.futures
+import fnmatch
 import hashlib
 import math
 import os
@@ -134,10 +146,13 @@ def _poly(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
 
-def _windows(pcbnew, b, ids, drawn, name, ring, least):
+def _windows(pcbnew, b, ids, drawn, name, ring, least, cons=None):
     """OPEN rows: the windows in the solder mask. KiCad refuses copper of two nets bare in one window, so a window is shut for
     every net but the one of its pad; a window without copper of its own (a drawn one, a pad on the mask only) has `*` and takes
-    the net of what lies under it. A pad's window that reaches no further than the smallest clearance needs no row."""
+    the net of what lies under it. A pad's window that reaches no further than the smallest clearance needs no row.
+    A window that `[thermal.NAME] mask_open` makes again round the finished copper (thermal.recut) shuts nothing."""
+    from . import thermal as TH
+    later = [sp for sp in TH.blocks(cons or {}, pre=False) if sp["mask"]]
     rows, more = [], pcbnew.ToMM(b.GetDesignSettings().m_SolderMaskToCopperClearance)
     sides = [(pcbnew.F_Mask, 0), (pcbnew.B_Mask, len(ids) - 1)]
     for f in b.GetFootprints():
@@ -156,6 +171,8 @@ def _windows(pcbnew, b, ids, drawn, name, ring, least):
     for d, f, _ in drawn:
         for m, i in sides:
             if isinstance(d, pcbnew.ZONE) or not d.IsOnLayer(m) or f is not None and f.AllowSolderMaskBridges():
+                continue
+            if f is None and any(TH._covered(pcbnew, d, sp) for sp in later):
                 continue
             ps = pcbnew.SHAPE_POLY_SET()
             d.TransformShapeToPolygon(ps, m, pcbnew.FromMM(more), pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
@@ -278,6 +295,29 @@ def layer_table(names, signal, planes, oz, at, by):
     return rows, notes
 
 
+UNEVEN_MOST = 10.0                      # mm, also where the limit allows more
+PS_PER_MM = 7.0                          # a slow inner layer: a limit in ps is never taken for too much length
+
+
+def _uneven_mm(cons, net):
+    """How much the legs of a pair may differ in length on the board (mm), a tenth below its hard limit; None without one."""
+    from . import constraints as C, pairaudit as PA
+    ps = PA.ps_budget(cons, net)
+    try:
+        most = ps[1] / PS_PER_MM if ps else C.skew_max_source(cons or {}, net)[0]
+    except ValueError:
+        return None
+    return None if most is None else min(UNEVEN_MOST, 0.9 * most)
+
+
+def declared_pairs(names, cons):
+    """[(P net, N net)] of the nets under a `[pairs.PREFIX]` table whose names differ in the last P / N only."""
+    from . import constraints as C
+    pre, no = tuple(k for k, v in (cons.get("pairs") or {}).items() if isinstance(v, dict)), C.not_pairs(cons)
+    return [(n, n[:-1] + "N") for n in sorted(names) if n and pre and n.startswith(pre) and n[-1] == "P" and n[:-1] + "N" in names
+            and not {n, n[:-1] + "N"} & set(no)]
+
+
 def export(board, txt, cons, traces=None):
     """Write the engine's input for `board` (read only). -> counts, or {"refuse": why}.  `traces`: planned ways to start from,
     [(net, width mm, [(layer, x mm, y mm), ...]), ...] in the board's own coordinates."""
@@ -287,7 +327,7 @@ def export(board, txt, cons, traces=None):
     ids = list(b.GetEnabledLayers().CuStack())
     names = [str(b.GetStandardLayerName(i)) for i in ids]              # as the file has them: the designer may have given a layer another name
     cons = own_layers(cons, {str(b.GetLayerName(i)): str(b.GetStandardLayerName(i)) for i in ids})
-    from . import constraints as C, graph as G, lockpolicy as LP, power as PW, preroute as PR, returnpath as RP, routediag as RD
+    from . import constraints as C, dealbreaker as DB, graph as G, lockpolicy as LP, power as PW, preroute as PR, returnpath as RP, routediag as RD
     signal, planes = PR.layer_split(RD.load(board), cons)
     pre = cons.get("preroute") or {}
     if isinstance(pre.get("plane_layers"), list):                    # a layer in neither list carries nothing of ours
@@ -343,6 +383,9 @@ def export(board, txt, cons, traces=None):
     pairs = {}
     for a, c in G.diff_pairs(sorted(n for n in count if n and size(n) > 1 and n not in fixed), exclude=C.not_pairs(cons)).items():
         pairs[a], pairs[c] = c, a
+    for a, c in declared_pairs(count, cons):                          # "RXP" / "RXN": no name rule finds them, the constraints say it
+        if not {a, c} & (set(pairs) | fixed) and min(size(a), size(c)) > 1:
+            pairs[a], pairs[c] = c, a
     for a in nets_plus(count, fixed, rails, C.not_pairs(cons)):       # X+ / X- as KiCad pairs them
         pairs[a], pairs[a[:-1] + "-"] = a[:-1] + "-", a
     nets = sorted(n for n in count if n and n not in fixed)
@@ -392,14 +435,16 @@ def export(board, txt, cons, traces=None):
                 tol = group["tol"] if group.get("unit") == "mm" and group.get("target") is None and not group.get("reference") else None
                 head = (f"tol={float(tol):.3f} " if tol else "") + f"via={mm(ds.GetBoardThickness()):.4f} " + zs
                 lines.append("MATCH " + head + " ".join(word[n] for n in members))
-    # a pair with a skew limit is a matched group of two: the engine lengthens the shorter member itself
-    for prefix, pc in sorted((cons.get("pairs") or {}).items()):
-        skew = pc.get("skew_mm") if isinstance(pc, dict) else None
+    # a pair with a skew limit (in mm or ps, its own or its interface's) is a matched group of two: the engine lengthens the shorter member itself
+    for n in sorted(n for n in pairs if n < pairs[n] and n in word and pairs[n] in word):
+        own = next((float(pc["skew_mm"]) for k, pc in sorted((cons.get("pairs") or {}).items()) if n.startswith(k) and isinstance(pc, dict) and pc.get("skew_mm")), None)
+        skew = own or _uneven_mm(cons, n)
         if skew:
-            for n in sorted(pairs):
-                if n.startswith(prefix) and n < pairs[n] and n in word and pairs[n] in word:
-                    lines.append(f"MATCH tol={float(skew):.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
+            lines.append(f"MATCH tol={skew:.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     big_min, first = 2 * vd, len(lines)
+    inpad = (((cons or {}).get("flow") or {}).get("autoroute") or {}).get("via_in_pad") or []
+    if inpad and not DB.filled(cons):
+        raise ValueError("[flow.autoroute] via_in_pad needs [fab] filled_vias = true: a hole in a solder pad has to be filled and capped by the maker")
     for f, p in pads:
         ps, rows = pcbnew.SHAPE_POLY_SET(), []
         hole = [mm(v) for v in (p.GetDrillSize().x, p.GetDrillSize().y)]
@@ -421,6 +466,7 @@ def export(board, txt, cons, traces=None):
         turn = math.radians(p.GetOrientation().AsDegrees() + (0 if hole[0] >= hole[1] else 90))      # an oval hole: its width and which way it lies
         oval = f":{min(hole):.3f}:{math.cos(turn):.4f}:{-math.sin(turn):.4f}" if max(hole) - min(hole) > 0.001 else ""
         big = not max(hole) and f.GetPadCount() >= 5 and min(p.GetSize(ids[0] if mask & 1 else ids[-1])) >= big_min
+        big |= not max(hole) and any(fnmatch.fnmatch(f"{f.GetReference()}.{p.GetNumber()}", q) for q in inpad)
         lines.append(f"PAD {f.GetReference().replace(' ', '_') or '?'} {(p.GetNumber() or '_').replace(' ', '_')} {name(p.GetNetname())} {mask} "
                      f"{max(hole):.3f}{oval} {int(big)} {mm(p.GetPosition().x):.4f} {mm(p.GetPosition().y):.4f} " + _poly(pts) + _spoke(pcbnew, f, p, npth))
     for z in list(b.Zones()) + [z for f in b.GetFootprints() for z in f.Zones()]:
@@ -461,7 +507,7 @@ def export(board, txt, cons, traces=None):
                     lines.append(f"PAD @copper _ {name(n or net)} {1 << i} 0 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(o))
                 if any(n for n, _ in parts):                         # for KiCad's hole check the bar has no net: no drill beside it
                     lines.append("NOHOLE " + _poly(ring(ps.Outline(k))))
-    lines += _windows(pcbnew, b, ids, drawn, name, ring, least)
+    lines += _windows(pcbnew, b, ids, drawn, name, ring, least, cons)
     # the same board gives the same input: KiCad hands out parts, tracks and shapes in an order that a mere save can change, and
     # the engine's result follows the order of its rows
     lines[first:] = sorted(lines[first:])
@@ -580,20 +626,21 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
         large = sum(ln.startswith("PAD ") and ln[4] != "@" for ln in f) >= LARGE
     if large:
         cfg = dict(cfg, threads=cfg.get("threads") or cpus)
-    n = 1 if cfg.get("seed") or large else min(TRIES, cpus)
+    n = int(cfg.get("starts") or 0) or (1 if cfg.get("seed") or large else min(TRIES, cpus))
+    first = int(cfg.get("seed") or 1)
     if n == 1:
         best = _run(exe, txt, sol, cfg, budget_s, log)
     else:
         with concurrent.futures.ThreadPoolExecutor(n) as ex:               # the first one is the one that is heard
-            runs = [ex.submit(_run, exe, txt, f"{sol}.{i}", dict(cfg, seed=i + 1), budget_s, None if i else log) for i in range(n)]
+            runs = [ex.submit(_run, exe, txt, f"{sol}.{i}", dict(cfg, seed=first + i), budget_s, None if i else log) for i in range(n)]
             runs = [f.result() for f in runs]
         costs = [(bad(x), effort(measure(_rows(f"{sol}.{i}")))) for i, x in enumerate(runs)]
         i = costs.index(min(costs))
-        best = dict(runs[i], seed=i + 1, tries=[round(c, 1) for _, c in costs])
+        best = dict(runs[i], seed=first + i, tries=[round(c, 1) for _, c in costs])
         _take(f"{sol}.{i}", sol)
         if log:
             log(f"autoroute: try {i + 1} of {n} stays: " + ", ".join(f"{c:.0f} mm" + (f" and {b[0]:.0f} faults" if b[0] else "") for b, c in costs))
-        cfg = dict(cfg, seed=i + 1)
+        cfg = dict(cfg, seed=first + i)
     left = (budget_s or 1e9) - best["time"]
     with open(txt) as f:
         rule, rest = f.read().split("\n", 1)
@@ -613,14 +660,39 @@ def solve(txt, sol, cfg, budget_s=None, log=None):
 
 def _take(a, b):
     """A solution and the full report beside it take the place of another."""
-    for end in ("", ".report.txt"):
+    for end in ("", ".report.txt", ".state"):
         if os.path.exists(a + end):
             os.replace(a + end, b + end)
 
 
+def walled(board, cons, out=(), work=None):
+    """The connections the FIXED copper of `board` (locked tracks and vias, pads, keep-outs) leaves no way at all, however the rest
+    is laid: what no router can make -> {"NET" or "NET REF.PIN"}.  The nets `out` are not asked."""
+    import tempfile
+    exe = binary()
+    with tempfile.TemporaryDirectory(prefix="walled-", dir=work) as wd:
+        txt = os.path.join(wd, "in.txt")
+        r = export(board, txt, cons)
+        if r.get("refuse") or not exe:
+            return set()
+        off = {r["word"].get(n, n) for n in out}
+        with open(txt) as f:
+            rows = [ln.split() for ln in f if ln.strip()]
+        for w in rows:
+            if w[0] == "NET" and w[1] in off:
+                w[2] = "F"
+        with open(txt, "w") as f:
+            f.write("\n".join(" ".join(w) for w in rows) + "\n")
+        s = _run(exe, txt, os.path.join(wd, "out.sol"), dict(config(cons), probe=1, iters=8), 60, None)
+    real = {w: n for n, w in r["word"].items()}
+    found = [ln.split()[1:3] for ln in s["notes"] if ln.startswith("sealed ")]
+    return {real.get(n, n) if at == n else f"{real.get(n, n)} {at}" for n, at in found}
+
+
 def _run(exe, txt, sol, cfg, budget_s, log):
-    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places")), ("trade", int(bool(cfg.get("trade_open_nets"))) or None)) if v is not None]
-    p = subprocess.Popen(["nice", "-n", "19", exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
+    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places")), ("trade", int(bool(cfg.get("trade_open_nets"))) or None),
+                                    ("probe", cfg.get("probe") or None), ("resume", int(bool(cfg.get("resume"))) or None)) if v is not None]
+    p = subprocess.Popen(["nice", "-n", str(int(cfg.get("nice", 19))), exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
@@ -633,7 +705,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
             refused = ln.strip()
         if w and w[0] == "units":
             units = int(w[1])
-        if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned") or w[0] == "check" and "/" in w):
+        if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned", "state:", "jam") or w[0] == "check" and "/" in w):
             notes.append(ln.strip())
         if w and w[0] == "result":
             res = {k: float(v) for k, v in re.findall(r"([a-z_]+) (-?[0-9.]+)", ln[7:])}
@@ -746,7 +818,102 @@ def ways(board):
     return sorted(rows)
 
 
-def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None):
+def _seat(b, tracks):
+    """A track that ends on the rim of a pad is led on until its whole end lies in the pad, and one that ends in a via beside the
+    centre is led to the centre: all of it copper that lies in the pad or the via already.  KiCad does not count every end on a rim
+    as joined.  -> how many ends"""
+    import pcbnew
+    mm, cell, on = pcbnew.ToMM, lambda q: (int(pcbnew.ToMM(q.x)), int(pcbnew.ToMM(q.y))), collections.defaultdict(list)
+    for p in b.GetPads():
+        if p.GetNetname() and not p.HasHole():
+            bb = p.GetBoundingBox()
+            for x in range(int(mm(bb.GetLeft())) - 1, int(mm(bb.GetRight())) + 2):
+                for y in range(int(mm(bb.GetTop())) - 1, int(mm(bb.GetBottom())) + 2):
+                    on[x, y].append(p)
+    vias, n = collections.defaultdict(list), 0
+    for v in b.GetTracks():
+        if v.GetClass() == "PCB_VIA":
+            vias[cell(v.GetPosition())].append(v)
+
+    def lead(t, a, c):
+        s = pcbnew.PCB_TRACK(b)
+        s.SetStart(a); s.SetEnd(c); s.SetWidth(t.GetWidth()); s.SetLayer(t.GetLayer()); s.SetNet(t.GetNet())      # noqa: E702
+        b.Add(s)
+    done, far = set(), collections.defaultdict(list)                   # far: where the tracks that meet at a point lead to
+    for t in tracks:
+        for e, o in ((t.GetStart(), t.GetEnd()), (t.GetEnd(), t.GetStart())):
+            far[e.x, e.y, t.GetLayer(), t.GetNetCode()].append(o)
+    for t in tracks:
+        for e in (t.GetStart(), t.GetEnd()):
+            key = (e.x, e.y, t.GetLayer(), t.GetNetCode())
+            if key in done:
+                continue
+            done.add(key)
+            cx, cy = cell(e)
+            near = [v for x in (-1, 0, 1) for y in (-1, 0, 1) for v in vias.get((cx + x, cy + y), ()) if v.GetNetCode() == t.GetNetCode()]
+            near = [v for v in near if (v.GetPosition() - e).EuclideanNorm() < v.GetWidth(t.GetLayer()) / 2]
+            if near:
+                if all(v.GetPosition() not in (e, *far[key]) for v in near) and t.GetWidth() <= near[0].GetWidth(t.GetLayer()):
+                    lead(t, e, near[0].GetPosition())
+                    n += 1
+                continue
+            for p in on.get((cx, cy), ()):
+                if p.GetNetCode() != t.GetNetCode() or not p.IsOnLayer(t.GetLayer()):
+                    continue
+                shape = p.GetEffectiveShape(t.GetLayer())              # what KiCad joins by; a ring drawn as a polygon is not its whole area
+                joined = lambda q: p.HitTest(q) and shape.Collide(q, t.GetWidth() // 2)                                       # noqa: E731, B023
+                if any(joined(o) for o in (e, *far[key])):
+                    break
+                if not p.HitTest(e, t.GetWidth() // 2):
+                    continue
+                s = pcbnew.SHAPE_POLY_SET()
+                p.TransformShapeToPolygon(s, t.GetLayer(), 0, pcbnew.FromMM(0.005), pcbnew.ERROR_INSIDE)
+                for k in range(1, 13):                                 # as little deeper as makes it count
+                    d = pcbnew.SHAPE_POLY_SET(s)
+                    d.Deflate(k * t.GetWidth() // 6, pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, pcbnew.FromMM(0.005))
+                    if not d.OutlineCount():
+                        break
+                    q = min((d.Outline(i).NearestPoint(e, False) for i in range(d.OutlineCount())), key=lambda q: (q - e).EuclideanNorm())
+                    q = pcbnew.VECTOR2I(q.x, q.y)
+                    if joined(q):
+                        lead(t, e, q)
+                        n += 1
+                        break
+                break
+    return n
+
+
+def _scraps(b):
+    """A piece of an area that touches one pad of its net and nothing else joins nothing, and KiCad may count it as open: the area is
+    kept out of that pad on that layer (the pad has its tracks).  -> how many"""
+    import pcbnew
+    n, pads = 0, [p for p in b.GetPads() if p.GetNetname() and not p.HasHole()]
+    for z in [z for z in b.Zones() if not z.GetIsRuleArea() and z.GetNetname()]:
+        for layer in z.GetLayerSet().CuStack():
+            f = z.GetFilledPolysList(layer)
+            for i in range(f.OutlineCount()):
+                o = f.Outline(i)
+                box = o.BBox()
+                if o.Area() > pcbnew.FromMM(1.5) ** 2 or any(q.GetNetCode() == z.GetNetCode() and q.IsOnLayer(layer) and box.Contains(e) and f.Contains(e, i)
+                                                             for q in b.GetTracks() for e in (q.GetStart(), q.GetEnd())):
+                    continue
+                for p in pads:
+                    if (p.GetNetCode() == z.GetNetCode() and p.IsOnLayer(layer) and p.GetBoundingBox().Intersects(box)
+                            and any(p.HitTest(o.CPoint(k)) for k in range(o.PointCount()))):
+                        a = pcbnew.ZONE(b)
+                        a.SetLayer(layer); a.SetIsRuleArea(True); a.SetZoneName(NOFILL); a.SetDoNotAllowZoneFills(True)      # noqa: E702
+                        for allow in (a.SetDoNotAllowTracks, a.SetDoNotAllowVias, a.SetDoNotAllowPads, a.SetDoNotAllowFootprints):
+                            allow(False)
+                        s = pcbnew.SHAPE_POLY_SET()
+                        p.TransformShapeToPolygon(s, layer, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+                        a.Outline().Append(s)
+                        b.Add(a)
+                        n += 1
+                        break
+    return n
+
+
+def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None, filled=False):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out.  areas: nets whose areas on signal
     layers stay as they are drawn and are filled again round the new tracks, which join these nets without them. The vias that only stitch
@@ -765,7 +932,7 @@ def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None):
     for z in [z for z in b.Zones() if not z.GetIsRuleArea() or z.GetZoneName() == NOFILL]:
         if not (z.IsTeardropArea() and _stays(b, z, keep)) and (z.GetNetname() not in areas or z.IsTeardropArea()):
             b.Delete(z)
-    n = {"tracks": 0, "vias": 0, "areas": 0}
+    n, laid = {"tracks": 0, "vias": 0, "areas": 0}, []
     with open(sol) as f:
         rows = [ln.split() for ln in f if ln.strip()]
     for w in rows:
@@ -818,6 +985,12 @@ def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None):
     b.Save(out)
     done("tracks, vias and areas put on the board, which is written; its areas are not filled yet")
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    n["seated"] = _seat(b, laid)
+    if _scraps(b):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    if filled:
+        from . import dealbreaker as DB
+        n["filled"] = DB.mark_filled(b)
     b.Save(out)
     done("areas filled")
     return n
@@ -834,10 +1007,22 @@ def _supplies(base, txt, cons, work, log):
     except ImportError:
         return {"refuse": "[flow.autoroute] supplies = true, but this FluxPlace has no supply planner (fluxplace/supplyplan.py): "
                           "nothing was laid; switch the option off to lay the supplies without a plan"}
-    return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log)
+    return SP.fit(txt, base, cons, work, os.path.join(work, "supplies.kicad_pcb"), log,
+                  **({"cell": float(config(cons)["supply_cell_mm"])} if config(cons).get("supply_cell_mm") else {}))
 
 
-def _supply_input(txt, plan):
+def _capped(txt, caps):
+    """The most vias of a net, written into its NET row; a net that has a limit already keeps it."""
+    with open(txt) as f:
+        rows = [ln.split() for ln in f if ln.strip()]
+    for w in rows:
+        if w[0] == "NET" and w[1] in caps and len(w) < 12:
+            w[9:] = ["0", "0", str(caps[w[1]]), "0"]
+    with open(txt, "w") as f:
+        f.write("\n".join(" ".join(w) for w in rows) + "\n")
+
+
+def _supply_input(txt, plan, share=False):
     """Put the plan into the engine's input `txt` as rows it knows.  The plan's copper is fixed copper of its net, as a locked track
     is (`PAD @supply`): every other net keeps its clearance to it, pads of the net that touch it are joined.  A supply the plan
     laid is a net of tracks without a current from here on: the plan's copper carries the current, the pads it left get a
@@ -851,6 +1036,10 @@ def _supply_input(txt, plan):
         if w[0] == "NET" and w[1] in laid:
             w[2], w[5] = "S", "0"
     layers = [w[1] for w in rows if w[0] == "LAYER"]
+    if share:                                                          # a supply layer is open to tracks round the plan's copper
+        for w in rows:
+            if w[0] == "LAYER" and w[2] == "P" and plan["roles"].get(w[1], "G") not in ("G", "R"):
+                w[2] = "S"
     lines = [" ".join(w) for w in rows]
     box = lambda x0, y0, x1, y1: _poly([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])                   # noqa: E731
     for net, layer, x0, y0, x1, y1 in SP.rects(plan):
@@ -863,6 +1052,36 @@ def _supply_input(txt, plan):
         f.write("\n".join(lines) + "\n")
 
 
+def _fill_output(txt, sol, cons, word):
+    """`[[flow.autoroute.fill]] net = "+3V3", layers = ["In3.Cu"]`: what the tracks leave free of a layer is filled with this supply,
+    so every via of it that goes through the layer joins it.  With `rect = [x0, y0, x1, y1]` (mm) only there, over a fill of the
+    whole layer; `clearance_mm` (0.25) keeps it off the pairs, whose impedance it would lower.  Below the ground's and the supply
+    plan's areas on the same layer."""
+    fills = config(cons).get("fill") or []
+    if not fills:
+        return
+    with open(txt) as f:
+        rows = [ln.split() for ln in f if ln.startswith(("LOOP ", "LAYER "))]
+    edge = next(w[2:] for w in rows if w[0] == "LOOP")
+    layers = [w[1] for w in rows if w[0] == "LAYER"]
+    lines = []
+    for i, c in enumerate(sorted(fills, key=lambda c: "rect" in c)):
+        if c["net"] not in word or set(c["layers"]) - set(layers):
+            raise ValueError(f"[[flow.autoroute.fill]] {c['net']} on {c['layers']}: the board has no such net or layer")
+        ring = edge
+        if "rect" in c:
+            x0, y0, x1, y1 = (f"{float(v):.4f}" for v in c["rect"])
+            ring = [x0, y0, x1, y0, x1, y1, x0, y1]
+        lines += [f"ZONE {word[c['net']]} {la} {i} {float(c.get('clearance_mm', 0.25)):g} 0 {len(ring) // 2} {' '.join(ring)}" for la in c["layers"]]
+    with open(sol) as f:
+        old = [ln.split() for ln in f if ln.strip()]
+    for w in old:                                                      # what the engine laid stays above
+        if w[0] == "ZONE":
+            w[3] = str(int(w[3]) + len(fills))
+    with open(sol, "w") as f:
+        f.write("\n".join([" ".join(w) for w in old] + lines) + "\n")
+
+
 def _supply_output(txt, sol, plan):
     """Put the plan into the engine's solution `sol`: its areas, filled before every area of the engine and joined solid to the
     pads, and its vias."""
@@ -872,7 +1091,7 @@ def _supply_output(txt, sol, plan):
     rule = next(w for w in rows if w[0] == "RULE")
     clear = {w[1]: w[4] for w in rows if w[0] == "NET"}
     with open(sol) as f:
-        top = sum(ln.startswith("ZONE ") for ln in f) + 1
+        top = max((int(ln.split()[3]) for ln in f if ln.startswith("ZONE ")), default=0) + 1
     rank = SP.ranks(plan["areas"])
     lines = [f"ZONE {net} {layer} {top + rank[i]} {clear[net]} 1 {_poly(pts)}" for i, (net, layer, pts) in enumerate(plan["areas"])]
     lines += [f"VIA {net} {x:.4f} {y:.4f} {rule[2]} {rule[3]}" for net, x, y in plan["vias"]]
@@ -894,11 +1113,44 @@ def _supply_verdict(r, out, cons, work, plan):
     return r
 
 
-def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
+def _loosened(base, cons, work):
+    """`[flow.autoroute] loosen = true`: the pairs an earlier stage laid are planned ways to start from, no longer fixed copper.
+    -> (`base` without them, their ways)."""
+    from . import gaps as GP, netclass as NC, pairaudit as PA, pairgroups as PG, routediag as RD
+    own = {n for q in PA.pair_list(NC.classify(RD.load(base), cons=cons)) for n in q}
+    bare = os.path.join(work, "loosened.kicad_pcb")
+    PG._without(base, bare, own)
+    GP._sidecars(base, bare)
+    return bare, PG.ways(base, own)
+
+
+def _resumed(sol, real):
+    """The ways of an engine solution as planned ways to start from.  Ground is left out: the engine lays it anew."""
+    on, out, vias = {}, [], []
+    with open(sol) as f:
+        for w in (ln.split() for ln in f):
+            if w and w[0] in ("SEG", "VIA") and not is_ground(real.get(w[1], w[1])):
+                n = real.get(w[1], w[1])
+                if w[0] == "VIA":
+                    vias.append((n, w[2], w[3]))
+                    continue
+                ends = [(w[2], float(w[3]), float(w[4])), (w[2], float(w[5]), float(w[6]))]
+                out.append((n, float(w[7]), ends))
+                for x, y in ((w[3], w[4]), (w[5], w[6])):
+                    on.setdefault((n, x, y), {})[w[2]] = float(w[7])
+    for n, x, y in vias:
+        la = sorted(on.get((n, x, y), {}).items())
+        out += [(n, wd, [(a, float(x), float(y)), (z, float(x), float(y))]) for (a, wd), (z, _) in zip(la, la[1:])]
+    return out
+
+
+def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=None, caps=None):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
     some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
-    them; without them every net is searched from nothing."""
-    from . import gaps as GP
+    them; without them every net is searched from nothing.  `only`: every net is laid, so that all make room for each other, but
+    `out` gets the copper of these nets alone, locked; the others may be in conflict ("part"; the caller judges what was written).
+    `caps`: {net: the most vias it may have}."""
+    from . import dealbreaker as DB, gaps as GP
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
@@ -915,9 +1167,19 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         traces = traces and [t for t in traces if t[1] or (t[0], round(t[2][0][1], 3), round(t[2][0][2], 3)) not in at]
         base = few
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
+    if cfg.get("loosen") and traces is None:                           # laid pairs lead, and make room where another net needs it
+        base, traces = _loosened(base, cons, work)
+    if cfg.get("resume"):                                              # not finished last time: on from what it reached
+        import pcbnew
+        real = {w: n for n, w in words(str(k) for k in pcbnew.LoadBoard(base).GetNetsByName().keys() if str(k)).items()}
+        traces = _resumed(cfg["resume"], real)
+        if os.path.exists(cfg["resume"] + ".state"):                   # every net exactly as it lay; the drawn ways serve where it does not fit
+            shutil.copy(cfg["resume"] + ".state", txt + ".state")
     r = export(base, txt, cons, traces)
     if r.get("refuse"):
         return {"status": "not applicable", "why": r["refuse"]}
+    if caps:
+        _capped(txt, {r["word"][n]: v for n, v in caps.items() if n in r["word"]})
     plan = _supplies(base, txt, cons, work, log)
     if plan and plan.get("refuse"):
         return {"status": "not applicable", "why": plan["refuse"]}
@@ -925,7 +1187,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         from . import supplyplan as SP
         return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
     if plan:
-        _supply_input(txt, plan)
+        _supply_input(txt, plan, bool(cfg.get("share_supply_layers")))
     if log:
         for ln in r["layers"] + ["CHECK: " + n for n in r["layer_notes"]]:
             log("layer " + ln)
@@ -946,13 +1208,19 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     s.update({k: r[k] for k in ("kept", "hard_laid", "areas_kept", "layers", "layer_notes") if r[k]})
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
+    if only:
+        from . import scoperoute as SR
+        names = {w: n for n, w in r["word"].items()}
+        SR.write(base, out, [i for i in SR.items(sol, names) if i["net"] in only], (), lock=True)
+        return dict(s, status="part")
     drop = give_up(s["notes"] + (open(full).read().splitlines() if s.get("report") else []))
     if (s["conflicts"] or s["rule_errors"]) and not drop:
         return dict(s, status="not clean")
     GP._sidecars(base, out)
+    _fill_output(txt, sol, cons, r["word"])
     if plan:
         _supply_output(txt, sol, plan)
-    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons)), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
     if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
         from . import drcguard as DG
         s["given_up"] = drop
@@ -965,6 +1233,10 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     if many_open(s):
         s["fit"] = {"kept": False, "nets": [], "why": f"{s['open']:.0f} connections are open; the board is fitted when it is nearly done"}
     else:
+        if cons.get("power") and cfg.get("carry", True):               # a supply that loses too much on its way gets more copper
+            from . import raildrop as RL
+            s["carry"] = RL.cure(out, cons, out, work, log=log)
+            done("supplies measured from source to load")
         s["fit"] = _fit(out, cons, work)
         done("lengths, widths and spokes fitted to KiCad's check")
     return _supply_verdict(s, out, cons, work, plan) if plan else s
@@ -1035,6 +1307,22 @@ def no_better(old, new, was, d0=None, d1=None):
     return "" if n1 < n0 or sum(got.values()) < sum(had.values()) or b < a else f"it is no shorter or simpler ({b:.0f} against {a:.0f})"
 
 
+def _close(out, cons, work, log):
+    """What a routed board needs before it is checked: copper that connects nothing goes, and the openings in the solder mask are
+    cut again round the tracks that are there now.  -> {"pruned", "recut"}"""
+    from . import gaps as GP, launder as LA, thermal as TH
+    res, nxt = {}, os.path.join(work, "closed.kicad_pcb")
+    for key, step in (("pruned", lambda: LA.prune_board(out, nxt, set())["removed"]), ("recut", lambda: TH.recut(out, cons, nxt)["log"])):
+        if os.path.exists(nxt):
+            os.remove(nxt)
+        GP._sidecars(out, nxt)
+        res[key] = step()
+        if os.path.exists(nxt):
+            shutil.copyfile(nxt, out)
+        log(f"{key}: {res[key]}")
+    return res
+
+
 def command(board, out, cons):
     """`route --board B --out O` with the engine switched on: lays the board, then KiCad's own check judges the file written.
     A board that is routed already is routed anew, and the new routing is taken only when it is better.
@@ -1056,6 +1344,18 @@ def command(board, out, cons):
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
         before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        if os.path.exists(out) and not many_open(r) and config(cons).get("close", True):
+            r["closed"] = _close(out, cons, wd, lambda m: print("  " + m.rstrip()[:400], flush=True))
+        best = os.path.join(wd, "autoroute.sol")
+        if r["status"] != "not clean" and os.path.exists(best + ".state"):     # a later change goes on from here (`resume`)
+            shutil.copy(best, stem + ".sol")
+            shutil.copy(best + ".state", stem + ".sol.state")
+        if r["status"] == "not clean" and os.path.exists(best):
+            shutil.copy(best, stem + ".best.sol")
+            if os.path.exists(best + ".state"):
+                shutil.copy(best + ".state", stem + ".best.sol.state")
+            shutil.copy(os.path.join(wd, "autoroute.txt"), stem + ".best.txt")      # the pair `jam` works on
+            print(f"route: not clean yet; what it reached is in {stem}.best.sol, [flow.autoroute] resume = goes on from there")
         d_in = before.result()
     rec, d = {"engine": r, "kicad": None}, None
     if os.path.exists(out):                                            # one check serves the comparison and the record: on a large board each takes long
@@ -1105,6 +1405,11 @@ def command(board, out, cons):
         print("route: the engine " + r["why"] + ("" if "had settled" in r["why"] else "; raise [flow.autoroute] seconds"))
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
+    left = [n for n in r.get("notes") or [] if n.startswith(("conflict ", "sealed ", "open "))]
+    if left:
+        print("route: IT WILL NOT WORK AS DRAWN: these connections touch another one, or have no way (`jam show` draws the place):")
+        for ln in left[:20]:
+            print("  " + ln)
     if was["mm"]:
         say = lambda m: f"{m['mm']:.0f} mm, {m['vias']} vias, {m['corners']} corners, {m['short']} short pieces"             # noqa: E731
         print(f"route: the board was routed: {say(was)}" + (f"; the engine: {say(rec['now'])}" if "now" in rec else ""))

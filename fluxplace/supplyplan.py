@@ -149,11 +149,17 @@ def board_words(board, also=()):
     return _WORDS[key]
 
 
+def least(cons):
+    """The current from which on a pour supply is planned here: `[flow.autoroute] supply_from_a`, else HEAVY_A."""
+    a = _number((((cons or {}).get("flow") or {}).get("autoroute") or {}).get("supply_from_a"))
+    return HEAVY_A if a is None or a <= 0 else a
+
+
 def heavy(cons, layers=None):
     """{net: rail} of the pour supplies of `[power]` the engine plans."""
     from . import power as PW
     rails = {n: PW.rail(cons, n, layers=layers) or {} for n in (cons or {}).get("power") or {}}
-    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n, share=False)[0]) >= HEAVY_A}
+    return {n: r for n, r in rails.items() if r.get("pour") and max(r.get("current_a") or 0, peak(cons, n, share=False)[0]) >= least(cons)}
 
 
 def _number(v):
@@ -209,6 +215,12 @@ def terminals(board, cons, layers=None):
     return _terminals(board, cons, layers)[0]
 
 
+def _names_a_pin(rows, ref):
+    """Whether the current of load `ref` stands in a [[dcdrop]] row that names one pin of it (the row power._pad_amps reads)."""
+    to = [d["to"] if isinstance(d.get("to"), list) else [d.get("to")] for d in rows if d.get("current_a")]
+    return next(("." in str(x[0]) for x in to if len(x) == 1 and str(x[0]).split(".")[0] == ref), False)
+
+
 def _terminals(board, cons, layers=None):
     """-> (the rows of terminals, notes, what is told about the currents).  A note is (net, text, reason): a fact that is missing
     or wrong in the constraints; with a reason the supply is not met whatever its copper measures, because the current it was
@@ -238,6 +250,8 @@ def _terminals(board, cons, layers=None):
                 continue
             a, said = PW._pad_amps(p, pins, drows, main, r["current_a"], r.get("max_v") or 0.0)
             draws[p[0]] = None if a is None or draws.get(p[0], 0) is None else draws.get(p[0], 0) + a
+            if a and _names_a_pin(drows, p[0]):                # `to = ["Q1.1"]`: the part draws it once, not once a pad
+                draws[p[0]] = a
             if a:
                 how.setdefault(p[0], said)
         named.append((name, _stated(cons, net, r)))
@@ -391,13 +405,20 @@ def _load_peak(drows, ref):
     return sum(own) if own and all(a and a > 0 for a in own) else None
 
 
+def _copper_rows(cons):
+    """The copper layers the constraints state: [[stackup.layers]], else those of the named [stackup] profile."""
+    from . import stackup as ST
+    sc = (cons or {}).get("stackup") or {}
+    rows = sc.get("layers") or (ST.PROFILES.get(sc.get("profile")) or {}).get("layers") or []
+    return [r for r in rows if isinstance(r, dict) and r.get("type", "copper") == "copper"]
+
+
 def weights(cons, names):
     """The copper weight of every layer in `names` -> ({layer: oz}, [text of a note]).  A layer the stackup of the constraints
     does not state by its exact name is planned with the cheapest weight (power.py's rule) and said: thinner copper asks more
     width, so the plan errs to more copper, and the measurement calls no supply met on a weight that is not declared."""
     from . import power as PW
-    rows = [r for r in ((cons or {}).get("stackup") or {}).get("layers") or [] if isinstance(r, dict) and r.get("type", "copper") == "copper"]
-    said = {r.get("name"): _number(r.get("weight_oz")) for r in rows}
+    said = {r.get("name"): _number(r.get("weight_oz")) for r in _copper_rows(cons)}
     outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), len(names))
     oz = {n: said[n] if said.get(n) and said[n] > 0 else None for n in names}
     blank = [n for n in names if oz[n] is None]
@@ -546,6 +567,8 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     inp, out = os.path.join(work, "supplyplan.txt"), os.path.join(work, "supplyplan.out")
     with open(txt) as f, open(inp, "w") as g:
         g.write(f.read().rstrip("\n") + "\n" + "\n".join(rows + [f"HINT {word.get(n, n)} {x:.3f} {y:.3f}" for n, x, y in hints] + _ask_rows(asks)) + "\n")
+    if least(cons) != HEAVY_A:
+        opts = dict(opts, heavy=least(cons))
     r = subprocess.run(["nice", exe, inp, out] + [f"{k}={v}" for k, v in sorted(opts.items())], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         if log:
@@ -730,7 +753,7 @@ def judge_rows(board, cons, plan=None, nets=None):
     grounds = {r["net"] for rs in back.values() for r in rs}
     shapes, names, board_rule = copper(board, list(rails) + [n for n, w in word.items() if w in grounds])
     shapes, earth = [r for r in shapes if r.split()[1] not in grounds], [r for r in shapes if r.split()[1] in grounds]
-    oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
+    oz = {r.get("name"): r.get("weight_oz") for r in _copper_rows(cons)}
     blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
     if blank:
         return [], {word.get(n, n): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}
@@ -843,10 +866,26 @@ def judge(board, cons, work, plan=None, nets=None):
         out.update(_measured(dst))
     for n, why in wrong.items():
         out[n] = dict(out.get(n) or {"sets": []}, met=False, why=why)
+    if plan is not None and not plan.get("routed"):
+        _to_router(plan, out)
     if plan is not None:
         plan["measured"] = dict(plan.get("measured") or {}, **out) if nets is not None else out
         plan["met"] = sorted(n for n, d in plan["measured"].items() if d["met"])
     return out
+
+
+def _to_router(plan, measured):
+    """Before the signals are routed: a load without a branch of its own in the plan (small enough for a plain track) and without
+    copper yet is the router's to join.  It is named under "router" and does not fail its supply here; after routing (final) every
+    load is asked for again."""
+    ends = {(e["net"], e["to"]) for e in plan.get("edges") or []}
+    for net, d in measured.items():
+        bare = {s["loads"][0] for s in d["sets"] if len(s["loads"]) == 1 and s["reached_mm"] == 0 and (net, s["loads"][0]) not in ends}
+        if not bare or d.get("why") != "width" or not any(n == net for n, _ in ends):      # a supply without any branch was not planned
+            continue
+        d["router"] = sorted(bare)
+        if not d.get("via_over") and all(s["met"] for s in d["sets"] if not set(s["loads"]) <= bare):
+            d.update(met=True, why="-")
 
 
 def _measured(path):
@@ -936,6 +975,7 @@ def ground(board, layers, clearance=0.2, without=None):
     ids = {b.GetLayerName(i): i for i in b.GetEnabledLayers().CuStack()}
     zones = [z for z in b.Zones() if not z.GetIsRuleArea() and is_ground(z.GetNetname())]
     main = _main_ground(b)
+    speck = math.pi / 4 * (b.GetDesignSettings().m_ViasMinSize / 1e6) ** 2          # a loose piece no via land fits on: the board's own fill drops it, it cuts nothing
     box = b.GetBoardEdgesBoundingBox()
     for name in layers:
         if main and not any(z.IsOnLayer(ids[name]) for z in zones):
@@ -958,7 +998,7 @@ def ground(board, layers, clearance=0.2, without=None):
     for name in layers:
         parts = []
         for z in (z for z in zones if z.IsOnLayer(ids[name])):
-            parts += _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name]))
+            parts += [d for d in _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name])) if d["joined"] or d["mm2"] >= speck]
         parts.sort(key=lambda d: (-d["mm2"], d["at"]))
         out[name] = {"pieces": len(parts), "mm2": round(sum(d["mm2"] for d in parts), 1), "parts": [d["mm2"] for d in parts],
                      "loose": [d for d in parts[1:] if not d["joined"]]}
@@ -1257,7 +1297,7 @@ def asks(p):
         for s in (s for s in m["sets"] if s["reached_mm"] < s["need_mm"]):
             e, had = ends.get((net,) + tuple(sorted(s["loads"]))), None
             if e:
-                had = e["got"]
+                had = e["got"] or s["need_mm"]              # a branch that got no width at all is judged by its need
             elif len(s["loads"]) == 1:
                 e, had = into.get((net, s["loads"][0])), s["need_mm"]
             if e and had:                                 # a branch the plan itself could not lay lost nothing: asking more changes nothing

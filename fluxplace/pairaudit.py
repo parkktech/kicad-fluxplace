@@ -337,6 +337,12 @@ def ps_budget(cons, master):
     return tgt, max(mx, tgt), src
 
 
+def _decided(ps, most):
+    """Two measurements of a pair that differ by less than a quarter of the room left to its maximum: whichever is right, it passes."""
+    off = sum(abs(ps["recon"].get(k) or 0.0) for k in ("p", "n"))
+    return most is not None and ps["skew_mm"] is not None and 4 * off < most - abs(ps["skew_mm"])
+
+
 def audit(B, pairs, cons, open_nets):
     """-> {(p, n): {status, why, p: profile, n: profile}}; `open_nets` = nets with open connections (any container with `in`).
     THE skew is netlen.pair_skew (D71cx): KiCad's DRC lengths for a 2-terminal pair, per-orientation paths for a multi-terminal one,
@@ -359,6 +365,8 @@ def audit(B, pairs, cons, open_nets):
             unit = "ps" if psb else "mm"
             ps = netlen.pair_skew(B, p, n, cons, lengths=kl if kl is not None else {}, grade_ps=bool(psb))
             e.update(basis=ps["basis"], skew_mm=ps["skew_mm"], skew_ps=ps["skew_ps"], recon=ps["recon"], unit=unit, length_src=ps["basis"])
+            if ps["status"] == "MEASURE_DISAGREE" and not psb and _decided(ps, C.skew_max_checked(cons or {}, p)[0]):
+                e["note"], ps = ps["why"] + ": far less than the room left to the limit", dict(ps, status="ok")
             if ps["status"] != "ok":                    # unmeasured / MEASURE_DISAGREE: cannot pass, no fallback to own math
                 code = "MEASURE_DISAGREE" if ps["status"] == "MEASURE_DISAGREE" else "PAIR_UNMEASURED"
                 e.update(causes=[], skew=None, limit=None, limit_from=lim_src, status="unknown", code=code,

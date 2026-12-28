@@ -330,10 +330,11 @@ def _deliver(a):
     _write_house_notes(fc_rep, a.out, a.name)
     # spreadsheet twins of the two CSV uploads — an upload widget that refuses
     # one CSV will take the .xlsx, and mid-order is the wrong time to find out
+    options = pcbway.option_parts(C.load(a.constraints).get("deliver", {}).get("option", ()), os.path.dirname(os.path.abspath(a.constraints or ".")), a.out)
     for slot in ("slot_bom", "slot_centroid"):
         src = os.path.join(a.out, slots[slot])
         if os.path.exists(src):
-            alt = pcbway.to_xlsx(src, os.path.splitext(src)[0] + ".xlsx")
+            alt = pcbway.to_xlsx(src, os.path.splitext(src)[0] + ".xlsx", sheets=options if slot == "slot_bom" else ())
             if alt:
                 print(f"    alt format -> {os.path.basename(alt)}")
     if vctx:
@@ -1178,6 +1179,8 @@ def cmd_syncnets(a):
           + (f"; created nets {rep['created_nets'][:8]}" if rep['created_nets'] else ""))
     for ref, n in sorted(rep["refs"].items(), key=lambda kv: -kv[1])[:10]:
         print(f"  {ref}: {n}")
+    if rep["freed"]:
+        print(f"sync-nets: {len(rep['freed'])} pad(s) taken off a net the schematic no longer gives them: {', '.join(rep['freed'][:20])}")
 
 
 def cmd_replacefp(a):
@@ -1720,8 +1723,15 @@ def cmd_fab_advise(a):
         print(FCM.format_text(FCM.common(names, layers=("F.Cu", "In2.Cu", "B.Cu")), names))
         if not a.board:
             return
+    if a.rules:
+        from fluxplace import dealbreaker as DB
+        fab = (C.load(a.constraints).get("fab") or {}) if a.constraints else {}
+        own = fab.get("profile") or ["pcbway-standard", "jlcpcb-standard"]
+        names = [x for x in (a.profiles or "").split(",") if x] or ([own] if isinstance(own, str) else own)
+        print(DB.maker_rules(names, a.layers or (FC.board_layer_count(a.board) if a.board else 4)))
+        return
     if not a.board:
-        raise SystemExit("fab-advise: give --board (or --list)")
+        raise SystemExit("fab-advise: give --board (or --list, or --rules)")
     cons = C.load(a.constraints) if a.constraints else {}
     facts, _stk = R.apply_constraint_stackup(R.facts_from_board(a.board), cons)
     for f_ in _stk:
@@ -1861,7 +1871,7 @@ def _review_gate(a, stage="review", hard=True):
         base_info = {"board": os.path.abspath(base), "sha256": R.file_sha(base)}
         print(f"baseline: {base} sha {base_info['sha256']}", flush=True)
     print(f"REVIEW ({stage}) — {board}")
-    n = R.summarize(findings, log=lambda m: print(m, flush=True))
+    n = R.summarize(findings, log=lambda m: print(m, flush=True), cons=C.load(getattr(a, "constraints", None)) if getattr(a, "constraints", None) else None)
     for l in R.knowledge_lines(findings, C.load(getattr(a, "constraints", None)), facts):
         print(l, flush=True)
     if getattr(a, "json", None) and stage == "review":
@@ -2145,16 +2155,19 @@ def cmd_tune(a):
     long side, serpentine meanders on the short side, every step accepted
     only if kicad-cli DRC does not get worse. --match NAME|all instead tunes
     [match.*] groups (bumps on the short members, see fluxplace/lengthmatch.py)."""
-    from fluxplace import tune as TU, constraints as C, graph as G
+    from fluxplace import tune as TU, constraints as C, graph as G, autoroute as AR
     from fluxplace import kicad_io as IO
     if a.match:
         return _tune_match(a)
     board = IO.load(a.board)
     names = sorted({t.GetNetname() for t in board.GetTracks() if t.GetNetname()})
-    pairs = G.diff_pairs(names)
+    cons = C.load(a.constraints)
+    pairs = {**{n: p for p, n in AR.declared_pairs(names, cons)}, **G.diff_pairs(names)}      # also pairs only [pairs.*] names (..TXP/..TXN)
     if a.prefix:
         pairs = {s: m for s, m in pairs.items() if m.startswith(tuple(a.prefix))}
-    cons = C.load(a.constraints)
+        if not pairs:
+            print("tune: no differential pair starts with %s: nothing tuned" % ", ".join(a.prefix), flush=True)
+            return 2
     from fluxplace.pairs import guard_limit      # ps limit with no known delay: not graded, never raises
     lim = lambda master: guard_limit(cons, master)
     out = a.out or a.board
@@ -2546,6 +2559,44 @@ def cmd_clusters(a):
           + (" -- " + "; ".join(f"{k}: {', '.join(v[:6])}" for k, v in new.items() if v) if LGL.count(new) else ""))
 
 
+def cmd_seat(a):
+    """Put named parts at exact positions on a board that may be routed: REF=X,Y[,ANGLE]. Nothing else moves."""
+    from fluxplace import routediag as RD, legality as LGL, boardwrite as BW, placechecks as PCK
+    cons, _ = _text_ctx(a)
+    B = RD.load(a.board)
+    moves = {}
+    for item in a.at:
+        ref, _, xy = item.partition("=")
+        try:
+            v = [float(t) for t in xy.split(",")]
+        except ValueError:
+            v = []
+        if ref not in B["parts"] or len(v) not in (2, 3):
+            raise SystemExit(f"seat: {item!r}: " + ("want REF=X,Y[,ANGLE] in mm and degrees" if ref in B["parts"] else "no such part"))
+        moves[ref] = (v[0], v[1], v[2] if len(v) == 3 else B["parts"][ref]["angle"])
+    before = LGL.issue_set(B, cons)
+    tmp = a.out + ".seat.tmp"
+    try:
+        BW.move_file(a.board, tmp, moves, post=False)
+        new = sorted(LGL.issue_set(RD.load(tmp), cons) - before)
+        for x in new:
+            print(f"  NEW {x}")
+        if new and not a.force:
+            raise SystemExit(f"seat: refused, {len(new)} new placement issue(s); nothing written (--force writes anyway)")
+        text, n = open(tmp, errors="surrogateescape").read(), 0
+        if a.strip_stale:
+            was, now = PCK.stale_items(B), PCK.stale_items(RD.load(tmp))       # only what this move left loose: same item order
+            dead = [set(x) - set(y) for x, y in zip(now, was)]
+            text, n = BW.strip_indexed(text, *dead), sum(map(len, dead))
+        with open(a.out, "w", errors="surrogateescape") as fh:
+            fh.write(text)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    BW.run_post_write(a.out, list(moves))
+    print(f"seat: moved {len(moves)} part(s), {len(new)} new placement issue(s), {n} loose track/via item(s) removed; wrote {a.out}")
+
+
 def cmd_templates(a):
     """[placement.template.*] structure templates (tree / chain): place them, print the lengths."""
     from fluxplace import routediag as RD, templates as TP, legality as LGL, routable as RB, boardwrite as BW
@@ -2693,8 +2744,22 @@ def cmd_silk(a):
     import json as _json
     from fluxplace import silk as SK
     cons, spec = _text_ctx(a)
+    board, none = a.board, None
+    texts = (cons or {}).get("silk") or {}
+    if a.fix and (texts.get("pins") or texts.get("labels")):
+        import shutil
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="silk-")
+        import atexit
+        atexit.register(shutil.rmtree, tmp, True)
+        board = os.path.join(tmp, os.path.basename(a.board))
+        pro = os.path.splitext(a.board)[0] + ".kicad_pro"
+        if os.path.exists(pro):
+            shutil.copy(pro, os.path.splitext(board)[0] + ".kicad_pro")
+        none = SK.pin_names(a.board, board, cons)
+        none = (none or []) + (SK.connector_labels(board if none is not None else a.board, board, cons) or [])
     try:
-        sc, cfg, before = SK.run_check(a.board, cons, a.side, spec=spec, title=a.title)
+        sc, cfg, before = SK.run_check(board, cons, a.side, spec=spec, title=a.title)
     except RuntimeError as e:
         raise SystemExit(f"silk: cannot run: {e}")
     order = {"FAIL": 0, "WARN": 1, "INFO": 2}
@@ -2703,7 +2768,8 @@ def cmd_silk(a):
     if a.fix:
         out = a.board if a.in_place else (a.out or os.path.splitext(a.board)[0] + ".silk.kicad_pcb")
         res = SK.fit(sc, cfg, before, side=a.side)
-        shown, _ = SK.apply_guarded(a.board, out, sc, cfg, before, res, a.side)
+        shown, _ = SK.apply_guarded(board, out, sc, cfg, before, res, a.side)
+        shown += [{"level": "WARN", "code": "SILK_PIN_NAMES", "msg": f"{r}: the names were not written: {w}", "refs": [r]} for r, w in none or []]
         shown = SK.settle_titleblock(out, cons, spec, shown)
         label = out
     if a.json:
@@ -4040,6 +4106,8 @@ def build_parser():
     pfa.add_argument("--constraints", default=None, help="[fab] profile / [route] floors / [pairs] are read")
     pfa.add_argument("--profiles", default=None, help="comma list of <vendor>-<tier> the board must fit ALL of (default: [fab] profile list)")
     pfa.add_argument("--stackups", default=None, help="comma list of stackup templates (one per fab): one common 50/90/100 ohm geometry on all of them")
+    pfa.add_argument("--rules", action="store_true", help="what each maker can and cannot do, side by side, with the sources")
+    pfa.add_argument("--layers", type=int, default=None, help="copper layers for --rules (default: the board's, else 4)")
     pfa.add_argument("--list", action="store_true", help="list every known <vendor>-<tier> profile with its source")
     pfa.add_argument("--json", default=None, help="also write the result as JSON")
     pfa.set_defaults(fn=cmd_fab_advise)
@@ -4114,6 +4182,8 @@ def build_parser():
     pru.add_argument("--json", action="store_true", help="JSON output")
     pru.set_defaults(fn=cmd_rules)
 
+    from fluxplace import jam as JAM
+    JAM.add_parser(sub)
     prd = sub.add_parser("route-diagnose",
                          help="read-only: explain why nets stayed unrouted and "
                               "which parts to move (never edits the board)")
@@ -4200,6 +4270,15 @@ def build_parser():
     pfc.add_argument("--spec", default=None)
     pfc.add_argument("--json", default=None)
     pfc.set_defaults(fn=cmd_floorplan_check)
+
+    pst = sub.add_parser("seat", help="put named parts at exact positions on a (routed) board; nothing else moves")
+    pst.add_argument("--board", required=True)
+    pst.add_argument("--at", action="append", required=True, metavar="REF=X,Y[,ANGLE]")
+    pst.add_argument("--out", required=True)
+    pst.add_argument("--constraints", default=None)
+    pst.add_argument("--strip-stale", action="store_true", help="remove tracks/vias left without a connection by the move")
+    pst.add_argument("--force", action="store_true", help="write even with new overlaps or keep-out hits (they are listed)")
+    pst.set_defaults(fn=cmd_seat)
 
     ptp = sub.add_parser("templates", help="place [placement.template.NAME] structure templates "
                                            "(kind = tree | chain) and report the net lengths achieved")
@@ -4677,7 +4756,7 @@ def build_parser():
     return ap
 
 
-_SILK_HOOK_CMDS = ("place", "clusters", "templates", "anchor-check", "fit-sheet", "repair", "auto", "refine",
+_SILK_HOOK_CMDS = ("place", "seat", "clusters", "templates", "anchor-check", "fit-sheet", "repair", "auto", "refine",
                    "route", "stall")
 
 
