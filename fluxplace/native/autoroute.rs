@@ -237,14 +237,22 @@ type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
     warm: u8,
     /// laid as planned, or led by its plan, and not searched since: no later step draws it another way; and: this search is led by a plan
     plan: bool, lead: bool }
-struct Thr { shut: Vec<u32>, g: Vec<f32>, st: Vec<u32>, par: Vec<u8>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, part: bool, lax: bool, missed: usize, most: u64, end: Option<Instant>, late: bool,
+/// What a search knows of one node, in one piece: the price so far, the search it is from, whether it is done with, and where it was
+/// entered from (0..7 a direction, 8 + layer a via, START). The search reads all of it at every neighbour; kept in four maps that was
+/// four ways to the memory instead of one, and on a large board the threads wait for the memory more than they reckon.
+#[derive(Clone, Copy, Default)] struct Spot { g: f32, tag: u32 }
+const START: u8 = 63; const DONE: u32 = 64; const LAST: u32 = u32::MAX >> 7;
+impl Spot { fn par(self) -> u8 { (self.tag & 63) as u8 } fn done(self) -> bool { self.tag & DONE > 0 } }
+struct Thr { at: Vec<Spot>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, part: bool, lax: bool, missed: usize, most: u64, end: Option<Instant>, late: bool,
     /// this thread lays on free ground only, whatever the others do
     hard: bool,
     /// its number in repair(), from 1: the stamp of the ground it holds; 0 elsewhere
     who: u32,
     /// the same few steps for every gap: the short ones first
     near: bool }
-impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { shut: vec![0; k], g: vec![0.; k], st: vec![0; k], par: vec![0; k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, hard: false, who: 0, near: false } } }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, hard: false, who: 0, near: false } }
+    /// The number of the next search. It has 25 bits beside the node's own; when they are used up the maps start afresh.
+    fn next(&mut self) { self.cur += 1; if self.cur > LAST { self.at.fill(Spot::default()); self.goal.fill(0); self.cur = 1 } } }
 /// Large maps on huge pages: the search jumps between layers and rows, and with pages of 4 kB nearly every step of it misses the page table.
 struct Pages;
 unsafe extern "C" { fn madvise(p: *mut u8, n: usize, what: i32) -> i32; }
@@ -417,22 +425,23 @@ impl Eng {
         let mut near: Vec<i32> = tb.iter().map(|b| gap(tb[0], *b)).collect(); let vk = self.vk(u.net); let (sv, ov, oh, dvh) = (&self.sv[vk], &self.ov[vk], &self.oh[vk], &self.dvh[vk][vk]); let hh = dvh.len();
         loop {
             let goal = if u.plane { usize::MAX } else { match left.iter().enumerate().min_by_key(|(_, &k)| near[k]) { None => break, Some((i, _)) => left.swap_remove(i) } };
-            t.cur += 1; let cur = t.cur; let began = t.pops; t.heap.clear(); let gb = if u.plane { [0; 4] } else { for &q in &u.terms[goal] { t.goal[q as usize] = cur } tb[goal] };
+            t.next(); let cur = t.cur; let now = cur << 7; let began = t.pops; t.heap.clear(); let gb = if u.plane { [0; 4] } else { for &q in &u.terms[goal] { t.goal[q as usize] = cur } tb[goal] };
             let h = |k: usize| -> f32 { if u.plane { return 0. } let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); let dx = (gb[0] - x).max(x - gb[2]).max(0) as f32; let dy = (gb[1] - y).max(y - gb[3]).max(0) as f32; (dx.max(dy) + 0.4142 * dx.min(dy)) * hs };
             // on a layer where the pin it looks for has no copper at least one via is still to come
             let on = if u.plane || u.track_only || dear == f32::INFINITY { u32::MAX } else { u.terms[goal].iter().fold(0u32, |b, &q| b | 1 << (q as usize / n)) }; let more = dear * via;
             let h = |m: usize| -> f32 { h(m % n) + if on >> (m / n) & 1 == 0 { more } else { 0. } };
-            for &q in &tree { let q = q as usize; t.g[q] = 0.; t.st[q] = cur; t.par[q] = 255; t.heap.push((std::cmp::Reverse((h(q) * 256.) as u32), q as u32)) }
+            for &q in &tree { let q = q as usize; t.at[q] = Spot { g: 0., tag: now | START as u32 }; t.heap.push((std::cmp::Reverse((h(q) * 256.) as u32), q as u32)) }
             let mut end = usize::MAX; let win = self.window_of(u, tb[0]); let enough = t.pops.saturating_add(if u.plane || t.near || t.most == u64::MAX { t.most } else { self.look(t.most, near[goal]) });
             while let Some((std::cmp::Reverse(fq), q)) = t.heap.pop() { if t.pops > enough { break } if t.pops & 0xffff == 0xffff && t.end.map_or(false, |x| Instant::now() > x) { t.late = true; break }
-                let q = q as usize; let g = t.g[q]; if q >= total { end = q; break } let k = q % n; if fq as f32 > (g + h(q)) * 256. + 1. { continue } t.pops += 1; if once { if t.shut[q] == cur { continue } t.shut[q] = cur }
-                if !u.plane && t.goal[q] == cur { end = q; break }
-                let l = q / n; let (x, y) = (k % self.nx, k / self.nx); let from = t.par[q]; let dp = self.dir[l];
+                let q = q as usize; let was = t.at[q]; let g = was.g; if q >= total { end = q; break } let k = q % n; if fq as f32 > (g + h(q)) * 256. + 1. { continue } t.pops += 1; if once { if was.done() { continue } t.at[q].tag |= DONE }
+                let l = q / n; let (x, y) = (k % self.nx, k / self.nx);
+                if !u.plane && x as i32 >= gb[0] && x as i32 <= gb[2] && y as i32 >= gb[1] && y as i32 <= gb[3] && t.goal[q] == cur { end = q; break }
+                let from = was.par(); let dp = self.dir[l];
                 for d in 0..8usize { if from < 8 { let turn = (d as i32 - from as i32).rem_euclid(8); if (3..=5).contains(&turn) { continue } }
                     let (a, b) = (x as i32 + DX[d], y as i32 + DY[d]); if a < win[0] || b < win[1] || a > win[2] || b > win[3] { continue } let m = l * n + b as usize * self.nx + a as usize;
                     let s = st[m]; if s != FREE && s != ids && !self.narrow(u.cls,m,ids) { continue }
                     // aimed that hard, the search would come back to most places several times for a gain that hardly shows: once is enough
-                    if once && t.shut[m] == cur { continue }
+                    let old = t.at[m]; let seen = old.tag >> 7 == cur; if once && seen && old.done() { continue }
                     if close && !room[b as usize / sq * gx + a as usize / sq] { continue }
                     let step = match d { 0 | 4 => dp[0], 2 | 6 => dp[1], _ => 0.7071 * (dp[0] + dp[1]) };
                     let o = if s != FREE && s != ids { slim[m].load(Relaxed) } else { occ[m].load(Relaxed) };
@@ -445,27 +454,27 @@ impl Eng {
                     if hard && self.jog > 0. && from < 8 && d != from as usize {      // turning again too soon after the last turn or a via
                         let need = if from % 2 == 0 { (0.5 / self.p - 0.01).ceil() as usize } else { (0.5 / (self.p * 1.414214) - 0.01).ceil() as usize };
                         let back = DY[from as usize] as i64 * self.nx as i64 + DX[from as usize] as i64; let (mut r, mut c, mut free) = (q as i64 - back, 1, false);
-                        while c < need { let pr = t.par[r as usize]; if pr == from { c += 1; r -= back } else { free = pr == 255 && st[r as usize] == ids; break } }
+                        while c < need { let pr = t.at[r as usize].par(); if pr == from { c += 1; r -= back } else { free = pr == START && st[r as usize] == ids; break } }
                         if c < need && !free { ng += self.jog } }
-                    if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = d as u8; t.heap.push((std::cmp::Reverse(((ng + h(m)) * 256.) as u32), m as u32)) }
+                    if !seen || ng < old.g - 1e-4 { t.at[m] = Spot { g: ng, tag: now | d as u32 }; t.heap.push((std::cmp::Reverse(((ng + h(m)) * 256.) as u32), m as u32)) }
                 }
-                if u.track_only || from >= 8 && from != 255 || dear == f32::INFINITY { continue }
+                if u.track_only || from >= 8 && from != START || dear == f32::INFINITY { continue }
                 let s = sv[k]; if s != FREE && s != ids || who > 0 && (foreign(self.kept[1][vk][k].load(Relaxed), who) > 0 || foreign(self.kept[2][vk][k].load(Relaxed), who) > 0) { continue }
                 let near_own = |k: usize| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); vias.iter().any(|&v| { let v = v as usize; let (a, b) = ((v % self.nx) as i32 - x, (v / self.nx) as i32 - y); (a, b) != (0, 0) && a.abs() < 40 && b.abs() < 40 && hh > 1 && dvh.contains(&(a, b)) }) };
                 let ow = self.own[k].load(Relaxed); let shared = ow > 0 && foreign(ow, id) == 0; let fv = (foreign(ov[k].load(Relaxed), id) as u64).max(oh[k].load(Relaxed).saturating_sub(ow >> 56)); let vc = dear * if shared && fv == 0 { 2. } else if hard { if fv > 0 { continue } via + self.vbias[k] as f32 } else { via * (1. + self.hv[k].load(Relaxed) as f32 * 0.0625 + fv as f32 * self.pres) + self.vbias[k] as f32 + if self.demand.is_empty() { 0. } else { self.reserve * self.demand[k] as f32 * 1.5 } };
-                if u.plane { if self.land.iter().enumerate().any(|(j, m)| m[k] == ids || (u.loose >> j & 1 == 1 && m[k] == self.gnd)) { let m = total + k; let ng = g + vc; if t.st[m] != cur || ng < t.g[m] { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
+                if u.plane { if self.land.iter().enumerate().any(|(j, m)| m[k] == ids || (u.loose >> j & 1 == 1 && m[k] == self.gnd)) { let m = total + k; let ng = g + vc; let old = t.at[m]; if old.tag >> 7 != cur || ng < old.g { t.at[m] = Spot { g: ng, tag: now | 8 + l as u32 }; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
                 let short = if hard && self.jog > 0. && from < 8 { let need = if from % 2 == 0 { (0.5 / self.p - 0.01).ceil() as usize } else { (0.5 / (self.p * 1.414214) - 0.01).ceil() as usize };
                     let back = DY[from as usize] as i64 * self.nx as i64 + DX[from as usize] as i64; let (mut r, mut c, mut free) = (q as i64 - back, 1, false);
-                    while c < need { let pr = t.par[r as usize]; if pr == from { c += 1; r -= back } else { free = pr == 255 && st[r as usize] == ids; break } }
+                    while c < need { let pr = t.at[r as usize].par(); if pr == from { c += 1; r -= back } else { free = pr == START && st[r as usize] == ids; break } }
                     if c < need && !free { self.jog } else { 0. } } else { 0. };
-                if nl > 1 && !near_own(k) { for j in 0..nl { if j == l || (u.lay != 0 && u.lay >> j & 1 == 0) { continue } let m = j * n + k; let s = st[m]; if once && t.shut[m] == cur || s != FREE && s != ids && !self.narrow(u.cls,m,ids) { continue } let ng = g + short + vc * if u.plane { 2. } else { 1. }; if t.st[m] != cur || ng < t.g[m] - 1e-4 { t.st[m] = cur; t.g[m] = ng; t.par[m] = 8 + l as u8; t.heap.push((std::cmp::Reverse(((ng + h(m)) * 256.) as u32), m as u32)) } } }
+                if nl > 1 && !near_own(k) { for j in 0..nl { if j == l || (u.lay != 0 && u.lay >> j & 1 == 0) { continue } let m = j * n + k; let s = st[m]; if s != FREE && s != ids && !self.narrow(u.cls,m,ids) { continue } let old = t.at[m]; let seen = old.tag >> 7 == cur; if once && seen && old.done() { continue } let ng = g + short + vc * if u.plane { 2. } else { 1. }; if !seen || ng < old.g - 1e-4 { t.at[m] = Spot { g: ng, tag: now | 8 + l as u32 }; t.heap.push((std::cmp::Reverse(((ng + h(m)) * 256.) as u32), m as u32)) } } }
             }
             if end == usize::MAX { if (area || hard) && t.lax || t.part { t.missed += 1;
                 // it is the start that is walled in, not the pin it looked for: the others are joined without it
                 if t.part && paths.is_empty() && spot.is_empty() && t.pops - began < AROUND as u64 { tree = u.terms[goal].clone(); for &j in &left { near[j] = gap(tb[goal], tb[j]) } }
                 continue } return None }
-            len += t.g[end]; let mut path = vec![]; let mut q = end;
-            loop { let p = t.par[q]; let k = q % n; if q < total { path.push(q as u32) } if p == 255 { break }
+            len += t.at[end].g; let mut path = vec![]; let mut q = end;
+            loop { let p = t.at[q].par(); let k = q % n; if q < total { path.push(q as u32) } if p == START { break }
                 if p >= 8 { vias.push(k as u32); q = (p as usize - 8) * n + k } else { q = (q as i64 - (DY[p as usize] as i64 * self.nx as i64 + DX[p as usize] as i64)) as usize } }
             path.reverse(); if u.plane { paths.push(path); break }
             for &q in &path { let k = q as usize % n; let r = [(k % self.nx) as i32, (k / self.nx) as i32, (k % self.nx) as i32, (k / self.nx) as i32]; for &j in &left { near[j] = near[j].min(gap(r, tb[j])) } }
