@@ -10,6 +10,9 @@
   the time for the repair if the search does not get all nets untangled.
 - Router: a large board is planned on coarse squares first, and every net searches in its corridor. The search of such a board no longer ends early
   while an overlap is still cheap. The same board with 3000 nets, same time: 2796 connections open before, 2565 with the corridors.
+- Router: the repair joins one pin of a net at a time and goes on while that works, instead of all its open pins at once. The same board with 3000
+  nets: 1471 connections open after the first repair, 1900 before. The search ends with some rounds that aim less hard, and a net in conflict
+  searches a wider corridor instead of the whole board.
 - Fanout: with `[route] via_in_pad = true` (holes filled and capped) the via of a supply pin stands in its own pad and leaves the ground beside it to
   the signals; the same board 2310 open, 2515 when only the router put its own vias in pads.
 - `route` runs KiCad's check of its result once, and does not fill the areas again for it when many connections are open: over an hour less on a board
