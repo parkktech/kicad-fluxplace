@@ -106,7 +106,7 @@ def params(a, pr, board=None, cons=None):
     from . import routerules as RR
     P = _params(a, pr)
     R = RR.rules(cons, board, track=P["track"], clearance=P["clear"], via=P["via"], drill=P["drill"])
-    P.update(track=R["track"], clear=RR.request_clearance(R), via=R["via"], drill=R["drill"])
+    P.update(track=R["track"], clear=RR.request_clearance(R), via=R["via"], drill=R["drill"], in_pad=R["via_in_pad"])
     return P
 
 

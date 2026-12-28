@@ -1,7 +1,9 @@
 """fluxplace fanout on synthetic boards. Needs /usr/bin/python3 with pcbnew (the helper runs there)."""
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 
@@ -194,6 +196,30 @@ def test_reserved_escapes_in_keepout_or_edge_band_are_dropped(tmp_path):
     assert [c["pin"] for c in kept] == ["4", "5"]
     assert len(logs) == 3 and any("keepout" in l for l in logs) and any("edge" in l for l in logs)
     assert kept[0]["lane"][-1] == [70, 60]                      # the stub ends at the via centre
+
+
+def test_supply_vias_stand_in_their_pads_where_holes_are_filled(tmp_path):
+    """`[route] via_in_pad`: the via of a supply pin takes the pad itself and no ground beside the part. A pad too small for the hole
+    and a place taken on the other side of the board keep the via beside the pad, and a second run finds the pins escaped."""
+    small = PB.fp("C9", 60, 30, [PB.pad("1", -0.5, 0, "VX", 0.25, 0.25), PB.pad("2", 0.5, 0, "GND", 0.25, 0.25)])
+    under = '(segment (start 24.5 27) (end 24.5 33) (width 0.4) (layer "B.Cu") (net "VX") (uuid "00000000-0000-0000-0000-000000000003"))\n'
+    path = PB.write(tmp_path, _caps() + small + under)
+    cons = {"route": {"via_in_pad": True}}
+    out = str(tmp_path / "out.kicad_pcb")
+    _, res = FO.run(path, cons, None, out, args(), None)
+    gnd = {p["ref"]: p for p in res["pins"] if p["net"] == "GND" and p["ref"].startswith("C")}
+    assert len(gnd) == 6 and all(p["ok"] and p["via"] for p in gnd.values())
+    for i in (0, 2, 3, 4):
+        assert math.hypot(gnd[f"C{i}"]["via"][0] - (20.5 + 4 * i), gnd[f"C{i}"]["via"][1] - 30) < 0.12, gnd[f"C{i}"]
+    for r, x in (("C1", 24.5), ("C9", 60.5)):
+        assert math.hypot(gnd[r]["via"][0] - x, gnd[r]["via"][1] - 30) > 0.3, gnd[r]
+    ends = re.findall(r'\(segment\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)', open(out).read())
+    assert ends and all(math.dist(tuple(map(float, e[:2])), tuple(map(float, e[2:]))) > 0.05 for e in ends), "no stub without a length"
+    _, again = FO.run(out, cons, None, str(tmp_path / "o2.kicad_pcb"), args(), None)
+    assert not [p for p in again["pins"] if p["net"] == "GND" and p["ref"].startswith("C") and p.get("via")]
+    _, res = FO.run(path, {}, None, str(tmp_path / "o3.kicad_pcb"), args(), None)      # not allowed: beside the pad, as ever
+    assert all(math.hypot(p["via"][0] - x, p["via"][1] - 30) > 0.3 for p in res["pins"] if p["net"] == "GND"
+               for x in [{"C0": 20.5, "C1": 24.5, "C2": 28.5, "C3": 32.5, "C4": 36.5, "C9": 60.5}.get(p["ref"])] if x)
 
 
 def _hit_row(tmp_path, snv, extra=""):

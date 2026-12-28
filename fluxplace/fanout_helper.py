@@ -85,6 +85,7 @@ def seg_rect(a, b, r):
 
 DIRS = [(math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(0, 360, 15)]
 NDIR = len(DIRS)
+PAD_WEB = 0.05        # mm of pad left around the hole of a via in a pad (the router's PAD_WEB)
 
 
 # ---------------------------------------------------------------- the board model
@@ -565,6 +566,10 @@ class Fan:
             lids = {k[1] for k in ends}
             todo = [(v.GetNetCode(), lid, round(v.GetPosition().x, -3), round(v.GetPosition().y, -3)) for v in self.b.GetTracks()
                     if v.GetClass() == "PCB_VIA" for lid in lids if v.IsOnLayer(lid)]
+            if self.P.get("in_pad"):             # a locked via in the pad itself is an escape too
+                for v in self.b.GetTracks():
+                    if v.GetClass() == "PCB_VIA" and v.IsLocked():
+                        self._bo.setdefault(v.GetNetname(), []).append(v.GetPosition())
             seen = set(todo)
             while todo:                          # the locked lanes back from each via, bend by bend
                 for t, z in ends.get(todo.pop(), ()):
@@ -634,6 +639,8 @@ class Fan:
                             pen = 0.6 * max(0.0, dx * cap[0] + dy * cap[1])
                         c = Cand("via", layer0, ((cx, cy), v), v, w, rho + P["via_cost"] + pen, ia, rho)
                         cands.append(c)
+        if P.get("in_pad") and pin.need == "plane" and not pin.tht:
+            cands += self._in_pad(pin, cx, cy, w, pad_ids)
         if pin.need == "plane" and not pin.tht and P.get("share_reach", 0) > 0:
             # reuse a via of the net that is already there (claimed escape, earlier stage): a short stub, no drill of our own
             sr = P["share_reach"]
@@ -668,6 +675,31 @@ class Fan:
                             continue
                         cands.append(Cand("direct", L, ((cx, cy), e), None, w, ln * 0.5, ia, ln))
         return cands
+
+    def _in_pad(self, pin, cx, cy, w, pad_ids, step=0.1, web=PAD_WEB):
+        """filled and capped holes (`[route] via_in_pad`): the via of a supply pin stands in the pad itself, its hole at least `web` inside
+        the pad's edge, and takes no ground beside the part. The nearest place to the centre comes first; no stub is needed."""
+        M = self.M
+        layer0 = M.cu[0] if pin.side == "F" else M.cu[-1]
+        pad = next((q for q in self.fps[pin.ref].Pads() if str(q.GetNumber()) == str(pin.num) and q.GetNetname() == pin.net
+                    and math.hypot(mmv(q.GetPosition().x) - cx, mmv(q.GetPosition().y) - cy) < 1e-6), None)
+        polys = pad_poly_pts(pad, M.lid[layer0]) if pad is not None else []
+        if not polys:
+            return []
+        xs, ys = [q[0] for q in polys[0]], [q[1] for q in polys[0]]
+        nx, ny = (int((max(v) - min(v)) / 2 / step) for v in (xs, ys))
+        at = sorted((math.hypot(i, j) * step, i, j) for i in range(-nx, nx + 1) for j in range(-ny, ny + 1))
+        out = []
+        for d, i, j in at:
+            v = (cx + i * step, cy + j * step)
+            if not pt_in_poly(v, polys[0]) or poly_edge_dist(v, polys[0]) < M.VDR / 2 + web - 1e-6 or not M.inside(v):
+                continue
+            if M.hit_via(pin.net, v, M.VD, own_ok=pad_ids):
+                continue
+            out.append(Cand("via", layer0, ((cx, cy), v), v, w, 0.1 * d, -1 - len(out), d))
+            if len(out) >= 6:
+                break
+        return out
 
     def lanes_static(self, pin, cd, limit=None):
         """[(dir index, layer)] of lanes leaving cd.end that are free of static obstacles."""
@@ -1365,16 +1397,17 @@ def _write(self, sol, out):
             b.Add(g)
             groups[p.ref] = g
         net = b.FindNet(p.net)
-        t = pcbnew.PCB_TRACK(b)
-        t.SetStart(V2(nm(cd.stub[0][0]), nm(cd.stub[0][1])))
-        t.SetEnd(V2(nm(cd.stub[1][0]), nm(cd.stub[1][1])))
-        t.SetWidth(nm(cd.w))
-        t.SetLayer(M.lid[cd.layer])
-        t.SetNet(net)
-        t.SetLocked(True)
-        b.Add(t)
-        g.AddItem(t)
-        n += 1
+        if cd.ang >= 0:                       # a via in the pad has no stub
+            t = pcbnew.PCB_TRACK(b)
+            t.SetStart(V2(nm(cd.stub[0][0]), nm(cd.stub[0][1])))
+            t.SetEnd(V2(nm(cd.stub[1][0]), nm(cd.stub[1][1])))
+            t.SetWidth(nm(cd.w))
+            t.SetLayer(M.lid[cd.layer])
+            t.SetNet(net)
+            t.SetLocked(True)
+            b.Add(t)
+            g.AddItem(t)
+            n += 1
         if cd.via is not None:
             v = pcbnew.PCB_VIA(b)
             v.SetViaType(pcbnew.VIATYPE_THROUGH)
