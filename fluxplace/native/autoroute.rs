@@ -19,7 +19,7 @@ struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4]
 struct Open { net: usize, sole: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 /// a planned way of a net: its width and its points, each on a layer of the input
 struct Trace { net: usize, w: f32, pts: Vec<(usize, P2)> }
-struct Input { in_pad: bool, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
+struct Input { /** `INPAD [w]`: how far the hole of a via in a pad of its own net stays inside the edge of the pad; less than 0: it may cross it */ in_pad: Option<f32>, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
 
 impl Input {
     /// the gap an area keeps from copper of this net on a layer inside the board: the gap of the planes or the net's own clearance
@@ -65,14 +65,14 @@ fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" =>
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
-    let mut q = Input { in_pad: false, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![] };
+    let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> {
         let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
         (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
     let kind = |s: &str| s.bytes().next().unwrap_or_else(|| refuse("a row of the input has an empty word where its kind belongs"));
     for l in t.lines() { let w: Vec<&str> = l.split(' ').collect(); if w.len() < fewest(w[0]) { refuse(&format!("this row of the input is cut short: {l}")) } match w[0] {
-        "INPAD" => q.in_pad = true,
+        "INPAD" => q.in_pad = Some(w.get(1).map_or(PAD_WEB, |x| f(x))),
         "RULE" => { q.grid = f(w[1]); q.vd = f(w[2]); q.vh = f(w[3]); q.hc = f(w[4]); q.hh = f(w[5]); q.edge = f(w[6]); q.gap = f(w[7]); q.rise = f(w[8]); q.plate = w.get(9).map_or(0.02, |v| f(v)); q.spokes = w.get(10).map_or(2, |v| whole(v)) }
         "LAYER" => q.layers.push(Layer { name: w[1].into(), kind: kind(w[2]), oz: f(w[3]) }),
         "LOOP" => q.loops.push(poly(&w[1..])),
@@ -1882,7 +1882,7 @@ fn main() {
         for (v, sv) in sv.iter_mut().enumerate() { let (rv, rh, clv) = er.vcl[v]; s.spawn(move || { for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + rv) { sv[k] = WALL } }
             for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let r = rv + qr.nets.get(d.net).map_or(clv, |t| t.cl.max(clv)); let own = rv + 0.1; over(d, r.max(rh + qr.hc).max(rh + qr.hh) + 0.1, &mut |k, p, dd| {
                 if d.hole > 0. { let c = ((p[0] - d.c[0]).powi(2) + (p[1] - d.c[1]).powi(2)).sqrt(); if c < d.hole / 2. + rh + qr.hh - EPS || (d.mask == 0 && dd < rv + qr.hc - EPS) { sv[k] = WALL; return } }
-                if dd < own && (!d.big || d.hole > 0.) && !(qr.in_pad && inside(&d.poly, p) && rim(&d.poly, p) >= rh + PAD_WEB) { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
+                if dd < own && (!d.big || d.hole > 0.) && !qr.in_pad.is_some_and(|w| { let r = rim(&d.poly, p); if inside(&d.poly, p) { r >= rh + w - EPS } else { -r >= rh + w - EPS } }) { sv[k] = WALL } else if dd < r - EPS || dd < rh + qr.hc - EPS { Eng::put(&mut sv[k], id) } }) }
             for a in &qr.areas { if a.novia { each(a.bb, rv, &mut |k, p| if dist(&a.poly, p) < rv { sv[k] = WALL }) } }
             for o in &qr.opens { let id = if o.net == usize::MAX { WALL } else { (o.net + 1) as u16 }; each(o.bb, rv, &mut |k, p| if dist(&o.poly, p) < rv - EPS { Eng::put(&mut sv[k], id) }) }      // nor a via
             for b in &qr.bars { each(b.0, rh + qr.hc, &mut |k, p| if dist(&b.1, p) < rh + qr.hc - EPS { sv[k] = WALL }) } }); } });

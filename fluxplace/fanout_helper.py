@@ -676,10 +676,10 @@ class Fan:
                         cands.append(Cand("direct", L, ((cx, cy), e), None, w, ln * 0.5, ia, ln))
         return cands
 
-    def _in_pad(self, pin, cx, cy, w, pad_ids, step=0.1, web=PAD_WEB):
-        """filled and capped holes (`[route] via_in_pad`): the via of a supply pin stands in the pad itself, its hole at least `web` inside
-        the pad's edge, and takes no ground beside the part. The nearest place to the centre comes first; no stub is needed."""
-        M = self.M
+    def _in_pad(self, pin, cx, cy, w, pad_ids, step=0.1):
+        """filled and capped holes (`[route] via_in_pad`): the via of a supply pin stands in the pad itself, its hole at least `pad_web` inside
+        the pad's edge (less than 0: it may reach over the edge), and takes no ground beside the part. The nearest place to the centre comes first; no stub is needed."""
+        M, web = self.M, self.P.get("pad_web", PAD_WEB)
         layer0 = M.cu[0] if pin.side == "F" else M.cu[-1]
         pad = next((q for q in self.fps[pin.ref].Pads() if str(q.GetNumber()) == str(pin.num) and q.GetNetname() == pin.net
                     and math.hypot(mmv(q.GetPosition().x) - cx, mmv(q.GetPosition().y) - cy) < 1e-6), None)

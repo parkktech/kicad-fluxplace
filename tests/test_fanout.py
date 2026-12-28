@@ -240,6 +240,9 @@ def test_supply_vias_stand_in_their_pads_where_holes_are_filled(tmp_path):
     assert ends and all(math.dist(tuple(map(float, e[:2])), tuple(map(float, e[2:]))) > 0.05 for e in ends), "no stub without a length"
     _, again = FO.run(out, cons, None, str(tmp_path / "o2.kicad_pcb"), args(), None)
     assert not [p for p in again["pins"] if p["net"] == "GND" and p["ref"].startswith("C") and p.get("via")]
+    over = {"route": {"via_in_pad": True, "via_over_pad_edge_mm": 0.05}}               # the hole may reach over the edge: the small pad takes it too
+    _, res = FO.run(path, over, None, str(tmp_path / "o4.kicad_pcb"), args(), None)
+    assert [math.hypot(p["via"][0] - 60.5, p["via"][1] - 30) < 0.12 for p in res["pins"] if p["net"] == "GND" and p["ref"] == "C9"] == [True]
     _, res = FO.run(path, {}, None, str(tmp_path / "o3.kicad_pcb"), args(), None)      # not allowed: beside the pad, as ever
     assert all(math.hypot(p["via"][0] - x, p["via"][1] - 30) > 0.3 for p in res["pins"] if p["net"] == "GND"
                for x in [{"C0": 20.5, "C1": 24.5, "C2": 28.5, "C3": 32.5, "C4": 36.5, "C9": 60.5}.get(p["ref"])] if x)

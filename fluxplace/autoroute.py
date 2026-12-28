@@ -29,6 +29,8 @@ result counts the supplies that stay below their need; "not possible at these pa
 
 `[route] via_in_pad = true` (a board whose vias are filled and capped) lets a via stand in a pad of its own net, its hole wholly
 inside the pad; planner and router both use it.  Off by default: an open hole draws the solder off the pad.
+`[route] via_over_pad_edge_mm = 0.05` lets that hole reach over the edge of the pad: pins narrower than hole and web together (0.25 mm,
+pitch 0.5) then take a via too.  The ring round the hole is copper of the same net and keeps every distance; ask the board house.
 
 Planned ways (repair(..., traces=...), TRACE rows of the input) are a start, never a lock: a net whose plan joins all its pads over
 free ground is laid as planned and is from then on a track like any other, searched anew where it lies across another net; a plan
@@ -301,7 +303,8 @@ def export(board, txt, cons, traces=None):
              f"{mm(ds.m_CopperEdgeClearance):.4f} {cfg.get('plane_gap_mm', 0.2)} {cfg.get('rise_c', 10)} {PW._plating_um() / 1000:g} "
              f"{ds.m_MinResolvedSpokes}"]
     if ((cons or {}).get("route") or {}).get("via_in_pad"):
-        lines.append("INPAD")                                 # filled and capped: a via may stand in a pad of its own net
+        over = cons["route"].get("via_over_pad_edge_mm")      # filled and capped: a via may stand in a pad of its own net
+        lines.append("INPAD" if over is None else f"INPAD {-float(over):g}")
     for i, n in enumerate(names):
         lines.append(f"LAYER {n} {'P' if n in planes else 'S' if n in signal else 'X'} {oz.get(n, 1)}")
     out = pcbnew.SHAPE_POLY_SET()

@@ -9,6 +9,8 @@
 - `fluxplace more-layers BOARD --copper N`: more copper layers for a placed board, names on the board keep their meaning.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
+- `[route] via_over_pad_edge_mm = 0.05` (with `via_in_pad`): the filled and capped hole may reach that far over the edge of its pad, so pins 0.25 mm
+  wide take a via too. Router and fan-out. Default as before: the hole stays 0.05 mm inside.
 - `[flow.autoroute] trade_open_nets = true`: the repair also keeps a try that leaves as many nets open, when those were tried in vain less often; the
   open ones move on to where there may be room. Off by default.
 - `[flow.autoroute] guard_places = 0.25`: on a large board every pin that has to change layer keeps a via place; the others now pay a share of the price

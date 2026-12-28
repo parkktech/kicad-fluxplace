@@ -778,24 +778,27 @@ def engine(tmp_path, text, seconds=900, log=None, threads=1):
 def test_filled_holes_let_a_shut_in_pad_leave_through_the_board(tmp_path):
     """Two pads walled in on the front, everything of net W: the only way out is a via in the pad itself.  With open holes the
     net stays open; the row INPAD (`[route] via_in_pad = true`, holes filled and capped) allows it, the hole wholly inside the pad.
-    A pad too small to hold the hole gets none."""
+    A pad too small to hold the hole gets none, unless the hole may reach over its edge (`via_over_pad_edge_mm = 0.05`: INPAD -0.05)."""
     def box(ref, x, y, size):
         w, g = 0.5, size / 2 + 0.2
         return [f"PAD {ref} {i} W 1 0 0 {a} {b} {rect(a, b, c, d)}" for i, (a, b, c, d) in enumerate(
             [(x, y - g - w / 2, 2 * g + 2 * w, w), (x, y + g + w / 2, 2 * g + 2 * w, w), (x - g - w / 2, y, w, 2 * g), (x + g + w / 2, y, w, 2 * g)], 1)]
 
-    def run(size, *more):
+    def run(size, *more, wall=0.):
         t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", *more, "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
         t += ["NET A S 0.2 0.13 0 - 0", "NET W S 0.2 0.13 0 - 0"]
         t += [f"PAD {r} 1 A 1 0 0 {x} 10 {rect(x, 10, size, size)}" for r, x in (("R1", 8), ("R2", 22))]
-        r, _, _ = engine(tmp_path, "\n".join(t + box("F1", 8, 10, size) + box("F2", 22, 10, size)) + "\n")
+        r, _, _ = engine(tmp_path, "\n".join(t + box("F1", 8, 10, size + wall) + box("F2", 22, 10, size + wall)) + "\n")
         return r, [tuple(map(float, ln.split()[2:4])) for ln in open(tmp_path / "h.sol") if ln.startswith("VIA A ")]
 
     assert not run(1.0)[1]
     r, vias = run(1.0, "INPAD")
     assert len(vias) == 2 and r["conflicts"] == r["rule_errors"] == 0
     assert all(min(max(abs(x - p), abs(y - 10)) for p in (8, 22)) <= 0.5 - 0.1 for x, y in vias)
-    assert not run(0.25, "INPAD")[1]
+    assert not run(0.25, "INPAD")[1] and not run(0.25, "INPAD", wall=0.3)[1]
+    r, vias = run(0.25, "INPAD -0.05", wall=0.3)
+    assert len(vias) == 2 and r["conflicts"] == r["rule_errors"] == 0
+    assert all(min(max(abs(x - p), abs(y - 10)) for p in (8, 22)) <= 0.125 - 0.1 + 0.05 + 1e-3 for x, y in vias)
 
 
 TWO = [("Q1", 6, 8, 4, 3, "VP"), ("Q2", 34, 8, 4, 3, "VP")]

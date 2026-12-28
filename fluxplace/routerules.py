@@ -10,6 +10,7 @@ Floors = the strictest of `[fab]` (min_track_mm, min_clearance_mm, min_via_dia_m
 
     [route]
     via_in_pad = false            # default false: vias keep `same_net_pad_clearance_mm` off every pad
+    via_over_pad_edge_mm = 0.05   # with via_in_pad: how far the filled and capped hole may reach over the pad's edge (default: 0.05 inside)
     same_net_pad_clearance_mm = 0.2
     track_mm = 0.15               # PREFERRED track width / clearance (CLI > these > 0.2), lifted to the min_* floors
     clearance_mm = 0.127
@@ -142,6 +143,7 @@ def rules(cons, board=None, track=None, clearance=None, via=0.45, drill=0.2, B=N
     R["via"] = max(float(via), R["min_via"])
     R["drill"] = max(float(drill), R["min_drill"])
     R["via_in_pad"] = bool(r.get("via_in_pad", False))
+    R["pad_web"] = -float(r["via_over_pad_edge_mm"]) if r.get("via_over_pad_edge_mm") is not None else 0.05
     R["snpc"] = float(r.get("same_net_pad_clearance_mm", DEFAULT_SNPC))
     if r.get("grid_mm") is not None:
         R["grid"] = float(r["grid_mm"])
