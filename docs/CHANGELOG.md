@@ -5,10 +5,14 @@
 - `fluxplace via-room BOARD`: small parts step aside for pins that cannot take a via because the parts of both sides leave no place for one, as behind a
   ball grid. On one crowded board of 5400 parts the pins without a place went from 2420 to 861 with 1064 parts moved by 1.4 mm on average.
   No part comes to stand in the way out of a fine-pitch pin.
+- `fluxplace move-part BOARD --part REF=X,Y[,ANGLE]`: one part, or a few that trade places, by hand; refused where a rule would newly break.
+- `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
+  minutes; only the edit goes back, and nothing the check on the piece could not see.
 - `[flow.autoroute] share_supply_vias = 2.0`: before the board is routed, small parts between a signal and a supply give up their own supply via and use
   a neighbour's over a track of at most that length. It frees places for the vias of signals where a board is full on both sides. Off by default.
 - Router: when the repair gains hardly anything by moving one net after the other, it takes out all copper in a small square round an open pin and lays
   it anew together. Five small boards with more nets than fit, same time: 110 connections open before, 104 now.
+- Router: the threads of the repair take nets far from each other's work, and a turn that lays squares anew gets no more time than one that moves nets.
 - `fluxplace stretch BOARD --grow L,R,T,B`: grows the board by a little and shares the new room out between all parts instead of leaving it as a strip at
   the edge.  What a second board fits on keeps its place, edge connectors ride with the edge, no rule that held before is broken.
 - Router: tracks that only pass by keep off the outer layers when there are signal layers inside, so the pins are not shut in between them; the pushing
@@ -23,7 +27,8 @@
 - Router: `[flow.autoroute] start` goes on from an earlier result that has open connections: what is sound in it stays, the search is left out and the
   repair takes the time. Vias in pads are read back as well. The repair counts the pieces a net is in: its number is now the number of the result.
 - Router: going on from an earlier board (`start`) joins the supply pins to their areas again first. They were left bare until after the repair: on a board
-  with 3000 nets the signals went from 1845 to 1236 open, but the main ground lost a quarter of its vias.
+  with 3000 nets the signals went from 1845 to 1236 open, but the main ground lost a quarter of its vias. With
+  the pins joined first, the same time brings the whole board from 1874 to 1474 open.
 - Fanout: with `[route] via_in_pad = true` (holes filled and capped) the via of a supply pin stands in its own pad and leaves the ground beside it to
   the signals; the same board 2310 open, 2515 when only the router put its own vias in pads.
 - `route` runs KiCad's check of its result once, and does not fill the areas again for it when many connections are open: over an hour less on a board

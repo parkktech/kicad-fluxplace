@@ -1253,7 +1253,7 @@ impl Eng {
         let all = |e: &Eng, us: &[Unit]| us.iter().map(|u| e.missing(u)).sum::<usize>(); let start = all(self, us); let mut now = start;
         let mut th: Vec<Thr> = (0..threads).map(|k| { let mut t = Thr::new(self); t.who = k as u32 + 1; t.end = Some(until); t }).collect();
         self.kept = [&self.occ, &self.ov, &self.oh].map(|m| m.iter().map(|v| atoms(v.len())).collect());
-        let full = self.pres; let (mut idle, mut wide) = (0, 0); let (mut anew, mut squares) = (false, 0);
+        let full = self.pres; let (mut idle, mut wide) = (0, 0); let (mut anew, mut squares, mut took) = (false, 0, u64::MAX);
         while Instant::now() < until && idle < IDLE {
             let mut v = open(us); if v.is_empty() { break } if !self.holds.is_empty() { self.draw(|i| us[i].sealed > 0) } v.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len));
             // a few long searches must not use up the time of many short ones: each turn may look four times as far as the one before,
@@ -1264,20 +1264,31 @@ impl Eng {
             if turns > TURNS { let sd = self.seed + turns as u32; v.sort_by(|&a, &b| (us[a].len * (1. + jitter(sd, a))).total_cmp(&(us[b].len * (1. + jitter(sd, b))))); self.pres = full * [1., 0.3, 0.1][turns % 3]; }
             let size = ([1.5, 2.5, 4.][squares % 3] / self.p) as i32; if anew { squares += 1; self.pres = full }
             for w in &WHY { w.store(0, Relaxed) }
-            let (next, gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)); let again = std::sync::Mutex::new(vec![]);
+            let (gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            // a try holds every net it moves, and one that needs a net another thread holds is given up: with 32 threads that move up to 32 nets
+            // each that was more than half of all tries. So a thread takes a net whose open pin is well away from where the others are at work
+            let seat = |i: usize| { let u = &us[i]; let k = if u.plane || u.paths.is_empty() { u.terms.iter().min_by_key(|t| t.len()).map_or(0, |t| t[0]) } else { self.rest(u, u.paths.clone()).1.terms.iter().min_by_key(|t| t.len()).map_or(0, |t| t[0]) } as usize % self.n; ((k % self.nx) as i64, (k / self.nx) as i64) };
+            let seats: Vec<(i64, i64)> = v.iter().map(|&i| seat(i)).collect(); let away = (self.n as f64 / threads.max(1) as f64 / 4.) as i64;
+            let work = std::sync::Mutex::new(((0..v.len()).map(|k| (k, 0u8)).collect::<std::collections::VecDeque<_>>(), vec![None::<(i64, i64)>; threads]));
             // when none waits any more the last searches are called off after a quarter of the turn: the next turn has work for all threads
-            let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
-            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done, shut, again) = (&*self, &v, &slots, &next, &gain, &done, &shut, &again);
-              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed);
-                  // a net that met one another thread was at work on is tried once more when all have had their turn
-                  let (k, first) = if k < v.len() { (k, true) } else { (again.lock().unwrap().pop().unwrap_or(v.len()), false) }; if k >= v.len() { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break }
+            // laying squares anew takes ten times as long for each net: it gets no more time than the last turn of the other way took
+            let shut = std::sync::Arc::new(AtomicU64::new(if anew { took } else { u64::MAX })); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
+            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, gain, done, shut, seats, work) = (&*self, &v, &slots, &gain, &done, &shut, &seats, &work);
+              let pick = move |me: usize| { let mut w = work.lock().unwrap(); let (todo, at) = &mut *w; at[me] = None;
+                  let far = |k: usize| at.iter().flatten().map(|a| (a.0 - seats[k].0).pow(2) + (a.1 - seats[k].1).pow(2)).min().unwrap_or(i64::MAX);
+                  let mut best = (-1, 0); for (j, &(k, _)) in todo.iter().enumerate().take(600) { let d = far(k); if d > best.0 { best = (d, j) } if d >= away { break } }
+                  let got = todo.remove(best.1); if let Some((k, _)) = got { at[me] = Some(seats[k]) } got };
+              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until && (born.elapsed().as_millis() as u64) < shut.load(Relaxed) {
+                  // a net that met one another thread was at work on is tried again when all have had their turn
+                  let Some((k, met)) = pick(t.who as usize - 1) else { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break };
                   // one pin more at a time, for as long as it goes
-                  for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = if anew { e.renew(t, slots, v[k], size) } else { e.push(t, slots, v[k], chain) }; done.fetch_add(1, Relaxed); if !more { if t.met && first { again.lock().unwrap().push(k) } break }
+                  for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = if anew { e.renew(t, slots, v[k], size) } else { e.push(t, slots, v[k], chain) }; done.fetch_add(1, Relaxed); if !more { if t.met && met < 3 { work.lock().unwrap().0.push_back((k, met + 1)) } break }
                       gain.fetch_add(1, Relaxed); if Instant::now() >= until || slots[v[k]].try_read().map_or(true, |u| u.sealed == 0) { break } } }); }) }
             // no thread at work: should two nets lie on each other all the same, one is taken out and counts as open, and no overlap is left behind
             for i in 0..us.len() { if us[i].fixed || us[i].stay || us[i].plane || us[i].paths.is_empty() || self.amiss(&us[i]) == 0 { continue } WHY[6].fetch_add(1, Relaxed);
                 let u = &mut us[i]; let good = self.sound(u); self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.vias.clear();
                 for k in &good { let c = self.changes(k); u.vias.extend(c) } u.vias.sort(); u.vias.dedup(); u.paths = good; u.sealed = u.sealed.max(3); if !u.paths.is_empty() { self.stamp(&mut th[0], u) } }
+            if !anew { took = born.elapsed().as_millis() as u64 }
             now = all(self, us); won += gain.load(Relaxed); tried += done.load(Relaxed); let t = t0.elapsed().as_secs_f32();
             { let how = if anew { format!("all copper within {:.1} mm laid anew", size as f32 * self.p) } else { format!("up to {chain} moved") }; println!("repair {turns}: {} nets tried with {how} for each, {} better, {now} connections open, {t:.0} s", done.load(Relaxed), gain.load(Relaxed)) }
             { let w: Vec<usize> = WHY.iter().map(|w| w.load(Relaxed)).collect(); println!("repair {turns}: given up: {} without a way, {} not found within the steps of this turn, {} at the time limit, {} lost more than they gained, {} would move too many, {} met a net in work, {} no better at the end; {} nets lay on each other", w[0], w[7], w[1], w[2], w[3], w[4], w[5], w[6]) }

@@ -4702,7 +4702,7 @@ def _guard_begin(a):
     `guard: UNCHECKED - <reason>`, and a run that then writes a board fails."""
     import os as _os
     writes_board = isinstance(getattr(a, "out", None), str) and a.out.endswith(".kicad_pcb")
-    if _os.environ.get("FLUXPLACE_GUARD", "1") == "0" or a.cmd == "pipeline" or \
+    if _os.environ.get("FLUXPLACE_GUARD", "1") == "0" or a.cmd in ("pipeline", "cut-out") or \
             (a.cmd in _GUARD_READ_ONLY and not writes_board):
         return None
     src = getattr(a, "board", None)
