@@ -988,11 +988,12 @@ def widths(b):
 THIN = 0.8                    # a net may lose this much of its mean width at new necks and narrow places, no more
 
 
-def no_better(old, new, was):
+def no_better(old, new, was, d0=None, d1=None):
     """Why the routing of `new` is not taken for that of `old` -> text, "" when it is better: no more open connections, no error that was
-    not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`)."""
+    not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`).
+    d0, d1: KiCad's checks of the two where they were made already."""
     from . import drcguard as DG
-    d0, d1 = DG.drc_json(old), DG.drc_json(new)
+    d0, d1 = d0 or DG.drc_json(old), d1 or DG.drc_json(new)
     n0, n1 = (len(d.get("unconnected_items") or []) for d in (d0, d1))
     if n1 > n0:
         return f"it would leave {n1} connections open instead of {n0}"
@@ -1031,24 +1032,25 @@ def command(board, out, cons):
         before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
         d_in = before.result()
-    rec = {"engine": r, "kicad": None}
+    rec, d = {"engine": r, "kicad": None}, None
+    if os.path.exists(out):                                            # one check serves the comparison and the record: on a large board each takes long
+        t0 = time.monotonic()
+        d = DG.drc_json(out, refill=not many_open(r))                  # apply() has just filled it
+        print(f"  KiCad's check of the finished board, {time.monotonic() - t0:.0f} s", flush=True)
     was = drawn_on(board)
     if was["mm"]:                                                      # routed already: the new routing has to be the better one
         rec["was"] = dict(was, unconnected=len(d_in.get("unconnected_items") or []))
         if os.path.exists(out):
-            rec["now"], why = drawn_on(out), no_better(board, out, was)
+            rec["now"], why = drawn_on(out), no_better(board, out, was, d_in, d)
         else:
             why = "the engine wrote no board"
         rec["taken"] = "old" if why else "new"
         if why:
             from . import gaps as GP
-            rec["why"] = why
+            rec["why"], d = why, d_in
             shutil.copyfile(board, out)
             GP._sidecars(board, out)
     if os.path.exists(out):
-        t0 = time.monotonic()
-        d = DG.drc_json(out, refill=not (many_open(r) and rec.get("taken") != "old"))      # apply() has just filled it
-        print(f"  KiCad's check of the finished board, {time.monotonic() - t0:.0f} s", flush=True)
         kinds = collections.Counter((v.get("severity"), v.get("type")) for v in d.get("violations") or [])
         rec["kicad"] = {"unconnected": len(d.get("unconnected_items") or []),
                         **{sev: {t: n for (s, t), n in sorted(kinds.items()) if s == sev} for sev in ("error", "warning")}}

@@ -597,6 +597,21 @@ def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
     assert "thinner" in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0})
 
 
+@needs_rust
+@needs_cli
+def test_a_routed_board_is_checked_once_and_not_filled_again(tmp_path, monkeypatch):
+    """Filling the areas of a large board takes KiCad an hour. The comparison with the routing that was there and the record of the
+    run share one check, and a board with many open connections, whose areas were just filled, is not filled for it again."""
+    from fluxplace import drcguard as DG
+    b, one, two = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    assert AR.command(b, one, cons()) == 0
+    real, seen = DG.drc_json, []
+    monkeypatch.setattr(DG, "drc_json", lambda x, *a, refill=True, **k: seen.append((os.path.basename(x), refill)) or real(x, *a, refill=refill, **k))
+    monkeypatch.setattr(AR, "many_open", lambda r: True)
+    AR.command(one, two, cons())
+    assert sorted(seen) == [("one.kicad_pcb", True), ("two.kicad_pcb", False)]
+
+
 def test_what_a_result_costs():
     text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
     m = AR.measure([ln.split() for ln in text.splitlines()])
