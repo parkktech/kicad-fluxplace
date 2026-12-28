@@ -1286,6 +1286,33 @@ def test_an_unread_row_on_a_ground_is_a_warning_in_the_report(tmp_path):
     assert "WARN GND: [[dcdrop]] row 3 on GND (-12 A) is not read as a return: current_a is negative; no barrel is sized for it" in SP.report(p)
 
 
+def test_a_return_that_runs_from_one_part_to_another_is_one_current_not_two():
+    loop = {"net": "GND", "from": "J1", "to": "J2", "current_a": 45.0, "peak_a": 60.0, "peak_s": 0.5}
+    p = {"returns": [{"part": ref, "net": "GND", "layer": "F.Cu", "amps": 45.0, "peak_a": 60.0, "peak_s": 0.5, "why": "-"} for ref in ("J1", "J2")]}
+    SP._mark_outlets(p, {"dcdrop": [loop]}, {})
+    groups = SP._return_groups(p)
+    assert {n: [r["part"] for r in rs] for n, rs in groups.items()} == {"GND@return0.5s": ["J1"], "GND@return_out0.5s": ["J2"]}
+    for name, rs in groups.items():
+        head, rows = SP._return_rows(name, rs, [], SB.EIGHT, ["In1.Cu"])
+        assert head == [f"NET {name} 45.0000"] and f"PEAK {name} 60.0000 0.5000" in rows      # the plane between them carries it once
+    both = {"returns": [dict(r) for r in p["returns"]]}
+    SP._mark_outlets(both, {"dcdrop": [loop, {"net": "GND", "from": "J2", "current_a": 1.0}]}, {})
+    assert list(SP._return_groups(both)) == ["GND@return0.5s"]                                # a part that also sends current counts as a sender
+
+
+@needs_cli
+def test_the_width_of_a_return_between_two_parts_is_asked_for_its_current_once(tmp_path):
+    board, c = SB.returning(tmp_path)
+    next(d for d in c["dcdrop"] if d["net"] == "GND")["to"] = "U1"
+    p = fitted(tmp_path, (board, c))[0]
+    assert {r["part"]: r["amps"] for r in p["returns"]} == {"U1": 12.0, "U2": 12.0}             # each part keeps its own barrels
+    sides = {n: m for n, m in p["measured"].items() if "@return" in n}
+    assert {n: [(s["loads"], s["amps"]) for s in m["sets"]] for n, m in sides.items()} == {
+        "GND@return": [(["U2"], 12.0)], "GND@return_out": [(["U1"], 12.0)]}
+    text = SP.report(p)
+    assert "returns to GND:" in text and "returns to GND, where they leave the board:" in text and not any("U1+U2" in t for t in text)
+
+
 def test_the_peak_of_several_returns_is_measured_as_the_sum_of_their_peaks():
     rs = [{"part": "U2", "net": "GND", "layer": "F.Cu", "amps": 3.0, "peak_a": 9.0, "peak_s": 0.5},
           {"part": "U5", "net": "GND", "layer": "F.Cu", "amps": 2.0, "peak_a": 0.0, "peak_s": 0.5}]

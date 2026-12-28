@@ -71,6 +71,7 @@ own count: a measured overload raises the ask of the part whose barrel it was fo
 current asks, and a part fails on its barrels only where fewer stand than its own current asks or its own barrels measure
 above their limit.  The measurement then judges each return like a supply, from the planes through the barrels
 to the pads, under the name `GROUND@return` (with the seconds of its peak behind it): width and the current of every barrel.
+The part a row goes `to` is measured apart, under `GROUND@return_out`: one row is one current, asked for once at each end.
 Barrels that do not all find room are a row in plan["fail"]; a return that was not measured is reported as not checked.
 A return is never guessed: a part that takes more from the heavy
 supplies than it gives on, with pads on a ground and no such row, is named in plan["open_returns"] and in report(), and no
@@ -266,6 +267,7 @@ def _terminals(board, cons, layers=None):
 
 SMALL_A = 0.3                                             # a load below this is fed by the copper of its neighbour, as in native/supplyplan.rs
 RETURN = "@return"                                        # in the name a ground's returns are measured under
+OUTLET = "_out"                                           # behind it: the parts the same currents leave the board through
 
 
 def _declared_returns(cons):
@@ -282,6 +284,17 @@ def _declared_returns(cons):
             k = back.setdefault((d["net"], ref), [0.0, 0.0, 0.0])
             k[0], k[1], k[2] = k[0] + amps, k[1] + max(amps, _number(d.get("peak_a")) or 0.0), max(k[2], _number(d.get("peak_s")) or 0.0)
     return back
+
+
+def _mark_outlets(p, cons, word):
+    """Mark the returns of the plan `p` whose part no [[dcdrop]] row on that ground comes `from`: a current that leaves the
+    board there is the one that came in at the other end of its row, not another one.  The two ends are measured apart, so
+    the copper common to the senders, or to the outlets, is asked for each current once."""
+    senders = {(word.get(d["net"], d["net"]), str(d["from"]).split(".")[0].replace(" ", "_"))
+               for d in (cons or {}).get("dcdrop") or [] if isinstance(d, dict) and d.get("net") and d.get("from")
+               and (_number(d.get("current_a")) or 0) > 0}
+    for r in p["returns"]:
+        r["outlet"] = (r["net"], r["part"]) not in senders
 
 
 def _returns(cons, word):
@@ -555,6 +568,7 @@ def plan(txt, board, cons, work, log=None, hints=(), asks=None, **opts):
     p = read(out)
     p["asks"] = asks or {"wider": {}, "tight": {}}
     p.update(told)
+    _mark_outlets(p, cons, word)
     said = set(p["missing"])
     p["missing"] += [m for m in [(n, text) for n, text, _ in notes] + [(word.get(n, n), text) for n in sorted(heavy(cons)) for text in thin]
                      if m not in said]
@@ -750,8 +764,9 @@ def judge_rows(board, cons, plan=None, nets=None):
 
 
 def _return_name(r):
-    """The name the return `r` of a plan is measured under: one for each ground and each length of a peak."""
-    return r["net"] + RETURN + (f"{r['peak_s']:g}s" if r["peak_a"] > r["amps"] and r["peak_s"] > 0 else "")
+    """The name the return `r` of a plan is measured under: one for each ground, each end of the currents (see
+    _mark_outlets) and each length of a peak."""
+    return r["net"] + RETURN + (OUTLET if r.get("outlet") else "") + (f"{r['peak_s']:g}s" if r["peak_a"] > r["amps"] and r["peak_s"] > 0 else "")
 
 
 def _return_groups(plan, nets=None):
@@ -1120,7 +1135,8 @@ def report(p):
             lines.append(f"returns to {rs[0]['net']}: NOT CHECKED ({', '.join(sorted(r['part'] for r in rs))}): their barrels and copper were not measured")
     for net in sorted(set(p.get("measured") or {}) - set(p["nets"])):
         ground, turned, secs = net.partition(RETURN)
-        lines += [f"returns to {ground}{' with a peak of ' + secs[:-1] + ' s' if secs else ''}:" if turned else f"supply {net}: nothing planned",
+        out, secs = secs.startswith(OUTLET), secs.removeprefix(OUTLET)
+        lines += [f"returns to {ground}{', where they leave the board' if out else ''}{' with a peak of ' + secs[:-1] + ' s' if secs else ''}:" if turned else f"supply {net}: nothing planned",
                   f"  measured on the copper: {_verdict(p['measured'][net])}"]
         if turned and not p["measured"][net]["met"] and not p["measured"][net].get("via_limit"):
             lines.append(f"  no barrel of these returns ends on a plane of {ground}: no plane layer holds this ground where they stand")

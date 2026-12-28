@@ -82,6 +82,8 @@
   the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
   report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
   ground planes, less what the plated holes of its own pads carry`.
+- Supply planner: a `[[dcdrop]]` row on a ground `from` one part `to` another is one current. The parts it leaves the board through are measured apart, under `GROUND@return_out` (report: "returns to GROUND, where they leave the board"), and the width is no longer asked for the sum of both ends. The barrels asked beside each part stay as they were.
+
 ## 0.33.3 - 2026-12-26
 
 - Drawn areas on signal layers keep the vias that stitch them together (counted as `stitches`). The areas stayed and every such via was lost
