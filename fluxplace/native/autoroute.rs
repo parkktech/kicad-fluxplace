@@ -231,8 +231,10 @@ struct Hold { unit: usize, id: u16, pin: usize, via: usize, at: Vec<u32>, near: 
 struct Places { on: Vec<u16>, at: Vec<u16>, held: Vec<Option<Hold>>, by: HashMap<u16, Vec<usize>>, tile: HashMap<(usize, usize), Vec<usize>>, nx: usize, step: usize }
 impl Places {
     fn cell(&self, k: usize) -> (usize, usize) { (k % self.nx / self.step, k / self.nx / self.step) }
-    fn add(&mut self, h: Hold) -> usize { for &m in &h.at { self.on[m as usize] += 1 } for &k in &h.near { self.at[k as usize] += 1 }
-        let i = self.held.len(); self.by.entry(h.id).or_default().push(i); let c = self.cell(h.via); self.tile.entry(c).or_default().push(i); self.held.push(Some(h)); i }
+    fn add(&mut self, h: Hold) -> usize { self.held.push(None); let i = self.held.len() - 1; self.put(i, h); i }
+    /// one taken out goes back under its old number: others still know it by that
+    fn put(&mut self, i: usize, h: Hold) { for &m in &h.at { self.on[m as usize] += 1 } for &k in &h.near { self.at[k as usize] += 1 }
+        self.by.entry(h.id).or_default().push(i); let c = self.cell(h.via); self.tile.entry(c).or_default().push(i); self.held[i] = Some(h) }
     fn drop(&mut self, i: usize) -> Hold { let h = self.held[i].take().unwrap(); for &m in &h.at { self.on[m as usize] -= 1 } for &k in &h.near { self.at[k as usize] -= 1 }
         self.by.get_mut(&h.id).unwrap().retain(|&x| x != i); let c = self.cell(h.via); self.tile.get_mut(&c).unwrap().retain(|&x| x != i); h }
     /// no other net holds this point of a layer, or this place for a via
@@ -1358,7 +1360,7 @@ impl Eng {
                 for (_, k, way, b) in c.into_iter().take(16) { let old: Vec<Hold> = b.iter().map(|&h| book.drop(h)).collect(); let me = book.add(make(self, i, j, k, &way)); let mut new = vec![me];
                     for h in &old { let Some((k, way)) = look(self, h.unit, h.pin, &book, false, 1).pop() else { break }; new.push(book.add(make(self, h.unit, h.pin, k, &way))) }
                     if new.len() == old.len() + 1 { done = true; break }
-                    for h in new { book.drop(h); } for h in old { book.add(h); } }
+                    for h in new { book.drop(h); } for (h, &i) in old.into_iter().zip(&b) { book.put(i, h) } }
                 if !done { still.push((i, j)) } }
             left = still; if left.len() == was || left.is_empty() { break } }
         if first > left.len() { println!("via places: {} pins got one after others had moved on to their next", first - left.len()) }

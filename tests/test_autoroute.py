@@ -2288,6 +2288,22 @@ def test_a_shut_in_pin_keeps_the_place_in_its_own_pad_where_holes_are_filled(tmp
 
 
 @needs_rust
+def test_pins_that_trade_via_places_find_the_others_again_after_a_try_that_failed(tmp_path):
+    """Two fields of pins with too few places round them: a trade that fails puts the others back under a new number, and the next try, which
+    knew the old one, ended the run."""
+    rng, rows = random.Random(1), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    rows += [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(64)]
+    for s, x in enumerate((4, 20)):
+        for j, i in enumerate(rng.sample(range(64), 64)):
+            px, py = x + j % 8 * 0.45, 5 + j // 8 * 0.45
+            rows.append(f"PAD U{s} {j} N{i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.25, 0.25)}")
+    (tmp_path / "t.txt").write_text("\n".join(rows) + "\n")
+    p = subprocess.run([AR.binary(), str(tmp_path / "t.txt"), str(tmp_path / "t.sol"), "threads=1", "secs=2", "places=1"], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert int(re.search(r"via places: (\d+) pins got one after others had moved on", p.stdout)[1]) >= 5, p.stdout
+
+
+@needs_rust
 def test_the_last_searches_of_a_round_are_called_off_and_no_net_is_lost_by_it(tmp_path):
     """One long search let all other threads wait for minutes. The slow ones go first, and the last are called off: their nets keep the way
     they had and are searched again in the next round."""
