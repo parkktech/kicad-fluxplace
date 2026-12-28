@@ -197,7 +197,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense)) if dense else None
     owned = _owned(B, cons, spec)
     was = _broken(B, cons, spec, owned)
-    log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before")
+    log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before"
+        + (" (" + ", ".join(f"{k} {sum(1 for x in was if x[0] == k)}" for k in sorted({x[0] for x in was})) + ")" if was else ""))
     corners = _corners(text, B)
     pos = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs}
     for turn in range(1, 40):
