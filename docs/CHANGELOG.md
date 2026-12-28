@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `stretch`, `via-room` and `move-part` keep the support distance of a part that has only a soft `near` rule, as `route-ready` asks it. Before, such a
+  part could leave its limit without a word.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
 - The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The

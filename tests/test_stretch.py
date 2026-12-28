@@ -125,3 +125,14 @@ def test_a_capacitor_may_not_drift_past_the_limit_of_the_pin_it_serves(tmp_path)
     for p in B["parts"]["C1"]["pads"]:
         p["x"] -= 0.5
     assert ("support", "C1 - U1") in S._broken(B, cons, None, own)                  # 5.2 mm; 4.6 with the allowance
+
+
+def test_a_wished_near_rule_does_not_lift_the_limit_of_the_pin_a_part_serves(tmp_path):
+    """The check before the route lets only a hard `near` rule take the place of the limit. Here any did: a resistor with a wish went past
+    its limit while the board grew, and nothing was said before the last step."""
+    ic = PB.fp("U1", 30, 30, [PB.pad(str(i + 1), -3, (i - 3.5) * 0.5, n, 1.0, 0.25) for i, n in enumerate(["V3", "GND"] + [f"A{k}" for k in range(6)])])
+    cap = PB.fp("C1", 22.3, 28.25, [PB.pad("1", 0, 0, "V3", 0.5, 0.5), PB.pad("2", -1, 0, "GND", 0.5, 0.5)])
+    B = RD.load(PB.write(tmp_path, ic + cap))
+    for hard, held in ((False, ["C1"]), (True, [])):
+        cons = {"intent": {"enabled": True, "near": [{"name": "wish", "refs": ["C1"], "to": "U1", "max_mm": 12.0, "hard": hard}]}}
+        assert [s["ref"] for _ic, s in S._owned(B, cons, None)] == held

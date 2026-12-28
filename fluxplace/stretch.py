@@ -90,7 +90,8 @@ def _owned(B, cons, spec):
     if not IT.enabled(cons):
         return []
     it = IT.items(B, cons)
-    out = IT.near_refs(it) | set(it["support"]["waive"])
+    # a `near` rule takes the place of the limit only when it is a hard one, as in the check before the route: a wish does not
+    out = IT.near_refs({"near": [n for n in it["near"] if n["hard"]]}) | set(it["support"]["waive"])
     return [(c["ic"], s) for c in CL.build(B, cons, spec)[0] for s in c["supports"] if s["ref"] not in out and (s["sure"] or s["how"] == "spread")]
 
 
