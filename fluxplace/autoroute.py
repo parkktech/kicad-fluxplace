@@ -16,6 +16,7 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] iters = N                  at most N rounds of the search; what is open or in conflict then goes to the repair
   [flow.autoroute] share_supply_vias = 2.0       small parts use a neighbour's supply via over a track of that length at most, see sharevias.py
   [flow.autoroute] guard_places = 0.25           a via place kept for a pin is worth this share of the price of an overlap; its pin gets it back when it is open again
+  [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
@@ -615,7 +616,7 @@ def _take(a, b):
 
 
 def _run(exe, txt, sol, cfg, budget_s, log):
-    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places"))) if v is not None]
+    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places")), ("trade", int(bool(cfg.get("trade_open_nets"))) or None)) if v is not None]
     p = subprocess.Popen(["nice", "-n", "19", exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True

@@ -9,6 +9,8 @@
 - `fluxplace more-layers BOARD --copper N`: more copper layers for a placed board, names on the board keep their meaning.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
+- `[flow.autoroute] trade_open_nets = true`: the repair also keeps a try that leaves as many nets open, when those were tried in vain less often; the
+  open ones move on to where there may be room. Off by default.
 - `[flow.autoroute] guard_places = 0.25`: on a large board every pin that has to change layer keeps a via place; the others now pay a share of the price
   of an overlap for lying on it, and a pin that lost its connection gets its place back. Off by default.
 - `route --out`: a routing that is not taken is kept as `O.routed.kicad_pcb`, and a start that has only its fan-out vias no longer wins against a

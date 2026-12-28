@@ -2190,6 +2190,21 @@ def jam(s):
 
 
 @needs_rust
+def test_the_repair_trades_an_open_net_for_one_that_was_tried_less_often(tmp_path):
+    """The repair kept a try only when fewer nets were open after it: the same nets were tried in vain again and again, each in a place without
+    room. With `trade` the open one moves on to where there may be room. Three crowded boards: 84 left open without, 72 with it."""
+    left = {0: 0, 1: 0}
+    for s in (4, 9, 21):
+        (tmp_path / "in.txt").write_text(jam(s))
+        for k in left:
+            p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=20", "seed=1", f"trade={k}"], capture_output=True, text=True).stdout
+            assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+            assert (sum(int(x) for x in re.findall(r"(\d+) open nets traded", p)) > 0) == bool(k)
+            left[k] += int(re.search(r"result .* open (\d+)", p)[1])
+    assert left[1] < left[0], left
+
+
+@needs_rust
 def test_a_board_with_open_nets_is_gone_on_with_from_what_it_has(tmp_path):
     """An earlier result with open connections was no start: its unfinished nets were searched anew all at once, and what the repair
     had won was lost.  Now each is laid as far as it was, and the repair goes on from the same number of open connections."""
