@@ -181,6 +181,29 @@ def test_fanout_keeps_board_edge_clearance(tmp_path):
         assert y - 0.225 >= 0.25 - 1e-6 and x - 0.225 >= 0.25 - 1e-6        # copper to edge >= the helper's edge floor
 
 
+def test_the_second_try_for_a_shut_pin_keeps_the_edge_clearance_of_the_project(tmp_path):
+    """fanalt looks for a via further away on a clearance field; the field kept 0.3 mm from the edge whatever the project asks for."""
+    import json
+    from fluxplace import fanalt, pocket, routediag
+    path = PB.write(tmp_path, PB.fp("U1", 50, 1.4, [PB.pad(str(i), (i - 2) * 0.6, 0, f"N{i}", 0.3, 0.8) for i in range(5)])
+                    + PB.fp("R1", 50, 3.0, [PB.pad("1", 0, 0, "W", 8, 1.6)]))
+    P = dict(FO.params(args(), __import__("fluxplace.escapeplan", fromlist=["x"]).plan_params({}), path))
+    for rule in (0.0, 0.5):
+        json.dump({"board": {"design_settings": {"rules": {"min_copper_edge_clearance": rule}}}}, open(path[:-10] + ".kicad_pro", "w"))
+        b = str(tmp_path / f"b{rule}.kicad_pcb")
+        open(b, "w").write(open(path).read()); open(b[:-10] + ".kicad_pro", "w").write(open(path[:-10] + ".kicad_pro").read())
+        F = pocket.Field(routediag.load(b), (50, 1.4), 1.6, own={"N2"}, clearance=0.13)
+        j, i = F.cell(45.0 + 5.0, 0.8)
+        assert F.dist["B.Cu"][j, i] <= F.xy(j, i)[1] - (max(rule, 0.3) - 0.13) + 1e-3
+        res = {"params": P, "pins": [{"ref": "U1", "pin": str(k), "net": f"N{k}", "need": "signal", "ok": False} for k in range(5)]}
+        fanalt.rescue(b, res)
+        got = [p for p in res["pins"] if p["ok"] and p.get("via")]
+        assert got or rule
+        for p in got:
+            assert p["via"][1] - P["via"] / 2 >= max(rule, 0.3) - 1e-3, p
+            assert all(y - P["track"] / 2 >= max(rule, 0.3) - 1e-3 for _, y in p["stub"]), p
+
+
 def test_reserved_escapes_in_keepout_or_edge_band_are_dropped(tmp_path):
     """escres plans on a raster that knows no keep-outs or edge: fanout.py must drop what it cannot legally claim."""
     body = _caps(n=1) + PB.keepout(40, 40, 44, 44) + PB.fp("K1", 90, 10, [PB.pad("1", 0, 0, "Z", 1, 1), PB.keepout(50, 20, 54, 24)])

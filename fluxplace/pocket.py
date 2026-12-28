@@ -69,9 +69,15 @@ def poly_mask(pts, X, Y):
 
 
 class Field:
-    def __init__(self, B, center, half=5.0, step=0.05, own=(), ignore=(), clearance=None, edge_clearance=0.3,
+    def __init__(self, B, center, half=5.0, step=0.05, own=(), ignore=(), clearance=None, edge_clearance=None,
                  skip_refs=(), extra_pads=(), pack=None):
-        """`pack`: nativeplan.Pack(B), for a caller that makes many fields of one board state."""
+        """`pack`: nativeplan.Pack(B), for a caller that makes many fields of one board state. `edge_clearance`: None = what the
+        board's project asks for, 0.3 mm at least."""
+        if edge_clearance is None:
+            if "edge_mm" not in B:                # read once per board: a caller makes a field per pin
+                from .legality import copper_edge_mm
+                B["edge_mm"] = max(0.3, copper_edge_mm(B, None))
+            edge_clearance = B["edge_mm"]
         self.B, self.step, self.own = B, step, set(own)
         self.clr = float(clearance if clearance is not None else B.get("clearance", 0.127))
         cx, cy = center

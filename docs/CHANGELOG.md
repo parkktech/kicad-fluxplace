@@ -8,7 +8,6 @@
   search starts at the pin that is shut in. Three small boards crowded on both sides: 24, 48 and 41 connections open before, 2, 0 and 5 now.
 - Router: the pieces of a supply are joined by tracks, a net with one walled-in pin is joined as far as it can be, and every board keeps nearly half of
   the time for the repair if the search does not get all nets untangled.
-
 - Router: a large board is planned on coarse squares first, and every net searches in its corridor. The search of such a board no longer ends early
   while an overlap is still cheap. The same board with 3000 nets, same time: 2796 connections open before, 2565 with the corridors.
 - Fanout: with `[route] via_in_pad = true` (holes filled and capped) the via of a supply pin stands in its own pad and leaves the ground beside it to
@@ -16,6 +15,7 @@
 - `route` runs KiCad's check of its result once, and does not fill the areas again for it when many connections are open: over an hour less on a board
   of that size.
 - `fluxplace stretch`: a capacitor keeps the limit to the pin it serves as the check of the clusters takes it.
+- Fanout: the second try for a pin that is shut in keeps the edge clearance the project asks for; it knew 0.3 mm only.
 
 ## 0.37.1 - 2026-12-28
 
