@@ -61,6 +61,8 @@
   that also carry a heavy supply, or what `[[dcdrop]]` states; pads that hang on spokes count with the width of the spokes, and the line says so.
 - A part may stand behind the body of a through-hole part. On its far face such a part counts with its leads and `[placement] lead_margin_mm`
   (0.5) around their pads, no longer with its whole courtyard. Mounting holes, stand-offs and footprints with a courtyard on both faces count whole as before.
+- Router: a supply that runs as tracks has a width for each layer, what its current needs in the copper there. The width of the thinnest copper inside was
+  asked on every layer before, and where that had no room the track stayed thin. New log line `track widths by layer, as the current needs them: ...`.
 
 ## 0.37.1 - 2026-12-28
 

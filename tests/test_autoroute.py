@@ -2600,3 +2600,27 @@ def test_the_spokes_of_ground_pads_count_as_what_they_are(tmp_path):
     """The rim of a pad is no way for the current when four spokes of 0.3 mm join it to the plane."""
     r, w, _ = engine(tmp_path, waist("GND", "G", 8, 11.8, [ln[:-3] + " 0" for ln in GROUND[:1]], BACK))
     assert w["GND"][1] < w["GND"][0] and "SHORT" in w["GND"][3] and r["width_short"] == 1, w
+
+
+def strip(amps, blocks):
+    """Net A from one drilled pad to another over a strip of board, 1 oz, tracks on two outer layers and one inner one. `blocks`: (layer
+    mask, y, height) of pads without a net halfway."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu S 1", "LAYER In3.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 4 0 0 24 0 24 8 0 8", "NET GND G 0.2 0.2 0 - 0", f"NET A S 0.2 0.2 {amps} - 0"]
+    t += [f"PAD {ref} 1 A 31 1 1 {x} 4 {rect(x, 4, 2, 2)}" for ref, x in (("J1", 3), ("J2", 21))] + [f"PAD R1 1 GND 1 0 0 7 1 {rect(7, 1, 0.6, 0.6)}"]
+    t += [f"PAD H{i} 1 - {m} 0 0 12 {y} {rect(12, y, 6, h)}" for i, (m, y, h) in enumerate(blocks)]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_a_track_is_as_wide_as_its_current_needs_on_the_layer_it_runs_on(tmp_path):
+    """2 A needs 0.78 mm of 1 oz outside and 2.03 mm inside.  The inner layer set the width everywhere: a gap of 1.4 mm on the outer
+    layers was too narrow for the track, and the one that went through was called short.  Where only the inner layer is free the track
+    is as wide as that layer asks for."""
+    gap = [(17, 2.1, 2.4), (17, 5.9, 2.4), (4, 4, 6.9)]
+    r, w, _ = engine(tmp_path, strip(2, gap))
+    long = [s for s in segs(tmp_path, "A") if abs(s[2] - s[0]) > 6 or abs(s[3] - s[1]) > 6]
+    assert clean(r) and r["width_short"] == 0 and long and {s[4] for s in long} == {0.8}, (r, segs(tmp_path, "A"))
+    r, w, _ = engine(tmp_path, strip(2, [(17, 4, 6.9)]))
+    long = [s for s in segs(tmp_path, "A") if abs(s[2] - s[0]) > 6]
+    assert clean(r) and r["width_short"] == 0 and long and {s[4] for s in long} == {2.5}, (r, segs(tmp_path, "A"))
