@@ -1980,7 +1980,12 @@ fn main() {
         for &(i, p, h) in &spine { if q.nets[i].amps < 3. { continue } let (x0, y0, x1, y1) = e.window([p[0], p[1], p[0], p[1]], h); for y in y0..=y1 { for x in x0..=x1 { e.vbias[y * nx + x] = 10 } } }
         let heavy = |i: usize| role[i] == b'G' || role[i] == b'O' || (role[i] == b'P' && q.nets[i].amps >= 1.5); let osz = [0usize, last];
         for &l in &osz { let mut m = vec![0u16; c.n]; let mut d0 = vec![f32::MAX; c.n]; for d in &q.pads { if d.mask >> l & 1 == 0 { continue } let hv = d.net != usize::MAX && heavy(d.net); let lim = if hv { if role[d.net] == b'P' { (width(q.nets[d.net].amps, q.layers[l].oz, false, q.rise) / 2.).clamp(1.5, 5.) } else { 2.5 } } else { 5. }; let id = if hv { (d.net + 1) as u16 } else { 0 };
-                let (x0, y0, x1, y1) = c.window(d.bb, lim); for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; let p = c.xy(k); let a = dist(&d.poly, p); if a < lim && a < d0[k] && inside(&q.loops[0], p) { d0[k] = a; m[k] = id } } } } outer.push((l, m)) }
+                let (x0, y0, x1, y1) = c.window(d.bb, lim); for y in y0..=y1 { for x in x0..=x1 { let k = y * c.nx + x; let p = c.xy(k); let a = dist(&d.poly, p); if a < lim && a < d0[k] && inside(&q.loops[0], p) { d0[k] = a; m[k] = id } } } }
+            // where the net of a mask window has an area, the whole window is its: the end of another area beside it, or the ground, lay bare in it
+            for w in &q.opens { if !w.sole || w.net == usize::MAX || w.mask >> l & 1 == 0 { continue } let id = (w.net + 1) as u16; let (x0, y0, x1, y1) = c.window(w.bb, cp);
+                let ks: Vec<usize> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y * c.nx + x)).filter(|&k| dist(&w.poly, c.xy(k)) < cp * 0.71 && inside(&q.loops[0], c.xy(k))).collect();
+                if ks.iter().any(|&k| m[k] == id) { for k in ks { m[k] = id } } }
+            outer.push((l, m)) }
         if let Some(s0) = sl.iter().position(|&l| l == 0) { e.bias = vec![0; sl.len() * n]; for (l, m) in &outer { let s = if *l == 0 { s0 } else { match sl.iter().position(|x| x == l) { Some(s) => s, None => continue } }; for i in 0..n { let p = e.xy(i); let k = ((p[1] - c.o[1]) / cp).round() as usize * c.nx + ((p[0] - c.o[0]) / cp).round() as usize; if k < c.n && m[k] > 0 { e.bias[s * n + i] = 12 } } } }
         // via groups, sized from the current: a pad of a main part of a heavy supply takes its share of the whole current,
         // as far as its rim can hand it to the outer copper the vias stand on; an exposed pad as many as fit in it

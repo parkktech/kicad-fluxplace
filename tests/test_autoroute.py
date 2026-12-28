@@ -907,6 +907,34 @@ def test_a_row_that_is_cut_short_is_refused_with_a_sentence(tmp_path, capfd):
         assert word in capfd.readouterr().err, row
 
 
+@needs_rust
+def test_the_whole_mask_window_of_a_cooled_pad_goes_to_the_area_of_its_own_net(tmp_path):
+    """A pad of one supply with a drawn mask window larger than the pad, and beside it a pad of another supply. The areas of the two
+    met in the middle between the pads, inside the window: two nets lay bare in it. All of the window has to be area of its own net."""
+    parts = [("Q1", 20, 16, 4, 6, "VP"), ("Q2", 28, 16, 4, 6, "VQ")] + field(lambda x, y: x < 36 and 8 < y < 26)
+    text = heavy((64, 33), dict(LIGHT, VP=9, VQ=9), parts)
+    text += f"OPEN * 1 {rect(20, 16, 10, 7)}\n"
+    engine(tmp_path, text)
+    zones = []
+    for ln in open(tmp_path / "h.sol"):
+        w = ln.split()
+        if w[0] == "ZONE" and w[2] == "F.Cu":
+            v = [float(x) for x in w[-2 * int(w[6]):]]
+            zones.append((int(w[3]), w[1], list(zip(v[0::2], v[1::2]))))
+    points = [(15.2 + 0.4 * i, 12.7 + 0.4 * j) for i in range(25) for j in range(17)]
+    held = collections.Counter(max((z for z in zones if inside_of(z[2], p)), default=(0, None))[1] for p in points)
+    assert held["VP"] == len(points), held
+    assert any(z[1] == "VQ" for z in zones), "the other supply has its own area beside the window"
+
+
+def inside_of(poly, p):
+    hit = False
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
+        if (y0 > p[1]) != (y1 > p[1]) and p[0] < (x1 - x0) * (p[1] - y0) / (y1 - y0) + x0:
+            hit = not hit
+    return hit
+
+
 def segs(tmp_path, net):
     return [[float(v) for v in ln.split()[3:]] for ln in open(tmp_path / "h.sol") if ln.startswith(f"SEG {net} ")]
 
