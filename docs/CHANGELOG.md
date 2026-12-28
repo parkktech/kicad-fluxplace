@@ -9,6 +9,8 @@
 - `fluxplace more-layers BOARD --copper N`: more copper layers for a placed board, names on the board keep their meaning.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
+- `[flow.autoroute] guard_places = 0.25`: on a large board every pin that has to change layer keeps a via place; the others now pay a share of the price
+  of an overlap for lying on it, and a pin that lost its connection gets its place back. Off by default.
 - `[flow.autoroute] share_supply_vias = 2.0`: before the board is routed, small parts between a signal and a supply give up their own supply via and use
   a neighbour's over a track of at most that length. It frees places for the vias of signals where a board is full on both sides. Off by default.
 - Router: when the repair gains hardly anything by moving one net after the other, it takes out all copper in a small square round an open pin and lays

@@ -2403,3 +2403,18 @@ def test_the_last_searches_of_a_round_are_called_off_and_no_net_is_lost_by_it(tm
         end[slug] = tuple(map(int, re.search(r"result conflicts (\d+) .*rule_errors (\d+) open (\d+) ", said).groups()))
     assert end[0][:2] == end[5][:2] == (0, 0) and end[5][2] <= end[0][2] + 1, end
 
+
+@needs_rust
+def test_a_kept_via_place_can_be_worth_a_way_round(tmp_path):
+    """The short way of net X on the back is a lane between two blocks of copper, and every via place of a pin on the front lies in that lane. At
+    the plain toll X takes the lane; with `guard` the place costs a share of the price of an overlap and X goes round the blocks."""
+    wall = "".join(f'(segment (start 7 {y}) (end 13 {y}) (width 3) (locked yes) (layer "B.Cu") (net "W"))\n' for y in (7.3, 11.7))
+    one = lambda ref, x, y, net, **k: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.4, 0.4)], **k)                            # noqa: E731
+    b = make(tmp_path, one("R1", 10, 9.5, "A") + one("R2", 18, 2, "A", side="B") + one("R3", 3, 9.5, "X", side="B") + one("R4", 17, 9.5, "X", side="B") + wall, (22, 19), layers=2)
+
+    def off(*opts):
+        """How far the first way of net X strays from the straight line."""
+        said, sol = inner(b, tmp_path, cons(), "places=1", "iters=1", "polish=0", "tune=0", *opts)
+        assert re.search(r"via places kept for \d+ pins, 0 have none", said), said
+        return max(abs(float(t.split()[k]) - 9.5) for t in sol.splitlines() if t.startswith("SEG X ") for k in (4, 6))
+    assert off() < 1 and off("guard=100") > 3
