@@ -280,8 +280,10 @@ struct Thr { at: Vec<Spot>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, h
     /// how often the nets of one try of the repair met at each place (then at each via place), and which places those are; see push()
     sore: Vec<u8>, met: Vec<u32>,
     /// a search ended because it had looked as far as it may, not because there was nothing left to look at
-    short: bool }
-impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, shut: std::sync::Arc::new(AtomicU64::new(u64::MAX)), born: Instant::now(), hard: false, who: 0, near: false, sore: vec![], met: vec![], short: false } }
+    short: bool,
+    /// with `part`: how many pins may be joined at most, and which end of the net the search sets out from
+    only: usize, from: usize }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, shut: std::sync::Arc::new(AtomicU64::new(u64::MAX)), born: Instant::now(), hard: false, who: 0, near: false, sore: vec![], met: vec![], short: false, only: usize::MAX, from: 0 } }
     /// The number of the next search. It has 25 bits beside the node's own; when they are used up the maps start afresh.
     fn next(&mut self) { self.cur += 1; if self.cur > LAST { self.at.fill(Spot::default()); self.goal.fill(0); self.cur = 1 } } }
 /// Large maps on huge pages: the search jumps between layers and rows, and with pages of 4 kB nearly every step of it misses the page table.
@@ -464,8 +466,9 @@ impl Eng {
         let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
         let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
         let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
-        let mut near: Vec<i32> = tb.iter().map(|b| gap(tb[0], *b)).collect(); let vk = self.vk(u.net); let (sv, ov, oh, dvh) = (&self.sv[vk], &self.ov[vk], &self.oh[vk], &self.dvh[vk][vk]); let hh = dvh.len();
+        let mut near: Vec<i32> = tb.iter().map(|b| gap(tb[0], *b)).collect(); let vk = self.vk(u.net); let (sv, ov, oh, dvh) = (&self.sv[vk], &self.ov[vk], &self.oh[vk], &self.dvh[vk][vk]); let hh = dvh.len(); let (mut joined, mut vain) = (0, 0);
         loop {
+            if t.part && t.only < usize::MAX && (joined >= t.only || vain >= 3) { t.missed += left.len(); break }
             let goal = if u.plane { usize::MAX } else { match left.iter().enumerate().min_by_key(|(_, &k)| near[k]) { None => break, Some((i, _)) => left.swap_remove(i) } };
             t.next(); let cur = t.cur; let now = cur << 7; let began = t.pops; t.heap.clear(); let gb = if u.plane { [0; 4] } else { for &q in &u.terms[goal] { t.goal[q as usize] = cur } tb[goal] };
             // on a layer where the pin it looks for has no copper at least one via is still to come
@@ -515,11 +518,11 @@ impl Eng {
                     if c < need && !free { self.jog } else { 0. } } else { 0. };
                 if nl > 1 && !near_own(k) { for j in 0..nl { if j == l || (u.lay != 0 && u.lay >> j & 1 == 0) { continue } let m = j * n + k; let s = st[m]; if s != FREE && s != ids && !self.narrow(u.cls,m,ids) { continue } let old = t.at[m]; let seen = old.tag >> 7 == cur; if once && seen && old.done() { continue } let ng = g + short + vc * if u.plane { 2. } else { 1. }; if !seen || ng < old.g - 1e-4 { t.at[m] = Spot { g: ng, tag: now | 8 + l as u32 }; t.heap.push((std::cmp::Reverse(((ng + h(m)) * 256.) as u32), m as u32)) } } }
             }
-            if end == usize::MAX { if (area || hard) && t.lax || t.part { t.missed += 1;
+            if end == usize::MAX { if (area || hard) && t.lax || t.part { t.missed += 1; vain += 1;
                 // it is the start that is walled in, not the pin it looked for: the others are joined without it
                 if t.part && paths.is_empty() && spot.is_empty() && t.pops - began < AROUND as u64 { tree = u.terms[goal].clone(); for &j in &left { near[j] = gap(tb[goal], tb[j]) } }
                 continue } return None }
-            len += t.at[end].g; let mut path = vec![]; let mut q = end;
+            joined += 1; len += t.at[end].g; let mut path = vec![]; let mut q = end;
             loop { let p = t.at[q].par(); let k = q % n; if q < total { path.push(q as u32) } if p == START { break }
                 if p >= 8 { vias.push(k as u32); q = (p as usize - 8) * n + k } else { q = (q as i64 - (DY[p as usize] as i64 * self.nx as i64 + DX[p as usize] as i64)) as usize } }
             path.reverse(); if u.plane { paths.push(path); break }
@@ -1263,7 +1266,9 @@ impl Eng {
             let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
             { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done, shut) = (&*self, &v, &slots, &next, &gain, &done, &shut);
               std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed); if k >= v.len() { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break }
-                  t.pops = 0; t.late = false; if e.push(t, slots, v[k], chain) { gain.fetch_add(1, Relaxed); } done.fetch_add(1, Relaxed); }); }) }
+                  // one pin more at a time, for as long as it goes
+                  for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = e.push(t, slots, v[k], chain); done.fetch_add(1, Relaxed); if !more { break }
+                      gain.fetch_add(1, Relaxed); if Instant::now() >= until || slots[v[k]].try_read().map_or(true, |u| u.sealed == 0) { break } } }); }) }
             // no thread at work: should two nets lie on each other all the same, one is taken out and counts as open, and no overlap is left behind
             for i in 0..us.len() { if us[i].fixed || us[i].stay || us[i].plane || us[i].paths.is_empty() || self.amiss(&us[i]) == 0 { continue } WHY[6].fetch_add(1, Relaxed);
                 let u = &mut us[i]; let good = self.sound(u); self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.vias.clear();
@@ -1290,15 +1295,18 @@ impl Eng {
         let Some(g) = take(first) else { return false }; let was = Unit::clone(&g); self.keep(&was, t.who, true); let mut held = vec![(first, g, was, 0u8)];
         let mut todo = std::collections::VecDeque::from([0usize]); let mut steps = 0; let mut fine = true;
         while let Some(h) = todo.pop_front() { steps += 1; let before: usize = held.iter().map(|x| self.missing(&x.2)).sum();
-            let (_, u, _, tries) = &mut held[h]; *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= 2 * chain && *tries < 6; t.short = false;
+            let (_, u, was, tries) = &mut held[h]; let held_paths = was.paths.len(); *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= 2 * chain && *tries < 6; t.short = false;
             let good = if u.plane { vec![] } else { self.sound(u) }; self.count(u, false); clear(u);
             let (kept, rest) = if good.is_empty() { (good, Unit::clone(u)) } else { self.rest(u, good) };
             let ways = |r: Option<(Vec<Vec<u32>>, Vec<u32>, f32, usize)>| r.map(|(p, v, l, out)| { let (p, v) = self.with(kept.clone(), (p, v)); (p, v, l, out) });
+            // a net that has many pins open is helped by one of them: all at once they push so many others that nothing of it is kept. And a
+            // net that was moved needs no more pins joined than it had
+            let had = held_paths + (h == 0) as usize; let due = had.saturating_sub(kept.len()); let spare = if u.plane { 0 } else { (rest.terms.len().max(1) - 1).saturating_sub(due) };
             // free ground first; the net it is all about has none, or lift() had found it
             let mut r = None; if h > 0 || *tries > 1 { t.hard = true; r = ways(self.most(t, &rest)); t.hard = false }
-            if pushes && !t.late && r.as_ref().map_or(true, |x| x.3 > 0) { // one pin without a way must not keep the others apart: as many as can be are joined
-                t.part = !rest.plane && rest.cap.is_none() && rest.terms.len() > 2; t.missed = 0;
-                let got = self.route(t, &rest); t.part = false; let out = if rest.plane { 0 } else { t.missed };
+            if pushes && !t.late && r.as_ref().map_or(true, |x| x.3 > spare) { // one pin without a way must not keep the others apart: as many as can be are joined
+                t.part = !rest.plane && rest.cap.is_none() && rest.terms.len() > 2; t.missed = 0; let mut rest = rest; if t.part { t.only = due.max(1); let k = (t.from + *tries as usize) % rest.terms.len(); rest.terms.swap(0, k) }
+                let got = self.route(t, &rest); t.part = false; t.only = usize::MAX; let out = if rest.plane { 0 } else { t.missed };
                 if let Some((p, v, l)) = got.filter(|x| out == 0 || !x.0.is_empty()) { if r.as_ref().map_or(true, |x| x.3 > out) { r = ways(Some((p, v, l, out))) } } }
             if t.late { fine = gave_up(1); break }
             match r { Some((p, v, l, out)) => { u.paths = p; u.vias = v; u.len = l; u.rows = false; u.sealed = if out == 0 { 0 } else { u.sealed.max(1) } } None => { u.paths = kept.clone(); for k in &kept { let c = self.changes(k); u.vias.extend(c) } u.vias.sort(); u.vias.dedup(); u.sealed = u.sealed.max(3) } }
