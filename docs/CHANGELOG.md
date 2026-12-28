@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Router: when the repair gains hardly anything by moving one net after the other, it takes out all copper in a small square round an open pin and lays
+  it anew together. Five small boards with more nets than fit, same time: 110 connections open before, 104 now.
 - `fluxplace stretch BOARD --grow L,R,T,B`: grows the board by a little and shares the new room out between all parts instead of leaving it as a strip at
   the edge.  What a second board fits on keeps its place, edge connectors ride with the edge, no rule that held before is broken.
 - Router: tracks that only pass by keep off the outer layers when there are signal layers inside, so the pins are not shut in between them; the pushing

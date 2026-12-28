@@ -2164,23 +2164,27 @@ def test_the_repair_joins_one_pin_of_a_net_at_a_time(tmp_path):
     assert left <= 346, left
 
 
+def jam(s):
+    """Rows of pins with more nets than fit; a third of them is left out: most of the others can be laid, some cannot."""
+    rng, net, n = random.Random(s), [], 0
+    pads = [(x + a, y + b) for x in (1.6, 4.8, 8, 11.2, 14.4) for y in (1.8, 4.6, 7.4, 10.2) for a in (-0.9, 0.9) for b in (-0.75, -0.25, 0.25, 0.75)]
+    while len(net) < len(pads):
+        net += [n] * min(rng.choice((2, 2, 2, 3, 4, 6)), len(pads) - len(net))
+        n += 1
+    net = [i if i % 3 else -1 for i in net]
+    rng.shuffle(net)
+    t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(8, 6, 16, 12)}"]
+    t += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(n) if i % 3]
+    t += [f"PAD U{j // 8} {j % 8} N{i} 1 0 0 {x:.3f} {y:.3f} {rect(x, y, 0.6, 0.28)}" for j, ((x, y), i) in enumerate(zip(pads, net)) if i > 0]
+    return "\n".join(t) + "\n"
+
+
 @needs_rust
 def test_a_board_with_open_nets_is_gone_on_with_from_what_it_has(tmp_path):
     """An earlier result with open connections was no start: its unfinished nets were searched anew all at once, and what the repair
     had won was lost.  Now each is laid as far as it was, and the repair goes on from the same number of open connections."""
     for s in (2, 13):
-        rng, net, n = random.Random(s), [], 0
-        pads = [(x + a, y + b) for x in (1.6, 4.8, 8, 11.2, 14.4) for y in (1.8, 4.6, 7.4, 10.2) for a in (-0.9, 0.9) for b in (-0.75, -0.25, 0.25, 0.75)]
-        while len(net) < len(pads):
-            net += [n] * min(rng.choice((2, 2, 2, 3, 4, 6)), len(pads) - len(net))
-            n += 1
-        # a third of the nets is left out: most of the others can be laid, some cannot
-        net = [i if i % 3 else -1 for i in net]
-        rng.shuffle(net)
-        t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(8, 6, 16, 12)}"]
-        t += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(n) if i % 3]
-        t += [f"PAD U{j // 8} {j % 8} N{i} 1 0 0 {x:.3f} {y:.3f} {rect(x, y, 0.6, 0.28)}" for j, ((x, y), i) in enumerate(zip(pads, net)) if i > 0]
-        text, left = "\n".join(t) + "\n", []
+        text, left = jam(s), []
         for more in ("", None):
             (tmp_path / "in.txt").write_text(text + (as_planned(tmp_path / "out") if more is None else more))
             p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=6", "seed=1", "on=1"], capture_output=True, text=True).stdout
@@ -2188,6 +2192,20 @@ def test_a_board_with_open_nets_is_gone_on_with_from_what_it_has(tmp_path):
             left.append(int(re.search(r"result .* open (\d+)", p)[1]))
         begun = re.search(r"the earlier board goes on: (\d+) connections open", p)
         assert begun and int(begun[1]) == left[0] > 0 and left[1] <= left[0] and "route 0" not in p, (left, p[:1500])
+
+
+@needs_rust
+def test_a_repair_that_gains_no_more_lays_a_small_square_anew(tmp_path):
+    """Moving one net after the other out of the way came to an end with time left.  Then all copper round an open pin is laid anew
+    together, and that finds ways the other could not; the number it prints is the one of the result, and nothing overlaps."""
+    won = 0
+    for s in (2, 13, 7):
+        (tmp_path / "in.txt").write_text(jam(s))
+        p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=40", "seed=1"], capture_output=True, text=True).stdout
+        assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+        won += sum(int(x) for x in re.findall(r"laid anew for each, (\d+) better", p))
+        assert int(re.search(r"repair: .* with (\d+) after", p)[1]) >= int(re.search(r"result .* open (\d+)", p)[1])
+    assert won > 0
 
 
 @needs_rust
