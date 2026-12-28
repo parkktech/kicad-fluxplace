@@ -110,6 +110,10 @@
 - The layer count is judged before routing (wire length, supply areas, rings, pins; OK / TIGHT / NOT ENOUGH), a search of the whole-board
   engine that ends by itself with more than 3 % of the connections open (`[layer_plan] stall_share`) counts as stalled, and both ask: other roles, move parts, grow, two more layers. Layers are never added
   without an answer. `ready` and the route stage can stop at exit 3 on boards that passed before; `route` takes `--answer` and `--assume-defaults`.
+- `floorplan`: a support part, or a part of a hard `[[intent.near]]` row, whose pocket is full of other small parts with limits of their own is
+  seated together with them by an exact search (0.25 mm grid, four angles, the sides the board allows). When no packing exists, one large
+  movable part beside the pocket moves by 0.5 to 2 mm and the search runs again. A pocket without an answer is named: the parts that fill it, the large
+  parts tried or held, and whether "no packing exists on this grid" or the search was "stopped by time". 90 s per pocket, 300 s per run.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

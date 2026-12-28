@@ -199,7 +199,7 @@ def test_nudge_never_moves_a_fixed_neighbour(tmp_path, monkeypatch):
 def test_a_walled_in_support_ends_as_a_leftover_with_the_refusing_check(tmp_path):
     """Every pose around the pin is a fixed part's courtyard: no rung proposes a move, the gap stays and says why."""
     walls = "".join(g.fp(f"R{i}", 30 + dx, 30 + dy, [g.pad("1", 0, 0, "S1", 3, 3)], court=(-9, -9, 9, 9)) for i, (dx, dy) in
-                    enumerate([(-12, -8), (-12, 8), (12, -8), (12, 8), (0, -12), (0, 12)]))
+                    enumerate([(-12, -8), (-12, 8), (12, -8), (12, 8), (0, -11), (0, 11)]))
     board, cons = lone(tmp_path, extra=walls)
     FIXED.update(f"R{i}" for i in range(6))
     c, ev, res = run(board, cons, ["support-far"])

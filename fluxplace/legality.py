@@ -148,6 +148,12 @@ class Legal:
         self._add_pads(ref, self.B["parts"][ref]["pads"])
         self._add_holes(ref)
 
+    def lift(self, ref):
+        """Take `ref` off the board: it is no obstacle until `refresh` puts it back."""
+        self.hash.remove(ref)
+        self._put("pad", self.phash, ref, {})
+        self._put("hole", self.hh, ref, {})
+
     def hole_issues(self, ref, court=None, pads=None):
         """[(other ref, kind, example)] for the holes of `ref` against every other part (courtyard of either side, copper of
         another net, other holes) AND every other part's holes against `ref`'s courtyard / copper, as is or at a
