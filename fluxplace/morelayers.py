@@ -2,7 +2,7 @@
 
 Only the layer table grows.  New inner layers come behind the last inner layer there is, so every name on the board keeps its meaning; which
 layer is a plane and which carries signals is said by [stackup] of the constraints.  The stackup kept in the board no longer fits and is taken
-out: `stackup-define --apply` writes the new one."""
+out: `stackup-define --profile P --apply` writes a new one where there is a profile, else KiCad's board setup does."""
 import os
 import re
 import shutil
