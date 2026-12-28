@@ -205,6 +205,27 @@ class Lanes:
         return n
 
 
+def _refused(B, cons, spec):
+    """{(code, what): the parts it names}: what the check before the route (route-ready) refuses on this placement."""
+    from . import preroute as PR
+    out = {}
+    for x in PR.run(B, cons, spec)[0]:
+        if x["level"] != "FAIL":
+            continue
+        words = re.findall(r"[A-Za-z]+\d+(?:\.\w+)?", x["msg"])
+        key = next((w for w in words if w.split(".")[0] in B["parts"]), x["msg"][:40])      # the part or pin, not the distance: that one changes
+        out[(x["code"], key)] = {w.split(".")[0] for w in words} | set(x["refs"] or ())
+    return out
+
+
+def _beside(P, what, moved, mm=3.0):
+    """The moved part nearest to the part or pin `what`, at most `mm` away: it took the room of one that stood still."""
+    ref, _, pin = what.partition(".")
+    at = [q for q in P[ref]["pads"] if not pin or q["num"] == pin] if ref in P else []
+    near = [(math.dist((q["x"], q["y"]), (z["x"], z["y"])), r) for q in at for r in moved if r != ref for z in P[r]["pads"]]
+    return {min(near)[1]} if near and min(near)[0] <= mm else set()
+
+
 def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
     from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
@@ -241,7 +262,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     pose = lambda r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"])
     start = {r: pose(r) for r in P}
     first = none()
-    was = ST._broken(B, cons, spec, owned)
+    was, refused = ST._broken(B, cons, spec, owned), _refused(B, cons, spec)
     log(f"via-room: vias of {via:g} mm, {clr:g} mm clear; {len(first)} pins without a place for one, {len(movable)} of {len(P)} parts may move, {len(was)} rule(s) broken before")
 
     def seat(r, to, stays=True):
@@ -345,7 +366,15 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
         new, _ = BW.apply_moves(text, moves)
         with open(out, "w", errors="surrogateescape") as fh:
             fh.write(new)
-        bad = {k: v for k, v in ST._broken(RD.load(out), cons, spec, owned).items() if k not in was or v[0] > was[k][0] + 0.02}
+        now = RD.load(out)
+        bad = {k: v for k, v in ST._broken(now, cons, spec, owned).items() if k not in was or v[0] > was[k][0] + 0.02}
+        if not bad:                              # then everything else the check before the route asks
+            for k, refs in _refused(now, cons, spec).items():
+                blame = set() if k in refused else (refs & set(moves) or _beside(P, k[1], moves))
+                if blame:
+                    bad[k] = (0.0, blame, False)
+                elif k not in refused:
+                    log(f"  {k[0]} {k[1]}: new, and no part that moved stands near it")
         if not bad:
             break
         go = {r for v in bad.values() for r in v[1] if r in moves}

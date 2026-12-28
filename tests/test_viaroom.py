@@ -89,3 +89,19 @@ def test_no_part_comes_to_stand_in_front_of_a_fine_pitch_pin(tmp_path):
     blocked = lambda f: {p for x in PR.pin_escape_blocked(RD.load(f)) for p in x["pins"]}
     r = V.run(b, {}, None, out, via=0.45, clearance=0.13, **Q)
     assert r["moves"] and not blocked(b) and not blocked(out)
+
+
+def test_what_the_check_before_the_route_newly_refuses_goes_back(tmp_path, monkeypatch):
+    """A rule the step does not ask before a move is asked at the end; the part beside the refused pin returns."""
+    from fluxplace import preroute as PR
+    real = PR.run
+
+    def picky(B, *a, **k):
+        f, card = real(B, *a, **k)
+        if B["parts"]["Q1"]["pos"] != (15, 15):
+            f = f + [{"level": "FAIL", "code": "PLACE_ESCAPE_UNRESERVED", "refs": ["U1"], "msg": "U1 has no lane", "value": None, "limit": None}]
+        return f, card
+    monkeypatch.setattr(PR, "run", picky)
+    b = G.board(tmp_path, grid_part("U1", 15, 15) + far_ends() + under("Q1", 15, 15))
+    r = V.run(b, {}, None, str(tmp_path / "o.kicad_pcb"), via=0.45, clearance=0.13, **Q)
+    assert r["back"] == ["Q1"] and not r["moves"]
