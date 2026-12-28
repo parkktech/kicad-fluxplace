@@ -179,7 +179,7 @@ const SLUG: u32 = 300;
 const AHEAD: f32 = 3.; const WIDE: usize = 2000;
 /// mm around its partner in which one net of a pair searches; rounds without gain before a jam on such a board gets room again; steps of
 /// the first round (millions) from which a smaller board is searched like a large one: at that size a round takes ten seconds soon after
-const BESIDE: f32 = 2.; const CALM: usize = 6; const CHAIN: usize = 4; const SLOW: f32 = 5.; const TURNS: usize = 6; const IDLE: usize = 3;
+const BESIDE: f32 = 2.; const CALM: usize = 6; const CHAIN: usize = 4; const SLOW: f32 = 5.; const TURNS: usize = 6; const IDLE: usize = 3; const WIDER: usize = 2;
 /// and a pin that looks for a way down to its area looks no farther than this (mm): hundreds of cut-off pins
 /// that each search the whole board take longer than the board
 const FAR: f32 = 15.;
@@ -278,10 +278,10 @@ struct Thr { at: Vec<Spot>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, h
     /// the same few steps for every gap: the short ones first
     near: bool,
     /// a search ended because it had looked as far as it may, not because there was nothing left to look at
-    short: bool,
+    short: bool, met: bool,
     /// with `part`: how many pins may be joined at most, and which end of the net the search sets out from
     only: usize, from: usize }
-impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, shut: std::sync::Arc::new(AtomicU64::new(u64::MAX)), born: Instant::now(), hard: false, who: 0, near: false, short: false, only: usize::MAX, from: 0 } }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, shut: std::sync::Arc::new(AtomicU64::new(u64::MAX)), born: Instant::now(), hard: false, who: 0, near: false, short: false, met: false, only: usize::MAX, from: 0 } }
     /// The number of the next search. It has 25 bits beside the node's own; when they are used up the maps start afresh.
     fn next(&mut self) { self.cur += 1; if self.cur > LAST { self.at.fill(Spot::default()); self.goal.fill(0); self.cur = 1 } } }
 /// Large maps on huge pages: the search jumps between layers and rows, and with pages of 4 kB nearly every step of it misses the page table.
@@ -1248,23 +1248,25 @@ impl Eng {
         let all = |e: &Eng, us: &[Unit]| us.iter().map(|u| e.missing(u)).sum::<usize>(); let start = all(self, us); let mut now = start;
         let mut th: Vec<Thr> = (0..threads).map(|k| { let mut t = Thr::new(self); t.who = k as u32 + 1; t.end = Some(until); t }).collect();
         self.kept = [&self.occ, &self.ov, &self.oh].map(|m| m.iter().map(|v| atoms(v.len())).collect());
-        let full = self.pres; let mut idle = 0;
+        let full = self.pres; let (mut idle, mut wide) = (0, 0);
         while Instant::now() < until && idle < IDLE {
             let mut v = open(us); if v.is_empty() { break } if !self.holds.is_empty() { self.draw(|i| us[i].sealed > 0) } v.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len));
             // a few long searches must not use up the time of many short ones: each turn may look four times as far as the one before,
             // and from the fourth on the more the longer the way is
             let far = (LOOK * (0.02 * 4f32.powi(turns.min(TURNS + 1) as i32)).min(if turns > TURNS { 8. } else { 1. }) * (0.1 / self.p).powi(2)) as u64; for t in th.iter_mut() { t.most = far; t.near = turns < 3 }
-            let chain = (CHAIN << turns.min(TURNS)).min(32); turns += 1; let before = now;
+            let chain = (CHAIN << turns.min(TURNS)).min(32) << wide; turns += 1; let before = now;
             // the same try fails the same way: later turns take the nets in another order and let them push for another price
             if turns > TURNS { let sd = self.seed + turns as u32; v.sort_by(|&a, &b| (us[a].len * (1. + jitter(sd, a))).total_cmp(&(us[b].len * (1. + jitter(sd, b))))); self.pres = full * [1., 0.3, 0.1][turns % 3]; }
             for w in &WHY { w.store(0, Relaxed) }
-            let (next, gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let (next, gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)); let again = std::sync::Mutex::new(vec![]);
             // when none waits any more the last searches are called off after a quarter of the turn: the next turn has work for all threads
             let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
-            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done, shut) = (&*self, &v, &slots, &next, &gain, &done, &shut);
-              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed); if k >= v.len() { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break }
+            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done, shut, again) = (&*self, &v, &slots, &next, &gain, &done, &shut, &again);
+              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed);
+                  // a net that met one another thread was at work on is tried once more when all have had their turn
+                  let (k, first) = if k < v.len() { (k, true) } else { (again.lock().unwrap().pop().unwrap_or(v.len()), false) }; if k >= v.len() { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break }
                   // one pin more at a time, for as long as it goes
-                  for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = e.push(t, slots, v[k], chain); done.fetch_add(1, Relaxed); if !more { break }
+                  for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = e.push(t, slots, v[k], chain); done.fetch_add(1, Relaxed); if !more { if t.met && first { again.lock().unwrap().push(k) } break }
                       gain.fetch_add(1, Relaxed); if Instant::now() >= until || slots[v[k]].try_read().map_or(true, |u| u.sealed == 0) { break } } }); }) }
             // no thread at work: should two nets lie on each other all the same, one is taken out and counts as open, and no overlap is left behind
             for i in 0..us.len() { if us[i].fixed || us[i].stay || us[i].plane || us[i].paths.is_empty() || self.amiss(&us[i]) == 0 { continue } WHY[6].fetch_add(1, Relaxed);
@@ -1274,6 +1276,8 @@ impl Eng {
             { println!("repair {turns}: {} nets tried with up to {chain} moved for each, {} better, {now} connections open, {t:.0} s", done.load(Relaxed), gain.load(Relaxed)) }
             { let w: Vec<usize> = WHY.iter().map(|w| w.load(Relaxed)).collect(); println!("repair {turns}: given up: {} without a way, {} not found within the steps of this turn, {} at the time limit, {} lost more than they gained, {} would move too many, {} met a net in work, {} no better at the end; {} nets lay on each other", w[0], w[7], w[1], w[2], w[3], w[4], w[5], w[6]) }
             idle = if turns > TURNS && now * 1000 >= before * 997 { idle + 1 } else { 0 };
+            // where the board is full a way moves more nets than that: while there is time left it may move twice as many, and then twice again
+            if idle == IDLE && wide < WIDER { wide += 1; idle = 0 }
         }
         self.pres = full; self.kept = Default::default();
         if now > 0 && Instant::now() >= until { CUT.fetch_or(2, Relaxed); }
@@ -1283,7 +1287,7 @@ impl Eng {
     fn push(&self, t: &mut Thr, slots: &[Slot], first: usize, chain: usize) -> bool {
         let take = |i: usize| (0..200).find_map(|_| slots[i].try_write().ok().or_else(|| { std::hint::spin_loop(); None }));
         let clear = |u: &mut Unit| { u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear() };
-        let Some(g) = take(first) else { return false }; let was = Unit::clone(&g); self.keep(&was, t.who, true); let mut held = vec![(first, g, was, 0u8)];
+        t.met = false; let Some(g) = take(first) else { t.met = true; return false }; let was = Unit::clone(&g); self.keep(&was, t.who, true); let mut held = vec![(first, g, was, 0u8)];
         let mut todo = std::collections::VecDeque::from([0usize]); let mut steps = 0; let mut fine = true;
         while let Some(h) = todo.pop_front() { steps += 1; let before: usize = held.iter().map(|x| self.missing(&x.2)).sum();
             let (_, u, was, tries) = &mut held[h]; let held_paths = was.paths.len(); *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= chain && *tries < 3; t.short = false;
@@ -1312,7 +1316,7 @@ impl Eng {
             for k in 0..held.len() { if k != h && touches(&held[k].1) && !todo.contains(&k) { todo.push_back(k) } }
             let more: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].try_read().map_or(false, |u| touches(&u))).collect();
             if held.len() + more.len() > chain || steps > 3 * chain { fine = gave_up(3); break }
-            for i in more { let Some(g) = take(i) else { fine = gave_up(4); break }; let was = Unit::clone(&g); self.keep(&was, t.who, true); todo.push_back(held.len()); held.push((i, g, was, 0)) } if !fine { break }
+            for i in more { let Some(g) = take(i) else { t.met = true; fine = gave_up(4); break }; let was = Unit::clone(&g); self.keep(&was, t.who, true); todo.push_back(held.len()); held.push((i, g, was, 0)) } if !fine { break }
         }
         let before: usize = held.iter().map(|x| self.missing(&x.2)).sum(); let lost: usize = held.iter().map(|x| self.missing(&x.1)).sum();
         // as many open as before, but shorter ones: those find a way sooner. The sum of the open ways only falls, so no swap comes back
