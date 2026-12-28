@@ -1984,7 +1984,7 @@ fn main() {
     e.close = opt("close", 1.5) as f32;
     e.slug = opt("slug", if q.pads.len() >= WIDE { SLUG as f64 } else { 0. }) as u32;
     e.coarse = opt("coarse", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
-    let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed || !u.paths.is_empty()) { e.count(u, false); e.stamp(&mut t, u) } 1 } else { e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None) }; let mend = search; e.turn = None; e.coarse = false;
+    let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed || !u.paths.is_empty()) { e.stamp(&mut t, u) } 1 } else { e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None) }; let mend = search; e.turn = None; e.coarse = false;
     // the corridors were for the search; what repairs it may look everywhere, and the pins left out are open connections again
     for (u, was) in us.iter_mut().zip(&stood) { if u.mate == usize::MAX { u.room = vec![] } if !u.shut.is_empty() { u.terms.append(&mut u.shut); u.sealed = u.sealed.max(1) } if u.stay && !was { u.stay = false } }
     let spare = |u: Instant| u.max(Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.03));
