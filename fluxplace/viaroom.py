@@ -25,9 +25,9 @@ MANY = 16                  # pads: so do parts with more of them
 class Room:
     """Via places over the board: `cov` counts the pads (grown by half a via and the clearance) over each cell."""
 
-    def __init__(self, B, cons, via, clr, edge):
+    def __init__(self, B, cons, via, clr, edge, in_pad=False):
         import numpy as np
-        self.np, self.P, self.r = np, B["parts"], via / 2 + clr - 0.002
+        self.np, self.P, self.r, self.in_pad = np, B["parts"], via / 2 + clr - 0.002, in_pad
         x0, y0, x1, y1 = B["bbox"]
         self.x0, self.y0 = x0 - 2, y0 - 2
         self.w, self.h = int((x1 - x0 + 4) / CELL) + 1, int((y1 - y0 + 4) / CELL) + 1
@@ -88,20 +88,31 @@ class Room:
         out = set()
         for q in pads:
             for r, ks in self.near[(int(q["x"] // 2), int(q["y"] // 2))].items():
-                out.update((r, k) for k in ks)
+                P = self.P[r]["pads"]
+                for k in ks:
+                    o = P[k]
+                    d = self.reach(o) + self.r + CELL
+                    if (r, k) not in out and abs(o["x"] - q["x"]) < q["ex"] + d and abs(o["y"] - q["y"]) < q["ey"] + d and self.pin(o):
+                        out.add((r, k))
         return out
+
+    def pin(self, q):
+        return q["net"] in self.live and not q["tht"] and not q.get("np")
+
+    @staticmethod
+    def reach(q):
+        return min(max(0.6, max(q["ex"], q["ey"]) + 0.3), 1.5)
 
     def places(self, ref, k):
         """Cells within reach of pad `k` of `ref` where a via of its net may stand; None: the pin needs none."""
         np, q = self.np, self.P[ref]["pads"][k]
-        if q["net"] not in self.live or q["tht"] or q.get("np"):
+        if not self.pin(q):
             return None
-        reach = min(max(0.6, max(q["ex"], q["ey"]) + 0.3), 1.5)
-        n = int(reach / CELL)
+        n = int(self.reach(q) / CELL)
         i, j = int(round((q["x"] - self.x0) / CELL)), int(round((q["y"] - self.y0) / CELL))
         i0, j0 = max(i - n, 0), max(j - n, 0)
         c = self.cov[j0:j + n + 1, i0:i + n + 1].copy()
-        for r, ks in self.near[(int(q["x"] // 2), int(q["y"] // 2))].items():        # a pad of its own net is no wall
+        for r, ks in self.near[(int(q["x"] // 2), int(q["y"] // 2))].items() if self.in_pad else ():        # vias in pads allowed: a pad of its own net is no wall
             for m in ks:
                 o = self.P[r]["pads"][m]
                 if o["net"] == q["net"] and abs(o["x"] - q["x"]) < 3 and abs(o["y"] - q["y"]) < 3:
@@ -128,7 +139,7 @@ def _spread(P, nets, of):
     return t
 
 
-def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=print):
+def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
     from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
     text = open(board, errors="surrogateescape").read()
@@ -140,7 +151,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     via = via or cfg.get("via_mm") or fab.get("min_via_dia_mm") or 0.45
     clr = clearance or rt.get("min_clearance_mm") or B.get("clearance") or 0.13
     L = LGL.Legal(B, cons)
-    room = Room(B, cons, via, clr, LGL.copper_edge_mm(B, cons))
+    room = Room(B, cons, via, clr, LGL.copper_edge_mm(B, cons), bool(rt.get("via_in_pad")))
     rigid = set()
     if IT.enabled(cons):
         rigid = {x for g in IT.items(B, cons)["group"] if g["rigid"] for x in g["refs"]}
@@ -165,10 +176,11 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     was = ST._broken(B, cons, spec, owned)
     log(f"via-room: vias of {via:g} mm, {clr:g} mm clear; {len(first)} pins without a place for one, {len(movable)} of {len(P)} parts may move, {len(was)} rule(s) broken before")
 
-    def seat(r, to):
+    def seat(r, to, stays=True):
         room._stamp(r, -1)
         GM.place(P[r], *to)
-        L.refresh(r)
+        if stays:
+            L.refresh(r)
         room._stamp(r, 1)
 
     def support(r, pads):
@@ -198,21 +210,29 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
             p, at = P[r], pose(r)
             nets = sorted({q["net"] for q in p["pads"]} & signal)
             long0, bad0, sup0 = _spread(P, nets, of), set(L.part_issues(r)), support(r, p["pads"])
-            here = room.pins(p["pads"])
+            here, now = room.pins(p["pads"]), {}
+
+            def before(x):
+                if x not in now:
+                    now[x] = room.cost(*x)
+                return now[x]
+
+            best = (0.2, None)
 
             def worth(to):
                 pads, court = GM.moved(p, *to)
                 if set(L.part_issues(r, court, pads)) - bad0 or support(r, pads) > sup0 + 1e-6:
                     return None
                 pins = here | room.pins(pads)
-                a = sum(room.cost(*x) for x in pins)
-                seat(r, to)
+                a = sum(before(x) for x in pins)
+                if a + LONG * long0 <= best[0]:                 # not even with all of them helped
+                    return None
+                seat(r, to, False)
                 b = sum(room.cost(*x) for x in pins)
                 grown = _spread(P, nets, of) - long0
-                seat(r, at)
+                seat(r, at, False)
                 return a - b - LONG * grown - 0.004 * math.hypot(to[0] - at[0], to[1] - at[1])
 
-            best = (0.2, None)
             step = [(round(at[0] + dx * 0.25, 4), round(at[1] + dy * 0.25, 4), at[2] + t) for dx in range(-4, 5) for dy in range(-4, 5) for t in (0, 90)
                     if (dx or dy or t) and (dx == 0 or dy == 0 or abs(dx) == abs(dy))]
             for to in step:
