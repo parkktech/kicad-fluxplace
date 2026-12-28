@@ -2125,6 +2125,27 @@ def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
 
 
 @needs_rust
+def test_the_nets_a_repair_moves_settle_among_themselves(tmp_path):
+    """The nets of one try of the repair pushed each other to and fro between the same two ways, until the try was given up. A place
+    where two of them met now gets dearer for the rest of that try: over five small jams 57 connections stayed open, now 52."""
+    left = 0
+    for s in (1, 4, 5, 8, 9):
+        rng, n, w, h = random.Random(s), 20, 9, 6.3
+        t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(w / 2, h / 2, w, h)}"]
+        t += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(n)]
+        for k, x in enumerate((1.2, w - 1.2)):
+            for j, i in enumerate(rng.sample(range(n), n)):
+                px, py = x + (j % 2) * 0.9 * (1 - 2 * k), 0.9 + j // 2 * 0.48
+                t.append(f"PAD U{k} {j} N{i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
+        txt = tmp_path / f"in{s}.txt"
+        txt.write_text("\n".join(t) + "\n")
+        p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=12", "seed=1"], capture_output=True, text=True).stdout
+        assert " conflicts 0 " in p and " rule_errors 0 " in p and "not found within the steps of this turn" in p, p[-3000:]
+        left += int(re.search(r"result .* open (\d+)", p)[1])
+    assert left <= 54, left
+
+
+@needs_rust
 def test_a_board_without_room_for_all_nets_comes_out_clean_with_some_left_open(tmp_path):
     """Overlaps that were left at the end of the time stood in the result, and no board was written."""
     rng = random.Random(5)
