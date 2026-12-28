@@ -87,7 +87,7 @@ def cmd_move_part(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("move-part", help="single parts to a named place, refused where a rule would newly break")
+    p = sub.add_parser("move-part", help="move parts by hand")
     p.add_argument("board")
     p.add_argument("--part", action="append", required=True, metavar="REF=X,Y[,ANGLE]", help="repeat for parts that trade places")
     p.add_argument("--constraints", default=None)

@@ -245,7 +245,7 @@ def cmd_put_back(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("cut-out", help="a rectangle of a large board as a small board, for quick work by hand")
+    p = sub.add_parser("cut-out", help="a piece of a large board")
     p.add_argument("board")
     p.add_argument("--at", required=True, help="X,Y of the middle, mm")
     p.add_argument("--size", required=True, help="W,H in mm; later changes must stay inside")
@@ -253,7 +253,7 @@ def add_parser(sub):
     p.add_argument("--constraints", default=None, help="accepted as by every board command; not read")
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_cut_out)
-    p = sub.add_parser("put-back", help="the changes made on a cut-out piece go back onto the large board")
+    p = sub.add_parser("put-back", help="the piece back onto the board")
     p.add_argument("board", help="the large board the piece was cut from")
     p.add_argument("piece")
     p.add_argument("--partial", action="store_true", help="write even when more connections are open than before")
