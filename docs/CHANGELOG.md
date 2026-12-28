@@ -3,7 +3,7 @@
 ## Unreleased
 
 - `fluxplace via-room BOARD`: small parts step aside for pins that cannot take a via because the parts of both sides leave no place for one, as behind a
-  ball grid. On one crowded board of 5400 parts the pins without a place went from 2420 to 861 with 1064 parts moved by 1.4 mm on average.
+  ball grid.
   No part comes to stand in the way out of a fine-pitch pin.
 - `fluxplace move-part BOARD --part REF=X,Y[,ANGLE]`: one part, or a few that trade places, by hand; refused where a rule would newly break.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
