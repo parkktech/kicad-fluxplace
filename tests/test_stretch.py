@@ -73,3 +73,24 @@ def test_a_board_with_tracks_is_refused(tmp_path):
     b = grid(tmp_path, extra='(segment (start 1 1) (end 2 1) (width 0.2) (layer "F.Cu") (net "A00"))\n')
     with pytest.raises(SystemExit, match="before the fanout"):
         S.run(b, {}, None, (0, 1, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None)
+
+
+def test_what_belongs_to_a_part_at_the_growing_edge_goes_with_it_and_not_the_other_way_round(tmp_path):
+    b = grid(tmp_path)
+    cons = {"stretch": {"edge": ["R7"], "together": [["R7", "R6"]]}}
+    out = str(tmp_path / "o.kicad_pcb")
+    r = S.run(b, cons, None, (0, 3, 0, 0), out, log=lambda *_: None)
+    assert r["moves"]["R7"][0] == r["moves"]["R6"][0] == pytest.approx(3) and r["moves"]["R5"][0] < 2.5
+
+
+def test_a_part_in_the_way_of_a_region_that_follows_a_part_goes_with_that_part(tmp_path):
+    b = grid(tmp_path)
+    c = RD.load(b)["parts"]["R17"]["court"]
+    cons = {"intent": {"region": [{"name": "room", "rect": [c[0] - 3.0, 8.0, c[0] - 0.1, 30.0], "side": "F", "keep": "out", "max_height_mm": 0.0, "hard": True}]},
+            "stretch": {"hold": ["R17"], "follow": {"room": "R36"}}}
+    out = str(tmp_path / "o.kicad_pcb")
+    try:
+        r = S.run(b, cons, None, (0, 4, 0, 0), out, log=lambda *_: None)
+    except SystemExit as e:
+        pytest.fail(str(e))
+    assert r["moves"].get("R36", [0])[0] == 0                              # the region would have run into the part that stays

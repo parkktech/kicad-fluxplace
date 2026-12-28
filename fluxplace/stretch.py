@@ -50,8 +50,9 @@ def _groups(parts, sides, big=BIG):
     return refs, np.array([find(i) for i in range(len(refs))]), c, s
 
 
-def _solve(c, s, grp, want, ax, keep):
-    """Whole steps per part along axis `ax`, as near to `want` as the parts ahead allow."""
+def _solve(c, s, grp, want, ax, keep, lead):
+    """Whole steps per part along axis `ax`, as near to `want` as the parts ahead allow.  A group goes as far as its slowest part,
+    or as its part in `lead` (at the growing edge) when it has one."""
     import numpy as np
     o = 1 - ax
     A, Z, L = [], [], []
@@ -66,7 +67,8 @@ def _solve(c, s, grp, want, ax, keep):
     A, Z, L = grp[np.array(A, int)], grp[np.array(Z, int)], np.array(L, int)
     g = np.zeros(len(c), int)
     for k in np.unique(grp):
-        w = want[grp == k]
+        m = grp == k
+        w = want[m & lead] if (m & lead).any() and want[m].all() else want[m]
         g[k] = w[np.abs(w).argmin()]
     while len(A):
         bad = g[A] - g[Z] > L
@@ -81,7 +83,17 @@ def _solve(c, s, grp, want, ax, keep):
     return g[grp]
 
 
-def _broken(B, cons, spec):
+def _owned(B, cons, spec):
+    """The support parts with the pin each one serves, taken once: which pin is nearest may change on the way, whose part it is does not."""
+    from . import clusters as CL, intent as IT
+    if not IT.enabled(cons):
+        return []
+    it = IT.items(B, cons)
+    out = IT.near_refs(it) | set(it["support"]["waive"])
+    return [(c["ic"], s) for c in CL.build(B, cons, spec)[0] for s in c["supports"] if s["ref"] not in out and (s["sure"] or s["how"] == "spread")]
+
+
+def _broken(B, cons, spec, owned):
     """{(kind, what): (how far off, the parts it names, whether they belong together)}: the rules that do not hold."""
     from . import clusters as CL, intent as IT, legality as LGL
     out, P = {}, B["parts"]
@@ -99,11 +111,12 @@ def _broken(B, cons, spec):
         else:
             off = float(r["value"]) * (-1 if r["kind"] == "away" else 1)
             out[(r["kind"], r["name"])] = (off, set(r["refs"]) & set(P), r["kind"] in ("near", "group"))
-    it = IT.items(B, cons)
-    cl, _links = CL.build(B, cons, spec)
-    for f in CL.graded_supports(cl, it["support"]["waive"], IT.near_refs(it)):
-        if f["dist"] > f["limit"] + 1e-6:
-            out[("support", f"{f['ref']} - {f['ic']}")] = (f["dist"], {f["ref"], f["ic"]} & set(P), True)
+    for ic, x in owned:
+        a = next(p for p in P[x["ref"]]["pads"] if p["num"] == x["via"])
+        z = next(p for p in P[ic]["pads"] if p["num"] == x["pad"])
+        d = CL.support_dist(x, a, z, CL.HALO_MM if CL._pitch(P[ic]) <= 0.5 else 0.0)
+        if d > x["limit"] + 1e-6:
+            out[("support", f"{x['ref']} - {ic}")] = (d, {x["ref"], ic}, True)
     return out
 
 
@@ -145,7 +158,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     hold |= locked
     rides[hold] = False
     share = np.ones((n, 2))                       # what is left of the wish after a broken rule
-    was = _broken(B, cons, spec)
+    owned = _owned(B, cons, spec)
+    was = _broken(B, cons, spec, owned)
     log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before")
     grown = PO.grow_text(text, B, grow, cons)
     pos = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs}
@@ -160,26 +174,29 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
             w[rides[:, 2 * ax]] = -lo
             w[rides[:, 2 * ax + 1]] = hi
             w[hold] = 0
-            mv[:, ax] = _solve(cc, s, grp, np.fix(w * share[:, ax] / STEP + np.sign(w) * 1e-6).astype(int), ax, keep)
+            mv[:, ax] = _solve(cc, s, grp, np.fix(w * share[:, ax] / STEP + np.sign(w) * 1e-6).astype(int), ax, keep, rides[:, 2 * ax] | rides[:, 2 * ax + 1])
             cc[:, [ax, ax + 2]] += mv[:, [ax]] * STEP
         moves = {r: (round(pos[r][0] + mv[i, 0] * STEP, 6), round(pos[r][1] + mv[i, 1] * STEP, 6), pos[r][2]) for i, r in enumerate(refs)}
         new, _ = BW.apply_moves(grown, moves)
         with open(out, "w", errors="surrogateescape") as fh:
             fh.write(new)
         now_cons = follow(cons, cfg, {r: mv[i] * STEP for i, r in enumerate(refs)})
-        bad = {k: v for k, v in _broken(RD.load(out), now_cons, spec).items() if k not in was or v[0] > was[k][0] + STEP / 2}
+        bad = {k: v for k, v in _broken(RD.load(out), now_cons, spec, owned).items() if k not in was or v[0] > was[k][0] + STEP / 2}
         if not bad:
             break
         tied = 0                                 # parts that belong together move together; what breaks a rule otherwise goes less far
         less = set()
-        for _off, who, tie in bad.values():
+        for (kind, what), (_off, who, tie) in bad.items():
+            to = next((r for n_, r in (cfg.get("follow") or {}).items() if r in at and (f" in {n_}" in what + " " or what.startswith(n_ + ":"))), None)
+            if to:                               # in the way of a region that goes with a part: it goes with that part too
+                who, tie = who | {to}, True
             g = {int(grp[at[r]]) for r in who}
             if tie and len(g) > 1:
                 grp[np.isin(grp, sorted(g))] = min(g)
                 tied += 1
             else:
                 less |= who
-        hit = np.isin(grp, grp[[at[r] for r in sorted(less)]]) & (mv != 0).any(1) if less else np.zeros(n, bool)
+        hit = np.isin(grp, grp[[at[r] for r in sorted(less)]]) & (mv != 0).any(1) & ~rides.any(1) if less else np.zeros(n, bool)
         log(f"  turn {turn}: {len(bad)} rule(s) newly broken, {tied} times parts tied together, {int(hit.sum())} parts go less far: " + ", ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:6]))
         if not tied and not hit.any() or turn > 30:
             os.remove(out)
