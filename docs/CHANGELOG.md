@@ -10,6 +10,8 @@
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
 - `route-ready` names pads nearer to the board edge than the project's rule (`PAD_AT_EDGE`, a warning): no router can move them.
+- Router: a supply pin whose fan-out via already stands on the area of its net stays on it. It was given a second via beside the first, which took a
+  place from the signals; the vias a large pad came with now count for the number its current needs. The log says how many pins stay as they are.
 - Mask windows: where the net of a drawn window has an area, the whole window belongs to it; another supply or the ground no longer lies bare in it.
 - `[route] via_over_pad_edge_mm = 0.05` (with `via_in_pad`): the filled and capped hole may reach that far over the edge of its pad, so pins 0.25 mm
   wide take a via too. Router and fan-out. Default as before: the hole stays 0.05 mm inside.

@@ -927,6 +927,25 @@ def test_the_whole_mask_window_of_a_cooled_pad_goes_to_the_area_of_its_own_net(t
     assert any(z[1] == "VQ" for z in zones), "the other supply has its own area beside the window"
 
 
+@needs_rust
+def test_a_supply_pin_that_came_with_a_via_gets_no_second_one(tmp_path):
+    """The fan-out gave every ground pin a locked via over a locked track, and a large ground pad five of them. All of them stand on the
+    ground plane, so nothing is left to join: a second via beside each only takes a place from the signals."""
+    parts = field(lambda x, y: x > 50 and y < 9) + [("Q9", 58, 4, 3, 2, "GND")]
+    text = heavy((64, 33), LIGHT, parts)
+    lone = engine(tmp_path, text)[2]["GND"]
+
+    def via(x, y, x0, y0):
+        return (f"PAD @lock _ GND 255 0.2 0 {x} {y} {rect(x, y, 0.45, 0.45)}\n"
+                f"PAD @lock _ GND 1 0 0 {(x + x0) / 2} {(y + y0) / 2} {rect((x + x0) / 2, (y + y0) / 2, abs(x - x0) + 0.2, abs(y - y0) + 0.2)}\n")
+    given = "".join(via(x + 0.9, y + h / 2 + 1.2, x, y + h / 2 + 1.2) for _, x, y, _, h, _ in parts)
+    given += "".join(via(58 + dx, 4 + dy, 58, 4 + dy) for dx, dy in ((-2, -0.6), (-2, 0.6), (2, -0.6), (2, 0.6), (2.8, 0)))
+    r, _, vias = engine(tmp_path, text + given)
+    assert lone > 40 and vias["GND"] == 0, (lone, vias)
+    assert r["open"] == r["conflicts"] == r["rule_errors"] == 0, r
+    assert vias["VA"] > 0                                             # the pins without one get theirs
+
+
 def inside_of(poly, p):
     hit = False
     for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
