@@ -405,7 +405,9 @@ def planted(tmp_path_factory):
     """partsboards.dense laid by the whole-board engine, then small parts set a little aside, their copper left where it was."""
     import partsboards as PB
     d = tmp_path_factory.mktemp("dense")
-    b, r = PB.laid(d)
+    with pytest.MonkeyPatch.context() as m:                 # this fixture comes before the cache of a single test: one of its own
+        m.setenv("FLUXPLACE_CACHE_HOME", str(d / "cache"))
+        b, r = PB.laid(d)
     assert r["status"] == "ran" and judge(b, b) == ({}, 0)
     bad = str(d / "bad.kicad_pcb")
     PB.displace(b, bad, 8)

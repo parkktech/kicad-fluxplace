@@ -318,9 +318,10 @@ def declared_pairs(names, cons):
             and not {n, n[:-1] + "N"} & set(no)]
 
 
-def _lost(held, rails):
-    """Of the nets with a filled area on a plane layer those whose area the engine would not lay again; areas on signal layers stay."""
-    return sorted(n for n in held if not (is_ground(n) or (rails.get(n) or {}).get("pour")))
+def _lost(held, rails, planes):
+    """Of the nets `held` with a filled area those whose area the engine does not lay again: it stays as drawn on a signal layer
+    (`areas_kept`), and the board is refused where it lies on a plane layer."""
+    return sorted(n for n in held if not planes or not (is_ground(n) or (rails.get(n) or {}).get("pour")))
 
 
 def area_findings(B, cons):
@@ -333,7 +334,7 @@ def area_findings(B, cons):
     planes = [n for n in cu if n in pre["plane_layers"]] if isinstance(pre.get("plane_layers"), list) else PR.layer_split(B, cons)[1]
     held = {z["net"] for z in B["zones"] if z["net"] and not z["keepout"] and not z.get("teardrop") and not z.get("owner") and set(z["layers"]) & set(planes)}
     rails = {n: PW.rail(cons, n, layers=len(cu)) or {} for n in cons.get("power") or {}}
-    return [(n, f'set pour = true in [power."{n}"]') for n in _lost(held, rails)]
+    return [(n, f'set pour = true in [power."{n}"]') for n in _lost(held, rails, planes)]
 
 
 def export(board, txt, cons, traces=None):
@@ -377,10 +378,12 @@ def export(board, txt, cons, traces=None):
     if any(z.IsLocked() and not z.GetIsRuleArea() and not z.IsTeardropArea() for z in b.Zones()):
         return {"refuse": "locked copper areas: the engine lays all areas itself"}
     rails = {n: PW.rail(cons, n, layers=len(names)) or {} for n in cons.get("power") or {}}
-    lost = _lost({z.GetNetname() for z in b.Zones() if not z.GetIsRuleArea() and not z.IsTeardropArea() and z.GetNetname()
-                  and any(b.GetStandardLayerName(i) in planes for i in z.GetLayerSet().CuStack())}, rails)
-    if lost:
-        return {"refuse": "copper areas on a plane layer that the engine would not lay again (not a pour in [power]): " + ", ".join(lost)[:120]}
+    drawn_areas = [z for z in b.Zones() if not z.GetIsRuleArea() and not z.IsTeardropArea() and z.GetNetname()]
+    lost = _lost({z.GetNetname() for z in drawn_areas}, rails, planes)
+    on_plane = {z.GetNetname() for z in drawn_areas if any(b.GetStandardLayerName(i) in planes for i in z.GetLayerSet().CuStack())}
+    if set(lost) & on_plane:
+        return {"refuse": "copper areas on a plane layer that the engine would not lay again (not a pour in [power]): "
+                + ", ".join(sorted(set(lost) & on_plane))[:120]}
     ring = lambda c: [(mm(c.CPoint(i).x), mm(c.CPoint(i).y)) for i in range(c.PointCount())]      # noqa: E731
     lines += ["LOOP " + _poly(ring(out.Outline(0)))] + sorted("LOOP " + _poly(ring(out.Hole(0, k))) for k in range(out.HoleCount(0)))
     pads = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
