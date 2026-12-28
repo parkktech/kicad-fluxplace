@@ -19,6 +19,8 @@
   searches a wider corridor instead of the whole board.
 - Router: `[flow.autoroute] start` goes on from an earlier result that has open connections: what is sound in it stays, the search is left out and the
   repair takes the time. Vias in pads are read back as well. The repair counts the pieces a net is in: its number is now the number of the result.
+- Router: going on from an earlier board (`start`) joins the supply pins to their areas again first. They were left bare until after the repair: on a board
+  with 3000 nets the signals went from 1845 to 1236 open, but the main ground lost a quarter of its vias.
 - Fanout: with `[route] via_in_pad = true` (holes filled and capped) the via of a supply pin stands in its own pad and leaves the ground beside it to
   the signals; the same board 2310 open, 2515 when only the router put its own vias in pads.
 - `route` runs KiCad's check of its result once, and does not fill the areas again for it when many connections are open: over an hour less on a board

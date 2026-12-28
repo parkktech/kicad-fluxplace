@@ -2195,6 +2195,28 @@ def test_a_board_with_open_nets_is_gone_on_with_from_what_it_has(tmp_path):
 
 
 @needs_rust
+def test_going_on_from_an_earlier_board_joins_the_supply_pins_again_first(tmp_path):
+    """The plan holds no way for the pins of the areas, and going on left them bare until after the repair: the moved nets took the
+    ground of their vias, and on a large board no time was left to look for new ones.  The signals gained, the board as a whole lost."""
+    t = jam(2).split("\n")
+    at = next(i for i, r in enumerate(t) if r.startswith("LAYER B.Cu"))
+    t[at:at] = ["LAYER In1.Cu P 1", "LAYER In2.Cu P 1"]
+    t.insert(next(i for i, r in enumerate(t) if r.startswith("NET ")), "NET GND G 0.2 0.2 0 - 0")
+    has = {tuple(r.split()[1:3]) for r in t if r.startswith("PAD ")}
+    seats = [(x + a, y + b) for x in (1.6, 4.8, 8, 11.2, 14.4) for y in (1.8, 4.6, 7.4, 10.2) for a in (-0.9, 0.9) for b in (-0.75, -0.25, 0.25, 0.75)]
+    ground = [f"PAD U{j // 8} {j % 8} GND 1 0 0 {x:.3f} {y:.3f} {rect(x, y, 0.6, 0.28)}" for j, (x, y) in enumerate(seats) if (f"U{j // 8}", str(j % 8)) not in has]
+    text, out = "\n".join(r for r in t if r) + "\n" + "\n".join(ground) + "\n", []
+    for more in ("", None):
+        (tmp_path / "in.txt").write_text(text + ("" if more == "" else "\n".join(r for r in as_planned(tmp_path / "out").split("\n") if " GND " not in f"{r} " and not r.startswith("TRACE GND")) + "\n"))
+        p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=8", "seed=1", "on=1"], capture_output=True, text=True).stdout
+        assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+        out.append((int(re.search(r"result .* open (\d+)", p)[1]), [int(x) for x in re.findall(r"^areas 0: .* (\d+) pins cut off", p, re.M)][0]))
+    said = re.search(r"goes on: (\d+) of (\d+) supply pins joined to their areas again", p)
+    assert said and int(said[2]) == len(ground) and int(said[1]) >= 0.9 * len(ground), p[:2000]
+    assert out[1][0] <= out[0][0] and out[1][1] <= out[0][1] + 0.1 * len(ground), out
+
+
+@needs_rust
 def test_a_repair_that_gains_no_more_lays_a_small_square_anew(tmp_path):
     """Moving one net after the other out of the way came to an end with time left.  Then all copper round an open pin is laid anew
     together, and that finds ways the other could not; the number it prints is the one of the result, and nothing overlaps."""

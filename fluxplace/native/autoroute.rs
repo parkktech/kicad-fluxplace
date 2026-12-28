@@ -1455,6 +1455,7 @@ impl Eng {
     }
     // all units at once: copper may overlap at first, overlap gets dearer until none is left
     fn negotiate(&mut self, us: &mut Vec<Unit>, threads: usize, iters: usize, steps: u64, until: Instant, tag: &str, again: Option<Vec<usize>>) -> usize {
+        let ready = Instant::now();
         let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); let seed = self.seed; let key = |i: usize| us[i].len * (1. + 0.3 * jitter(seed, i)); order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.lax = true; t }).collect(); let on = again.is_some(); match again { Some(v) => { for &i in &v { us[i].shove = true } order = v; self.pres = if self.calm > 0 { 30. } else { 2. } } None => for u in us.iter_mut() { if u.fixed || u.warm == 1 { self.stamp(&mut th[0], u) } } }
         let mut squares = if self.coarse && !on { let mut c = Coarse::new(self, us.len()); c.plan(self, us); Some(c) } else { None };
@@ -1464,6 +1465,8 @@ impl Eng {
             self.lanes = (0..self.nl*self.n).map(|_|Default::default()).collect();
             for u in us.iter() { self.guide(u, true) }
         }
+        // the maps of all threads take many seconds to set up on a large board: a short share of the time is for the work, not for them
+        let until = if on { until + ready.elapsed() } else { until };
         // what stands is the first best: a repair that makes it no better changes nothing
         if on && self.calm > 0 { best = us.iter().filter(|u| u.sealed > 0).count(); good = Some((best, us.clone())) }
         for it in 0..iters { self.rounds += 1; let until = self.turn.filter(|_| !on).map_or(until, |t| until.min(t));
@@ -2036,7 +2039,13 @@ fn main() {
     e.close = opt("close", 1.5) as f32;
     e.slug = opt("slug", if q.pads.len() >= WIDE { SLUG as f64 } else { 0. }) as u32;
     e.coarse = opt("coarse", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
-    let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed || !u.paths.is_empty()) { e.stamp(&mut t, u) } 1 } else { e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None) }; let mend = search; e.turn = None; e.coarse = false;
+    let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed || !u.paths.is_empty()) { e.stamp(&mut t, u) } drop(t);
+        // the plan holds no way for the pins of the areas: each goes down to its area on the ground the earlier board left it, before
+        // the repair gives that ground to others
+        let down: Vec<usize> = (0..us.len()).filter(|&i| us[i].plane && !us[i].fixed && !us[i].stay && us[i].paths.is_empty() && us[i].vias.is_empty()).collect();
+        if !down.is_empty() { let all = down.len(); for &i in &down { us[i].sealed = 1 } let laid = e.fresh(&mut us, down, threads, search);
+            println!("the earlier board goes on: {laid} of {all} supply pins joined to their areas again on free ground, {:.1} s", t0.elapsed().as_secs_f32()) }
+        1 } else { e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None) }; let mend = search; e.turn = None; e.coarse = false;
     // the corridors were for the search; what repairs it may look everywhere, and the pins left out are open connections again
     for (u, was) in us.iter_mut().zip(&stood) { if u.mate == usize::MAX { u.room = vec![] } if !u.shut.is_empty() { u.terms.append(&mut u.shut); u.sealed = u.sealed.max(1) } if u.stay && !was { u.stay = false } }
     let spare = |u: Instant| u.max(Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.03));
