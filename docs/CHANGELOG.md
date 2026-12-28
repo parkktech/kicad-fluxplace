@@ -4,6 +4,7 @@
 
 - `fluxplace via-room BOARD`: small parts step aside for pins that cannot take a via because the parts of both sides leave no place for one, as behind a
   ball grid. On one crowded board of 5400 parts the pins without a place went from 2420 to 861 with 1064 parts moved by 1.4 mm on average.
+  No part comes to stand in the way out of a fine-pitch pin.
 - `[flow.autoroute] share_supply_vias = 2.0`: before the board is routed, small parts between a signal and a supply give up their own supply via and use
   a neighbour's over a track of at most that length. It frees places for the vias of signals where a board is full on both sides. Off by default.
 - Router: when the repair gains hardly anything by moving one net after the other, it takes out all copper in a small square round an open pin and lays
