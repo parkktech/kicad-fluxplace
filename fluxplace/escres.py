@@ -10,7 +10,8 @@ Per pin: the nearest legal via site (pocket.Field: pad pocket at design clearanc
 outside every pad, clear of the reservations already made) with the stub lane to it and a one-track EXIT lane of `lane_mm` (1.5)
 on some layer from the site.  `plan` returns reservations and the pins that could not be reserved (what crowds them: the walls
 of the pocket).  The order of the pins must not decide: a pin that finds no site while a neighbour's reservation is in the way gets
-one when that neighbour can take another (`_make_room`).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
+one when that neighbour can take another (`_make_room`).  A pin of a two-pad part with no site at all leaves by the via of a pad of
+its net close by, when a free lane on its own layer leads there (`_beside`).  Findings: PLACE_ESCAPE_UNRESERVED (FAIL) in route-ready.  `claim_text` writes each reservation as locked
 stub + via copper (the fan-out stage), so no later routing can consume it.  The map keeps them under `escapes`.
 
     [escape]
@@ -230,11 +231,41 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
         piece = _one_copper(B["parts"][t["ref"]], pad)      # one piece of copper needs one way out, not one per pad drawn on it
         if len(piece) > 1 and any(owner[id(r)]["pad"] is q for r in res if r["ref"] == t["ref"] for q in piece):
             continue
+        got = B["parts"][t["ref"]]["n_pads"] == 2 and _beside(t, F, [(r, owner[id(r)]["pad"]) for r in res if r["net"] == net and not r.get("shared")], tw, ep["radius"], step)
+        if got:                                             # a capacitor or resistor beside another part of its net leaves by the via of that part
+            owner[id(got)] = t
+            res.append(got)
+            continue
         pocket = CL.analyse_pad(ctx, F, pad, net, {l: np.zeros((F.ny, F.nx), bool) for l in F.copper}, ([], [], []))
         crowd = ", ".join(f"{w['net'] or w['kind']}({w['class']}) {w['mm']} mm" for w in pocket["walls"][:4]) or \
             f"no via site within {ep['radius']} mm that fits on every layer"
         bad.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "crowd": crowd})
     return {"reserved": res, "unreserved": bad, "needy": len(todo)}
+
+
+def _beside(t, F, others, tw, radius, step):
+    """pin `t` has no via site: the nearest pad of `others` [(reservation, its pad)] that a free lane on one layer reaches within `radius` (edge to
+    edge) -> the shared reservation | None.  Copper and the reservations of other nets are in `F` already."""
+    pad, best = t["pad"], None
+    seeds = F.shape_mask(pad)
+    for l in pad["layers"]:
+        goals = [(r, F.shape_mask(p)) for r, p in others if l in p["layers"] and r["layer"] == l]
+        if not goals:
+            continue
+        free = F.free(l, tw) | seeds
+        for _r, m in goals:
+            free |= m
+        d = PK.dist(free, seeds, step, limit=radius + step)
+        for r, m in goals:
+            at = np.where(m, d, PK.INF)
+            j, i = np.unravel_index(int(np.argmin(at)), at.shape)
+            if at[j, i] <= radius and (best is None or at[j, i] < best[0]):
+                best = (float(at[j, i]), r, l, _backtrack(F, d, j, i, step))
+    if not best:
+        return None
+    mm, r, l, lane = best
+    return {**r, "ref": t["ref"], "pin": t["pin"], "why": t["why"], "shared": f"{r['ref']}.{r['pin']}", "mm": round(mm, 2), "layer": l,
+            "pad_xy": [round(float(pad["x"]), 3), round(float(pad["y"]), 3)], "lane": lane + [r["pad_xy"]]}
 
 
 def _make_room(t, res, owner, reserve, radius):
