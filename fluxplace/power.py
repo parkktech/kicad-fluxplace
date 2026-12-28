@@ -18,6 +18,9 @@ A rail with no current figure is UNKNOWN (width None, falls back to the caller's
 """
 import math
 import os
+import re
+
+from . import netclass as NC
 
 DEFAULT_RISE_C = 10.0
 POUR_OVER_MM = 2.0
@@ -409,7 +412,7 @@ def _is_decap(ref):
 
 
 def _board_ctx(board_path, rails):
-    """pcbnew view for the per-run physics: {b, pads: {net: [(ref, num, box, value, pin function)]}, copper: {net: (segs, vias)}}."""
+    """pcbnew view for the per-run physics: {b, pads: {net: [(ref, num, box, value, pin function, centre, layers, box mm, other nets of the part)]}, copper: {net: (segs, vias)}}."""
     import pcbnew
     if not (isinstance(board_path, str) and os.path.exists(board_path)):
         return None
@@ -425,7 +428,8 @@ def _board_ctx(board_path, rails):
                                                         (p.GetPinFunction() or p.GetName() or ""),
                                                         (pcbnew.ToMM(p.GetPosition().x), pcbnew.ToMM(p.GetPosition().y)), cu,
                                                         (pcbnew.ToMM(bb.GetX()), pcbnew.ToMM(bb.GetY()),
-                                                         pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom()))))
+                                                         pcbnew.ToMM(bb.GetRight()), pcbnew.ToMM(bb.GetBottom())),
+                                                        frozenset(q.GetNetname() for q in fp.Pads()) - {p.GetNetname(), ""}))
     for t in b.GetTracks():
         n = t.GetNetname()
         if n not in rails:
@@ -523,23 +527,30 @@ def zone_credit_mm(ctx, net, layer, seg, band_mm):
 
 def _pad_amps(pad, npins, rows, src, tot, volts):
     """Current (A) one pad of a rail draws, and the source of the figure: -> (amps | None, how). None = unknown.
-    Capacitor 0 A DC; MOSFET gate pin 0 A; resistor at most V_rail / R from its Value (0R = a series link: unknown); the
+    Capacitor 0 A DC; test point (TP) 0 A; a diode whose only other net is ground, on a positive rail: 0 A, it blocks (the
+    other way round it would short the rail; the pulse of a clamp is not a lasting current); MOSFET gate pin 0 A;
+    resistor at most V_rail / R from its Value (0R, or V_rail / R above the rail's own current = a series link or a shunt: unknown); the
     rail's source part: its total / its pins on the net; a load named by a single-load [[dcdrop]] row (`to`): that row's
     current_a (per pin: / the part's pins on the net unless the row names the pin). Anything else: unknown."""
     ref, pin = pad[0], str(pad[4]).upper()
     if _is_decap(ref):
         return 0.0, "capacitor 0 A DC"
+    row = next((d for d in rows if len(d["to"] if isinstance(d.get("to"), list) else [d.get("to")]) == 1
+                and str((d["to"] if isinstance(d.get("to"), list) else [d["to"]])[0]).split(".")[0] == ref and d.get("current_a") is not None), None)
+    if row is None and re.match(r"^TP\d", str(ref).upper()):
+        return 0.0, "test point 0 A"
+    if row is None and re.match(r"^D\d", str(ref).upper()) and (volts or 0) > 0 and len(pad) > 8 and pad[8] and all(
+            NC.is_ground(n) for n in pad[8]):
+        return 0.0, "diode to ground blocks: 0 A lasting"
     if str(ref).upper().startswith("Q") and (pin in ("G", "GATE") or pin.startswith("G") and pin[1:].isdigit()):
         return 0.0, "MOSFET gate 0 A"
-    if str(ref).upper().startswith("R") and ref != src:
+    if row is None and str(ref).upper().startswith("R") and ref != src:
         ohms = parse_ohms(pad[3])
-        if ohms and volts:
+        if ohms and volts and (not tot or volts / ohms <= tot):
             return volts / ohms, f"resistor V/R ({pad[3]})"
-        return None, f"unknown ({ref} {pad[3] or 'no value'}: " + ("0R series link" if ohms == 0 else "no resistance value or rail voltage") + ")"
+        return None, f"unknown ({ref} {pad[3] or 'no value'}: " + ("0R series link" if ohms == 0 else "a series part, V/R is above the current of the rail" if ohms and volts else "no resistance value or rail voltage") + ")"
     if ref == src and tot:
         return tot / max(1, npins[ref]), "pin share (source)"
-    row = next((d for d in rows if len(d["to"] if isinstance(d.get("to"), list) else [d.get("to")]) == 1
-                and str((d["to"] if isinstance(d.get("to"), list) else [d["to"]])[0]).split(".")[0] == ref and d.get("current_a")), None)
     if row is None:
         return None, f"unknown ({ref} load current not in the budget)"
     to = str((row["to"] if isinstance(row["to"], list) else [row["to"]])[0])

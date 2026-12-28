@@ -146,3 +146,9 @@ def test_locking_coax_not_flagged():
                  pad="2", net="GND", drill=False)]
     codes = {f["code"] for f in run(pads)}
     assert "rf-friction-coax" not in codes
+
+
+def test_a_resistor_value_with_a_power_rating_is_read_as_its_resistance():
+    from fluxplace.lint import _ohms
+    want = {"1.0 1.5W": 1.0, "100 1.5W": 100.0, "4k7": 4700.0, "4k7 0.1%": 4700.0, "2R2": 2.2, "R47": None, "10k": 10e3, "330 ohm": 330.0, "1M": 1e6}
+    assert {v: _ohms(v) for v in want} == want

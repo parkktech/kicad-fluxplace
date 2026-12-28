@@ -82,3 +82,6 @@ surface_only = "fail"
 ## Breakout templates first
 Dense parts (fine pitch, multi-row) get their planned lanes + via field laid as locked copper before any other escape; see
 [../BREAKOUT.md](../BREAKOUT.md). `--no-breakout` skips; `[breakout] waive = ["REF.PIN"]` waives a pin the template cannot escape.
+
+The free run is a straight ray, then a ray after one short step sideways (0.05 to 0.3 mm). `[escape] via_pad_gap_mm` (default 0.2) is the copper gap
+between an escape via and its own pad; a multi-row QFN can need less.

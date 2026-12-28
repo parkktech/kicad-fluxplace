@@ -110,6 +110,23 @@ def test_pad_amps_sources_and_unknowns():
     assert PW._pad_amps(p("R2", "0R"), {"R2": 2}, rows, "U1", 1.0, 3.3)[0] is None
 
 
+def test_pad_amps_of_test_points_clamps_and_shunts():
+    """A test point or a clamp diode was `unknown` and got the whole current of the rail; a shunt got V/R (thousands of amperes)."""
+    def amps(ref, others, val="", rows=(), volts=12.0):
+        return PW._pad_amps((ref, "1", None, val, "1", None, None, None, frozenset(others)), {ref: 1}, list(rows), "U1", 5.0, volts)[0]
+    assert amps("TP7", ()) == 0.0
+    assert amps("D1", {"GND"}) == 0.0
+    assert amps("D1", {"OUT"}) is None                   # it passes current on to another supply
+    assert amps("D1", {"GND", "OUT"}) is None
+    assert amps("D1", {"GND"}, volts=0.0) is None        # voltage of the rail not known: nothing says that it blocks
+    assert amps("R1", {"SENSE"}, "0.004R") is None       # 3000 A by V/R: a series part, its current is not in the budget
+    assert amps("R1", {"GND"}, "10k") == 12.0 / 10000
+    row = {"net": "N", "to": "R1", "current_a": 4.0}
+    assert amps("R1", {"SENSE"}, "0.004R", [row]) == 4.0  # a declared current always wins
+    assert amps("D1", {"GND"}, rows=[{"net": "N", "to": "D1", "current_a": 1.5}]) == 1.5
+    assert amps("U9", {"GND"}, rows=[{"net": "N", "to": "U9", "current_a": 0.0}]) == 0.0
+
+
 # ---- a rung widens its own rail only, and never makes its own measure worse ---------------------------------------
 def _measure(board, cons):
     from fluxplace import boardfile

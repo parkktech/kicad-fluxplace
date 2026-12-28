@@ -190,7 +190,8 @@ def opening(B, ref, cons):
     if decl == "z":
         return None, "declared"          # mates along z: no in-plane plug keep-out
     if decl in _DIRS:
-        lx, ly = _DIRS[decl]
+        from . import connectors as CN
+        lx, ly = _DIRS[CN._library_to_file(part, None, decl)[1]]      # one convention with [intent.connectors]: as drawn in the library
         dx, dy = GM.rot(lx, ly, part["angle"])
         return (round(dx, 6), round(dy, 6)), "declared"
     name = str(part.get("fp", ""))
@@ -255,6 +256,106 @@ def connector_blocked(B, cons=None):
             out.append(_f("FAIL" if how == "declared" else "WARN", "CONNECTOR_BLOCKED",
                           f"{ref}: a {plug:g} mm plug box ({how} opening) hits {', '.join(hit[:5])}",
                           refs=[ref] + hit[:5], value=len(hit), limit=0))
+    return out
+
+
+# ------------------------------------------------------------------ supply capacitors
+def supply_caps(B, cons=None, spec=None, clusters=None):
+    """SUPPORT_MAP: a `[power."NET"] support = {REF = "IC.PAD"}` row that cannot hold (unknown part, or that pad is not on NET):
+    it used to be dropped without a word and the part went to whatever chip stood nearest. SUPPLY_NO_CAP: a chip with four or
+    more pads on a planned rail that owns no capacitor there, while capacitors of that rail serve a chip whose pads only read it."""
+    parts, out = B["parts"], []
+    power = {n: v for n, v in ((cons or {}).get("power") or {}).items() if isinstance(v, dict)}
+    for net, pw in sorted(power.items()):
+        for ref, tgt in sorted((pw.get("support") or {}).items()):
+            ic, _, pad = str(tgt).partition(".")
+            if ref not in parts or ic not in parts:
+                why = f"{ref if ref not in parts else ic} is not on the board"
+            elif not any(q["net"] == net for q in parts[ref]["pads"]):
+                why = f"{ref} has no pad on {net}"
+            else:
+                nets = {q["net"] for q in parts[ic]["pads"] if str(q["num"]) == pad}
+                if net in nets:
+                    continue
+                right = [str(q["num"]) for q in parts[ic]["pads"] if q["net"] == net]
+                why = f"{tgt} is on {', '.join(sorted(nets)) or 'no pad'}; pads on {net}: {', '.join(right[:6]) or 'none'}"
+            out.append(_f("FAIL", "SUPPORT_MAP", f'[power."{net}"] support {ref} = "{tgt}": {why}', refs=[r for r in (ref, ic) if r in parts]))
+    if clusters is None:
+        from . import clusters as CL
+        clusters, _ = CL.build(B, cons, spec)
+    owned = {(c["ic"], x["net"]) for c in clusters for x in c["supports"] if x["ref"].startswith("C")}
+    serves = {(x["ref"], x["net"]): c["ic"] for c in clusters for x in c["supports"]}
+    for ref, p in sorted(parts.items()):
+        if not re.match(r"^U\d", ref):
+            continue
+        n = Counter(q["net"] for q in p["pads"] if q["net"] in power and not NC.is_ground(q["net"]))
+        for net, k in sorted(n.items()):
+            if k >= 4 and (ref, net) not in owned:
+                # name what the rail has: a capacitor that is drawn but given to another part is a row to change, not a part to add
+                caps = sorted(r for r, x in parts.items() if re.match(r"^C\d", r) and any(q["net"] == net for q in x["pads"]))
+                named = (power[net].get("support") or {})
+                by = [f"{c} ({named.get(c) or serves.get((c, net)) or 'no owner'})" for c in caps]
+                why = (f"the {len(caps)} capacitors of that rail serve other parts: {', '.join(by[:8])}{', ...' if len(by) > 8 else ''}; "
+                       f'give it one of them in [power."{net}"] support, or draw one more') if caps else "the netlist has no capacitor on that rail: draw one"
+                out.append(_f("FAIL" if len(p["pads"]) > 16 else "WARN", "SUPPLY_NO_CAP",
+                              f"{ref}: {k} pads on {net} and no capacitor of that rail belongs to it; {why}", refs=[ref], value=k))
+    return out + bulk_owners(B, cons)
+
+
+def bulk_owners(B, cons=None):
+    """BULK_NO_OWNER (WARN, one per rail): a bulk capacitor of a supply the planner lays that no support or near row names, while
+    other capacitors of that rail are named. Nothing holds it: the placer may leave it at the far end of the board."""
+    from . import clusters as CL, powerbudget as PB, supplyplan as SP
+    out, near = [], set()
+    for e in ((cons or {}).get("intent") or {}).get("near") or []:
+        near |= {str(r) for k in ("chain", "refs") for r in e.get(k) or []}
+    for net in sorted(SP.heavy(cons)):
+        named = set(cons["power"][net].get("support") or {})
+        bulk = sorted(r for r, p in B["parts"].items() if r.startswith("C") and any(q["net"] == net for q in p["pads"])
+                      and any(NC.is_ground(q["net"] or "") for q in p["pads"]) and (CL.cap_uf(p.get("value")) or 0) > PB.BULK_UF)
+        lone = [r for r in bulk if r not in named | near]
+        if named and lone:
+            out.append(_f("WARN", "BULK_NO_OWNER", f'{net}: no row names the part that bulk capacitor {", ".join(lone)} belongs to, so the placer has to guess; '
+                          f'add it to [power."{net}"] support, as REF = "PART.PAD"', refs=lone, value=len(lone)))
+    return out
+
+
+# ------------------------------------------------------------------ supply sources
+def supply_sources(B, cons=None):
+    """SUPPLY_NO_SOURCE: `[flow.autoroute] supplies = true` and a supply the planner has to lay has no source part on the board
+    (`[power."NET"] source`, or `from` of a `[[dcdrop]]` row). The planner can bring it no current: it used to say so only after
+    minutes of planning. The message names the parts that join the rail to another net, most likely sources first.
+    SUPPLY_SOURCE_SMALL (WARN): the declared source has narrower pads than its current needs, and another part that joins
+    the rail to another net has at least three times as much: most likely the wrong part is named, and every branch starts too narrow."""
+    if not ((((cons or {}).get("flow") or {}).get("autoroute")) or {}).get("supplies"):
+        return []
+    from . import power as PW, supplyplan as SP
+    parts, out = B["parts"], []
+    for net, rail in sorted(SP.heavy(cons).items()):
+        on = {r for r, p in parts.items() if any(q["net"] == net for q in p["pads"])}
+        named = PW._rail_sources(cons, net, rail.get("current_a"))[0]
+        ways = []
+        for ref in on:
+            kind = re.match(r"^(J|P|L|FB|F|Q)\d", ref)
+            others = {q["net"] for q in parts[ref]["pads"]} - {net, ""}
+            if kind and (kind[1] in "JP" or any(not NC.is_ground(n) for n in others)):
+                ways.append(("JPLFQ".index(kind[1][0]), ref))
+        ways = [r for _, r in sorted(ways)]
+        if named & on:
+            wide = {r: sum(max(q["w"], q["h"]) for q in parts[r]["pads"] if q["net"] == net) for r in {*ways, *(named & on)}}
+            has, need = sum(wide[r] for r in named & on), rail.get("width_outer") or rail.get("track_mm") or 0.0
+            big = max((r for r in ways if r not in named), key=lambda r: wide[r], default=None)
+            if big and has < need and wide[big] >= 3 * has:
+                src = ", ".join(sorted(named & on))
+                out.append(_f("WARN", "SUPPLY_SOURCE_SMALL", f"{net}: its source {src} has {has:.1f} mm of pads for {rail['current_a']:g} A, which need "
+                              f"{need:.1f} mm; {big} has {wide[big]:.1f} mm on that rail: is {src} really the part that carries the current?",
+                              refs=[*sorted(named & on), big], value=round(has, 2), limit=round(need, 2)))
+            continue
+        why = f"{', '.join(sorted(named))} has no pad on it" if named else "none is declared"
+        hint = (f"; parts that join it to another net: {', '.join(ways[:8])}{', ...' if len(ways) > 8 else ''}" if ways else
+                "; no connector, coil, fuse or transistor on the board feeds it: its source part is not placed yet")
+        out.append(_f("FAIL", "SUPPLY_NO_SOURCE", f'{net}: no source for the supply planner ({why}); set [power."{net}"] source = "REF"{hint}',
+                      refs=ways[:8]))
     return out
 
 

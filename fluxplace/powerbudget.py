@@ -20,6 +20,7 @@ A rail whose series drop is the design (a sense resistor, a bias inductor, a ret
 Nothing here names a board, a reference or an MPN.
 """
 import math
+import re
 import sys
 
 from . import channel as CH
@@ -394,7 +395,7 @@ def _planned(cons, net):
 
 def role_of(part, ref, net, info, cons):
     """Role of a support part: loop (switch node), clock (crystal), bulk (> BULK_UF to ground on a planned rail), bypass (capacitor
-    to ground), sense (everything else: divider, sense resistor, series capacitor)."""
+    to ground), choke (coil in the path of a planned supply), sense (everything else: divider, sense resistor, series capacitor)."""
     from . import clusters as CL
     if info and info["class"] == "switch_node" and info.get("budget"):
         return "loop"
@@ -404,6 +405,8 @@ def role_of(part, ref, net, info, cons):
     if ref.startswith("C") and any(q["net"] != net and NC.is_ground(q["net"] or "") for q in part["pads"]):     # rail / pin to ground
         uf = CL.cap_uf(part.get("value"))
         return "bulk" if (uf or 0) > BULK_UF and _planned(cons, net) else "bypass"
+    if re.match(r"(L|FB)\d", ref) and _planned(cons, net):        # it carries the supply and tells the IC nothing: no pin of a controller reads it
+        return "choke"
     return "sense"
 
 
@@ -441,6 +444,9 @@ def support_row(B, cons, spec, ref, net, info, ic=None, pad=None, facts=None, mp
     elif role == "bulk":
         row = {"target": BULK_MM[0], "max": BULK_MM[1], "klass": "INF", "derived": "default, unverified",
                "source": f"default {BULK_MM[0]:g}/{BULK_MM[1]:g} mm, unverified: path inductance at pour width below the ESL of a bulk part (a datasheet bulk_mm replaces it)"}
+    elif role == "choke":
+        row = {"target": BULK_MM[0], "max": BULK_MM[1], "klass": "INF", "derived": "default, unverified",
+               "source": f"default {BULK_MM[0]:g}/{BULK_MM[1]:g} mm, unverified: a coil in the path of a planned supply stands with the bulk parts of that supply"}
     elif info and info["class"] == "rf" and info.get("budget"):
         b = float(info["budget"])                # a series part on an RF net (DC block, matching): the RF length budget, not the 5 mm default
         row = {"target": b, "max": b, "source": f"derived: netclass rf budget ({NC.BASIS['rf']})", "klass": "INF", "derived": "netclass budget"}

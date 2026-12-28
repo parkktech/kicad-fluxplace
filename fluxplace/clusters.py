@@ -127,13 +127,29 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
             rails.sort(key=lambda q: min(math.hypot(x["x"] - q["x"], x["y"] - q["y"]) for x in pads[q["net"]] if x["ref"] in ic_refs))
         if rails:
             rail_caps.append((ref, rails[0]))
-    # shared-rail parts: block, then nearest reference, then spread by pin count
-    load = defaultdict(int)
+    # shared-rail parts: block, then nearest reference, then spread by pin count. A part the project gave a pin itself is no guess:
+    # it takes no part in the dealing and counts for its chip.
+    load, dealt = defaultdict(int), {}
+    named = {}
+    _explicit(B, cons, named, set())
+    for o in named.values():
+        load[(o["net"], o["ic"])] += 1
     for ref, p in rail_caps:
         net = p["net"]
+        if ref in named:
+            continue
         cand = ics_on[net]
         same = [c for c in cand if block(c) == block(ref)] if block(ref) else []
         how = "block"
+        stage = [] if same or not block(ref) or not ref.startswith("C") else [
+            q for q in pads[net] if re.match(r"^Q\d", q["ref"]) and block(q["ref"]) == block(ref)]
+        if stage:
+            # no chip of its block is on the rail but a transistor of the block is: the capacitor closes that transistor's current loop,
+            # and a chip elsewhere on the board that happens to share the rail has nothing to do with it
+            tgt = min(stage, key=lambda q: (abs(number(q["ref"]) - number(ref)), q["ref"], str(q["num"])))
+            tgt = nearest_pad(tgt["ref"], net, p)
+            own[ref] = {"ic": tgt["ref"], "net": net, "pad": tgt["num"], "via": p["num"], "how": "block"}
+            continue
         if not same:
             same, how = cand, "spread"      # flat numbering / no IC in the block: guess
         cand = same
@@ -142,6 +158,7 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
             m = min(d.values())
             near = [c for c in cand if d[c] == m]
             how = "refdes"
+            dealt[ref] = (net, tuple(cand))
             cand = near
         if len(cand) > 1:
             cand = sorted(cand, key=lambda c: (load[(net, c)] / max(1, sum(
@@ -151,10 +168,60 @@ def ownership(B, cls=None, cons=None, spec=None, min_pads=5):
         load[(net, ic)] += 1
         tgt = nearest_pad(ic, net, p)
         own[ref] = {"ic": ic, "net": net, "pad": tgt["num"], "via": p["num"], "how": how}
+    _one_each(B, spec, own, dealt, load, nearest_pad)
     _by_group(B, cons, spec, own)
     _interchange(B, cons, own)
     _explicit(B, cons, own, links)
     return own, links
+
+
+def _one_each(B, spec, own, dealt, load, nearest_pad):
+    """No chip of a block gets a second bypass capacitor of a value on a shared rail while a chip of that block has none on the rail.
+    The nearest reference number gives every capacitor numbered above the last chip to that last chip; where that leaves a chip
+    bare, the equal capacitors are dealt in the order of the numbers, one chip after the other, with the least sum of number
+    differences. A capacitor with the number of its chip (C32 at U32) is written for it and stays. A chip that meets the rail with
+    tied-off inputs only needs none. A capacitor that changes its chip is a guess ("spread"): it is asked about, and a `support`
+    entry decides it. dealt = {ref: (net, chips of the block on the net)}."""
+    parts, names = B["parts"], NC.pin_names(spec)
+    groups = defaultdict(list)
+    for ref, (net, chips) in dealt.items():
+        uf = cap_uf(parts[ref].get("value")) if ref.startswith("C") else None
+        if uf is not None and uf <= BULK_UF:
+            groups[(net, chips, uf)].append(ref)
+
+    def draws(ic, net):
+        got = [str(names.get(ic, {}).get(str(q["num"])) or "").strip("/") for q in parts[ic]["pads"] if q["net"] == net]
+        return not all(n and all(_INPUT_NAME.match(x) for x in n.split("/")) for n in got)
+
+    for (net, chips, _uf), refs in sorted(groups.items()):
+        have = {own[r]["ic"] for r in refs}
+        chips = sorted((c for c in chips if c in have or (not load[(net, c)] and draws(c, net))), key=number)
+        if len(chips) == len(have) or len(refs) == len(have):
+            continue                        # no bare chip, or no chip with a second one
+        same = {own[r]["ic"] for r in refs if number(r) == number(own[r]["ic"])}
+        refs = sorted((r for r in refs if number(r) != number(own[r]["ic"])), key=number)
+        n, m = len(refs), len(chips) - len(same)
+        held = {own[r]["ic"] for r in refs}
+        low = [int(c not in same and (c in held or n >= m)) for c in chips]
+        high = [n if n >= m else int(c not in same) for c in chips]
+        best = {0: (0, ())}                 # capacitors dealt so far -> (sum of number differences, chip of each)
+        for j, c in enumerate(chips):
+            step = {}
+            for i, (cost, seq) in best.items():
+                for k in range(low[j], min(high[j], n - i) + 1):
+                    t = (cost + sum(abs(number(c) - number(r)) for r in refs[i:i + k]), seq + (c,) * k)
+                    if i + k not in step or t < step[i + k]:
+                        step[i + k] = t
+            best = step
+        if n not in best:
+            continue
+        for r, c in zip(refs, best[n][1]):
+            o = own[r]
+            if o["ic"] != c:
+                load[(net, o["ic"])] -= 1
+                load[(net, c)] += 1
+                via = next(q for q in parts[r]["pads"] if q["num"] == o["via"])
+                own[r] = dict(o, ic=c, pad=nearest_pad(c, net, via)["num"], how="spread")
 
 
 def _interchange(B, cons, own):
@@ -202,14 +269,38 @@ def _interchange(B, cons, own):
 COVER_DECADE = 10.0         # a pin's bypass is replaced only by a capacitor within this factor of its value (INF, first guess)
 
 
+# pin names that are a supply for certain, and names that are a control or logic input for certain (tied off when they sit on a rail)
+_SUPPLY_NAME = re.compile(r"^(?:[APD]?V(?:CC|DD|IN|BUS|BATT?|S)?(?:[A-D]|IO|\d{1,2})?|V\+)(?:_\d+)?$", re.I)
+_INPUT_NAME = re.compile(r"^(?:[1-8]?[A-DGJKST][1-8]?|IN[1-8]?[+-]|IN[1-8][+-]?|IN[PN]|"
+                         r"(?:[1-8]|N|~)?(?:EN|UVLO|OVLO|MR|SET|OE|PRE|CLR|CLK|LE|RST|RESET|SHDN|STBY|CE|CS|SEL|MODE|DIR|ADDR|A[0-3])[1-8]?(?:N|_N|\+|-)?)$", re.I)
+
+
+def fed_pads(pins, names):
+    """The pads of one IC on one rail without its tied-off inputs: an input tied high shares the net but draws no supply current, so
+    a bypass capacitor beside it serves nothing. Only pads whose name says "input" are left out, and only while a pad with a
+    supply's name stays; an unknown name stays a possible supply pin."""
+    name = lambda q: str(names.get(str(q["num"])) or "")          # noqa: E731
+    if not any(_SUPPLY_NAME.match(name(q)) for q in pins):
+        return pins
+    tied = lambda n: bool(n.strip("/")) and all(_INPUT_NAME.match(x) for x in n.strip("/").split("/"))      # noqa: E731  EN/UVLO, /OE; not VIN/EN
+    return [q for q in pins if not tied(name(q))]
+
+
+def _is_bypass(part):
+    return part["n_pads"] == 2 and cap_uf(part.get("value")) is not None and any(NC.is_ground(q["net"] or "") for q in part["pads"])
+
+
 def _supply_pads(ic, pins, spec, facts, mpn_map):
     """(pads, kind): the IC's pads on a rail that its `supply_pins` fact names -> kind "supply". No fact, or none of
-    these pads is named (an unlisted supply pin stays graded) -> every pad, kind "unlisted"."""
+    these pads is named (an unlisted supply pin stays graded) -> every pad that is not a tied-off input by its name
+    (fed_pads), kind "unlisted"."""
     from . import elec as EL
     comp = next((c for c in (spec or {}).get("components", []) or [] if isinstance(c, dict) and c.get("ref") == ic), None)
     sp = set(((facts or {}).get(EL._mpn(comp, mpn_map)) or {}).get("supply_pins") or []) if comp else set()
     keep = [q for q in pins if sp & set(EL._names(comp, q["num"]))] if sp else []
-    return (keep, "supply") if keep else (pins, "unlisted")
+    if keep:
+        return keep, "supply"
+    return fed_pads(pins, NC.pin_names({"components": [comp]}).get(ic, {}) if comp else {}), "unlisted"
 
 
 def pin_demand(B, cons=None, spec=None, own=None, facts=None, mpn_map=None):
@@ -553,9 +644,16 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
     if facts is None:
         facts, mpn_map = PB.facts_for(cons, spec)          # once per build (cached per manifest), never per part
     by, pads = defaultdict(list), NC.net_pads(B)
+    names = NC.pin_names(spec)
+    fed = lambda ic, net: fed_pads([q for q in pads[net] if q["ref"] == ic], names.get(ic, {}))       # noqa: E731
     for ref, o in own.items():
         part = parts[ref]
         sp = next(p for p in part["pads"] if p["num"] == o["via"])
+        bypass = ref.startswith("C") and _is_bypass(part)
+        if bypass and o["how"] != "explicit":
+            live = fed(o["ic"], o["net"])
+            if live and o["pad"] not in {q["num"] for q in live}:           # the nearest pad was a tied-off input
+                o["pad"] = min(live, key=lambda q: math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]))["num"]
         pin = next(p for p in parts[o["ic"]]["pads"] if p["num"] == o["pad"])
         info = cls.get(o["net"])
         row = PB.support_row(B, cons, spec, ref, o["net"], info, facts=facts, mpn_map=mpn_map)    # default limit (no served pin yet)
@@ -570,13 +668,16 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             # part with a decided owner: storage belongs to the regulator or load it was sized for, wherever it sits (a bulk part
             # parked at another IC's pin is a far part, not a served pin; identical bulk parts are re-dealt in _interchange).
             best = min(((math.hypot(q["x"] - sp["x"], q["y"] - sp["y"]), q) for q in pads[o["net"]]
-                        if NC.is_ic(q["ref"], parts[q["ref"]])), key=lambda t: t[0], default=None)
+                        if NC.is_ic(q["ref"], parts[q["ref"]]) and (not bypass or q["num"] in {z["num"] for z in fed(q["ref"], o["net"])})),
+                       key=lambda t: t[0], default=None)
             if best and best[0] <= lim:
                 ic_, pad_, dist, sure, how = best[1]["ref"], best[1]["num"], best[0], True, "near"
             elif (cap_uf(part["value"]) or 0) > BULK_UF and (guess or not planned_bulk):
                 sure, how = False, "bulk"          # bulk storage on an unplanned rail is not per-pin bypass
             elif planned_bulk:
                 how = "bulk"                       # a planned rail's bulk part is graded against its owner's pin
+        if how != "explicit" and dist > lim and re.match(r"^R\d", ref) and _on_a_logic_line(B, cls, pads, o["net"]):
+            sure, how = False, "line"              # any place along the line will do: the length of the net is what counts
         row = PB.support_row(B, cons, spec, ref, o["net"], info, ic=ic_, pad=pad_, facts=facts, mpn_map=mpn_map)
         if row["role"] == "bulk" and how != "explicit" and PB.asks_no_bulk(spec, ic_, facts, mpn_map):
             sure, how = False, "bulk"              # the IC's datasheet asks for no bulk: rail storage near or far is not its part (not graded)
@@ -588,7 +689,6 @@ def build(B, cons=None, spec=None, facts=None, mpn_map=None):
             "source": row["source"], "klass": row["klass"], "edge": bool(row.get("edge")),
             "derived": row.get("derived", "")})
     out = []
-    names = NC.pin_names(spec)
     for ic in sorted(by):
         reg = any(s["cls"] == "switch_node" for s in by[ic])
         for s in by[ic]:
@@ -622,6 +722,18 @@ def graded_supports(cl, waive=(), near=()):
             out.append({"ref": s["ref"], "ic": c["ic"], "pad": s["pad"], "dist": s["dist"], "limit": s["limit"], "cls": s["cls"], "how": s["how"],
                         "kind": "decap" if FM._kind(s["ref"], s["cls"]) == "decap" else "other"})
     return out
+
+
+HELD_UF = 0.01       # a capacitor to ground this large holds a level: the net is a reference and no line that switches
+
+
+def _on_a_logic_line(B, cls, pads, net):
+    """Is `net` a logic line that many chips share (a reset, an enable, a power-good)?  Its pull, series and readback resistors belong to the
+    line and to no single chip.  A net held by a capacitor is a reference: its resistors stay with a chip."""
+    if not (cls.get(net) or {}).get("reason", "").endswith(NC.FAN_OUT):
+        return False
+    caps = {q["ref"] for q in pads[net] if re.match(r"^C\d", q["ref"])}
+    return not any((cap_uf(B["parts"][c]["value"]) or 0) >= HELD_UF and any(NC.is_ground(q["net"] or "") for q in B["parts"][c]["pads"]) for c in caps)
 
 
 def far_supports(cl, waive=(), near=()):

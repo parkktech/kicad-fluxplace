@@ -13,11 +13,11 @@ clusters of the same block (within `sep_mm` of the straight line joining them).
 
 write_board(board_path, out, inv): sets the hidden footprint field `Functional Group` on every footprint (pcbnew).
 """
-import fnmatch
 import json
 import math
 from collections import defaultdict
 
+from . import refglob as RG
 from . import schinv as I
 
 FIELD = "Functional Group"
@@ -51,7 +51,7 @@ def _claims(M, cons):
     owner, claims, warns, clash = {}, defaultdict(list), [], []
     for name, pats in table.items():
         for p in pats:
-            hits = [r for r in refs if fnmatch.fnmatchcase(r, p)]
+            hits = sorted(RG.select(M["comps"], (p,), case=True), key=I.natkey)
             if not hits:
                 warns.append(f"[blocks] {name!r}: '{p}' matches no part")
             for r in hits:

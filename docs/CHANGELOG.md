@@ -57,6 +57,86 @@
   and capped; pins move on to their next place for one that would have none. The same board 2144 open, 2310 before (without the pins' own pads).
 - Router: one or two long searches held up all other threads at the end of each round, of the lift and of each repair turn. The slow ones go first and
   the last are called off; the log names the nets that took longest.
+- Supply plan: small pads step aside for the heavy supplies. The supplies are planned first; a small pad keeps its hole through all layers
+  beside them, and in their way only when it could not get out otherwise. Pads that stay shut in are named. `turns` sets how long the
+  order of the supplies is searched; the option `alone=1` of the program shows what each supply lacks with the board to itself.
+- Trace plan of the native placer (`plan`): traces that cannot reach each other are laid side by side, a job that no longer collides is
+  left alone, later rounds lift only the pieces that collide, and a net with many taps to a plane is one job per part. The plan is the same
+  with any number of threads, but not the one an earlier version gave. About four times sooner on 900 parts.
+- `[flow.fastplace] threads` may be as large as the number of cores (it was cut to 8); the copies that judge placements stay at 8. With
+  fewer starts than threads the rest lay the traces of `plan`.
+- The exact check of the plan measures the short way from a pad to the via of its plane at the least track width, as it is laid. It was
+  measured at the width of the supply: clean plans were called faulty and the jam loop (`jam`) moved parts for it.
+- A move of the native placer is priced against its neighbours only: the same placements, sooner on large boards.
+- Judged step (`tournament`): when KiCad passes no candidate, the board as it came is read by the same check and stays unless it has more
+  findings. A smaller outline is measured against the best clean full one again after its full route, supply by supply. A check that gives no
+  answer loses one candidate, not the run.
+- The automatic blocks of a board of thousands of parts are found in seconds instead of many minutes; the blocks are the same.
+- Judged step (`tournament`): every short track of a supply counts, not only its worst. A candidate carries them as `branches`, and `lack` is
+  the sum over all of them. A smaller outline is refused when the tracks of a supply lack more together, or when it has more short widths
+  than the best clean board. What the plain step inside the tournament logs is no longer dropped.
+- Judged step (`tournament`): how much a short supply lacks is taken from the measurement of the laid board, not from the router's words.
+  The words print a tenth of a millimetre while "met" is decided far finer: a supply that reached 3.97 of 4.00 mm printed as "needs 4.0 mm,
+  4.0 mm measured", counted as wholly missing, and a smaller outline with half the width won. A candidate now carries `lacks` (by supply),
+  `worst` and `lack`.
+- Judged step: the supplies are compared each for itself, the one that lacks most first, then their sum. An outline in which one supply
+  gets much shorter is refused although another gains more than that; the reason names the supply.
+- `place-routable` logs when the copies that judge placements gave no answer and the placements are judged one after the other (the same
+  answers in the time of one core); before, only a number in the module said so.
+- `place-routable` with a declared heavy supply no longer waits minutes per round: the copies that judge candidates hung in KiCad's library
+  (the supply planner read the board in each) until their wait ran out, then every candidate was judged one after the other. The terminals of
+  the supplies are read once, before the copies are made; a copy that would load a board ends with an error and its share is done in the
+  main process. Same answers, much sooner.
+- Judged step (`tournament`): the rank has one more place, between the supply widths missed and the area: how much the short supplies lack
+  (`lack` of a candidate, the share of its width each lacks, from the router's own words). A smaller outline that leaves a short supply shorter
+  is refused and says so. Boards with a supply that is short everywhere can keep a larger outline than before.
+- Judged step: `repeatable` is false also when the router was cut short only on candidates that lost (the smaller outlines). A routed board
+  that was judged is taken again only when the engines that plan and measure the supplies (and every other engine a module of the router
+  names) are unchanged as well: boards judged before this change are routed once more.
+- Bypass capacitors on a shared rail: no chip of a block gets a second equal one while another chip of the block has none; a `support` row
+  is taken before any guess. Boards with capacitors numbered chip by chip get other owners, and with them other near limits.
+- `BULK_NO_OWNER`: a warning for a bulk capacitor of a planned supply that no support or near row names while others of that rail are named.
+- Supply planner: a supply branch that cannot be laid at all is reported as not met; it ended the run with a division by zero.
+- `SUPPLY_NO_SOURCE`: with `[flow.autoroute] supplies = true` the ready gate fails a heavy supply without a source part on the board and names the
+  parts that could be it. Before, the planner refused after minutes. `SUPPLY_SOURCE_SMALL` warns when the named source is a small part beside a
+  large one that joins the same rail.
+- Supply currents: a test point and a diode to ground draw 0 A, and a shunt is a series part of unknown current instead of V / R. They were planned with
+  the whole current of the supply, or with thousands of amperes. A declared `[[dcdrop]]` current now wins for every part. Results change for boards
+  whose loads are not declared.
+- `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
+- `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
+- `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;
+  its heat is graded against the rating, and the parts behind it at the clamp's hot upper voltage. Without the facts it fails as before.
+- `[intent.connectors] opening`, `[placement.connectors] opening` and `[[intent.edge]] front` are read as the footprint is drawn in the library,
+  like `[intent.mate]`: for a part on the BACK `+y` and `-y` are now turned over. Results change for back-side parts that declare one of them.
+- Escape reservation: uses `[escape] via_pad_gap_mm` like the fan-out solver, and two pins of one net on one part may share a via.
+- A locked part beside the outline is named as a warning; a loose one still fails the floorplan.
+- A bypass capacitor is seated and graded at the chip's supply pin, not at an input tied to the same rail (needs pin names in the spec's
+  `pinmap` and a pad named as a supply; everything else as before). Boards may show capacitors as too far that passed beside a tied input.
+- Escape reservation (`route-ready`, fan-out claims): a pin that finds no via site because a neighbour's reservation took it gets one when the
+  neighbour can take another. Fewer `PLACE_ESCAPE_UNRESERVED`; the sites of the neighbours concerned can differ from before.
+- `[[intent.near]]` between parts that share only a supply is measured on that supply however many pads it has (before: rails of more than
+  12 pads fell back to any two pads, so a capacitor turned the wrong way could pass). Boards may show new misses. See docs/INTENT.md.
+- `[flow.loop] enable = true` (with `[flow.autoroute]`; keys `seconds`, `threads`, `seed`): `route --board B --out O` and the placement
+  stages repair their result until every check passes. Each round the worst finding gets the cheapest repair; a step stays only when no
+  hard fault is new and the total is better. `PASSED` (exit 0) only when every check ran and passed and KiCad is clean; else the best
+  board, what is left and exit 1 (`BUDGET`, `NOT_CHECKED`, `IMPOSSIBLE`, `EXHAUSTED`). Held parts never move, a hard `[intent]` rule is
+  never broken or broken further by a repair, the user's copper areas stay. Off unless it is asked for (docs/commands/route.md).
+  A `.kicad_pro` or `.kicad_dru` beside `O` that is not the input's is moved to `<name>.old` (next free name) and named, never removed.
+- `floorplan`, `place` and `intent --apply` refuse, before anything is placed, rules that no placement can meet together: a part whose
+  written coordinate lies in a hard room that excludes it (or outside its own room), a room with no free place left for a part, hard
+  distances that cannot reach between two written coordinates. `intent` lists them. `[intent] contradictions = "warn"` reports only.
+- `fp-check`, `route-ready` and the parts gate refuse a chip footprint drawn mirrored (`FP_PINS_CLOCKWISE`): pins that run clockwise seen from the top.
+- Fixed (supply plan, returns): each declared return has its own barrel count. A measured overload raises the ask of the part it was
+  measured at, at most to three times what its current asks; a part whose own count stands and measures met no longer fails because a
+  neighbour was raised. A plated hole in a ground pad is counted and measured as one barrel of its drill, and the rest of the current
+  gets barrels beside the pad: before, any hole switched the return off, unmeasured. A return that was not measured is reported as
+  `NOT CHECKED`; a `[[dcdrop]]` row on a ground that is not read as a return is a `WARN` line.
+- Changed: a `[[dcdrop]]` row whose `net` is a ground (`from` = a part, `current_a` above 0) now also declares the current that returns
+  through the pads of that part. The supply plan (`fluxplace/supplyplan.py`) stands the barrels this current asks beside those pads, down to
+  the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
+  report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
+  ground planes, less what the plated holes of its own pads carry`.
 
 ## 0.37.1 - 2026-12-28
 
@@ -230,6 +310,31 @@
   jlcsearch 1, DigiKey 4, Mouser one per 2.1 s).
 - `route-ready`: an escape check that could not run is a FAIL that no waiver covers (was a WARN, exit 0).
 - A numpy that is installed but does not load stops every board command with exit 1, and `doctor` names it.
+- **`place-routable` writes other placements than before, with every option off.** The plain step (no `tournament`, no `plan`, no
+  `tidy`) with the same board, seed and settings does not give the positions it gave before these commits: d5f3ff2 (room for spokes, vias
+  and net-tie vias at pads), ed71ca9 (parts leave the way of a heavy supply), 79993e0 (a via place for a small net on both faces),
+  862486c (hard distances from the first step, held parts settled before the search). A placement kept from an earlier run is not
+  reproduced by a new run; what was placed before stays valid only as far as the new rules pass it. In detail (whole-board placer,
+  `fastplace`): (1) Always on since they were
+  added: room for spokes, vias and net-tie vias at pads (NEED), parts leaving the way of a heavy supply (WAY), a via place for a small net
+  on both faces, and the gate that refuses a candidate that breaks them. The spokes of a ground the whole-board router lays itself are
+  asked for only where the constraints of the board switch that router on (`[flow.autoroute] enable`, or `tournament`): placements change
+  there, and nowhere else because of it. (2) A hard
+  distance limit (the support of a pin, `[[intent.near]]` with `hard`) is a broken rule from the first step, and the seating picks the
+  parts it moves from every kind of fault: placements and the `hard` figure of a result change. (3) A part with a `[lock.at]` row that
+  stands elsewhere is moved to its row before anything is measured; the record (`seated`) and the result line name it. (4) A held part
+  in a keep-out, over the outline, on fixed hardware, or nearer than a hard `[[separation]]` allows to something else that cannot move,
+  ends the step before the search, named (`stuck`). (5) A distance to a keep-out
+  under a part that may move is measured where that part stands in each candidate (record `ROOM`): changes placements where such a
+  `[[separation]]` exists. Options only: the trace plan (`plan`) changes plans, never placements; the neatness rule's search of
+  repeated circuits may move a quarter as many parts as the free search has moves, and changes results only on boards with repeated circuits.
+- Judged step of the placer (`tournament`): a supply the router measures as wide enough is no missed width (`width_short` decides); a
+  router the time limit ended is said (`stopped`); with `[flow.autoroute] supplies = true` candidates are laid as the route stage lays
+  them and the status `supplies short` / `supplies failed` stays in the record, in `NAME.tournament.json` and in what the route stage
+  reports for the board it takes. `repeatable = false` (with `cut_short`) also when the time limit ended the plan of the traces or a
+  router, not only a search.
+- Placer tests: `tests/test_fastplace.py` is five files by theme, plus `test_fastrepair.py`, `test_fastheld.py`, `test_fastneat.py`,
+  `test_fastplan.py`; one engine build for a session (`tests/fastkit.py`).
 
 ## 0.30.0 - 2026-12-23
 

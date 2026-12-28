@@ -30,4 +30,6 @@ they match (`matches`, `common_with`).
 
 Power: `[power."NET"]` (`max_current_ma | load_a | current_a`, `max_v`, `pour`, `temp_rise_c`) is sized by `fluxplace/power.py`
 (IPC-2221 width by layer weight, via ampacity, IPC-2221B spacing, pour-over-2-mm policy; `[env] trace_rise_c`, default 10 C).
+`peak_a` with `peak_s` is a short case (trip limit, start-up); `peak_rise_c` lets the copper of a supply get hotter in that case than
+`temp_rise_c` (default: the same). It holds for the supply plan and its measurement; returns on a ground do not use it.
 Review: `POWER_WIDTH`, `POWER_VIAS` (FAIL), `POWER_CURRENT_UNKNOWN` (WARN, lists rails with no current).

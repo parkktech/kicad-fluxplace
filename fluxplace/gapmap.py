@@ -21,6 +21,7 @@ STAGES = frozenset({"ready", "modules", "floorplan", "fanout", "placetour", "loo
 _X = {
     # placement (floorplan / placetour dispatcher: placegaps kinds)
     "SUPPORT_PART_FAR": ("support-far", "floorplan"),
+    "STAGE_PART_FAR": ("support-far", "floorplan"),
     "NET_OVER_BUDGET": ("net-budget", "floorplan"),
     "ANCHOR_MISORIENTED": ("row-template", "floorplan"),
     "CONNECTOR_BLOCKED": ("row-edge", "floorplan"),
@@ -42,6 +43,10 @@ _X = {
     "REF_PLANE_GAP": (None, "route"),
     "STALE_FILL": (None, "close"),
     "CRIT_LENGTH_OVER_BUDGET": (None, "critroute"),      # 3055caa: WARN unless [critroute] hard; the critroute search is the owner
+    "SUPPORT_MAP": (None, OWNER_DATA),             # a support row that cannot hold: the constraints name a wrong part or pad
+    "BULK_NO_OWNER": (None, OWNER_DATA),           # a support row is missing in the constraints
+    "SUPPLY_NO_CAP": (None, OWNER_DATA),           # no capacitor is named for the chip: spec or constraints
+    "SUPPLY_NO_SOURCE": (None, OWNER_DATA),        # the planner is asked for a supply whose source part is not named or not placed
     "RESERVED_NO_RECT": (None, OWNER_DATA),        # a reserved region without a rect: the constraints are incomplete
     "SOURCE_OVERLOAD": (None, OWNER_DATA),
     "VIA_STRUCT_INCOMPLETE": (None, OWNER_DATA),

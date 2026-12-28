@@ -94,3 +94,24 @@ def test_series_fed_pin_is_graded_by_clamp_current():
     assert run("470R", adc)[0][0] == "FAIL"                                                                 # 17.9 mA: over the absolute maximum
     lv, m = run("1k", {"abs_max_in_v": 3.6})[0]
     assert lv == "WARN" and "`clamp_ma`" in m
+
+
+def test_clamp_behind_a_series_resistor_is_graded_by_its_heat():
+    clamp = {"vrwm_v": 8.5, "vbr_min_v": 9.4, "vbr_max_v": 10.4, "clamp_w": 5, "bidirectional": True, "_src": {"clamp_w": "clamp.pdf#p3"}}
+
+    def run(rs, facts, lim=13.2, direct=False, low=0):
+        s = {"components": [{"ref": "J1", "value": "hdr"}, {"ref": "D1", "value": "clamp", "mpn": "CL"}, {"ref": "U1", "value": "drv", "mpn": "DRV"},
+                            *({"ref": f"R{i}", "value": r} for i, r in enumerate(rs))],
+             "nets": {"TX": [["J1", "1"], *([f"R{i}", "1"] for i in range(len(rs)))], "TX_CHIP": [*([f"R{i}", "2"] for i in range(len(rs))), ["U1", "3"]],
+                      "GND": [["D1", "2"]]}}
+        s["nets"]["TX" if direct else "TX_CHIP"].append(["D1", "1"])
+        cons = {"ports": {"connectors": ["J1"], "dc_min_v": 35, "low_v": low}}
+        return [(x["level"], x["msg"]) for x in _rows(s, cons, facts={"CL": facts, "DRV": {"abs_max_in_v": lim}})]
+    rows = run(["2k", "2k"], clamp)
+    assert [lv for lv, _ in rows] == ["INFO"] and "26.5 mA" in rows[0][1] and "clamp.pdf#p3" in rows[0][1] and "11.4 V" in rows[0][1]
+    assert any(lv == "FAIL" and "U1" in m for lv, m in run(["2k", "2k"], clamp, lim=11))                    # the hot clamp voltage is over the pin's limit
+    assert any(lv == "WARN" and "D1" in m and "raise the series resistor" in m for lv, m in run(["2k", "2k", "1k"], clamp))
+    assert any(lv == "FAIL" and "D1" in m for lv, m in run(["47R"], clamp))                                 # over the power rating
+    assert any(lv == "FAIL" and "D1" in m for lv, m in run(["2k", "2k"], {k: x for k, x in clamp.items() if k != "clamp_w"}))
+    assert any(lv == "FAIL" and "D1" in m for lv, m in run(["2k"], clamp, direct=True))                     # straight on the port: no allowance
+    assert any(lv == "FAIL" and "unidirectional" in m for lv, m in run(["2k"], {**clamp, "bidirectional": False}, low=-28))

@@ -29,6 +29,8 @@ import sys
 import threading
 import time
 
+from . import drccache as DC         # with this module, not at the first call: a frozen copy of the code may lack it
+
 GRACE_S = 5.0
 SIGNAL_GRACE_S = 2.0            # a signalled process reaps its sessions before the sender's GRACE_S runs out
 _LIVE = {}                      # pgid -> Popen
@@ -272,7 +274,6 @@ def popen(cmd, **kw):
 def run(cmd, *, input=None, capture_output=False, timeout=None, check=False, mem_cap_mb=None, **kw):
     """subprocess.run in its own process group; the whole group is reaped on timeout / interrupt / error / memory cap.
     A `kicad-cli pcb drc` of a board already answered is answered from drccache.py."""
-    from . import drccache as DC
     q = DC.question(cmd, kw.get("cwd"), kw.get("env")) if isinstance(cmd, (list, tuple)) and "drc" in cmd else None
     if q:
         hit = DC.fetch(q, cmd)

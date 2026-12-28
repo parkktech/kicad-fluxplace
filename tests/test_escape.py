@@ -123,3 +123,55 @@ def test_planned_pour_serves_a_rail_and_charges_signal_capacity(tmp_path):
     g1 = PL.run(B, cons, None, ignore_routing=True)["gr"]
     c = g1.cell_of(50, 20)
     assert g1.capH[1][c] < g0.capH[1][c] and g1.capH[0][c] == g0.capH[0][c]          # B.Cu loses capacity under the pour, F.Cu does not
+
+
+def legal(B, pl):
+    """every planned via against every pad, and against the vias and stubs of the other nets: measured here, not by the planner."""
+    vias = [(k, r["net"], r["via"]) for k, r in pl.pins.items() if r.get("via")]
+    for k, n, (x, y) in vias:
+        for q in B["pads"]:
+            d = (max(abs(x - q["x"]) - q["ex"], 0) ** 2 + max(abs(y - q["y"]) - q["ey"], 0) ** 2) ** 0.5
+            assert d >= 0.45 / 2 + 0.127 - 2e-3, (k, q["net"], d)
+        for k2, n2, (x2, y2) in vias:
+            d = ((x - x2) ** 2 + (y - y2) ** 2) ** 0.5
+            assert n == n2 and (d < 1e-6 or d >= 0.449) or d >= 0.45 + 0.127 - 2e-3, (k, k2, d)
+    return len(vias)
+
+
+def field(tmp, nets, rows=8, cols=8, pitch=1.27, at=(30.0, 30.0)):
+    pads = [PB.pad(f"{r}{c}", c * pitch, r * pitch, nets(r, c), 0.84, 0.64) for r in range(rows) for c in range(cols)]
+    far = [PB.fp(f"R{i}", 5 + 3 * i, 70, [PB.pad("1", 0, 0, n, 0.8, 0.8)]) for i, n in enumerate(sorted({nets(r, c) for r in range(rows) for c in range(cols)}))]
+    return PB.write(tmp, PB.fp("J1", at[0], at[1], pads) + "".join(far))
+
+
+def test_vias_between_the_pads_of_a_connector_field(tmp_path):
+    """A via fits in the middle of four pads and nowhere else in the field: the lattice, whose pitch is another, misses it."""
+    for at in ((30.0, 30.0), (30.17, 30.31)):
+        B, pl = plan(field(tmp_path, lambda r, c: "GND" if (r + c) % 2 else f"S{r}{c}", at=at), ignore_routing=True)
+        assert not [f for f in pl.findings if f["code"] == "PLAN_NO_VIA_SITE"], at
+        assert legal(B, pl) >= 32
+
+
+def test_two_pads_of_a_plane_share_the_only_via(tmp_path):
+    """Two ground pads side by side in a wall of foreign pads: the one gap left takes one via, which serves both, and no third pad."""
+    def boxed(n):
+        ring = [(-0.95, 0)] + [(i, s) for i in range(n) for s in (-0.95, 1.55)] + [(n - 1 + 0.95, 0), (-0.95, 0.75), (n - 1 + 0.95, 0.75), (-0.95, 1.55), (n - 1 + 0.95, 1.55)]
+        body = PB.fp("U1", 30, 30, [PB.pad(str(i), i, 0, "GND", 0.7, 0.7) for i in range(n)])
+        body += "".join(PB.fp(f"R{i}", 30 + x, 30 + y, [PB.pad("1", 0, 0, f"N{i}", 0.9, 0.9)]) for i, (x, y) in enumerate(ring))
+        return plan(PB.write(tmp_path, body), ignore_routing=True)
+    B, pl = boxed(2)
+    legal(B, pl)
+    kinds = [pl.pins[("U1", str(i))] for i in range(2)]
+    assert [k["kind"] for k in kinds] == ["via", "via"], kinds
+    assert sum(1 for r in pl.pins.values() if r.get("shared")) <= sum(1 for r in pl.pins.values() if r.get("via")) / 2
+
+
+def test_contacts_of_one_net_in_a_row_need_one_escape(tmp_path):
+    """Ten contacts behind a wall: ten signals are too many, two high-current lines on five contacts each are two escapes."""
+    B, pl = plan(board(tmp_path, 0.35), ignore_routing=True)
+    assert [x for x in pl.findings if x["code"] == "PLAN_ESCAPE_OVERSUBSCRIBED"]
+    for q in B["parts"]["U1"]["pads"]:
+        if q["num"].isdigit():
+            q["net"] = "LOADA" if int(q["num"]) <= 5 else "LOADB"
+    pl = EP.plan_escapes(B, {}, NC.classify(B, {}, None), EP.plan_params({}), ignore_routing=True)
+    assert not [x for x in pl.findings if x["code"] == "PLAN_ESCAPE_OVERSUBSCRIBED"]
