@@ -2125,24 +2125,26 @@ def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
 
 
 @needs_rust
-def test_the_nets_a_repair_moves_settle_among_themselves(tmp_path):
-    """The nets of one try of the repair pushed each other to and fro between the same two ways, until the try was given up. A place
-    where two of them met now gets dearer for the rest of that try: over five small jams 57 connections stayed open, now 52."""
+def test_the_repair_joins_one_pin_of_a_net_at_a_time(tmp_path):
+    """A net with several pins open was tried with all of them at once: that moved so many others that nothing of it was kept, and a
+    net that was moved pushed for pins it had not had before. Five crowded boards, nets of 2 to 9 pins: about 360 left open, now 331."""
     left = 0
-    for s in (1, 4, 5, 8, 9):
-        rng, n, w, h = random.Random(s), 20, 9, 6.3
-        t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(w / 2, h / 2, w, h)}"]
+    for s in (2, 6, 10, 13, 18):
+        rng, net, n = random.Random(s), [], 0
+        pads = [(x + a, y + b) for x in (1.6, 4.8, 8, 11.2, 14.4) for y in (1.8, 4.6, 7.4, 10.2) for a in (-0.9, 0.9) for b in (-0.75, -0.25, 0.25, 0.75)]
+        while len(net) < len(pads):
+            net += [n] * min(rng.choice((2, 2, 2, 3, 4, 6, 9)), len(pads) - len(net))
+            n += 1
+        rng.shuffle(net)
+        t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(8, 6, 16, 12)}"]
         t += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(n)]
-        for k, x in enumerate((1.2, w - 1.2)):
-            for j, i in enumerate(rng.sample(range(n), n)):
-                px, py = x + (j % 2) * 0.9 * (1 - 2 * k), 0.9 + j // 2 * 0.48
-                t.append(f"PAD U{k} {j} N{i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
+        t += [f"PAD U{j // 8} {j % 8} N{i} 1 0 0 {x:.3f} {y:.3f} {rect(x, y, 0.6, 0.28)}" for j, ((x, y), i) in enumerate(zip(pads, net))]
         txt = tmp_path / f"in{s}.txt"
         txt.write_text("\n".join(t) + "\n")
-        p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=12", "seed=1"], capture_output=True, text=True).stdout
-        assert " conflicts 0 " in p and " rule_errors 0 " in p and "not found within the steps of this turn" in p, p[-3000:]
+        p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=10", "seed=1"], capture_output=True, text=True).stdout
+        assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
         left += int(re.search(r"result .* open (\d+)", p)[1])
-    assert left <= 54, left
+    assert left <= 346, left
 
 
 @needs_rust
