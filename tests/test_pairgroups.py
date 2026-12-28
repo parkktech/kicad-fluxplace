@@ -68,7 +68,7 @@ def test_the_engine_steps_back_as_far_as_asked(tmp_path, monkeypatch):
     from fluxplace import autoroute as AR, scoperoute as SR
     asked = []
     popen = AR.subprocess.Popen
-    monkeypatch.setattr(AR.subprocess, "Popen", lambda a, **k: (asked.append(int(a[a.index("-n") + 1])), popen(a, **k))[1])
+    monkeypatch.setattr(AR.subprocess, "Popen", lambda a, **k: (a[0] == "nice" and asked.append(int(a[2])), popen(a, **k))[1])
     c = cons()
     SR.lay(board(tmp_path), c, nets={"D1_P"})
     c["flow"]["autoroute"]["nice"] = 5
