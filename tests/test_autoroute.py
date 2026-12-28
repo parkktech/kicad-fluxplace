@@ -2576,3 +2576,27 @@ def test_the_ends_of_a_supply_come_from_its_drop_budget(tmp_path):
                              {"net": "SUP1", "current_a": 5, "from": "J1"}, {"net": "OTHER", "current_a": 5, "from": "J1", "to": "R2"}])
     _, rows = lines(b, tmp_path, c, "ENDS")
     assert rows == [["ENDS", "SUP1", "5.000", "J1.1", "R2"], ["ENDS", "SUP1", "1.500", "J1.1", "R3"]]
+
+
+GROUND = [f"PAD J1 {i + 1} GND 9 1 0 {x} {y} {rect(x, y, 1.7, 1.7)} -1" for i, (x, y) in enumerate([(4, 4), (4, 8), (8, 4), (8, 8)])]
+BACK = [f"PAD LOAD {i + 1} GND 9 1 0 {x} {y} {rect(x, y, 1.7, 1.7)} -1" for i, (x, y) in enumerate([(26, 4), (26, 8), (30, 4), (30, 8)])]
+
+
+@needs_rust
+def test_the_return_current_of_a_ground_is_measured_like_a_supply(tmp_path):
+    """A ground with a declared current ran through a neck of the board; every supply was measured, the ground never."""
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 2, GROUND, BACK))
+    assert "GND" in w, r["notes"]
+    need, got, _, line = w["GND"]
+    assert 0 < got < need and "SHORT" in line and r["width_short"] == 1, line
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 11.8, GROUND, BACK))
+    assert w["GND"][1] >= w["GND"][0] - 0.05 and r["width_short"] == 0 and clean(r), w
+    r, w, _ = engine(tmp_path, waist("GND", "G", 0, 2, GROUND, BACK))
+    assert not w and r["width_short"] == 0                               # no current declared: nothing to hold it against
+
+
+@needs_rust
+def test_the_spokes_of_ground_pads_count_as_what_they_are(tmp_path):
+    """The rim of a pad is no way for the current when four spokes of 0.3 mm join it to the plane."""
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 11.8, [ln[:-3] + " 0" for ln in GROUND[:1]], BACK))
+    assert w["GND"][1] < w["GND"][0] and "SHORT" in w["GND"][3] and r["width_short"] == 1, w

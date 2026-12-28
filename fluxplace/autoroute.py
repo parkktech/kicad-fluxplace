@@ -23,7 +23,7 @@ Every number comes from the board file and the constraints:
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
-Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
+Supplies and grounds with 1.5 A or more in [power] are measured after the last step: the narrowest cut of the copper that really joins their main parts
 (areas on every layer by their weight, tracks by their width, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.
 The ends are the `from` and `to` of the net's [[dcdrop]] rows, or else the parts with the most pad copper on the net, however many
 pads that is.  `width_short` in the result counts the supplies that stay below their need, and those that could not be measured

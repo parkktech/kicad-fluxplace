@@ -2282,14 +2282,14 @@ fn main() {
         println!("pair {} {}: {:.1} / {:.1} mm, together {:.0} %, vias {} / {}", q.nets[u.net].name, q.nets[v.net].name, l(u), l(v), 100. * near as f32 / all.len().max(1) as f32, u.vias.len(), v.vias.len()) }
     let supplies = match &coarse { Some(c) => widths(&q, &e, c, &Copper { regions: &regions, outer: &outer, pcs: &pcs }, &role, &segs, &vias, &sl, &pt), None => vec![] };
     for s in &supplies {
-        let why = if !s.short() { "" } else if s.pads < s.need - 0.05 { ": SHORT, not possible at these pads" } else { ": SHORT" };
-        let cut = if s.short() && !s.torn.is_empty() { s.torn.clone() } else if s.short() { format!(", narrowest around {:.1},{:.1} on {}: {} vias and {:.1} mm of copper{}", s.at[0], s.at[1], q.layers[s.layer].name, s.cut_vias, s.cut_mm, if s.thin.is_empty() { String::new() } else { format!(" and a track of {}", s.thin.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>().join(" + ") + " mm") }) } else { String::new() };
+        let why = if !s.short() { "" } else if s.pads < s.need - 0.05 && s.spokes { ": SHORT, not possible at these pads (their spokes: join them solid)" } else if s.pads < s.need - 0.05 { ": SHORT, not possible at these pads" } else { ": SHORT" };
+        let cut = if s.short() && !s.torn.is_empty() { s.torn.clone() } else if s.short() && s.cut_vias == 0 && s.cut_mm < 0.05 && s.thin.is_empty() { String::new() } else if s.short() { format!(", narrowest around {:.1},{:.1} on {}: {} vias and {:.1} mm of copper{}", s.at[0], s.at[1], q.layers[s.layer].name, s.cut_vias, s.cut_mm, if s.thin.is_empty() { String::new() } else { format!(" and a track of {}", s.thin.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>().join(" + ") + " mm") }) } else { String::new() };
         println!("width {} {:.1} A: needs {:.1} mm, reaches {:.1} mm from {} to {}{cut}, pads allow {:.1} mm{why}", q.nets[s.net].name, s.amps, s.need, s.got, s.from, s.to, s.pads);
     }
     // a net laid as a track narrower than its current or its class asks for is short as well
     let mut short = supplies.iter().filter(|s| s.short()).map(|s| s.net).collect::<std::collections::BTreeSet<_>>().len();
     // a supply that could not be measured is not shown to be wide enough: it is named and counts with them
-    let blank: Vec<usize> = (0..nn).filter(|&i| role[i] == b'P' && q.nets[i].amps >= HEAVY_A && q.nets[i].pads.len() > 1 && !supplies.iter().any(|s| s.net == i)).collect();
+    let blank: Vec<usize> = (0..nn).filter(|&i| measured(&q, &role, i) && q.nets[i].pads.len() > 1 && !supplies.iter().any(|s| s.net == i)).collect();
     for &i in &blank { println!("width {} {:.1} A: not measured, fewer than two parts with {MAIN_PAD} mm2 of pads carry it (state its ends in [[dcdrop]] from/to): counts as SHORT", q.nets[i].name, q.nets[i].amps) }
     short += blank.len();
     for (i, p) in return_vias(&q, &e, &mut us, ground, &sl, &pl, false) {
@@ -3230,33 +3230,34 @@ impl Flow {
         self.left.push(cap);
     }
     fn link(&mut self, a: usize, b: usize, cap: i32) { self.arc(a, b, cap); self.arc(b, a, cap) }
-    /// Flow from s to t, not more than `limit`: shortest path after shortest path, each filled to its narrowest link.
+    /// Flow from s to t, not more than `limit`. In rounds (Dinic): how far every node is from s, then every shortest way that is still open is
+    /// filled in one go. One way per search took minutes on the ground of a large board.
     fn run(&mut self, s: usize, t: usize, limit: i64) -> i64 {
-        let mut by = vec![NONE; self.first.len()];
-        let mut seen = vec![0u32; self.first.len()];
-        let (mut sum, mut round) = (0i64, 0u32);
-        let mut todo = std::collections::VecDeque::new();
+        let n = self.first.len(); let mut sum = 0i64;
+        let (mut far, mut todo, mut way): (Vec<u32>, Vec<u32>, Vec<u32>) = (vec![NONE; n], vec![], vec![]);
         while sum < limit {
-            round += 1;
-            todo.clear();
-            todo.push_back(s as u32);
-            seen[s] = round;
-            while let Some(a) = todo.pop_front() {
-                if a as usize == t { break }
-                let mut i = self.first[a as usize];
-                while i != NONE {
-                    let b = self.to[i as usize] as usize;
-                    if self.left[i as usize] > 0 && seen[b] != round { seen[b] = round; by[b] = i; todo.push_back(b as u32) }
-                    i = self.next[i as usize];
-                }
+            far.fill(NONE); far[s] = 0; todo.clear(); todo.push(s as u32); let mut at = 0;
+            while at < todo.len() && far[t] == NONE {
+                let a = todo[at] as usize; at += 1; let mut i = self.first[a];
+                while i != NONE { let b = self.to[i as usize] as usize; if self.left[i as usize] > 0 && far[b] == NONE { far[b] = far[a] + 1; todo.push(b as u32) } i = self.next[i as usize] }
             }
-            if seen[t] != round { break }
-            let mut add = (limit - sum).min(i32::MAX as i64) as i32;
-            let mut a = t;
-            while a != s { let i = by[a] as usize; add = add.min(self.left[i]); a = self.to[i ^ 1] as usize }
-            a = t;
-            while a != s { let i = by[a] as usize; self.left[i] -= add; self.left[i ^ 1] += add; a = self.to[i ^ 1] as usize }
-            sum += add as i64;
+            if far[t] == NONE { break }
+            // from s a step further each time; a node without a way on is left for good (its arc stays at the end)
+            let mut arc = self.first.clone(); way.clear(); let mut a = s;
+            while sum < limit {
+                if a == t {
+                    let add = way.iter().map(|&i| self.left[i as usize]).min().unwrap_or(0).min((limit - sum).min(i32::MAX as i64) as i32);
+                    let mut full = way.len();
+                    for (j, &i) in way.iter().enumerate().rev() { self.left[i as usize] -= add; self.left[i as usize ^ 1] += add; if self.left[i as usize] == 0 { full = j } }
+                    sum += add as i64;
+                    if full == way.len() { break }          // the limit is reached
+                    a = self.to[way[full] as usize ^ 1] as usize; way.truncate(full); continue
+                }
+                let i = arc[a];
+                if i == NONE { let Some(back) = way.pop() else { break }; a = self.to[back as usize ^ 1] as usize; arc[a] = self.next[arc[a] as usize]; continue }
+                let b = self.to[i as usize] as usize;
+                if self.left[i as usize] > 0 && far[b] == far[a] + 1 { way.push(i); a = b } else { arc[a] = self.next[i as usize] }
+            }
         }
         sum
     }
@@ -3279,7 +3280,7 @@ impl Flow {
 
 /// One supply: the width its current needs, the narrowest cut of all copper between its main parts, and what its pads allow at most.
 /// All three in mm of the reference copper (the heaviest inner plane layer).
-struct Supply { net: usize, amps: f32, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, layer: usize, cut_vias: usize, cut_mm: f32, /** widths of the tracks it goes through */ thin: Vec<f32>, torn: String }
+struct Supply { net: usize, amps: f32, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, layer: usize, cut_vias: usize, cut_mm: f32, /** widths of the tracks it goes through */ thin: Vec<f32>, torn: String, spokes: bool }
 impl Supply { fn short(&self) -> bool { self.got < self.need - 0.05 } }
 
 /// Layers a supply may lie on, as the measure sees them: the plane layers, then the outer areas around its pads.
@@ -3307,7 +3308,11 @@ fn main_parts<'a>(q: &'a Input, t: &Net) -> Vec<(&'a str, Vec<usize>)> {
 
 /// One measure of widths(): a net, the current, the pads it comes from and the groups it goes to, each with a name.
 struct Path { net: usize, amps: f32, from: (String, Vec<usize>), to: Vec<(String, Vec<usize>)> }
+/// The nets whose copper is measured: supplies with an area and grounds, from HEAVY_A on.
+fn measured(q: &Input, role: &[u8], i: usize) -> bool { matches!(role[i], b'P' | b'0' | b'G') && q.nets[i].amps >= HEAVY_A }
 /// The current paths of a heavy net: the stated ones, else from its largest part to each other main part. Empty: nothing to measure between.
+/// The return current of a board comes together from many parts, and how much each gives is not known: for a ground it is one measure, from
+/// the largest of the parts that also carry a heavy supply to all others of them together.
 fn current_paths(q: &Input, i: usize) -> Vec<Path> {
     let t = &q.nets[i]; let mut v: Vec<Path> = vec![];
     let group = |s: &str| -> Vec<usize> { s.split(',').flat_map(|one| { let (part, num) = one.split_once('.').map_or((one, None), |w| (w.0, Some(w.1))); t.pads.iter().copied().filter(move |&p| q.pads[p].part == part && num.map_or(true, |n| q.pads[p].num == n)) }).collect() };
@@ -3316,11 +3321,21 @@ fn current_paths(q: &Input, i: usize) -> Vec<Path> {
         match v.iter_mut().find(|p| p.from.0 == w.from && p.amps == w.amps) { Some(p) => p.to.push((w.to.clone(), b)), None => v.push(Path { net: i, amps: w.amps, from: (w.from.clone(), a), to: vec![(w.to.clone(), b)] }) }
     }
     if !v.is_empty() { return v }
+    if t.kind == b'G' {
+        let mut by: BTreeMap<&str, Vec<usize>> = BTreeMap::new(); for &p in t.pads.iter().filter(|&&p| !q.pads[p].part.starts_with('@')) { by.entry(&q.pads[p].part).or_default().push(p) }
+        let feeds = |part: &str| { let (mut all, mut fed) = (0, false); for d in q.pads.iter().filter(|d| d.part == part) { all += 1; fed |= q.nets.get(d.net).map_or(false, |n| n.kind == b'P' && n.amps >= HEAVY_A) } fed && all > 2 };
+        let some: Vec<&str> = by.keys().copied().filter(|p| feeds(p)).collect(); if some.len() > 1 { by.retain(|p, _| some.contains(p)) }
+        let area = |v: &Vec<usize>| v.iter().map(|&p| parea(&q.pads[p].poly)).sum::<f32>();
+        if by.values().filter(|v| area(v) >= MAIN_PAD).count() < 2 { return v }
+        let first = *by.iter().max_by(|a, b| area(a.1).total_cmp(&area(b.1)).then(b.0.cmp(a.0))).unwrap().0; let from = by.remove(first).unwrap();
+        let name = if by.len() == 1 { by.keys().next().unwrap().to_string() } else { format!("{} parts", by.len()) };
+        return vec![Path { net: i, amps: t.amps, from: (first.to_string(), from), to: vec![(name, by.into_values().flatten().collect())] }]
+    }
     let mut parts = main_parts(q, t).into_iter().map(|p| (p.0.to_string(), p.1));
     match parts.next() { Some(from) => vec![Path { net: i, amps: t.amps, from, to: parts.collect() }], None => vec![] }
 }
 
-/// Narrowest cut on the current paths of every heavy supply (pour nets from HEAVY_A on): maximum flow from where its current comes
+/// Narrowest cut on the current paths of every heavy supply and ground (pour nets from HEAVY_A on): maximum flow from where its current comes
 /// from to each place it goes to, through all copper it has. A cell of copper counts by the current its layer carries (weight, inner or
 /// outer), a track by its width, a via by the current of its barrel; all as shares of the supply's current, so the sum is a width in
 /// reference copper.
@@ -3332,19 +3347,23 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
     let fine = |k: usize| { let p = c.xy(k); (((p[1] - e.o[1]) / e.p).round() as usize).min(e.ny - 1) * e.nx + (((p[0] - e.o[0]) / e.p).round() as usize).min(e.nx - 1) };
     let kc = |p: P2| ((p[1] - c.o[1]) / c.p).round() as usize * c.nx + ((p[0] - c.o[0]) / c.p).round() as usize;
     let mut node = vec![0u32; layers.len() * c.n];      // number + 1 of the cell in the graph of the net at hand
+    let mut rest: Vec<Vec<u16>> = vec![];               // what the main ground gets of the outer layers
     let mut out = vec![];
-    for job in q.nets.iter().enumerate().filter(|(i, t)| role[*i] == b'P' && t.amps >= HEAVY_A).flat_map(|(i, _)| current_paths(q, i)) {
+    for job in (0..q.nets.len()).filter(|&i| measured(q, role, i)).flat_map(|i| current_paths(q, i)) {
         let (i, amps) = (job.net, job.amps); let t = &q.nets[i];
         let id = (i + 1) as u16;
         let need = width(amps, ref_oz, true, q.rise);
         let weight: Vec<f32> = layers.iter().map(|&l| need / width(amps, q.layers[l].oz, l != 0 && l != last, q.rise)).collect();
-        // the copper of the net: plane cells that are left after all cuts, outer cells no other net's track runs through
+        // the copper of the net: plane cells that are left after all cuts, outer cells no other net's track runs through; the main ground
+        // has what the other areas leave of an outer layer
+        let main = role[i] == b'0'; if main && rest.is_empty() { rest = cu.outer.iter().map(|r| outer_fill(q, e, c, r.0, &r.1, i, segs, vias)).collect() }
         let mut cells: Vec<u32> = vec![];
         for k in 0..c.n {
             for (l, r) in cu.regions.iter().enumerate() {
                 if r.1[k] == id && cu.pcs[l][fine(k)] > 0 { cells.push((l * c.n + k) as u32) }
             }
             for (j, r) in cu.outer.iter().enumerate() {
+                if main { if rest[j][fine(k)] == id { cells.push(((np + j) * c.n + k) as u32) } continue }
                 if r.1[k] != id { continue }
                 let Some(s) = sl.iter().position(|&x| x == r.0) else { continue };
                 let m = s * e.n + fine(k);
@@ -3397,7 +3416,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
         let at = |pads: &[usize]| -> Vec<usize> {
             let mut r: Vec<usize> = touched.iter().enumerate().filter(|w| pads.contains(&w.1.0)).map(|w| pad0 + w.0).collect();
             for &p in pads {
-                let d = &q.pads[p];
+                let d = &q.pads[p]; if d.spoke < -1.5 { continue }        // no area joins this one, only a track
                 let (x0, y0, x1, y1) = c.window(d.bb, 0.3);
                 for y in y0..=y1 { for x in x0..=x1 {
                     let k = y * c.nx + x;
@@ -3409,11 +3428,13 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
             }
             r
         };
+        let spoked = |p: usize| { let d = &q.pads[p]; d.spoke >= 0. && (main || role[i] == b'G' && d.hole > 0. && layers.iter().all(|&l| 4. * SPOKE >= width(t.amps, q.layers[l].oz, l != 0 && l != last, q.rise))) };
         // what the pads themselves allow: their rim on every layer they are on, and for an exposed pad the vias that fit in it
         let allow = |pads: &[usize]| -> f32 {
             pads.iter().map(|&p| {
                 let d = &q.pads[p];
-                let rim = perimeter(&d.poly);
+                // spokes carry no more than their width, four of them at most
+                let rim = if spoked(p) { perimeter(&d.poly).min(4. * SPOKE) } else { perimeter(&d.poly) };
                 let on: f32 = layers.iter().zip(&weight).filter(|(&l, _)| d.mask >> l & 1 == 1 || d.hole > 0.).map(|(_, w)| w).sum();
                 let inside = if d.big { (parea(&d.poly) / (VIA_PITCH * VIA_PITCH)).floor() * q.per_via(i) / amps * need } else { 0. };
                 rim * on + inside
@@ -3427,7 +3448,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
         for &n in &from { g.arc(src, n, i32::MAX); g.arc(n, src, 0) }
         let fresh = (g.first.clone(), g.next.len(), g.left.clone());
         let limit = (CUT_UNIT * need / c.p).ceil() as i64;
-        let mut s = Supply { net: i, need, got: f32::MAX, amps, pads: allow(&job.from.1), from: job.from.0.clone(), to: String::new(), at: [0.; 2], layer: 0, cut_vias: 0, cut_mm: 0., thin: vec![], torn: String::new() };
+        let mut s = Supply { net: i, need, got: f32::MAX, amps, pads: allow(&job.from.1), from: job.from.0.clone(), to: String::new(), at: [0.; 2], layer: 0, cut_vias: 0, cut_mm: 0., thin: vec![], torn: String::new(), spokes: false };
         for (name, pads) in &job.to {
             g.first = fresh.0.clone(); g.next.truncate(fresh.1); g.to.truncate(fresh.1); g.left = fresh.2.clone();
             for n in at(pads) { g.arc(n, dst, i32::MAX); g.arc(dst, n, 0) }
@@ -3437,6 +3458,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
             if got < s.got {
                 s.got = got;
                 s.pads = ends;
+                s.spokes = job.from.1.iter().chain(pads).any(|&p| spoked(p));
                 s.to = name.to_string();
                 // the cut itself: how many vias and how much copper it goes through, and where most of it lies
                 let side = g.reach(src);

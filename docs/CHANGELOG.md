@@ -57,6 +57,8 @@
 - Router: the ends of a heavy supply are the parts with the most pad copper on it, however small the single pads are, or what its `[[dcdrop]]` rows
   state as `from` and `to` (each load with its own `to_a`). A supply that cannot be measured counts in `width_short` and in the new number
   `width_unmeasured`; small pads that carry a share of the current together get the vias for it.
+- Router: a ground whose current is declared in `[power]` (from 1.5 A on) is measured like a supply and counts in `width_short`. Its ends are the parts
+  that also carry a heavy supply, or what `[[dcdrop]]` states; pads that hang on spokes count with the width of the spokes, and the line says so.
 
 ## 0.37.1 - 2026-12-28
 
