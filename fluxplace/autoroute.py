@@ -14,6 +14,7 @@ Every number comes from the board file and the constraints:
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   [flow.autoroute] iters = N                  at most N rounds of the search; what is open or in conflict then goes to the repair
+  [flow.autoroute] share_supply_vias = 2.0       small parts use a neighbour's supply via over a track of that length at most, see sharevias.py
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
@@ -898,6 +899,14 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
         if not os.path.exists(cfg["start"]):
             return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}"}
         traces = ways(cfg["start"])
+    if float(cfg.get("share_supply_vias") or 0) > 0:
+        from . import sharevias as SV
+        few = os.path.join(work, "shared.kicad_pcb")
+        GP._sidecars(base, few)
+        gone = SV.share(base, few, cons, float(cfg["share_supply_vias"]), traces, log)["gone"]
+        at = {(n, round(x, 3), round(y, 3)) for n, x, y in gone}
+        traces = traces and [t for t in traces if t[1] or (t[0], round(t[2][0][1], 3), round(t[2][0][2], 3)) not in at]
+        base = few
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
     r = export(base, txt, cons, traces)
     if r.get("refuse"):

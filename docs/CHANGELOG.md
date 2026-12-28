@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `[flow.autoroute] share_supply_vias = 2.0`: before the board is routed, small parts between a signal and a supply give up their own supply via and use
+  a neighbour's over a track of at most that length. It frees places for the vias of signals where a board is full on both sides. Off by default.
 - Router: when the repair gains hardly anything by moving one net after the other, it takes out all copper in a small square round an open pin and lays
   it anew together. Five small boards with more nets than fit, same time: 110 connections open before, 104 now.
 - `fluxplace stretch BOARD --grow L,R,T,B`: grows the board by a little and shares the new room out between all parts instead of leaving it as a strip at
