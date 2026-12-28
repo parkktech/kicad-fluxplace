@@ -209,18 +209,20 @@ def test_touching_pads_are_found_on_a_turned_part():
     assert all(ER._touch(a, b) for b in along) and not any(ER._touch(a, pad(k * 1.3 * s, -k * 1.3 * s, 1, 1)) for k in (1, -1))
 
 
-@pytest.mark.parametrize("between, stuck", [(False, []), (True, ["C1"])])
-def test_a_capacitor_without_a_via_site_leaves_by_the_pad_beside_it(tmp_path, between, stuck):
-    """the back under C1 is all foreign pads, C2 of the same net stands 2.6 mm further with room for a via: a short track joins them. With a foreign
-    pad across that way C1 stays a fault."""
+@pytest.mark.parametrize("between, laid, stuck", [(False, False, []), (False, True, []), (True, False, ["C1"]), (True, True, ["C1"])])
+def test_a_capacitor_without_a_via_site_leaves_by_the_pad_beside_it(tmp_path, between, laid, stuck):
+    """the back under C1 is all foreign pads, C2 of the same net stands 2.6 mm further with room for a via, or has its via already: a short track
+    joins them. With a foreign pad across that way C1 stays a fault."""
     import math
     from fluxplace import escres as ER
     one = lambda ref, y: G.fp(ref, 50, y, [G.pad("1", 0, 0, "VX", 0.8, 0.8), G.pad("2", 1.8, 0, "GND", 0.8, 0.8)])
     wall = G.fp("W1", 50, 42.1, [G.pad("1", 0, 0, "GND", 9, 9)], side="B")
     bar = G.fp("W2", 50, 38.7, [G.pad("1", 0, 0, "GND", 9, 0.4)]) if between else ""
-    r = ER.plan(load(tmp_path, one("C1", 40) + one("C2", 37.4) + wall + bar), {"power": {"VX": {}}}, None)
-    assert [x["ref"] for x in r["unreserved"]] == stuck and r["needy"] == 2
+    via = ('(segment (start 50 37.4) (end 50 36.4) (width 0.2) (layer "F.Cu") (net "VX"))(via (at 50 36.4) (size 0.45) (drill 0.2) (layers "F.Cu" "B.Cu") (net "VX"))'
+           if laid else "")
+    r = ER.plan(load(tmp_path, one("C1", 40) + one("C2", 37.4) + wall + bar + via), {"power": {"VX": {}}}, None)
+    assert [x["ref"] for x in r["unreserved"]] == stuck and r["needy"] == 2 - laid
     if not between:
         a = {x["ref"]: x for x in r["reserved"]}
-        assert a["C1"]["shared"] == "C2.1" and a["C1"]["site"] == a["C2"]["site"] and math.dist(a["C1"]["lane"][-1], (50, 37.4)) < 0.01
-        assert ER.claim_text("(kicad_pcb\n)\n", r["reserved"])[0].count("(via") == 1
+        assert a["C1"]["shared"] == "C2.1" and a["C1"]["site"] == ([50, 36.4] if laid else a["C2"]["site"]) and math.dist(a["C1"]["lane"][-1], (50, 37.4)) < 0.01
+        assert ER.claim_text("(kicad_pcb\n)\n", r["reserved"])[0].count("(via") == 1 - laid

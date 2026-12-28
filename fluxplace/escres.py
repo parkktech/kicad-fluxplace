@@ -231,7 +231,9 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
         piece = _one_copper(B["parts"][t["ref"]], pad)      # one piece of copper needs one way out, not one per pad drawn on it
         if len(piece) > 1 and any(owner[id(r)]["pad"] is q for r in res if r["ref"] == t["ref"] for q in piece):
             continue
-        got = B["parts"][t["ref"]]["n_pads"] == 2 and _beside(t, F, [(r, owner[id(r)]["pad"]) for r in res if r["net"] == net and not r.get("shared")], tw, ep["radius"], step)
+        got = None
+        if B["parts"][t["ref"]]["n_pads"] == 2:
+            got = _beside(t, F, [(r, owner[id(r)]["pad"]) for r in res if r["net"] == net and not r.get("shared")] + _laid(B, t, tw, vd, 2 * ep["radius"]), tw, ep["radius"], step)
         if got:                                             # a capacitor or resistor beside another part of its net leaves by the via of that part
             owner[id(got)] = t
             res.append(got)
@@ -241,6 +243,21 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
             f"no via site within {ep['radius']} mm that fits on every layer"
         bad.append({"ref": t["ref"], "pin": t["pin"], "net": net, "why": t["why"], "crowd": crowd})
     return {"reserved": res, "unreserved": bad, "needy": len(todo)}
+
+
+def _laid(B, t, tw, vd, reach):
+    """[(what a reservation would hold, pad)] of the pads of `t`'s net near by, on other parts, whose via is on the board already."""
+    pad, net, out = t["pad"], t["net"], []
+    vias, segs = [v for v in B["vias"] if v["net"] == net], [s for s in B["segs"] if s["net"] == net]
+    for ref, part in B["parts"].items():
+        for p in part["pads"] if vias and ref != t["ref"] and not part["tht"] else ():
+            if p["net"] != net or math.hypot(p["x"] - pad["x"], p["y"] - pad["y"]) > reach + max(p["ex"], p["ey"]) + max(pad["ex"], pad["ey"]) or not _attached(segs, vias, p):
+                continue
+            v = min(vias, key=lambda v: math.hypot(v["x"] - p["x"], v["y"] - p["y"]))
+            at = [round(float(v["x"]), 3), round(float(v["y"]), 3)]
+            out += [({"ref": ref, "pin": p["num"], "net": net, "layer": l, "pad_xy": [round(float(p["x"]), 3), round(float(p["y"]), 3)], "site": at, "width": tw, "via": vd,
+                      "exit_layer": l, "exit": [at, at]}, p) for l in p["layers"]]
+    return out
 
 
 def _beside(t, F, others, tw, radius, step):
