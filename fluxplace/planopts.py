@@ -98,11 +98,11 @@ def _outer_loop_items(text, B, nodes):
     return {i for i in pts if find(i) in outer}
 
 
-def grow_text(text, B, grow, cons=None):
+def grow_text(text, B, grow, cons=None, outline=None):
     """Move the OUTER outline's left/right/top/bottom edges out by grow = (l, r, t, b) mm.  Only Edge.Cuts items of the loop that touches the
     bounding box move (half-plane rule for its points); interior cut-outs stay where they are.  Full-board pours follow the same rule; the parts of
     `edge_parts` (explicit list, edge-mounted connectors, margin heuristic) travel with their edge together with their own keep-outs and small
-    keep-outs hugging an edge; everything else stays."""
+    keep-outs hugging an edge; everything else stays.  `outline` = (x -> x, y -> y) replaces the half-plane rule for the outline."""
     gl, gr_, gt, gb = grow
     x0, y0, x1, y1 = B["bbox"]
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -116,7 +116,7 @@ def grow_text(text, B, grow, cons=None):
     outer = _outer_loop_items(text, B, edge_nodes)
     for i, (s, e) in enumerate(edge_nodes):
         if i in outer:
-            edits.append((s, e, _shift(text[s:e], half_x, half_y)))
+            edits.append((s, e, _shift(text[s:e], *(outline or (half_x, half_y)))))
     for s, e in kids:
         tag = text[s + 1:s + 12].split()[0].rstrip(")")
         node = text[s:e]

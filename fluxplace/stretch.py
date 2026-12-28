@@ -161,7 +161,7 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     owned = _owned(B, cons, spec)
     was = _broken(B, cons, spec, owned)
     log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before")
-    grown = PO.grow_text(text, B, grow, cons)
+    corners = _corners(text, B)
     pos = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs}
     for turn in range(1, 40):
         cc, mv = c.copy(), np.zeros((n, 2), int)
@@ -177,6 +177,17 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
             mv[:, ax] = _solve(cc, s, grp, np.fix(w * share[:, ax] / STEP + np.sign(w) * 1e-6).astype(int), ax, keep, rides[:, 2 * ax] | rides[:, 2 * ax + 1])
             cc[:, [ax, ax + 2]] += mv[:, [ax]] * STEP
         moves = {r: (round(pos[r][0] + mv[i, 0] * STEP, 6), round(pos[r][1] + mv[i, 1] * STEP, 6), pos[r][2]) for i, r in enumerate(refs)}
+        # an inner corner of the outline (a recess for a plug) goes with the part that stands in it, at the edge or not
+        by = [{}, {}]
+        for q in corners:
+            d = np.maximum(np.maximum(c[:, 0] - q[0], q[0] - c[:, 2]), np.maximum(c[:, 1] - q[1], q[1] - c[:, 3]))
+            i = int(np.argmin(np.where(rides.any(1) | hold, d, 1e9)))
+            for ax in (0, 1):
+                was_ = by[ax].get(q[ax])
+                if was_ is None or d[i] < was_[0]:
+                    by[ax][q[ax]] = (d[i], mv[i, ax] * STEP if d[i] < 2.0 else 0.0)
+        go = lambda ax, a, z, lo, hi: lambda v: v - lo if abs(v - a) < 1e-3 else v + hi if abs(v - z) < 1e-3 else v + by[ax].get(round(v, 3), (0, 0.0))[1]
+        grown = PO.grow_text(text, B, grow, cons, outline=(go(0, x0, x1, gl, gr), go(1, y0, y1, gt, gb)))
         new, _ = BW.apply_moves(grown, moves)
         with open(out, "w", errors="surrogateescape") as fh:
             fh.write(new)
@@ -205,6 +216,14 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     d = np.abs(mv) * STEP
     return {"grow": list(grow), "turns": turn, "moves": {r: [round(float(v) * STEP, 3) for v in mv[i]] for i, r in enumerate(refs) if mv[i].any()},
             "held": int(hold.sum()), "moved": int((mv != 0).any(1).sum()), "mean_mm": [round(float(v), 3) for v in d.mean(0)], "constraints": now_cons}
+
+
+def _corners(text, B):
+    """The corner points of the outer outline."""
+    from . import boardwrite as BW, planopts as PO
+    nodes = [(s, e) for s, e in BW._children(text, 0, BW._end(text, text.index("("))) if text.startswith("(gr_", s) and '"Edge.Cuts"' in text[s:e]]
+    outer = PO._outer_loop_items(text, B, nodes)
+    return sorted({(round(float(a), 3), round(float(b), 3)) for i, (s, e) in enumerate(nodes) if i in outer for _k, a, b in PO._PT.findall(text[s:e])})
 
 
 def follow(cons, cfg, by):

@@ -94,3 +94,18 @@ def test_a_part_in_the_way_of_a_region_that_follows_a_part_goes_with_that_part(t
     except SystemExit as e:
         pytest.fail(str(e))
     assert r["moves"].get("R36", [0])[0] == 0                              # the region would have run into the part that stays
+
+
+def test_a_recess_in_the_edge_goes_with_the_plug_in_it(tmp_path):
+    pts = [(0, 0), (50, 0), (50, 6), (64, 6), (64, 0), (90, 0), (90, 40), (0, 40)]
+    edge = "".join(f'(gr_line (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (layer "Edge.Cuts"))\n' for a, b in zip(pts, pts[1:] + pts[:1]))
+    body = (G.two("J1", 57, 10, "A", "B", court=(-6.5, -3.5, 6.5, 3.5)) + G.two("J2", 72, 8, "A", "B", court=(-7.5, -6, 7.5, 6))
+            + G.two("R1", 40, 10, "A", "B", court=(-4, -4, 4, 4)))
+    b = G.board(tmp_path, body, edge=edge)
+    out = str(tmp_path / "o.kicad_pcb")
+    r = S.run(b, {"stretch": {"edge": ["J1", "J2"], "split": [50.0, 40.0]}}, None, (0, 4, 2, 0), out, log=lambda *_: None)
+    x, y = r["moves"]["J1"]
+    assert y == -2 and 0 < x < 2 and r["moves"]["J2"][0] >= x
+    P = S._corners(open(out).read(), RD.load(out))
+    assert (round(50 + x, 3), 4.0) in P and (round(64 + x, 3), 4.0) in P and (94.0, -2.0) in P and (0.0, 40.0) in P
+    assert not LGL.Legal(RD.load(out), {}).issues()["outside"]
