@@ -1389,8 +1389,9 @@ impl Eng {
                 // who is shut in, while there is still time to stop the run and move a part
                 if sealed > 0 { let shut: Vec<&str> = us.iter().filter(|u| u.sealed > 0).map(|u| u.label.as_str()).collect(); println!("{tag} {it}: shut in: {}{}", shut.iter().take(12).cloned().collect::<Vec<_>>().join(", "), if shut.len() > 12 { format!(" and {} more", shut.len() - 12) } else { String::new() }) } }
             // a large board that gains nothing worth its time any more ends here: what is left has no room as the parts stand
+            // (not while an overlap still gets dearer from round to round: until it costs its full price the search has not said its last word)
             gains.push((now, mark.min(gains.last().map_or(mark, |g| g.1)), c.min(gains.last().map_or(c, |g| g.2))));
-            if self.calm > 0 && !on && it >= 8 && mark > 0 { let b = gains[it].1; if let Some(g) = gains[..it - 2].iter().rev().find(|g| g.0 <= now * 0.75) { if b as f32 > g.1 as f32 * 0.9 && gains[it].2 as f32 > g.2 as f32 * 0.8 {
+            if self.calm > 0 && !on && it >= 8 && mark > 0 && self.pres >= TOP { let b = gains[it].1; if let Some(g) = gains[..it - 2].iter().rev().find(|g| g.0 <= now * 0.75) { if b as f32 > g.1 as f32 * 0.9 && gains[it].2 as f32 > g.2 as f32 * 0.8 {
                 println!("{tag} {it}: settled: the last quarter of {now:.0} s brought {} to {b} in conflict or shut in, the search ends here", g.1); break } } }
             if left == 0 && it > 0 && !us.iter().any(|u| u.sealed > 0 && u.sealed < 3) { break } if mark < best { best = mark; since = 0; if self.calm > 0 && (it >= 10 || on) { good = Some((mark, us.clone())) } } else { since += 1 } if mark < low.saturating_sub(low / 100) { low = mark; rest = 0 } else { rest += 1 } if Instant::now() > until { if left > 0 { CUT.fetch_or(if on { 4 } else { 1 }, Relaxed); } break } spent += pops.load(Relaxed); if spent > steps { break }
             // no fewer conflicts for sixty rounds: the search goes round in a circle. The first laying starts again twice, with nothing laid,
