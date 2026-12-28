@@ -410,6 +410,7 @@ def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
     assert AR.command(one, two, cons()) == 0                           # as good as it gets already
     rec = json.load(open(tmp_path / "two.route.json"))
     assert rec["taken"] == "old" and "the old routing stays" in capsys.readouterr().out and open(two).read() == open(one).read()
+    assert rec["routed"] == str(tmp_path / "two.routed.kicad_pcb") and "(segment" in open(rec["routed"]).read()      # and the new one is kept beside it
     # a detour in the way of net A: the engine does better
     t = open(one).read()
     x, y = re.search(r'\(segment\s*\(start ([\d.]+) ([\d.]+)\)', t).groups()
@@ -421,6 +422,15 @@ def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
     AR.command(one, two, cons())
     rec = json.load(open(tmp_path / "two.route.json"))
     assert rec["taken"] == "new" and AR.effort(rec["now"]) < AR.effort(rec["was"])
+
+
+def test_a_start_with_its_fan_out_only_does_not_win_against_a_routing():
+    """One new kind of error took 12000 made connections back: the start had copper (the vias of a fan-out) and counted as a routed board."""
+    opens = lambda n: [{"type": "unconnected_items"}] * n                                               # noqa: E731
+    bridge = {"type": "solder_mask_bridge", "severity": "error", "items": [{"uuid": "a", "description": "Pad 1 [A] of R1 on F.Cu"}, {"uuid": "b", "description": "Via [B]"}]}
+    was = {"mm": 1, "vias": 0, "corners": 0, "short": 0}
+    assert AR.no_better("old", "new", was, {"unconnected_items": opens(400)}, {"unconnected_items": opens(40), "violations": [bridge]}) == ""
+    assert "solder_mask_bridge" in AR.no_better("old", "new", was, {"unconnected_items": opens(50)}, {"unconnected_items": opens(40), "violations": [bridge]})
 
 
 def test_hard_locked_nets_keep_their_copper(tmp_path):
