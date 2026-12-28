@@ -61,3 +61,11 @@ def test_what_the_piece_could_not_check_is_refused(tmp_path, what):
         open(b, "w").write(t.replace(via(50, 40, "A4", "u3"), "") if what == "changed" else t.replace("(at 45 20 0.0)", "(at 45 21 0.0)", 1))
     with pytest.raises(ValueError, match={"outside": "leaves the rectangle", "changed": "has changed", "part": "R4 has moved"}[what]):
         C.back(b, s, o)
+
+
+def test_the_command_writes_a_piece_with_fewer_parts(tmp_path):
+    """The guard on parts and nets of written boards is for whole boards; put-back runs under it."""
+    import cli
+    b, o = big(tmp_path), str(tmp_path / "s.kicad_pcb")
+    assert not cli.main(["cut-out", b, "--at", "47.5,30", "--size", "15,30", "--out", o])
+    assert open(o).read().count("(footprint") == 2
