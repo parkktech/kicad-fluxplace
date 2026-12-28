@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.37.1 - 2026-12-28
+
+- The repair starts with many short tries and lets each further turn look four times as far: a few long searches used up the time of hundreds of nets.
+  Both versions side by side, 130 s on two threads: 219 connections open before, 178 now; 173 before, 144 now; a board with little left 62 and 65
+  (counted by the router).
+
 ## 0.37.0 - 2026-12-28
 
 - The repair takes every open net for itself: it may push others aside, those are laid again at once and may push in their turn, and what comes out

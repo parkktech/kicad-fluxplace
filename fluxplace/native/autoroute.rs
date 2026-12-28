@@ -1133,16 +1133,18 @@ impl Eng {
         let open = |us: &[Unit]| (0..us.len()).filter(|&i| us[i].sealed > 0 && !us[i].fixed && !us[i].stay).collect::<Vec<_>>();
         let first = open(us).len(); if first == 0 { return } self.hurry(); self.pres = 30.; let t0 = Instant::now(); let (mut turns, mut tried, mut won) = (0, 0, 0); 
         let all = |e: &Eng, us: &[Unit]| us.iter().map(|u| e.missing(u)).sum::<usize>(); let start = all(self, us); let mut now = start;
-        let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.most = (LOOK * (0.1 / self.p).powi(2)) as u64; t.end = Some(until); t }).collect();
+        let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.end = Some(until); t }).collect();
         while Instant::now() < until && turns < TURNS {
-            let mut v = open(us); if v.is_empty() { break } v.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len)); let chain = CHAIN << turns; turns += 1; let before = now;
+            let mut v = open(us); if v.is_empty() { break } v.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len)); // a few long searches must not use up the time of many short ones: each turn may look four times as far as the one before
+            let far = (LOOK * (0.02 * 4f32.powi(turns as i32)).min(1.) * (0.1 / self.p).powi(2)) as u64; for t in th.iter_mut() { t.most = far }
+            let chain = (CHAIN << turns).min(32); turns += 1; let before = now;
             let (next, gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
             { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done) = (&*self, &v, &slots, &next, &gain, &done);
               std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed); if k >= v.len() { break }
                   t.pops = 0; if e.push(t, slots, v[k], chain) { gain.fetch_add(1, Relaxed); } done.fetch_add(1, Relaxed); }); }) }
             now = all(self, us); won += gain.load(Relaxed); tried += done.load(Relaxed); let t = t0.elapsed().as_secs_f32();
             { println!("repair {turns}: {} nets tried with up to {chain} moved for each, {} better, {now} connections open, {t:.0} s", done.load(Relaxed), gain.load(Relaxed)) }
-            if turns > 2 && now * 100 >= before * 99 { break }
+            if turns > 3 && now * 100 >= before * 99 { break }
         }
         if now > 0 && Instant::now() >= until { CUT.fetch_or(2, Relaxed); }
         println!("repair: {first} nets with {start} open connections, {} with {now} after {turns} turns ({won} of {tried} tries kept), {:.0} s", open(us).len(), t0.elapsed().as_secs_f32());

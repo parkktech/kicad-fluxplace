@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.37.1",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Whole-board router: the repair starts with many short tries, so that every open net gets its turn."
+    },
+    {
       "version": "0.37.0",
       "status": "development",
       "kicad_version": "10.0",
