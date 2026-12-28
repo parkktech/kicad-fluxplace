@@ -215,3 +215,12 @@ def test_consignment_provenance_and_moq():
     report["digikey"] = [8, *quote[1:]]
     ready = L.consignment("MP-1", 3, report)
     assert ready["source"] == "digikey" and ready["need"] == 8 and ready["ext"] == .8
+
+
+def test_order_must_match_reference_and_code(tmp_path):
+    (tmp_path/"BOM-JLCPCB.csv").write_text("Designator,LCSC Part #\nR1,C10\nR2,C20\n")
+    (tmp_path/"CPL-JLCPCB.csv").write_text("Designator\nR1\nR2\n")
+    lines = [dict(code="C10", refs=["R1"]), dict(code="C20", refs=["R2"])]
+    assert J.check(tmp_path, [], [], order=lines) == []
+    lines[0]["refs"], lines[1]["refs"] = ["R2"], ["R1"]
+    assert "LCSC codes" in J.check(tmp_path, [], [], order=lines)[0]

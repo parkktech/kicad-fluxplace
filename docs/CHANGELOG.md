@@ -170,6 +170,11 @@
   the ground planes, and measures them; such a row was read for its voltage drop only before. `current_a = 0` asks no barrel. The plan's
   report has one line for every such row: `current GND: U2 returns 12 A through its pads: its [[dcdrop]] row on GND sizes barrels to the
   ground planes, less what the plated holes of its own pads carry`.
+- A rung of `close` that runs in a process of its own finds a relative `[docs] datasheets` beside the board's project as well, as the run itself does.
+- `corpus`: a baseline that is empty or did not finish is refused; `NOT READY` counts as a failure in the history; the tree of `--baseline-ref` has a name
+  of its own, so two runs do not remove each other's.
+- `fab`: every line of the JLCPCB order must carry the reference and LCSC number of the exported BOM; two codes exchanged between two parts passed before.
+- `session_usage` of the project server counts calls, errors, bytes and time per operation; a call works on the specification of its own revision.
 
 ## 0.37.1 - 2026-12-28
 

@@ -960,6 +960,30 @@ def test_ctx_protect_round_trips_job_json(monkeypatch, tmp_path):
     assert got["protect"] == {"A_P", "A_N"} and isinstance(got["protect"], set)
 
 
+def test_a_rung_in_its_own_process_resolves_the_datasheets_from_the_project_too(monkeypatch, tmp_path):
+    """A relative [docs] datasheets lies beside the board's project, the constraints file elsewhere: the rung reads the same folder as the run."""
+    proj, other = tmp_path / "proj", tmp_path / "settings"
+    (proj / "sheets").mkdir(parents=True)
+    other.mkdir()
+    (proj / "b.kicad_pro").write_text("{}")
+    (other / "c.toml").write_text('[docs]\ndatasheets = "sheets"\n')
+    seen, got = {}, {}
+
+    def fake_run(argv, **kw):
+        seen["job"] = json.load(open(argv[-1]))
+        json.dump({}, open(seen["job"]["out"] + ".job.out.json", "w"))
+        return types.SimpleNamespace(returncode=0)
+    monkeypatch.setattr(_procs_mod, "run", fake_run)
+    ref = str(proj / "b.kicad_pcb")
+    GP._call_rung("krt", ref, str(tmp_path / "o.kicad_pcb"), [], {"budget_s": 60, "cons_path": str(other / "c.toml"), "project_ref": ref})
+    monkeypatch.setitem(GP.RUNGS, "krt", lambda base, out, gaps, c: got.update(c["cons"]["docs"]) or {})
+    job = tmp_path / "j.job.json"
+    job.write_text(json.dumps(seen["job"]))
+    monkeypatch.chdir(tmp_path)
+    GP._rung_job(str(job))
+    assert os.path.realpath(got["datasheets"]) == os.path.realpath(proj / "sheets")
+
+
 def test_pairgroup_rung_budget_is_per_pair_capped_by_close_budget(monkeypatch, tmp_path):
     """PHASE3E 7: budget = PER_PAIR_S x pairs, never more than the close budget left."""
     from fluxplace import pairsonly as PO, routediag as RD, netclass as NC, pairaudit as PA

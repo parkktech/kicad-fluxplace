@@ -348,7 +348,7 @@ def emit(board, out, pos_csv, cons=None, prev_bom=None, check=None, log=print, r
         return {"error": str(e), "files": sorted(os.listdir(jdir))}
 
 
-def check(out_dir, bom_rows, dnp_refs):
+def check(out_dir, bom_rows, dnp_refs, order=None):
     """P4 (packrules): problems with the JLC set in <out_dir>/jlcpcb (or out_dir itself). BOM and CPL must be present and parse; DNP refs
     absent from both; every BOM line has an LCSC # or is listed in CONSIGNED.txt; CPL refs == BOM refs. bom_rows is the PCBWay BOM (unused)."""
     d = os.path.join(out_dir, SECTION)
@@ -375,6 +375,13 @@ def check(out_dir, bom_rows, dnp_refs):
             if ln.strip():
                 consigned.add(ln.split("\t")[0])
     bom_refs = set()
+    if order is not None:
+        from collections import Counter
+        expected = Counter((ref, line["code"] or "") for line in order for ref in line["refs"])
+        actual = Counter((ref.strip(), r["LCSC Part #"].strip()) for r in brows
+                         for ref in r["Designator"].split(",") if ref.strip())
+        if expected != actual:
+            probs.append("Purchasing references or LCSC codes differ from the exported BOM")
     for r in brows:
         refs = [x.strip() for x in r["Designator"].split(",") if x.strip()]
         if not refs or len(set(refs)) != len(refs) or bom_refs.intersection(refs):

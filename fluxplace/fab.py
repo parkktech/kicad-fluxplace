@@ -611,7 +611,7 @@ def order_summary(board, directory, cons, jlc, drc, review, problems=(), destina
                 if any(k == v for k, v in mapped.items()):
                     reasons.append("Stiffener material, side or thickness unresolved")
         if lcsc.selected(cons) or "order" in jlc or drawings:
-            reasons.extend(jlcset.check(directory, [], []))
+            reasons.extend(jlcset.check(directory, [], [], order=jlc.get("order")))
             if set(jlc.get("files", [])) != set(inventory.get("jlcpcb", [])):
                 reasons.append("JLCPCB inventory changed, rerun fab")
             for name in ("BOM-JLCPCB.csv", "CPL-JLCPCB.csv"):

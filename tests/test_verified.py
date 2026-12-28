@@ -337,3 +337,15 @@ def test_candidate_preflight_and_restart(tmp_path):
     result = v.Project(p.path).call("job_status", dict(job=work.name))
     assert result["phase"] == "interrupted"
     assert result["state"]["error"] and result["next_operation"] == "propose_change"
+
+
+def test_usage_attribution_is_bounded(tmp_path):
+    p = project(tmp_path)
+    p.call("project_status", {})
+    for name in ("missing", "other"):
+        with pytest.raises(ValueError):
+            p.call(name, {})
+    stats = p.call("session_usage", {})
+    assert stats["operations"]["invalid"]["errors"] == 2
+    assert stats["operations"]["project_status"]["output_bytes"] == stats["output_bytes"]
+    assert sum(x["calls"] for x in stats["operations"].values()) == 3

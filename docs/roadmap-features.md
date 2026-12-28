@@ -195,3 +195,24 @@ requires a committed tracked tree. For batch releases request the slow
 replay suite with GATE_REPLAY=1. Missing or skipped replay cases block that
 gate. The replay harness uses the normal router locator with explicit
 REPLAY_ROUTER_DIR and REPLAY_ROUTER_PY taking precedence.
+
+## End-to-end review
+
+1. Use project_status for the current revision and component_batch for
+   exceptions. Inspect component_options before proposing a part change.
+2. Read propose_change and its budget. Launch only against that revision.
+   Review job_status, compare_artifacts and verify_candidate. Promotion
+   still requires operator approval. Recheck any changed inputs.
+3. Use session_usage.operations to locate costly MCP calls by elapsed
+   milliseconds and serialized output bytes. Unknown calls share one
+   counter. No inputs or component data are logged in these counters.
+4. Run corpus against an independent baseline. Incomplete references are
+   rejected. The same completion check covers repeat runs and updates.
+   Use separate output folders when comparing different board families.
+5. Re-export the package after changes. Check ORDER.txt and the inspection
+   files, then independently review the supplier's placement preview.
+   No step here places an order.
+
+The order check also matches the exact reference and LCSC number on each
+purchasing line against the exported BOM. Equal row counts alone cannot
+detect codes exchanged between two references.
