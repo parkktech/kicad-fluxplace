@@ -1698,7 +1698,10 @@ impl Eng {
             if let Some(c) = &mut squares { c.again(self, us, &bad) }
             let k = it % bad.len().max(1); order = bad; if if self.calm == 0 { it >= 6 && it % 3 == 0 } else { rest >= self.calm } { let bin = |m: u32| { let k = m as usize % self.n; (k % self.nx / 24, k / self.nx / 24) }; let mut hot = std::collections::HashSet::new(); for &i in &order { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten().filter(|&&m| foreign(self.seen(u.cls, m as usize, id), id) > 0).chain(u.vias.iter().filter(|_| self.calm == 0)) { let b = bin(m); for y in 0..3 { for x in 0..3 { hot.insert((b.0 + x, b.1 + y)); } } } }
                 for i in 0..us.len() { if !us[i].fixed && !us[i].stay && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } if self.calm > 0 { rest = 0 } else if it < 30 || it % 9 == 0 { self.pres = self.pres.min(LET) } } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && (us[i].sealed < 3 || self.calm > 0 && !on && it % 5 == 4 && !us[i].stay && !us[i].fixed) && !order.contains(&i) { order.push(i) } }
-            self.pres = (self.pres * 1.3).min(TOP)
+            // on a large board a round takes so long that the time allows ten of them, and at a fixed rate an overlap stays cheaper than the
+            // two vias under it to the end: the rate is the one that reaches the full price after half of the rounds still to come
+            let rate = if self.calm > 0 && !on { let one = now / (it + 1) as f32; let more = until.saturating_duration_since(Instant::now()).as_secs_f32() / one.max(1e-3); steeper(self.pres, more) } else { 1.3 };
+            self.pres = (self.pres * rate).min(TOP)
         }
         // the time can end in a round that gave a jam room: the best round counts
         if good.as_ref().map_or(false, |g| kept.as_ref().map_or(true, |k| g.0 < k.0)) { kept = good }
@@ -1857,6 +1860,8 @@ const NEAR: f32 = 20.;
 /// and nets found on each other after the turn
 static WHY: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 fn gave_up(k: usize) -> bool { WHY[k].fetch_add(1, Relaxed); false }
+/// By how much the price of an overlap rises after a round when about `more` rounds can still follow
+fn steeper(pres: f32, more: f32) -> f32 { (TOP / pres).max(1.).powf(1. / (more * 0.5).max(1.)).clamp(1.3, 2.5) }
 /// the price of an overlap that a jam is let down to
 const LET: f32 = 3.;
 /// The planned traces (TRACE rows) as the first laying. A net whose plan joins all its pads over free ground is laid as planned, in
