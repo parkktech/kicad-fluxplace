@@ -59,6 +59,8 @@
   `width_unmeasured`; small pads that carry a share of the current together get the vias for it.
 - Router: a ground whose current is declared in `[power]` (from 1.5 A on) is measured like a supply and counts in `width_short`. Its ends are the parts
   that also carry a heavy supply, or what `[[dcdrop]]` states; pads that hang on spokes count with the width of the spokes, and the line says so.
+- A part may stand behind the body of a through-hole part. On its far face such a part counts with its leads and `[placement] lead_margin_mm`
+  (0.5) around their pads, no longer with its whole courtyard. Mounting holes, stand-offs and footprints with a courtyard on both faces count whole as before.
 
 ## 0.37.1 - 2026-12-28
 

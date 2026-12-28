@@ -23,7 +23,7 @@ board outline and track-forbidding rule areas. Existing copper is not updated:
 apply on an unrouted board.
 
 **Legal re-seat (round 2).** Every candidate seat also goes through `fluxplace/legality.py`
-(`Legal.part_issues`): same-side courtyard overlaps (a through-hole part counts on both sides),
+(`Legal.part_issues`): same-side courtyard overlaps (on its far face a through-hole part counts with its leads),
 the real outline with rounded corners and cut-outs (Edge.Cuts arcs are flattened; before this only
 the bounding box was tested), named keep-outs and side regions, track-forbidding rule areas (a
 footprint's own rule areas are exempt), through-hole pads in no-through-hole regions, and locked /

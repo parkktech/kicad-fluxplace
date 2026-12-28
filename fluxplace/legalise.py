@@ -145,6 +145,19 @@ class _Model:
             s |= {"F" if l == "F.Cu" else "B" for l in q["layers"] if l in ("F.Cu", "B.Cu")}
         return s
 
+    def faces(self, ref):
+        """Sides on which the whole courtyard of a part counts. A part with leads has its body on one side; on the other face
+        there are only the leads (`legality.Legal.leads_hit`), so a part may stand there clear of them. A part with one pin or none is a mounting
+        hole or a stand-off: its screw needs both sides, as in `sides`."""
+        p = self.B["parts"][ref]
+        if not p["tht"] or len({q["num"] for q in p["pads"] if not q.get("np")}) < 2:
+            return self.sides(ref)
+        s = {"F" if p["side"] == "F.Cu" else "B"} | set(p.get("court_layers", ()))
+        for q in p["pads"]:
+            if not q["tht"]:
+                s |= {"F" if l == "F.Cu" else "B" for l in q["layers"] if l in ("F.Cu", "B.Cu")}
+        return s
+
     def body_side(self, ref):
         """Side of a part's BODY (keep-out sides): the side its courtyard is on = its placement layer,
         whatever its through-hole pads do. Mounting holes (no pads, or only NPTH) are no body: set()."""

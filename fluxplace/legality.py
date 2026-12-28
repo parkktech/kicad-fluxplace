@@ -2,14 +2,16 @@
 `clusters --apply` and by the placers (a candidate is accepted only when it adds no
 violation). Pure text (routediag model).
 
-Side rule: a part occupies a side when it is through-hole, sits there, has a courtyard there or SMD
-copper there (edge-launch connectors occupy both). A keep-out `side` applies to the part's BODY side
+Side rule: a part occupies a side when it sits there, has a courtyard there or SMD copper there (edge-launch
+connectors occupy both). On its far face a through-hole part occupies its leads: their pads and
+`[placement] lead_margin_mm` (0.5) around them; one with a single pin or none (mounting hole, stand-off) its
+whole courtyard. A keep-out `side` applies to the part's BODY side
 only (legalise._Model.body_side); mounting holes are never bodies.
 
 Violations, per part (`Legal.part_issues`):
 
-  overlap    courtyard overlaps another part's courtyard on the same side (a through-hole
-             part counts on both). Intentional overlaps: `[placement] allow_overlap =
+  overlap    courtyard overlaps another part's courtyard on the same side, or the leads of
+             a through-hole part on the far face. Intentional overlaps: `[placement] allow_overlap =
              [["H200", "MH1"], ...]` (unordered pairs).
   outside    courtyard leaves the real outline (rounded corners and cut-outs, Edge.Cuts) or
              comes closer than `[placement] edge_clearance_mm` (0.3) to it. Edge connectors
@@ -42,6 +44,7 @@ from . import placerules as PR
 _CONN = re.compile(r"^(J|P|CN|X)\d")
 _MECH = ("MH", "MK", "FID", "TP")
 EDGE_NEAR_MM = 1.5
+LEAD_MARGIN_MM = 0.5             # around a lead on the far face of its part: the solder and the end of the lead
 
 
 def _pairs(cons):
@@ -113,6 +116,7 @@ class Legal:
         # never below the routing floor (the gate's rule): a pad pair the router must keep apart is a collision
         self.pclr = max(self.pclr, float((self.cons.get("route") or {}).get("min_clearance_mm", 0.0) or 0.0))
         self.hclr = float(B.get("hole_clearance", 0.25))
+        self.lead = float((self.cons.get("placement") or {}).get("lead_margin_mm", LEAD_MARGIN_MM))
         sev = B.get("severities") or {}
         self.hole_sev = {k: str(sev.get(k, "error")).lower() for k in ("pth_inside_courtyard", "npth_inside_courtyard", "hole_clearance")}
         self.hh = GM.Hash(5.0)
@@ -245,6 +249,12 @@ class Legal:
             c[1] = max(c[1], pb[1])
         return tuple(c)
 
+    def leads_hit(self, pads, court):
+        """Does a lead among `pads` come out of the board in, or within the margin of, a courtyard on its far face?"""
+        m = self.lead
+        return any(q["tht"] and not q.get("np") and GM.overlap((q["x"] - q["ex"] - m, q["y"] - q["ey"] - m, q["x"] + q["ex"] + m, q["y"] + q["ey"] + m),
+                                                               court, -0.001) for q in pads)
+
     def part_issues(self, ref, court=None, pads=None):
         """[(kind, detail)] for `ref`, as is or at a hypothetical courtyard / pad list."""
         B = self.B
@@ -252,11 +262,13 @@ class Legal:
         court = court or part["court"]
         pads = pads or part["pads"]
         out = []
-        sd = self.M.sides(ref)
-        for k in self.hash.hits(court, "x", -0.001, ignore=(ref,)):
+        sd, own = self.M.sides(ref), self.M.faces(ref)
+        for k in self.hash.hits(court, "x", self.lead, ignore=(ref,)):
             if frozenset((ref, k)) in self.allow or not (sd & self.M.sides(k)):
                 continue
-            out.append(("overlap", k))
+            o = B["parts"][k]
+            if GM.overlap(court, o["court"], -0.001) if own & self.M.faces(k) else self.leads_hit(pads, o["court"]) or self.leads_hit(o["pads"], court):
+                out.append(("overlap", k))
         if not GM.in_outline(B, self.eff_court(ref, court, pads), self.M.em):
             out.append(("outside", ""))
         elif ref in self.edge and not all(GM.in_outline(B, (q["x"] - q["ex"], q["y"] - q["ey"],
@@ -422,7 +434,7 @@ KINDS = {
     "keepout":           ("items_not_allowed", "placement", True, "inside a rule area that forbids it"),
     "keepout_trapped":   ("items_not_allowed", "routing", True, "connected pad inside a track-forbidding rule area"),
     "keepout_own":       ("items_not_allowed", "footprint", False, "FOOTPRINT detail, not a placement failure: the part's own hole inside its own pad-forbidding rule area"),
-    "courtyard_overlap": ("courtyards_overlap", "placement", False, "courtyards overlap on the same side"),
+    "courtyard_overlap": ("courtyards_overlap", "placement", False, "courtyards overlap on the same side, or a lead comes out under a part on the far face"),
     "hole_in_courtyard": ("pth_inside_courtyard", "placement", False, "a hole inside another part's courtyard"),
     "hole_clearance":    ("hole_clearance", "manufacturing", False, "a hole closer than the hole clearance to another part's copper"),
     "pour_island":       ("isolated_copper", "electrical", False, "a filled pour piece touches nothing of its net"),
