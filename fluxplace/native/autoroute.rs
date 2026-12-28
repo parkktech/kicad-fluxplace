@@ -169,6 +169,8 @@ fn full() -> String {
 }
 /// a round is told when the last line is this many seconds old
 const SAY: f32 = 10.;
+/// the highest price of an overlap: well above that of the two vias that lead under a track
+const TOP: f32 = 30.;
 /// ms: on a large board a search that takes this long is a slow one, see negotiate()
 const SLUG: u32 = 300;
 /// on a board of WIDE pads and more the search heads for its goal AHEAD times as hard while overlap is still allowed: as overlap gets
@@ -1466,7 +1468,7 @@ impl Eng {
             if let Some(c) = &mut squares { c.again(self, us, &bad) }
             let k = it % bad.len().max(1); order = bad; if if self.calm == 0 { it >= 6 && it % 3 == 0 } else { rest >= self.calm } { let bin = |m: u32| { let k = m as usize % self.n; (k % self.nx / 24, k / self.nx / 24) }; let mut hot = std::collections::HashSet::new(); for &i in &order { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten().filter(|&&m| foreign(self.seen(u.cls, m as usize, id), id) > 0).chain(u.vias.iter().filter(|_| self.calm == 0)) { let b = bin(m); for y in 0..3 { for x in 0..3 { hot.insert((b.0 + x, b.1 + y)); } } } }
                 for i in 0..us.len() { if !us[i].fixed && !us[i].stay && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } if self.calm > 0 { rest = 0 } else if it < 30 || it % 9 == 0 { self.pres = self.pres.min(LET) } } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && (us[i].sealed < 3 || self.calm > 0 && !on && it % 5 == 4 && !us[i].stay && !us[i].fixed) && !order.contains(&i) { order.push(i) } }
-            self.pres = (self.pres * 1.3).min(30.)
+            self.pres = (self.pres * 1.3).min(TOP)
         }
         // the time can end in a round that gave a jam room: the best round counts
         if good.as_ref().map_or(false, |g| kept.as_ref().map_or(true, |k| g.0 < k.0)) { kept = good }

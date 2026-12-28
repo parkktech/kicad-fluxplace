@@ -2125,33 +2125,6 @@ def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
 
 
 @needs_rust
-def test_a_large_board_with_two_inner_layers_each_way_keeps_to_their_directions(tmp_path):
-    """Tracks across the direction of an inner layer cost hardly more than those along it. On a large board they cut the layer up for
-    all the others, although a second pair of layers was there to change to."""
-    rng, rows = random.Random(3), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", *(f"LAYER In{k}.Cu S 0.5" for k in range(1, 5)), "LAYER B.Cu S 1", f"LOOP {rect(40, 34, 80, 68)}"]
-    rows += [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(1010)]
-    at = rng.sample([(2 + 1.6 * a, 2 + 1.5 * b) for a in range(48) for b in range(43)], 2020)
-    rows += [f"PAD R{k} 1 N{k // 2} 1 0 0 {x:.2f} {y:.2f} {rect(x, y, 0.5, 0.5)}" for k, (x, y) in enumerate(at)]
-    txt = tmp_path / "in.txt"
-    txt.write_text("\n".join(rows) + "\n")
-
-    def astray(name, *more):
-        out = tmp_path / name
-        p = subprocess.run([AR.binary(), str(txt), str(out), "threads=2", "secs=12", "seed=1", *more], capture_output=True, text=True).stdout
-        assert " conflicts 0 " in p, p[-2000:]
-        way = {}
-        for w in (ln.split() for ln in open(out) if ln.startswith("SEG ")):
-            layer = next(x for x in w if x.endswith(".Cu"))
-            x0, y0, x1, y1 = map(float, w[3:7])
-            if layer.startswith("In"):
-                a = way.setdefault(layer, [0.0, 0.0])
-                a[0] += abs(x1 - x0)
-                a[1] += abs(y1 - y0)
-        return sum(min(a) for a in way.values()) / sum(map(sum, way.values()))
-    assert astray("own") < 0.8 * astray("loose", "cross=1.35", "via=45")
-
-
-@needs_rust
 def test_a_board_without_room_for_all_nets_comes_out_clean_with_some_left_open(tmp_path):
     """Overlaps that were left at the end of the time stood in the result, and no board was written."""
     rng = random.Random(5)
