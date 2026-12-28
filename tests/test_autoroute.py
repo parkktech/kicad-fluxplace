@@ -425,7 +425,7 @@ def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
 
 
 def test_a_start_with_its_fan_out_only_does_not_win_against_a_routing():
-    """One new kind of error took 12000 made connections back: the start had copper (the vias of a fan-out) and counted as a routed board."""
+    """One new kind of error took all made connections back: the start had copper (the vias of a fan-out) and counted as a routed board."""
     opens = lambda n: [{"type": "unconnected_items"}] * n                                               # noqa: E731
     bridge = {"type": "solder_mask_bridge", "severity": "error", "items": [{"uuid": "a", "description": "Pad 1 [A] of R1 on F.Cu"}, {"uuid": "b", "description": "Via [B]"}]}
     was = {"mm": 1, "vias": 0, "corners": 0, "short": 0}
