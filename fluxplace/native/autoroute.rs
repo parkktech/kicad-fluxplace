@@ -257,7 +257,7 @@ struct Eng { /** a via place for every pin that has to leave its layer, see plac
     /// is gone when the try comes to nothing. As `occ`, `ov` and `oh`; empty outside repair()
     kept: [Vec<Vec<AtomicU64>>; 3] }
 type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
-#[derive(Default, Clone)] struct Unit { /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
+#[derive(Default, Clone)] struct Unit { /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, /** rounds running in which its search was called off */ off: u16, cap: Option<usize>, lay: u32, stay: bool,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8,
     /// laid as planned, or led by its plan, and not searched since: no later step draws it another way; and: this search is led by a plan
@@ -1423,7 +1423,7 @@ impl Eng {
                 let (kept, found) = if stay.is_empty() { (stay, e.route(t, &u)) } else { let (k, rest) = e.rest(&u, stay); let f = e.route(t, &rest).map(|(p, v, l)| { let (p, v) = e.with(k.clone(), (p, v)); (p, v, l) }); (k, f) };
                 took[order[i]].store(go.elapsed().as_millis() as u32, Relaxed);
                 // out of time in the middle of a net: it keeps the way it had, and the others keep theirs
-                if t.late { late.fetch_add(1, Relaxed); u.shove = true; if let Some(o) = old { **u = o; e.count(&u, true); u.shove = true } break }
+                if t.late { late.fetch_add(1, Relaxed); u.shove = true; if let Some(o) = old { **u = o; e.count(&u, true); u.shove = true } u.off += 1; break } u.off = 0;
                 // a pin that finds no way to the main piece of its area keeps the one it has, while that lies free: it still joins the pins around it
                 if found.is_none() && on && u.plane && e.far < f32::INFINITY && !u.paths.is_empty() && e.clash(&u, false) == 0 { u.sealed = 0; e.stamp(t, &mut u); continue }
                 match found { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { (u.paths, u.vias) = e.with(kept, (vec![], vec![])); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.down(a, u.net).filter(|_| !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear(); u.lead = false; u.plan = u.sealed == 0 } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
@@ -1434,7 +1434,10 @@ impl Eng {
             // a wide track that stays in conflict round after round takes the next narrower class, as it does where no way exists at all:
             // a track that is too narrow is counted and said, a conflict is a board that cannot be made
             let mut hit = vec![false; us.len()]; for &i in &bad { hit[i] = true }
-            for i in 0..us.len() { let u = &mut us[i]; if !hit[i] { u.stuck = 0; continue } u.stuck += 1;
+            for i in 0..us.len() { let u = &mut us[i];
+                // called off twice running it would be so every round: like one that finds no way it takes the next narrower track
+                if u.off > 1 && !u.fixed { u.off = 0; if let Some(a) = u.alt.take() { u.cls = a; u.alt = self.down(a, u.net).filter(|_| !u.plane); u.stuck = 0; u.shove = true; best = usize::MAX } }
+                if !hit[i] { u.stuck = 0; continue } u.stuck += 1;
                 if u.stuck >= STUCK && !u.fixed { if let Some(a) = u.alt.take() { u.cls = a; u.alt = self.down(a, u.net).filter(|_| !u.plane); u.stuck = 0; u.shove = true; best = usize::MAX } } }
             let begun = done.load(Relaxed); if it > 0 && begun < order.len() && Instant::now() > until { println!("{tag} {it}: the time limit fell inside this round, {begun} of {} searched anew", order.len()) }
             if it == 0 && !on && self.calm == 0 && !self.names.is_empty() && pops.load(Relaxed) as f32 > SLOW * 1e6 { self.hurry() }
@@ -1552,12 +1555,13 @@ impl Coarse {
         for i in 0..us.len() { if Self::takes(&us[i]) { us[i].room = self.room(e, i, &us[i], 1) } }
     }
     fn takes(u: &Unit) -> bool { !u.plane && !u.fixed && !u.stay && u.mate == usize::MAX && u.warm == 0 }
-    /// After a round: where the tracks met the way gets dearer, and the units in conflict get a new corridor, wider the longer they are in conflict
+    /// After a round: where the tracks met the way gets dearer, and the units in conflict get a new corridor, wider the longer they are in
+    /// conflict. It is never the whole board: that is three times the work, and the search opens the board itself where a corridor has no way
     fn again(&mut self, e: &Eng, us: &mut [Unit], bad: &[usize]) {
         let mut met = vec![0f32; self.hot.len()];
         for &i in bad { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten() { if foreign(e.seen(u.cls, m as usize, id), id) > 0 { let k = m as usize % e.n; met[k / e.nx / self.sq * self.gx + k % e.nx / self.sq] += 1. } } }
         for (h, m) in self.hot.iter_mut().zip(&met) { *h = *h * 0.7 + 0.3 * (m / (4 * self.sq) as f32).min(8.) }
-        for &i in bad { if !Self::takes(&us[i]) { continue } let wide = 1 + us[i].stuck as usize / 4; if wide > 3 { us[i].room = vec![]; continue } self.lead(e, i, &us[i]); us[i].room = self.room(e, i, &us[i], wide) }
+        for &i in bad { if !Self::takes(&us[i]) { continue } let wide = (1 + us[i].stuck as usize / 4).min(3); self.lead(e, i, &us[i]); us[i].room = self.room(e, i, &us[i], wide) }
     }
 }
 fn ruled_first(e: &mut Eng, us: &mut [Unit], threads: usize, iters: usize, until: Instant) {
