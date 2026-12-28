@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.37.0 - 2026-12-28
+
+- The repair takes every open net for itself: it may push others aside, those are laid again at once and may push in their turn, and what comes out
+  stays only if nothing overlaps and fewer connections are open. A whole group was judged as one, and the gains of a few were lost with the losses of
+  the rest. The threads work side by side; the first turn moves up to 4 nets for one, each further turn twice as many, and it ends when a turn brings
+  nothing. Public boards with more to lay than there is room, both versions side by side, 200 s on two threads: 219 connections open before, 154 now;
+  159 before, 130 now (counted by the router).
+- The search ends whenever a quarter of its time brought less than a tenth of the nets and a fifth of the places in conflict, not only late or after ten minutes; the repair gets the rest.
+- The closing line names the stage that the time limit ended and says when the search had settled before it.
+
 ## 0.36.3 - 2026-12-27
 
 - Fanout, breakout templates and the escape planners keep the project's copper-to-edge clearance; 0.30 mm was built in, whatever the project asked.

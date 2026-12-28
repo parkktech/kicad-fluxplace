@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.37.0",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Whole-board router: the repair takes every open net for itself and keeps each gain, and the search hands over to it as soon as it gains little."
+    },
+    {
       "version": "0.36.3",
       "status": "development",
       "kicad_version": "10.0",

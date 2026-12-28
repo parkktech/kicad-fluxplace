@@ -1628,10 +1628,13 @@ def test_the_time_limit_holds_inside_a_round_too(tmp_path):
     one that hangs and ended it, and nothing was left of the run."""
     text, log = dense(150, 44, 1)[0], []
     first = engine(tmp_path, text, seconds=0)[0]
-    r = engine(tmp_path, text, seconds=1.5 * first["time"], log=log.append)[0]
-    assert first["rounds"] == 1 and r["stopped"] == 1 and r["tracks"] > 0
-    said = [re.search(r"the time limit fell inside this round, (\d+) of (\d+)", ln) for ln in log]
-    said = [m for m in said if m]                                          # the repair that follows may meet the limit as well
+    said = []
+    for more in (1.5, 1.4, 1.6, 1.3):                                       # a limit can also fall between two rounds
+        r = engine(tmp_path, text, seconds=more * first["time"], log=log.append)[0]
+        assert first["rounds"] == 1 and r["stopped"] == 1 and r["tracks"] > 0
+        said = said or [m for ln in log for m in [re.search(r"route \d+: the time limit fell inside this round, (\d+) of (\d+)", ln)] if m]
+        if said:
+            break
     assert said and int(said[0][1]) < int(said[0][2]), log
 
 
@@ -2071,7 +2074,7 @@ def test_a_large_board_gets_no_worse_from_the_room_it_gives_a_jam(tmp_path):
     r = AR._run(AR.binary(), str(txt), str(out), {"threads": 1, "seconds": 50}, None, heard.append)
     left = [tuple(map(int, m.groups())) for ln in heard for m in [re.search(r"route (\d+): laid \d+ in conflict (\d+) .*shut in (\d+)", ln)] if m]
     out = [int(m.group(1)) for ln in heard for m in [re.search(r"lifted: (\d+) connections", ln)] if m]
-    assert len(left) > 1 and out and r["conflicts"] == r["rule_errors"] == 0, (r, left)
+    assert left and out and r["conflicts"] == r["rule_errors"] == 0, (r, left)
     assert out[0] <= min([c + s for i, c, s in left if i >= 10] or [1000]), (out, left)
     # what was taken out is searched anew, with leave to push the others aside
     was, now = next(tuple(map(int, m.groups())) for ln in heard for m in [re.search(r"repair: \d+ nets with (\d+) open connections, \d+ with (\d+) after", ln)] if m)
@@ -2080,8 +2083,9 @@ def test_a_large_board_gets_no_worse_from_the_room_it_gives_a_jam(tmp_path):
 
 @needs_rust
 def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
-    """A search that has settled in a jam went on to its last second. It ends when a quarter of its time brought less than three in a
-    hundred, and what is left of the time goes to the connections taken out."""
+    """A search that has settled in a jam went on to its last second. It ends when a quarter of its time brought less than a
+    tenth, and what is left of the time goes to the connections taken out: each is judged for itself, so the gain of one is not lost with
+    the losses of the others, and the closing line names the stage that the limit ended."""
     rng, rows = random.Random(5), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(170, 8, 340, 16)}"]
     rows += [f"NET N{i} S 0.2 0.2 0 - 0" for i in range(1020)]
     for b in range(17):
@@ -2091,10 +2095,13 @@ def test_a_large_board_that_gains_no_more_goes_on_to_the_repair(tmp_path):
                 rows.append(f"PAD U{b}_{s} {j} N{b * 60 + i} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
     txt = tmp_path / "in.txt"
     txt.write_text("\n".join(rows) + "\n")
-    p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=90", "settle=5", "seed=1"], capture_output=True, text=True).stdout
+    p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=90", "seed=1"], capture_output=True, text=True).stdout
     assert "settled: the last quarter" in p and " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
     was, now = map(int, re.search(r"repair: \d+ nets with (\d+) open connections, \d+ with (\d+) after", p).groups())
-    assert now <= was, p[-3000:]
+    kept, tried = map(int, re.search(r"\((\d+) of (\d+) tries kept\)", p).groups())
+    assert now < was and was - now >= kept > 0 and tried >= kept, p[-3000:]
+    said = re.search(r"stopped on the time limit of 90 s, which ended (.*)", p)
+    assert not said or "the search and" not in said[1] and "the search before it had settled" in said[1], said and said[0]
 
 
 @needs_rust

@@ -1071,7 +1071,7 @@ def command(board, out, cons):
     for said in r.get("supply_fail") or []:
         print("route: supplies FAILED: " + said)
     if r.get("stopped"):
-        print("route: the engine " + r["why"] + "; raise [flow.autoroute] seconds")
+        print("route: the engine " + r["why"] + ("" if "had settled" in r["why"] else "; raise [flow.autoroute] seconds"))
     print(f"route: engine {json.dumps(r, default=str)}")
     print(f"route: KiCad {json.dumps(rec['kicad'])}")
     if was["mm"]:
