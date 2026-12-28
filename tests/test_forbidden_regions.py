@@ -212,6 +212,21 @@ def test_route_ready_refuses_laid_copper_that_kicad_refuses(tmp_path):
     assert {"COPPER_AT_EDGE", "COPPER_IN_MASK_WINDOW"} <= {f["code"] for f in PR.run(RD.load(path))[0]}
 
 
+def test_route_ready_names_pads_nearer_to_the_edge_than_the_rule(tmp_path):
+    """The mounting pads of a plug stood 0.46 mm from the edge where the project asks for 0.5: seen only in the check after the route.
+    A pad that lies on the edge belongs to an edge connector and is left alone, and so is one that keeps the distance."""
+    import json
+    from fluxplace import preroute as PR
+    body = PB.fp("J1", 0.96, 20, [PB.pad(1, 0, 0, "GND", 1, 1)]) + PB.fp("J2", 1.01, 40, [PB.pad(1, 0, 0, "GND", 1, 1)])
+    body += PB.fp("J3", 0.2, 60, [PB.pad(1, 0, 0, "GND", 1, 1)])
+    path = PB.write(tmp_path, body)
+    with open(path[:-len("kicad_pcb")] + "kicad_pro", "w") as fh:
+        json.dump({"board": {"design_settings": {"rules": {"min_copper_edge_clearance": 0.5}}}}, fh)
+    got = [f for f in PR.laid_copper(RD.load(path))]
+    assert [(f["code"], f["level"], f["value"]) for f in got] == [("PAD_AT_EDGE", "WARN", 1)] and "J1.1 (0.460 mm)" in got[0]["msg"]
+
+
+
 def test_a_window_over_a_part_of_a_pad_belongs_to_that_pad(tmp_path):
     """Strips over the ends of a large pad: its centre lies in none of them, and the ground area round it does not own them."""
     strip = '(fp_rect (start -1.8 {}) (end 1.8 {}) (stroke (width 0) (type solid)) (fill yes) (layer "B.Mask"))'

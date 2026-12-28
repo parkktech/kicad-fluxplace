@@ -17,6 +17,7 @@ exactly like review findings (same matcher).
   KEEPOUT_TRAPPED      FAIL  pad inside a track-forbidding rule area
   CONGESTION           FAIL  coarse global route: demand > capacity (2 mm cells)
   COPPER_AT_EDGE       FAIL  a track or via already laid is nearer to the board edge than the project's rule
+  PAD_AT_EDGE          WARN  a pad is nearer to the board edge than the project's rule (a pad on the edge itself belongs to an edge connector)
   COPPER_IN_MASK_WINDOW FAIL a track or via already laid lies in a solder-mask window of another net (both follow the project's severities)
   RATSNEST_CROSSINGS   WARN  crossings between MST edges of different signal nets
   PLACE_ESCAPE_UNRESERVED FAIL  a power pin / a passive crowded by a controlled pair cannot own a via site + lane (escres.py)
@@ -54,7 +55,7 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
-         "COLLISION", "COPPER_AT_EDGE", "COPPER_IN_MASK_WINDOW"]
+         "COLLISION", "COPPER_AT_EDGE", "PAD_AT_EDGE", "COPPER_IN_MASK_WINDOW"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -620,6 +621,18 @@ def laid_copper(B):
         if gap < rule - 1e-4:
             near.append((k, n, a, f" ({gap:.3f} mm)"))
     say("COPPER_AT_EDGE", "copper_edge_clearance", near, f"nearer than {rule:g} mm to the board edge")
+    far = []
+    for q in B.get("pads", ()) if rule > 0 else ():
+        if q.get("np") or not q["layers"]:
+            continue
+        core, r = GM.pad_shape(q)
+        rim = list(zip(core, core[1:] + core[:1]))
+        gap = min((EP._seg_seg_gap(a, b, p, e) for a, b in rim for p, e in B["edge"]), default=9e9) - r
+        if 1e-4 < gap < rule - 1e-4:
+            far.append(f"{q['ref']}.{q['num']} ({gap:.3f} mm)")
+    if far and LGL._LEVEL.get((sev or {}).get("copper_edge_clearance", "error"), FAIL) in (FAIL, WARN):
+        out.append(_f(WARN, "PAD_AT_EDGE", f"{len(far)} pad(s) nearer than {rule:g} mm to the board edge: {', '.join(far[:6])}{' ...' if len(far) > 6 else ''}; "
+                      "move the part, no router can", value=len(far), limit=rule))
     bare = []
     for w in B.get("mask_open", []):
         grow, box = w.get("grow", 0.0), [f(p[i] for p in w["pts"]) for f in (min, max) for i in (0, 1)]
