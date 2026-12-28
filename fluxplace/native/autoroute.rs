@@ -19,7 +19,9 @@ struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4]
 struct Open { net: usize, sole: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 /// a planned way of a net: its width and its points, each on a layer of the input
 struct Trace { net: usize, w: f32, pts: Vec<(usize, P2)> }
-struct Input { /** `INPAD [w]`: how far the hole of a via in a pad of its own net stays inside the edge of the pad; less than 0: it may cross it */ in_pad: Option<f32>, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace> }
+/// What a net carries from where to where, as the constraints say it: groups of pads, each `REF` or `REF.PAD`
+struct Ends { net: usize, amps: f32, from: String, to: String }
+struct Input { /** `INPAD [w]`: how far the hole of a via in a pad of its own net stays inside the edge of the pad; less than 0: it may cross it */ in_pad: Option<f32>, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace>, ends: Vec<Ends> }
 
 impl Input {
     /// the gap an area keeps from copper of this net on a layer inside the board: the gap of the planes or the net's own clearance
@@ -60,12 +62,12 @@ fn refuse(why: &str) -> ! { eprintln!("autoroute: {why}"); std::process::exit(2)
 /// A whole number of the input, or the sentence that it is none.
 fn whole<T: std::str::FromStr>(s: &str) -> T { s.parse().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a whole number"))) }
 /// The fewest words a row of this kind has: a shorter one is a broken input.
-fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "LAYER" | "OPEN" => 4, "LOOP" | "NOHOLE" => 2, _ => 0 } }
+fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "ENDS" => 5, "LAYER" | "OPEN" => 4, "LOOP" | "NOHOLE" => 2, _ => 0 } }
 
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
-    let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![] };
+    let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![], ends: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> {
         let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
@@ -82,6 +84,8 @@ fn load(path: &str) -> Input {
         "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: kind(w[2]), w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), vd: w.get(9).map_or(0., |v| f(v)), vh: w.get(10).map_or(0., |v| f(v)), cap: w.get(11).and_then(|v| v.parse().ok()), lay: w.get(12).and_then(|v| v.parse().ok()).unwrap_or(0), least: 0., pads: vec![] }) }
         // the narrowest a custom rule lets this net be: no neck and no step down goes below it
         "LEAST" => { if let Some(&n) = id.get(w[1]) { q.nets[n].least = f(w[2]) } }
+        // ENDS net amps from to: a stated current path of the net; from and to are lists `REF[.PAD],...`
+        "ENDS" => { if let Some(&n) = id.get(w[1]) { q.ends.push(Ends { net: n, amps: f(w[2]), from: w[3].into(), to: w[4].into() }) } }
         "MATCH" => { let v = |k: &str| w.iter().find_map(|a| a.strip_prefix(k).and_then(|v| v.parse::<f32>().ok())); q.mtol.push(v("tol=").unwrap_or(0.)); if let Some(h) = v("via=") { q.mvia = h } if let Some(z) = w.iter().find_map(|a| a.strip_prefix("zs=")) { q.mz = z.split(',').filter_map(|r| { let mut k = r.split(':').filter_map(|x| x.parse::<f32>().ok()); Some((k.next()?, k.next()?)) }).collect() } q.matched.push(w[1..].iter().filter_map(|n| id.get(*n).copied()).collect()) }
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
             let o: Vec<f32> = w[5].split(':').map(|s| f(s)).collect(); let c = [f(w[7]), f(w[8])];
@@ -2071,17 +2075,20 @@ fn main() {
         let (mut got, mut ask, mut poor) = (0, 0, vec![]);
         // locked vias count too: they belong to no pad of the net, but to the piece the pad is in
         let mut given: HashMap<usize, usize> = HashMap::new(); for d in q.pads.iter().filter(|d| d.hole > 0. && d.net != usize::MAX) { *given.entry(d.grp).or_default() += 1 }
+        let mut shared: HashMap<(usize, &str), f32> = HashMap::new();
         for d in &q.pads {
             if d.net == usize::MAX || d.hole > 0. || role[d.net] == b'S' || role[d.net] == b'O' { continue }
             let (ar, nt) = (parea(&d.poly), &q.nets[d.net]);
-            let supply = role[d.net] == b'P' && nt.amps >= HEAVY_A && ar >= MAIN_PAD;
+            let supply = role[d.net] == b'P' && nt.amps >= HEAVY_A && (ar >= MAIN_PAD || mains[d.net].iter().any(|m| m.len() > 1 && m.iter().any(|&p| std::ptr::eq(&q.pads[p], d))));
             let amps = if !supply { 0. } else if let Some(part) = mains[d.net].iter().find(|m| m.iter().any(|&p| std::ptr::eq(&q.pads[p], d))) {
                 let all: f32 = part.iter().map(|&p| parea(&q.pads[p].poly)).sum();
                 let side = if d.mask & 1 == 1 { 0 } else { last };
                 let edge = perimeter(&d.poly) / width(nt.amps, q.layers[side].oz, false, q.rise) * nt.amps;
                 (nt.amps * ar / all).min(if d.big { f32::MAX } else { edge })
             } else { (2. * nt.amps / nt.pads.iter().filter(|&&p| parea(&q.pads[p].poly) >= MAIN_PAD).count().max(2) as f32).min(nt.amps) };
-            let by_amps = (amps / q.per_via(d.net)).ceil();
+            let mut by_amps = (amps / q.per_via(d.net)).ceil();
+            // small pads that carry the current together share the vias it needs, each gets the next ones of the row
+            if supply && ar < MAIN_PAD { let sum = shared.entry((d.net, d.part.as_str())).or_insert(0f32); let was = (*sum - 1e-3).max(0.).ceil(); *sum += amps / q.per_via(d.net); by_amps = (*sum - 1e-3).ceil() - was; if by_amps < 1. { continue } }
             let want = if d.big { (ar / 1.0).ceil().clamp(2., 16.).max(by_amps.min((ar / (VIA_PITCH * VIA_PITCH)).floor())) } else if supply { by_amps.clamp(1., 24.) } else if role[d.net] == b'G' && ar >= MAIN_PAD { (ar / 1.2).ceil().clamp(1., 6.) } else { continue } as usize;
             let holes = given.get(&d.grp).copied().unwrap_or(0);
             if holes >= want { continue }
@@ -2277,10 +2284,14 @@ fn main() {
     for s in &supplies {
         let why = if !s.short() { "" } else if s.pads < s.need - 0.05 { ": SHORT, not possible at these pads" } else { ": SHORT" };
         let cut = if s.short() && !s.torn.is_empty() { s.torn.clone() } else if s.short() { format!(", narrowest around {:.1},{:.1} on {}: {} vias and {:.1} mm of copper{}", s.at[0], s.at[1], q.layers[s.layer].name, s.cut_vias, s.cut_mm, if s.thin.is_empty() { String::new() } else { format!(" and a track of {}", s.thin.iter().map(|w| format!("{w:.2}")).collect::<Vec<_>>().join(" + ") + " mm") }) } else { String::new() };
-        println!("width {} {:.1} A: needs {:.1} mm, reaches {:.1} mm from {} to {}{cut}, pads allow {:.1} mm{why}", q.nets[s.net].name, q.nets[s.net].amps, s.need, s.got, s.from, s.to, s.pads);
+        println!("width {} {:.1} A: needs {:.1} mm, reaches {:.1} mm from {} to {}{cut}, pads allow {:.1} mm{why}", q.nets[s.net].name, s.amps, s.need, s.got, s.from, s.to, s.pads);
     }
     // a net laid as a track narrower than its current or its class asks for is short as well
-    let mut short = supplies.iter().filter(|s| s.short()).count();
+    let mut short = supplies.iter().filter(|s| s.short()).map(|s| s.net).collect::<std::collections::BTreeSet<_>>().len();
+    // a supply that could not be measured is not shown to be wide enough: it is named and counts with them
+    let blank: Vec<usize> = (0..nn).filter(|&i| role[i] == b'P' && q.nets[i].amps >= HEAVY_A && q.nets[i].pads.len() > 1 && !supplies.iter().any(|s| s.net == i)).collect();
+    for &i in &blank { println!("width {} {:.1} A: not measured, fewer than two parts with {MAIN_PAD} mm2 of pads carry it (state its ends in [[dcdrop]] from/to): counts as SHORT", q.nets[i].name, q.nets[i].amps) }
+    short += blank.len();
     for (i, p) in return_vias(&q, &e, &mut us, ground, &sl, &pl, false) {
         println!("return {} at {:.1},{:.1}: no ground via within {:.1} mm of the layer change", q.nets[i].name, p[0], p[1], q.nets[i].ret);
     }
@@ -2319,7 +2330,7 @@ fn main() {
     let cut = CUT.load(Relaxed);
     if cut > 0 { let who = [(1, "the search"), (2, "the repair"), (4, "joining the pins the areas cut off")].iter().filter(|w| cut & w.0 > 0).map(|w| w.1).collect::<Vec<_>>().join(" and ");
         println!("stopped on the time limit of {secs:.0} s, which ended {who}{}", if cut & 1 > 0 { "" } else { "; the search before it had settled, more time does not change that part" }) }
-    println!("result conflicts {left} sealed {sealed} blind {blind} rule_errors {errs} open {open} width_short {short} tracks {} vias {} length {:.0} mm areas {} time {:.1} s stopped {} rounds {}", segs.len(), vias.len(), len, zones.len(), t0.elapsed().as_secs_f32(), (cut > 0) as u8, e.rounds);
+    println!("result conflicts {left} sealed {sealed} blind {blind} rule_errors {errs} open {open} width_short {short} width_unmeasured {} tracks {} vias {} length {:.0} mm areas {} time {:.1} s stopped {} rounds {}", blank.len(), segs.len(), vias.len(), len, zones.len(), t0.elapsed().as_secs_f32(), (cut > 0) as u8, e.rounds);
 }
 // ------------------------------------------------------------------ copper areas on the plane layers
 const CELL: f32 = 0.25;
@@ -2451,6 +2462,10 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
             if terms.is_empty() { continue }
             // a wide corridor may narrow close to what it joins
             for (t, _) in &terms { let k0 = t[t.len() / 2] as usize % cn; let a = c.xy(k0); let (x0, y0, x1, y1) = c.window([a[0], a[1], a[0], a[1]], 1.2); for h in 1..HALF.len() { for y in y0..=y1 { for x in x0..=x1 { for l in 0..nl { let m = l * cn + y * c.nx + x; let s = c.st[0][m]; if s == FREE || s == id { c.st[h][m] = id } } } } } }
+            // a main part with small pads only is one end of the corridor: any of its pads will do
+            if before && q.nets[i].amps >= HEAVY_A { for (_, m) in main_parts(q, &q.nets[i]) {
+                let at: Vec<usize> = (0..of_pad.len()).filter(|&a| m.contains(&of_pad[a])).collect(); if at.len() < 2 || at.iter().any(|&a| terms[a].1) { continue }
+                let all = at.iter().flat_map(|&a| terms[a].0.clone()).collect(); of_pad.push(of_pad[at[0]]); terms.push((all, true)) } }
             let main: Vec<Vec<u32>> = terms.iter().filter(|t| t.1).map(|t| t.0.clone()).collect();
             if before && main.len() > 1 && q.nets[i].amps >= HEAVY_A {
                 // the current flows between the main parts: their corridor gets the whole width. The other large pads
@@ -3264,7 +3279,7 @@ impl Flow {
 
 /// One supply: the width its current needs, the narrowest cut of all copper between its main parts, and what its pads allow at most.
 /// All three in mm of the reference copper (the heaviest inner plane layer).
-struct Supply { net: usize, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, layer: usize, cut_vias: usize, cut_mm: f32, /** widths of the tracks it goes through */ thin: Vec<f32>, torn: String }
+struct Supply { net: usize, amps: f32, need: f32, got: f32, pads: f32, from: String, to: String, at: P2, layer: usize, cut_vias: usize, cut_mm: f32, /** widths of the tracks it goes through */ thin: Vec<f32>, torn: String }
 impl Supply { fn short(&self) -> bool { self.got < self.need - 0.05 } }
 
 /// Layers a supply may lie on, as the measure sees them: the plane layers, then the outer areas around its pads.
@@ -3273,23 +3288,40 @@ struct Copper<'a> { regions: &'a [(usize, Vec<u16>)], outer: &'a [(usize, Vec<u1
 const MAIN_PAD: f32 = 1.2;      // mm2: a pad from this size on carries a share of the supply's current
 const CUT_UNIT: f32 = 16.;      // flow units of one coarse cell of reference copper
 
-/// The parts a supply's current flows between: those with the most pad copper on the net. First the largest; the others are
-/// parts with at least a quarter of the second largest. Parts with one pad only (test points) are no part of the path.
+/// The parts a supply's current flows between: those with the most pad copper on the net, however many pads it is spread over. First
+/// the largest; the others are parts with at least a quarter of the second largest. Parts with one pad only (test points) are no part of
+/// the path as long as two others are there, and copper that is already on the board is no part at all.
 fn main_parts<'a>(q: &'a Input, t: &Net) -> Vec<(&'a str, Vec<usize>)> {
     let mut parts: HashMap<&str, (f32, Vec<usize>)> = HashMap::new();
-    for &p in &t.pads {
-        let a = parea(&q.pads[p].poly);
-        if a >= MAIN_PAD { let v = parts.entry(q.pads[p].part.as_str()).or_insert((0., vec![])); v.0 += a; v.1.push(p) }
-    }
-    let mut ps: Vec<_> = parts.into_iter().filter(|p| q.pads.iter().filter(|x| x.part == p.0).count() > 1).collect();
+    for &p in t.pads.iter().filter(|&&p| !q.pads[p].part.starts_with('@')) { let v = parts.entry(q.pads[p].part.as_str()).or_insert((0., vec![])); v.0 += parea(&q.pads[p].poly); v.1.push(p) }
+    // a part with a large pad carries by its large pads; its small ones are senses and corners
+    for v in parts.values_mut() { if v.1.iter().any(|&p| parea(&q.pads[p].poly) >= MAIN_PAD) { v.1.retain(|&p| parea(&q.pads[p].poly) >= MAIN_PAD); v.0 = v.1.iter().map(|&p| parea(&q.pads[p].poly)).sum() } }
+    let mut ps: Vec<_> = parts.into_iter().filter(|p| p.1.0 >= MAIN_PAD).collect();
+    let many = |p: &(&str, (f32, Vec<usize>))| q.pads.iter().filter(|x| x.part == p.0).count() > 1;
+    if ps.iter().filter(|p| many(p)).count() > 1 { ps.retain(many) }
     ps.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap().then(a.0.cmp(b.0)));
     if ps.len() < 2 { return vec![] }
     let least = 0.25 * ps[1].1.0;
     ps.into_iter().enumerate().filter(|(i, p)| *i == 0 || p.1.0 >= least).take(4).map(|(_, p)| (p.0, p.1.1)).collect()
 }
 
-/// Narrowest cut on the current path of every heavy supply (pour nets from HEAVY_A on): maximum flow from its largest part to each
-/// of its other main parts through all copper it has. A cell of copper counts by the current its layer carries (weight, inner or
+/// One measure of widths(): a net, the current, the pads it comes from and the groups it goes to, each with a name.
+struct Path { net: usize, amps: f32, from: (String, Vec<usize>), to: Vec<(String, Vec<usize>)> }
+/// The current paths of a heavy net: the stated ones, else from its largest part to each other main part. Empty: nothing to measure between.
+fn current_paths(q: &Input, i: usize) -> Vec<Path> {
+    let t = &q.nets[i]; let mut v: Vec<Path> = vec![];
+    let group = |s: &str| -> Vec<usize> { s.split(',').flat_map(|one| { let (part, num) = one.split_once('.').map_or((one, None), |w| (w.0, Some(w.1))); t.pads.iter().copied().filter(move |&p| q.pads[p].part == part && num.map_or(true, |n| q.pads[p].num == n)) }).collect() };
+    for w in q.ends.iter().filter(|w| w.net == i) {
+        let (a, b) = (group(&w.from), group(&w.to)); if a.is_empty() || b.is_empty() || a.iter().any(|p| b.contains(p)) { continue }
+        match v.iter_mut().find(|p| p.from.0 == w.from && p.amps == w.amps) { Some(p) => p.to.push((w.to.clone(), b)), None => v.push(Path { net: i, amps: w.amps, from: (w.from.clone(), a), to: vec![(w.to.clone(), b)] }) }
+    }
+    if !v.is_empty() { return v }
+    let mut parts = main_parts(q, t).into_iter().map(|p| (p.0.to_string(), p.1));
+    match parts.next() { Some(from) => vec![Path { net: i, amps: t.amps, from, to: parts.collect() }], None => vec![] }
+}
+
+/// Narrowest cut on the current paths of every heavy supply (pour nets from HEAVY_A on): maximum flow from where its current comes
+/// from to each place it goes to, through all copper it has. A cell of copper counts by the current its layer carries (weight, inner or
 /// outer), a track by its width, a via by the current of its barrel; all as shares of the supply's current, so the sum is a width in
 /// reference copper.
 fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize, usize, P2, P2, f32)], vias: &[(usize, P2)], sl: &[usize], thin: &[usize]) -> Vec<Supply> {
@@ -3301,13 +3333,11 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
     let kc = |p: P2| ((p[1] - c.o[1]) / c.p).round() as usize * c.nx + ((p[0] - c.o[0]) / c.p).round() as usize;
     let mut node = vec![0u32; layers.len() * c.n];      // number + 1 of the cell in the graph of the net at hand
     let mut out = vec![];
-    for (i, t) in q.nets.iter().enumerate() {
-        if role[i] != b'P' || t.amps < HEAVY_A { continue }
-        let parts = main_parts(q, t);
-        if parts.len() < 2 { println!("width {} {:.1} A: not measured, fewer than two parts with a pad of {MAIN_PAD} mm2 or more carry it", t.name, t.amps); continue }
+    for job in q.nets.iter().enumerate().filter(|(i, t)| role[*i] == b'P' && t.amps >= HEAVY_A).flat_map(|(i, _)| current_paths(q, i)) {
+        let (i, amps) = (job.net, job.amps); let t = &q.nets[i];
         let id = (i + 1) as u16;
-        let need = width(t.amps, ref_oz, true, q.rise);
-        let weight: Vec<f32> = layers.iter().map(|&l| need / width(t.amps, q.layers[l].oz, l != 0 && l != last, q.rise)).collect();
+        let need = width(amps, ref_oz, true, q.rise);
+        let weight: Vec<f32> = layers.iter().map(|&l| need / width(amps, q.layers[l].oz, l != 0 && l != last, q.rise)).collect();
         // the copper of the net: plane cells that are left after all cuts, outer cells no other net's track runs through
         let mut cells: Vec<u32> = vec![];
         for k in 0..c.n {
@@ -3344,13 +3374,13 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
             if k % c.nx + 1 < c.nx && node[m as usize + 1] > 0 { g.link(n, node[m as usize + 1] as usize - 1, cap) }
             if k + c.nx < c.n && node[m as usize + c.nx] > 0 { g.link(n, node[m as usize + c.nx] as usize - 1, cap) }
         }
-        let via_cap = (CUT_UNIT * q.per_via(i) / t.amps * need / c.p).round().max(1.) as i32;
+        let via_cap = (CUT_UNIT * q.per_via(i) / amps * need / c.p).round().max(1.) as i32;
         for (v, &k) in own.iter().enumerate() {
             for l in 0..layers.len() { if k < c.n && node[l * c.n + k] > 0 { g.link(cells.len() + v, node[l * c.n + k] as usize - 1, via_cap) } }
         }
         let cell = |n: usize| { let (l, p) = points[n]; let k = kc(p); layers.iter().enumerate().find(|w| *w.1 == l && k < c.n && node[w.0 * c.n + k] > 0).map(|w| node[w.0 * c.n + k] as usize - 1) };
         let on: Vec<Option<usize>> = (0..points.len()).map(|n| cell(n)).collect();
-        let cap = |s: &(usize, usize, P2, P2, f32), w: f32| (CUT_UNIT / c.p * w * need / width(t.amps, q.layers[s.1].oz, s.1 != 0 && s.1 != last, q.rise)).round().max(1.) as i32;
+        let cap = |s: &(usize, usize, P2, P2, f32), w: f32| (CUT_UNIT / c.p * w * need / width(amps, q.layers[s.1].oz, s.1 != 0 && s.1 != last, q.rise)).round().max(1.) as i32;
         let mut links: Vec<(usize, usize, f32)> = vec![];       // the pieces of track: from a point, to a node, width
         let mut done: std::collections::HashSet<(usize, usize)> = Default::default();
         for (s, w) in runs.iter().zip(&ways) {
@@ -3385,7 +3415,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
                 let d = &q.pads[p];
                 let rim = perimeter(&d.poly);
                 let on: f32 = layers.iter().zip(&weight).filter(|(&l, _)| d.mask >> l & 1 == 1 || d.hole > 0.).map(|(_, w)| w).sum();
-                let inside = if d.big { (parea(&d.poly) / (VIA_PITCH * VIA_PITCH)).floor() * q.per_via(i) / t.amps * need } else { 0. };
+                let inside = if d.big { (parea(&d.poly) / (VIA_PITCH * VIA_PITCH)).floor() * q.per_via(i) / amps * need } else { 0. };
                 rim * on + inside
             }).sum()
         };
@@ -3393,16 +3423,16 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
             for &(n, mm) in w { g.link(pad0 + j, first + n, cap(&(i, points[n].0, [0.; 2], [0.; 2], mm), mm)); links.push((n, pad0 + j, mm)) }
             for n in at(&[*p]) { if n < cells.len() { g.link(pad0 + j, n, 1 << 28) } }
         }
-        let from = at(&parts[0].1);
+        let from = at(&job.from.1);
         for &n in &from { g.arc(src, n, i32::MAX); g.arc(n, src, 0) }
         let fresh = (g.first.clone(), g.next.len(), g.left.clone());
         let limit = (CUT_UNIT * need / c.p).ceil() as i64;
-        let mut s = Supply { net: i, need, got: f32::MAX, pads: allow(&parts[0].1), from: parts[0].0.to_string(), to: String::new(), at: [0.; 2], layer: 0, cut_vias: 0, cut_mm: 0., thin: vec![], torn: String::new() };
-        for (name, pads) in &parts[1..] {
+        let mut s = Supply { net: i, need, got: f32::MAX, amps, pads: allow(&job.from.1), from: job.from.0.clone(), to: String::new(), at: [0.; 2], layer: 0, cut_vias: 0, cut_mm: 0., thin: vec![], torn: String::new() };
+        for (name, pads) in &job.to {
             g.first = fresh.0.clone(); g.next.truncate(fresh.1); g.to.truncate(fresh.1); g.left = fresh.2.clone();
             for n in at(pads) { g.arc(n, dst, i32::MAX); g.arc(dst, n, 0) }
             // the rims of the pads at both ends are known exactly: the cells of the grid must not count more than they allow
-            let ends = allow(&parts[0].1).min(allow(pads));
+            let ends = allow(&job.from.1).min(allow(pads));
             let got = (g.run(src, dst, limit) as f32 * c.p / CUT_UNIT).min(ends);
             if got < s.got {
                 s.got = got;
@@ -3425,7 +3455,7 @@ fn widths(q: &Input, e: &Eng, c: &Eng, cu: &Copper, role: &[u8], segs: &[(usize,
                     }
                 }
                 let ends = |v: &[usize]| v.iter().copied().filter(|&n| n < cells.len()).collect::<Vec<_>>();
-                if got <= 0. { s.torn = torn(&g, c, &cells, &ends(&from), &ends(&at(pads)), &q.layers, &layers, (parts[0].0, *name)) }
+                if got <= 0. { s.torn = torn(&g, c, &cells, &ends(&from), &ends(&at(pads)), &q.layers, &layers, (&job.from.0, name)) }
                 s.cut_vias += feet.iter().filter(|w| side[cells.len() + w.0] != side[first + w.1]).count();
                 let cut: Vec<&(usize, usize, f32)> = links.iter().filter(|w| side[first + w.0] != side[w.1]).collect();
                 s.thin = cut.iter().map(|w| w.2).collect();

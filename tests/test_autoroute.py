@@ -1196,6 +1196,7 @@ def test_a_heavy_supply_whose_width_is_not_measured_says_so(tmp_path):
     r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VA=5), field()))
     said = [ln for ln in r["notes"] if ln.startswith("width VA ")]
     assert clean(r) and "VA" not in w and len(said) == 1 and "not measured" in said[0], (r, said)
+    assert r["width_short"] == r["width_unmeasured"] == 1, r             # and the count of the result says it too
 
 
 @needs_rust
@@ -2527,3 +2528,51 @@ def test_a_supply_joined_by_a_thin_track_is_named_with_the_width_it_has(tmp_path
     need, got, _, line = w["SUP2"]
     assert r["open"] == 0 and 0 < got < need and "SHORT" in line and "a track of" in line and "TORN" not in line, line
     assert r["width_short"] >= 1
+
+
+def waist(net, kind, amps, neck, source, loads, more=()):
+    """A board like a dumbbell, 1 oz: `source` pads on the left, `loads` on the right, a waist of `neck` mm of board between them."""
+    a, b = 6 - neck / 2, 6 + neck / 2
+    edge = [(0, 0), (14, 0), (14, a), (20, a), (20, 0), (34, 0), (34, 12), (20, 12), (20, b), (14, b), (14, 12), (0, 12)]
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 12 " + " ".join(f"{x} {y}" for x, y in edge)] + (["NET GND G 0.2 0.2 0 - 0"] if net != "GND" else []) + [f"NET {net} {kind} 0.2 0.2 {amps} - 0"]
+    return "\n".join([*t, *source, *loads, *more]) + "\n"
+
+
+SMALL = [f"PAD LOAD {i + 1} SUP1 1 0 0 {25 + i % 4} {4 + i // 4 * 2} {rect(25 + i % 4, 4 + i // 4 * 2, 0.5, 0.6)}" for i in range(12)]
+PIN = [f"PAD J1 1 SUP1 9 1 0 4 6 {rect(4, 6, 1.7, 1.7)}", f"PAD J1 2 GND 9 1 0 4 10 {rect(4, 10, 1.7, 1.7)}", f"PAD LOAD 13 GND 1 0 0 31 6 {rect(31, 6, 1, 1)}"]
+
+
+@needs_rust
+def test_a_supply_whose_load_has_many_small_pads_is_measured(tmp_path):
+    """5 A from one drilled pin to twelve pads of 0.3 mm2 on one part: no pad of the load is large, all of them together are.  It was
+    'not measured' and counted as clean, whatever the copper between them was."""
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, SMALL))
+    assert "SUP1" in w, r["notes"]
+    need, got, _, line = w["SUP1"]
+    assert 0 < got < 3 < need and "J1" in line and "LOAD" in line and "SHORT" in line and r["width_short"] == 1 and r["width_unmeasured"] == 0, line
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 11, PIN, SMALL))
+    assert w["SUP1"][1] >= w["SUP1"][0] - 0.05 and r["width_short"] == 0 and clean(r), w
+
+
+@needs_rust
+def test_the_stated_ends_of_a_supply_are_the_ones_measured(tmp_path):
+    """A capacitor beside the pin has more copper than the load: the measure ran between those two.  With `ENDS` it runs where the
+    current flows, with the current of that path."""
+    cap = [f"PAD C1 1 SUP1 1 0 0 8 4 {rect(8, 4, 3, 3)}", f"PAD C1 2 GND 1 0 0 8 9 {rect(8, 9, 3, 3)}"]
+    few = SMALL[:3]                                     # 0.9 mm2: too little to be taken for an end by itself
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, few, cap))
+    assert "LOAD" not in w["SUP1"][3] and "SHORT" not in w["SUP1"][3], w
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, PIN, few, cap + ["ENDS SUP1 4 J1.1 LOAD"]))
+    assert "width SUP1 4.0 A" in w["SUP1"][3] and "from J1.1 to LOAD" in w["SUP1"][3] and "SHORT" in w["SUP1"][3], w
+
+
+@needs_rust
+@needs_cli
+def test_the_ends_of_a_supply_come_from_its_drop_budget(tmp_path):
+    """[[dcdrop]] says from where to where a supply runs and how much each load takes: one ENDS row per load."""
+    b = make(tmp_path, PG.two("J1", 3, 2, "SUP1", "GND") + PG.two("R2", 3, 8, "SUP1", "GND") + PG.two("R3", 10, 5, "SUP1", "GND"), (14, 10))
+    c = dict(cons(), dcdrop=[{"net": "SUP1", "current_a": 5, "from": "J1.1", "to": ["R2", "R3"], "to_a": {"R3": 1.5}},
+                             {"net": "SUP1", "current_a": 5, "from": "J1"}, {"net": "OTHER", "current_a": 5, "from": "J1", "to": "R2"}])
+    _, rows = lines(b, tmp_path, c, "ENDS")
+    assert rows == [["ENDS", "SUP1", "5.000", "J1.1", "R2"], ["ENDS", "SUP1", "1.500", "J1.1", "R3"]]

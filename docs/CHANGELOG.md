@@ -54,6 +54,9 @@
   the last are called off; the log names the nets that took longest.
 - Router: where a supply has no area at a pad, the track that joins it carries its current: it is made as wide as that needs, with as many vias as that
   needs. What stays too thin is measured, named with the width of the track and counted in `width_short`. New log line `joins: ...`.
+- Router: the ends of a heavy supply are the parts with the most pad copper on it, however small the single pads are, or what its `[[dcdrop]]` rows
+  state as `from` and `to` (each load with its own `to_a`). A supply that cannot be measured counts in `width_short` and in the new number
+  `width_unmeasured`; small pads that carry a share of the current together get the vias for it.
 
 ## 0.37.1 - 2026-12-28
 
