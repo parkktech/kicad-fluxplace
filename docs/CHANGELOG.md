@@ -104,6 +104,12 @@
 - Supply currents: a test point and a diode to ground draw 0 A, and a shunt is a series part of unknown current instead of V / R. They were planned with
   the whole current of the supply, or with thousands of amperes. A declared `[[dcdrop]]` current now wins for every part. Results change for boards
   whose loads are not declared.
+- `ready` line `layers`: the role of each copper layer, and `LAYER_ROLES_NO_AREA` when a supply needs an area and no layer may carry one. See docs/LAYERS.md.
+- The layer orders and stack-up rules come from published guides (Altium, TI, Microchip, ICD, JLCPCB, PCBWay and others), each with link, trade-off and the
+  opposite view where sources disagree; what has no source is marked as our own estimate.
+- The layer count is judged before routing (wire length, supply areas, rings, pins; OK / TIGHT / NOT ENOUGH), a search of the whole-board
+  engine that ends by itself with more than 3 % of the connections open (`[layer_plan] stall_share`) counts as stalled, and both ask: other roles, move parts, grow, two more layers. Layers are never added
+  without an answer. `ready` and the route stage can stop at exit 3 on boards that passed before; `route` takes `--answer` and `--assume-defaults`.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

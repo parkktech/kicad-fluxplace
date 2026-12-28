@@ -286,7 +286,8 @@ def _beside(t, F, others, tw, radius, step):
 
 
 def _make_room(t, res, owner, reserve, radius):
-    """pin `t` found no site beside the reservations `res`: let one neighbour, then all of them, give way and take the next best site.
+    """pin `t` found no site beside the reservations `res`: let one neighbour, then the nearest two, three, ... of them, give way and
+    take the next best site (a neighbour's next site may be held by its own neighbour; taking all out at once can end in a worse order).
     `res` changes only when every pin concerned owns a reservation afterwards."""
     pad = t["pad"]
     reach = 2 * radius + max(pad["ex"], pad["ey"])          # a site further away cannot touch a site or a lane of this pin
@@ -297,7 +298,7 @@ def _make_room(t, res, owner, reserve, radius):
     via = lambda r: (r["net"], tuple(r["site"]))            # pins that share a via give way together, its owner first
     group = {via(r): sorted((q for q in res if via(q) == via(r)), key=lambda q: bool(q.get("shared"))) for r in near}
     outs = list(group.values())
-    for out in outs + ([[r for g in outs for r in g]] if len(outs) > 1 else []):
+    for out in outs + [[r for g in outs[:k] for r in g] for k in range(2, len(outs) + 1)]:
         rest = [r for r in res if all(r is not q for q in out)]
         new = []
         for who in [t] + [owner[id(r)] for r in out]:

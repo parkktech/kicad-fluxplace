@@ -109,10 +109,10 @@ def test_reserved_vias_of_one_net_keep_hole_to_hole(tmp_path):
     assert gap[0.0] < 1.2 < 9.0 and gap[0.0] < gap[1.0] and gap[1.0] >= 0.2 + 1.0 - 1e-6
 
 
-def _walled(tmp_path, windows, name):
-    """supply pads of C1 (VA) at x 50 and C2 (VB) at x 53 on the front; the back is one wall of foreign pads with `windows` (centres) that hold one via each."""
+def _walled(tmp_path, windows, name, caps=(("C1", 50, "VA"), ("C2", 53, "VB")), ends=(44.0, 59.0)):
+    """`caps` with one supply pad each, by default pads of C1 (VA) at x 50 and C2 (VB) at x 53 on the front; the back is one wall of foreign pads with `windows` (centres) that hold one via each."""
     h = 0.5
-    xs = sorted({44.0, 59.0, *(x + s for x, _y in windows for s in (-h, h))})
+    xs = sorted({*ends, *(x + s for x, _y in windows for s in (-h, h))})
     ys = sorted({34.0, 46.0, *(y + s for _x, y in windows for s in (-h, h))})
     wall = []
     for x0, x1 in zip(xs, xs[1:]):
@@ -121,7 +121,7 @@ def _walled(tmp_path, windows, name):
             if not any(abs(cx - x) < h and abs(cy - y) < h for x, y in windows):
                 wall.append(G.pad(str(len(wall) + 1), round(cx - 50, 4), round(cy - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4)))
     one = lambda ref, x, net: G.fp(ref, x, 40, [G.pad("1", 0, 0, net), G.pad("2", 0, -9, "GND")])
-    return RD.load(G.board(tmp_path, one("C1", 50, "VA") + one("C2", 53, "VB") + G.fp("W1", 50, 40, wall, side="B"), name=name))
+    return RD.load(G.board(tmp_path, "".join(one(*c) for c in caps) + G.fp("W1", 50, 40, wall, side="B"), name=name))
 
 
 def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):
@@ -135,6 +135,18 @@ def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):
     # one window for two pins stays a fault, and the pin that has it keeps it
     r = ER.plan(_walled(tmp_path, [(51.4, 40.8)], "one.kicad_pcb"), cons, None)
     assert [x["ref"] for x in r["reserved"]] == ["C1"] and [x["ref"] for x in r["unreserved"]] == ["C2"]
+
+
+def test_a_chain_of_reservations_gives_way_one_after_the_other(tmp_path):
+    """C3 has one window, held by C2, whose other window is held by C1, which has a free one. C4 and C5 beside them only fit in the order
+    they were placed in: neither one neighbour alone nor all of them at once makes room for C3."""
+    from fluxplace import escres as ER
+    caps = [("C1", 55.6, "VA"), ("C2", 52.6, "VB"), ("C3", 50, "VC"), ("C4", 43.2, "VD"), ("C5", 45.7, "VE")]
+    windows = [(x, 40.8) for x in (57.3, 54.3, 51.3, 47.0, 45.2)]
+    r = ER.plan(_walled(tmp_path, windows, "chain.kicad_pcb", caps, (38.0, 64.0)), {"power": {c[2]: {} for c in caps}}, None)
+    assert r["unreserved"] == [] and len(r["reserved"]) == r["needy"] == 5
+    at = {x["ref"]: x["site"][0] for x in r["reserved"]}
+    assert all(abs(at[c] - x) < 0.35 for c, x in (("C1", 57.3), ("C2", 54.3), ("C3", 51.3), ("C4", 45.2), ("C5", 47.0)))
 
 
 def test_reserved_via_uses_the_configured_gap_to_its_own_pad(tmp_path):

@@ -624,13 +624,15 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs
     stop.daemon = True
     stop.start()
-    res, notes, refused = None, [], ""
+    res, notes, refused, units = None, [], "", 0
     for ln in p.stdout:
         if log:
             log("autoroute: " + ln.rstrip())
         w = ln.split()
         if w and w[0] == "refused:":
             refused = ln.strip()
+        if w and w[0] == "units":
+            units = int(w[1])
         if w and (w[0] in ("open", "sealed", "conflict", "width", "pair", "return", "stopped", "planned") or w[0] == "check" and "/" in w):
             notes.append(ln.strip())
         if w and w[0] == "result":
@@ -639,7 +641,7 @@ def _run(exe, txt, sol, cfg, budget_s, log):
     stop.cancel()
     if code or res is None:
         raise RuntimeError(refused or f"autoroute engine failed (exit {p.returncode})")
-    return dict(res, notes=notes)
+    return dict(res, notes=notes, units=units)
 
 
 # The areas apply() draws, in mm: the gap of a thermal relief round a pad, the width of one spoke, the narrowest copper an area

@@ -1419,3 +1419,12 @@ def test_a_load_with_its_own_peak_counts_it_by_the_same_rise(tmp_path):
     rows = [r.split() for r in SP.terminals(board, c)]
     assert [float(r[2]) for r in rows if r[0] == "PEAK"] == [pytest.approx(25 * k, abs=0.001)]
     assert [float(r[4]) for r in rows if r[0] == "LOAD" and len(r) > 4] == [pytest.approx(30 * k, abs=0.001)]
+
+
+def test_the_copper_weight_is_read_with_a_fab_profile():
+    """the profile is looked up by the number of layers; handing it their names stopped every board that names a profile."""
+    from fluxplace import supplyplan as SP
+    names = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    for profile in ("jlcpcb-standard", ["pcbway-standard", "jlcpcb-standard"]):
+        oz, notes = SP.weights({"fab": {"profile": profile}}, names)
+        assert set(oz) == set(names) and all(v > 0 for v in oz.values()) and notes

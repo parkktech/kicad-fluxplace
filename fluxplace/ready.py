@@ -256,6 +256,7 @@ def evaluate(spec, cons, facts, board, ds_dir, sess, parts_res, api=False, allow
         lines.append(pair_class_line(cons, cls, detail))
         lines.append(budget_line(spec, cons, B, rows, planes, detail))
         lines.append(density_line(spec, cons, B))
+        lines.append(layer_line(spec, cons, B, sess, detail, cls))
         from . import readychecks as KO
         pl, pf = KO.placement_line(B, cons, spec)
         lines.append(pl)
@@ -313,6 +314,27 @@ def density_line(spec, cons, B):
     if over:
         return _line("density", FAIL, f"FAIL {txt}", [f"density: side {', '.join(over)} over {lim['fail'] * 100:.0f} % courtyard utilisation"])
     return _line("density", WARN if worn else PASS, txt)
+
+
+def layer_line(spec, cons, B, sess, detail, cls=None):
+    """What each copper layer is for and whether the count is enough (layerplan.py).  FAIL: a supply that needs an area has no layer that
+    may carry one, or an answer that changes the board (more room, more layers) is not carried out; OPEN: the layer question."""
+    from . import layerplan as LY
+    found = LY.conflict(B, cons)
+    choice, state, v = LY.ask(sess, B, cons, spec, cls=cls)
+    detail["layers"] = {"roles": v["roles"], "source": v["source"], "level": v["level"], "rows": v["rows"], "fewest": v["fewest"],
+                        "findings": [{"level": f[0], "code": f[1], "msg": f[2]} for f in found]}
+    bad = [f for f in found if f[0] == FAIL]
+    status = FAIL if bad else WARN if found else PASS
+    text, more = f"{LY.summary(v)}; roles from: {v['source']}", []
+    if state == "open":
+        status = status if bad else OPEN
+    elif state in ("answered", "assumed"):
+        text += f"; {state}: {choice}"
+        status = WARN
+        if choice.startswith(("grow-", "layers-")):
+            status, more = FAIL, [f"layers: answer {choice} is not carried out: the board still has {len(B['copper'])} layers and its old outline"]
+    return _line("layers", status, text, [f"{code} {msg}" for _lv, code, msg, _d in bad + [f for f in found if f not in bad]] + more)
 
 
 def _fixed_inputs(spec, cons, B):
@@ -594,7 +616,7 @@ def cmd_ready(a):
                        "questions": sess.open, "fixed_reasons": detail.get("fixed_reasons", []),
                        "pairs_unclassified": detail.get("pairs_unclassified", []), "spice": detail.get("spice", []),
                        "placement_classes": detail.get("placement_classes", []), "stages": detail.get("stages", []),
-                       "pair_budget": detail.get("pair_budget")}, fh, indent=1)
+                       "pair_budget": detail.get("pair_budget"), "layers": detail.get("layers")}, fh, indent=1)
         if detail.get("power_plan"):
             with open(stem + ".power-plan.json", "w") as fh:
                 json.dump(detail["power_plan"], fh, indent=1)

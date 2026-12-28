@@ -708,8 +708,18 @@ def cmd_route(a):
     _route_gate(a, a.board, "route")
     if a.out and not a.guides and AR.config(_text_ctx(a)[0]).get("enable"):      # opt-in: the whole board laid, not only judged
         from fluxplace import loop as LO, looppieces as LP
-        cmd = LP.command if LO.config(_text_ctx(a)[0]).get("enable") else AR.command      # [flow.loop]: and repaired until every check passes
-        raise SystemExit(cmd(a.board, a.out, _text_ctx(a)[0], **({"spec": _text_ctx(a)[1]} if cmd is LP.command else {})))
+        import json
+        from fluxplace import layerplan as LY, questions as QS
+        cons, spec = _text_ctx(a)
+        given = QS.parse_answers(a.answer)
+        cons = LY.before_route(a.board, cons, spec, given)
+        if LO.config(cons).get("enable"):                                             # [flow.loop]: and repaired until every check passes
+            raise SystemExit(LP.command(a.board, a.out, cons, spec=spec))
+        code = AR.command(a.board, a.out, cons)
+        if code and os.path.exists(os.path.splitext(a.out)[0] + ".route.json"):
+            with open(os.path.splitext(a.out)[0] + ".route.json") as f:
+                code = LY.after_route(a.board, cons, json.load(f)["engine"], spec, given, a.assume_defaults) or code
+        raise SystemExit(code)
     board, parts, nets, IO = _load(a.board)
     cg = G.build(parts, nets, a.big_fanout)
     pos = {r: (parts[r]["x"], parts[r]["y"]) for r in parts}
@@ -3672,6 +3682,8 @@ def build_parser():
     pr.add_argument("--guides", action="store_true",
                     help="draw the corridors on Eco1.User and save the board")
     _add_gate_args(pr)
+    from fluxplace import questions as QS
+    QS.add_args(pr, json_flag=False)
     pr.set_defaults(fn=cmd_route)
 
     pfx = sub.add_parser("flex-board", help="draw a flex board from [flexboard] in the constraints: outline with tails, stiffeners, bend areas, "
