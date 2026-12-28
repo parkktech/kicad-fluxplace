@@ -421,8 +421,9 @@ impl Eng {
     }
     /// mm across the ends of the unit
     fn span(&self, u: &Unit) -> f32 { let b = u.terms.iter().filter_map(|t| t.first()).fold([usize::MAX, usize::MAX, 0, 0], |b, &q| { let k = q as usize % self.n; let (x, y) = (k % self.nx, k / self.nx); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] }); if b[0] > b[2] { 0. } else { (b[2] - b[0] + b[3] - b[1]) as f32 * self.p } }
-    /// Connections of the unit that are not made
-    fn missing(&self, u: &Unit) -> usize { if u.sealed == 0 { 0 } else { (u.terms.len() - 1).saturating_sub(u.paths.len()).max(1) } }
+    /// Connections of the unit that are not made. The branches cannot be counted for it: what hung on a branch that was taken out is
+    /// still there and joins nothing any more
+    fn missing(&self, u: &Unit) -> usize { if u.sealed == 0 { 0 } else if u.plane { (u.terms.len() - 1).saturating_sub(u.paths.len()).max(1) } else { (split(&u.terms, &u.paths) - 1).max(1) } }
     /// Connects all terminals of the unit; None = no way at all. A net with a limit of vias that came out with more is searched again
     /// with dear vias, then without any: it is laid within its limit or not at all.
     fn route(&self, t: &mut Thr, u: &Unit) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
@@ -1290,13 +1291,13 @@ impl Eng {
         t.met = false; let Some(g) = take(first) else { t.met = true; return false }; let was = Unit::clone(&g); self.keep(&was, t.who, true); let mut held = vec![(first, g, was, 0u8)];
         let mut todo = std::collections::VecDeque::from([0usize]); let mut steps = 0; let mut fine = true;
         while let Some(h) = todo.pop_front() { steps += 1; let before: usize = held.iter().map(|x| self.missing(&x.2)).sum();
-            let (_, u, was, tries) = &mut held[h]; let held_paths = was.paths.len(); *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= chain && *tries < 3; t.short = false;
+            let (_, u, was, tries) = &mut held[h]; let lacked = self.missing(was); *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= chain && *tries < 3; t.short = false;
             let good = if u.plane { vec![] } else { self.sound(u) }; self.count(u, false); clear(u);
             let (kept, rest) = if good.is_empty() { (good, Unit::clone(u)) } else { self.rest(u, good) };
             let ways = |r: Option<(Vec<Vec<u32>>, Vec<u32>, f32, usize)>| r.map(|(p, v, l, out)| { let (p, v) = self.with(kept.clone(), (p, v)); (p, v, l, out) });
             // a net that has many pins open is helped by one of them: all at once they push so many others that nothing of it is kept. And a
             // net that was moved needs no more pins joined than it had
-            let had = held_paths + (h == 0) as usize; let due = had.saturating_sub(kept.len()); let spare = if u.plane { 0 } else { (rest.terms.len().max(1) - 1).saturating_sub(due) };
+            let ends = rest.terms.len().max(1) - 1; let spare = if u.plane { 0 } else { lacked.saturating_sub((h == 0) as usize).min(ends) }; let due = ends - spare;
             // free ground first; the net it is all about has none, or lift() had found it
             let mut r = None; if h > 0 || *tries > 1 { t.hard = true; r = ways(self.most(t, &rest)); t.hard = false }
             if pushes && !t.late && r.as_ref().map_or(true, |x| x.3 > spare) { // one pin without a way must not keep the others apart: as many as can be are joined
@@ -1622,7 +1623,7 @@ const LET: f32 = 3.;
 /// push the others apart again.
 fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32, bool) {
     if q.traces.is_empty() { return (0., false) } let mut parts: Vec<(usize, Vec<Vec<u32>>)> = vec![];
-    let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64); let (mut laid, mut led, mut all) = (0, 0, 0);
+    let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64); let (mut laid, mut led, mut all) = (0, 0, 0); let mut why = [0usize; 5];
     let cell = |p: P2| (((p[0] - e.o[0]) / e.p).round() as i64, ((p[1] - e.o[1]) / e.p).round() as i64);
     let mut of: HashMap<usize, Vec<&Trace>> = HashMap::new(); for t in &q.traces { of.entry(t.net).or_default().push(t) }
     for (i, u) in us.iter_mut().enumerate().filter(|(_, u)| !u.plane && !u.fixed && !u.stay) { all += 1; let nr = i;
@@ -1689,16 +1690,26 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32,
             for j in pad.get(&m).copied().into_iter().chain(rows_at[&m].iter().map(|&j| np + j)) { let (a, b) = (root(&mut up, np + i), root(&mut up, j)); up[a] = b }
         } }
         let one = (1..up.len()).all(|i| root(&mut up, i) == root(&mut up, 0));
-        if on && legal && !narrow { parts.push((nr, branches(&u.terms, &paths))) }
+        if on && !narrow { // the ways that lie on free ground, the others are laid anew
+            let ok = |p: &&Vec<u32>| p.iter().all(|&m| free(e.st[c][m as usize]) && (u.lay == 0 || u.lay >> (m as usize / n) & 1 == 1)) && e.changes(p).iter().all(|&k| free(e.sv[vk][k as usize]));
+            if u.cap.map_or(true, |cap| vias.len() <= cap) { parts.push((nr, branches(&u.terms, &paths.iter().filter(ok).cloned().collect::<Vec<_>>()))) } }
         if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; u.plan = true; laid += 1 }
-        else { u.pull = lead; u.warm = 2; led += 1 }
+        else { for (k, no) in [!whole, whole && !legal, !one, ring, narrow].into_iter().enumerate() { why[k] += no as usize } u.pull = lead; u.warm = 2; led += 1 }
     }
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
     println!("planned {} nets: {laid} laid as planned, {led} lead the first search, {} not used", nets.len(), nets.len() - laid - led);
-    let share = laid as f32 / all.max(1) as f32; if !on || share <= 0.5 { return (share, false) }
+    if led > 0 { println!("planned, but not laid: {} with a way that is none on this grid, {} not free, {} not in one piece, {} with a loop, {} narrower than asked for", why[0], why[1], why[2], why[3], why[4]) }
+    let share = laid as f32 / all.max(1) as f32; let many = us.iter().filter(|u| !u.plane && !u.fixed && !u.stay && u.terms.len() > 1).count(); if !on || laid <= led || (laid + led) * 2 <= many { return (share, false) }
     for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { u.warm = 0; u.plan = false; u.pull.clear(); u.paths.clear(); u.vias.clear(); u.sealed = if u.terms.len() > 1 { 1 } else { 0 } }
     for (i, v) in parts { let u = &mut us[i]; u.vias = v.iter().flat_map(|p| e.changes(p)).collect(); u.vias.sort(); u.vias.dedup(); u.sealed = (v.len() + 1 < u.terms.len()) as _; u.paths = v }
     println!("the earlier board goes on: {} connections open in it, the search is left out", us.iter().filter(|u| !u.plane && !u.fixed && !u.stay).map(|u| e.missing(u)).sum::<usize>()); (share, true)
+}
+/// how many pieces the pads of a net are in with these ways
+fn split(terms: &[Vec<u32>], paths: &[Vec<u32>]) -> usize {
+    let mut up: Vec<usize> = (0..terms.len() + paths.len()).collect(); let mut at: HashMap<u32, usize> = HashMap::new();
+    fn top(up: &mut [usize], mut i: usize) -> usize { while up[i] != i { up[i] = up[up[i]]; i = up[i] } i }
+    for (i, v) in terms.iter().chain(paths).enumerate() { for &m in v { if let Some(&j) = at.get(&m) { let (a, b) = (top(&mut up, i), top(&mut up, j)); up[a.max(b)] = a.min(b) } else { at.insert(m, i); } } }
+    let mut v: Vec<usize> = (0..terms.len()).map(|i| top(&mut up, i)).collect(); v.sort(); v.dedup(); v.len().max(1)
 }
 /// Laid ways as one path for each pad that joins the others, which is how the search lays them and how open connections are counted:
 /// from the pads joined so far along the ways to the nearest pad that is not

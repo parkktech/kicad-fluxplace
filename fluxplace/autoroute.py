@@ -711,7 +711,7 @@ def _in_the_way(b, vias, laid):
 
 def ways(board):
     """The tracks and vias of a routed board as planned ways (`traces` of export): one per track, and one per via through the layers
-    on which its net has a track end there."""
+    on which its net has a track end or a pad there (a via in a pad has no track on the pad's own layer)."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
     mm, at, rows, holes = pcbnew.ToMM, collections.defaultdict(set), [], []
@@ -725,7 +725,13 @@ def ways(board):
             for e in ends:
                 at[(n, *e)].add(la)
             rows.append((n, mm(t.GetWidth()), [(la, mm(x), mm(y)) for x, y in ends]))
+    pads, stack = collections.defaultdict(list), list(b.GetEnabledLayers().CuStack())
+    for p in b.GetPads():
+        pads[str(p.GetNetname())].append(p)
     for n, x, y, w in holes:
+        for p in pads[n]:
+            if p.GetBoundingBox().Contains(pcbnew.VECTOR2I(x, y)) and p.HitTest(pcbnew.VECTOR2I(x, y)):
+                at[(n, x, y)] |= {str(b.GetStandardLayerName(k)) for k in stack if p.IsOnLayer(k)}
         las = sorted(at.get((n, x, y), ()), key=order.get)
         if len(las) > 1:
             rows.append((n, 0.0, [(la, mm(x), mm(y)) for la in las]))

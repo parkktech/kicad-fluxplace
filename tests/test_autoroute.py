@@ -1767,6 +1767,23 @@ def test_planned_traces_of_a_board_are_the_start_of_its_laying(tmp_path):
     assert min(ys) == pytest.approx(4, abs=0.06) and violations(out) == ({}, 0)
 
 
+@needs_cli
+def test_a_via_in_a_pad_of_an_earlier_result_leads_to_its_pad(tmp_path):
+    """The pad's own layer has no track at such a via: the via was left out, and with it the net was no longer joined."""
+    import pcbnew
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, "A", w=0.8, h=0.8)]) for ref, x in (("R1", 5), ("R2", 25)))
+    b = pcbnew.LoadBoard(rules(make(tmp_path, body, (30, 20), layers=2)))
+    net, at = b.FindNet("A"), [pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(10)) for x in (5, 25)]
+    t = pcbnew.PCB_TRACK(b)
+    t.SetStart(at[0]), t.SetEnd(at[1]), t.SetWidth(pcbnew.FromMM(0.2)), t.SetLayer(pcbnew.B_Cu), t.SetNet(net), b.Add(t)
+    for p in at:
+        v = pcbnew.PCB_VIA(b)
+        v.SetPosition(p), v.SetDrill(pcbnew.FromMM(0.2)), v.SetWidth(pcbnew.FromMM(0.45)), v.SetNet(net), b.Add(v)
+    out = str(tmp_path / "first.kicad_pcb")
+    b.Save(out)
+    assert sorted(len({la for la, _, _ in w}) for _, _, w in AR.ways(out)) == [1, 2, 2], AR.ways(out)
+
+
 @needs_rust
 @needs_cli
 def test_the_rules_file_starts_from_an_earlier_result_and_limits_the_rounds(tmp_path):
