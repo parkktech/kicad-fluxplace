@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `fluxplace stretch BOARD --grow L,R,T,B`: grows the board by a little and shares the new room out between all parts instead of leaving it as a strip at
+  the edge.  What a second board fits on keeps its place, edge connectors ride with the edge, no rule that held before is broken.
 - Router: tracks that only pass by keep off the outer layers when there are signal layers inside, so the pins are not shut in between them; the pushing
   search starts at the pin that is shut in. Three small boards crowded on both sides: 24, 48 and 41 connections open before, 2, 0 and 5 now.
 - Router: the pieces of a supply are joined by tracks, a net with one walled-in pin is joined as far as it can be, and every board keeps nearly half of
