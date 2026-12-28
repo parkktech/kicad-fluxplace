@@ -47,11 +47,12 @@ def test_a_part_that_serves_the_pin_stays_within_its_limit(tmp_path):
     """The rule of the constraints wins over the via."""
     body = grid_part("U1", 15, 15) + far_ends() + under("Q1", 15, 15)
     b = G.board(tmp_path, body.replace('"X1"', '"N3_3"'))
-    cons = {"intent": {"near": [{"part": "Q1", "to": "U1", "max_mm": 1.5}]}}
+    cons = {"intent": {"near": [{"refs": ["Q1"], "to": "U1", "max_mm": 1.5}]}}
     out = str(tmp_path / "o.kicad_pcb")
-    V.run(b, cons, None, out, via=0.45, clearance=0.13, **Q)
+    r = V.run(b, cons, None, out, via=0.45, clearance=0.13, **Q)
     B = RD.load(out)["parts"]
     from fluxplace import intent as IT
+    assert not r["back"] and r["moves"] and r["after"] < r["before"]        # asked before the move, so it takes a step the rule allows
     assert all(x["met"] is not False for x in IT.check(RD.load(out), cons, None, only_kinds=("near",)))
     assert B["Q1"]["pos"] != pytest.approx((60, 60))
 

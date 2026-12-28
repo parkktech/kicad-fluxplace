@@ -139,6 +139,29 @@ def _spread(P, nets, of):
     return t
 
 
+def _ties(B, cons):
+    """{part: [(limit, [(part, part, pairs of pads the distance is measured between)])]}: the `near` rules, measured as intent.link does."""
+    from . import intent as IT
+    out, P = collections.defaultdict(list), B["parts"]
+    if not IT.enabled(cons):
+        return out
+    nets = IT._signal_nets(B)
+
+    def pairs(a, b):
+        pa, pb = P[a]["pads"], P[b]["pads"]
+        shared = {q["net"] for q in pa if q["net"] in nets} & {q["net"] for q in pb if q["net"] in nets}
+        return [(i, k) for i, p in enumerate(pa) for k, q in enumerate(pb)
+                if not (p.get("np") or q.get("np")) and (not shared or p["net"] == q["net"] and p["net"] in shared)]
+
+    for n in IT.items(B, cons)["near"]:
+        for ch in [n["chain"]] if n.get("chain") else [[r, n["to"]] for r in n["refs"] if r != n["to"]]:
+            links = [(a, b, pairs(a, b)) for a, b in zip(ch, ch[1:])]
+            if all(x[2] for x in links):
+                for r in set(ch):
+                    out[r].append((n["max"], links))
+    return out
+
+
 def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
     from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
@@ -159,6 +182,8 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     serves = collections.defaultdict(list)
     for ic, x in owned:
         serves[x["ref"]].append((ic, x))
+        serves[ic].append((ic, x))
+    ties = _ties(B, cons)
     area = lambda r: (P[r]["court"][2] - P[r]["court"][0]) * (P[r]["court"][3] - P[r]["court"][1])
     movable = {r for r, p in P.items() if not p.get("locked") and r not in rigid and r not in L.edge and not EP.is_mech(r) and not r.startswith("J")
                and area(r) <= float(cfg.get("big_mm2", BIG)) and len(p["pads"]) <= MANY and not any(q["tht"] or q.get("np") for q in p["pads"])
@@ -183,14 +208,18 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
             L.refresh(r)
         room._stamp(r, 1)
 
-    def support(r, pads):
-        t = 0.0
+    def beyond(r, pads):
+        """How far each distance rule that names `r` is past its limit with `r` standing on `pads`."""
+        of_ = lambda x: pads if x == r else P[x]["pads"]
+        out = []
         for ic, x in serves.get(r, ()):
-            a = next(q for q in pads if q["num"] == x["via"])
-            z = next(q for q in P[ic]["pads"] if q["num"] == x["pad"])
+            a = next(q for q in of_(x["ref"]) if q["num"] == x["via"])
+            z = next(q for q in of_(ic) if q["num"] == x["pad"])
             d = max(CL.support_dist(x, a, z, CL.HALO_MM if CL._pitch(P[ic]) <= 0.5 else 0.0), math.hypot(a["x"] - z["x"], a["y"] - z["y"]) if x["how"] == "near" else 0.0)
-            t = max(t, d - x["limit"])
-        return max(t, 0.0)
+            out.append(max(d - x["limit"], 0.0))
+        for limit, links in ties.get(r, ()):
+            out.append(max(sum(min(math.hypot(of_(a)[i]["x"] - of_(b)[k]["x"], of_(a)[i]["y"] - of_(b)[k]["y"]) for i, k in ps) for a, b, ps in links) - limit, 0.0))
+        return out
 
     held = set()
     for turn in range(1, rounds + 1):
@@ -209,7 +238,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
         for r, _b in sorted(blame.items(), key=lambda x: (-x[1], x[0])):
             p, at = P[r], pose(r)
             nets = sorted({q["net"] for q in p["pads"]} & signal)
-            long0, bad0, sup0 = _spread(P, nets, of), set(L.part_issues(r)), support(r, p["pads"])
+            long0, bad0, far0 = _spread(P, nets, of), set(L.part_issues(r)), beyond(r, p["pads"])
             here, now = room.pins(p["pads"]), {}
 
             def before(x):
@@ -221,7 +250,7 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
 
             def worth(to):
                 pads, court = GM.moved(p, *to)
-                if set(L.part_issues(r, court, pads)) - bad0 or support(r, pads) > sup0 + 1e-6:
+                if any(d > e + 1e-6 for d, e in zip(beyond(r, pads), far0)) or set(L.part_issues(r, court, pads)) - bad0:
                     return None
                 pins = here | room.pins(pads)
                 a = sum(before(x) for x in pins)
