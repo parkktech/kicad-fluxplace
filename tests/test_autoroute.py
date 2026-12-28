@@ -2233,7 +2233,7 @@ def test_tracks_keep_off_the_copper_ring_of_a_hole_that_is_not_plated(tmp_path):
     assert r["status"] == "ran" and violations(out) == ({}, 0)
 
 
-def engine(board, tmp_path, c, *opts):
+def inner(board, tmp_path, c, *opts):
     """The engine alone with its inner settings, those a large board gets by its size: (the lines it says, the tracks and vias it lays)."""
     txt, sol = str(tmp_path / "x.txt"), str(tmp_path / "x.sol")
     r = AR.export(board, txt, c)
@@ -2246,7 +2246,7 @@ def engine(board, tmp_path, c, *opts):
 def test_nets_searched_in_the_corridors_of_a_plan_are_all_joined(tmp_path):
     """A large board is planned on coarse squares first and every net searches in its corridor: nothing may be lost by it."""
     b = supplies(tmp_path)
-    said, _ = engine(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1")
+    said, _ = inner(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1")
     assert re.search(r"search corridors: [1-9]\d* nets", said), said
     assert re.search(r"conflicts 0 sealed 0 ", said), said
 
@@ -2257,7 +2257,7 @@ def test_a_pin_walled_in_by_fixed_copper_is_left_out_of_the_search_and_stays_an_
     ring = "".join(f'(segment (start {x0} {y0}) (end {x1} {y1}) (width 0.3) (locked yes) (layer "{n}") (net "W"))\n' for n in ("F.Cu", "B.Cu")
                    for x0, y0, x1, y1 in ((1, 3, 5, 3), (5, 3, 5, 7), (5, 7, 1, 7), (1, 7, 1, 3)))
     b = make(tmp_path, PG.two("R1", 3, 5, "A", "B") + PG.two("R2", 10, 3, "A", "C") + PG.two("R3", 10, 8, "A", "D") + ring, (14, 10), layers=2)
-    said, _ = engine(b, tmp_path, cons(), "walled=1")
+    said, _ = inner(b, tmp_path, cons(), "walled=1")
     assert "left out of the search: 1 pins" in said, said
     assert re.search(r"conflicts 0 sealed 1 .*open 1 ", said), said
 
@@ -2266,7 +2266,45 @@ def test_a_pin_walled_in_by_fixed_copper_is_left_out_of_the_search_and_stays_an_
 def test_every_pin_that_has_to_change_layer_keeps_a_via_place(tmp_path):
     """The places are held while the others are laid and given back in the end: the same board is joined as completely with them."""
     b = supplies(tmp_path)
-    said, _ = engine(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1", "places=1")
+    said, _ = inner(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1", "places=1")
     m = re.search(r"via places kept for (\d+) pins, (\d+) have none", said)
     assert m and int(m[1]) > 10 * int(m[2]), said
     assert re.search(r"conflicts 0 sealed 0 ", said), said
+
+
+@needs_rust
+def test_a_shut_in_pin_keeps_the_place_in_its_own_pad_where_holes_are_filled(tmp_path):
+    """The pad itself was never taken for a place, as it is not free ground: the pins that need it most kept none."""
+    def box(ref, x):
+        return [f"PAD {ref} {i} W 1 0 0 {a} {b} {rect(a, b, c, d)}" for i, (a, b, c, d) in enumerate(((x, 9.05, 2.4, 0.5), (x, 10.95, 2.4, 0.5), (x - 0.95, 10, 0.5, 2.4), (x + 0.95, 10, 0.5, 2.4)), 1)]
+    kept = {}
+    for more in ((), ("INPAD",)):
+        t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", *more, "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}", "NET A S 0.2 0.13 0 - 0", "NET W P 0.2 0.13 0 - 0"]
+        t += [f"PAD {r} 1 A 1 0 0 {x} 10 {rect(x, 10, 1, 1)}" for r, x in (("R1", 8), ("R2", 22))]
+        (tmp_path / "p.txt").write_text("\n".join(t + box("F1", 8) + box("F2", 22)) + "\n")
+        said = subprocess.run([AR.binary(), str(tmp_path / "p.txt"), str(tmp_path / "p.sol"), "threads=1", "secs=20", "places=1"], capture_output=True, text=True, check=True).stdout
+        kept[more] = tuple(map(int, re.search(r"via places kept for (\d+) pins, (\d+) have none", said).groups()))
+    assert kept[()][1] - kept[("INPAD",)][1] == 2 == kept[("INPAD",)][0] - kept[()][0], kept
+
+
+@needs_rust
+def test_the_last_searches_of_a_round_are_called_off_and_no_net_is_lost_by_it(tmp_path):
+    """One long search let all other threads wait for minutes. The slow ones go first, and the last are called off: their nets keep the way
+    they had and are searched again in the next round."""
+    rng, rows = random.Random(3), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(60, 60, 120, 120)}", "NET W P 0.2 0.13 0 - 0", "NET L S 0.13 0.13 0 - 0"]
+    rows += [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(80)]
+    for s, x in enumerate((4, 9)):
+        for j, i in enumerate(rng.sample(range(80), 80)):
+            rows.append(f"PAD U{s} {j} N{i} 1 0 0 {x + j % 2} {5 + j * 0.5:.3f} {rect(x + j % 2, 5 + j * 0.5, 0.6, 0.25)}")
+    # the net whose other pin is boxed in looks for a way over the whole board, round after round
+    rows += [f"PAD {r} 1 L 1 0 0 {x} 100 {rect(x, 100, 0.3, 0.3)}" for r, x in (("R1", 20), ("R2", 100))]
+    rows += [f"PAD F1 {i} W 1 0 0 {a} {b} {rect(a, b, c, d)}" for i, (a, b, c, d) in enumerate(((100, 99.4, 1.7, 0.5), (100, 100.6, 1.7, 0.5), (99.4, 100, 0.5, 1.7), (100.6, 100, 0.5, 1.7)))]
+    (tmp_path / "s.txt").write_text("\n".join(rows) + "\n")
+    end = {}
+    for slug in (0, 5):
+        said = subprocess.run([AR.binary(), str(tmp_path / "s.txt"), str(tmp_path / "s.sol"), "threads=4", "secs=15", f"slug={slug}", "walled=0"], capture_output=True, text=True, check=True).stdout
+        off = [int(n) for n in re.findall(r"slow searches, (\d+) called off so far", said)]
+        assert bool(off and off[-1]) == (slug > 0), said
+        end[slug] = tuple(map(int, re.search(r"result conflicts (\d+) .*rule_errors (\d+) open (\d+) ", said).groups()))
+    assert end[0][:2] == end[5][:2] == (0, 0) and end[5][2] <= end[0][2] + 1, end
+

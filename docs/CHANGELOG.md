@@ -16,6 +16,10 @@
   of that size.
 - `fluxplace stretch`: a capacitor keeps the limit to the pin it serves as the check of the clusters takes it.
 - Fanout: the second try for a pin that is shut in keeps the edge clearance the project asks for; it knew 0.3 mm only.
+- Router: on a large board every pin that has to change layer keeps a via place while the others are laid, its own pad included where holes are filled
+  and capped; pins move on to their next place for one that would have none. The same board 2144 open, 2310 before (without the pins' own pads).
+- Router: one or two long searches held up all other threads at the end of each round, of the lift and of each repair turn. The slow ones go first and
+  the last are called off; the log names the nets that took longest.
 
 ## 0.37.1 - 2026-12-28
 
