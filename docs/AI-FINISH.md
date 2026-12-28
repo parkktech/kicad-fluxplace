@@ -5,6 +5,8 @@ look at the local geometry, decide a path (moving a neighbour if needed), lay it
 The commands are small and deterministic; the decisions are yours. Floors (track, clearance, via, hole, edge) come from the
 board's rules raised by `--constraints` ([route], [fab] profile) and are never crossed. Locked copper changes only through explicit guarded commands.
 
+Hundreds of connections open on a large board: first the loop in [ROUTE-WITH-AI.md](ROUTE-WITH-AI.md).
+
 Measurement is `kicad-cli pcb drc --refill-zones` with the `.kicad_pro` beside the board. Work on copies only.
 
 ## The last step of the flow

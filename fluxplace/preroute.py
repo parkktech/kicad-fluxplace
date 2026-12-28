@@ -18,6 +18,7 @@ exactly like review findings (same matcher).
   CONGESTION           FAIL  coarse global route: demand > capacity (2 mm cells)
   COPPER_AT_EDGE       FAIL  a track or via already laid is nearer to the board edge than the project's rule
   PAD_AT_EDGE          WARN  a pad is nearer to the board edge than the project's rule (a pad on the edge itself belongs to an edge connector)
+  VIA_PLACE_MISSING    WARN  pins of a placement without copper that no via fits beside: no router brings them to an inner layer (`via-room`)
   COPPER_IN_MASK_WINDOW FAIL a track or via already laid lies in a solder-mask window of another net (both follow the project's severities)
   RATSNEST_CROSSINGS   WARN  crossings between MST edges of different signal nets
   PLACE_ESCAPE_UNRESERVED FAIL  a power pin / a passive crowded by a controlled pair cannot own a via site + lane (escres.py)
@@ -41,7 +42,7 @@ exactly like review findings (same matcher).
 import json
 import math
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from . import anchors as AN
 from . import clusters as CL
@@ -55,7 +56,7 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
-         "COLLISION", "COPPER_AT_EDGE", "PAD_AT_EDGE", "COPPER_IN_MASK_WINDOW"]
+         "COLLISION", "COPPER_AT_EDGE", "PAD_AT_EDGE", "VIA_PLACE_MISSING", "COPPER_IN_MASK_WINDOW"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -647,6 +648,20 @@ def laid_copper(B):
     return out
 
 
+def via_places(B, cons):
+    """Counted before the first track: afterwards the same pins look like jams of the router, and hours go into them."""
+    if B["vias"] or B["segs"] or len(B.get("copper") or ()) < 3:
+        return []
+    from . import viaroom as VR
+    need, shut = VR.shut_pins(B, cons)
+    if not shut:
+        return []
+    by = Counter(r for r, _ in shut)
+    worst_ = ", ".join(f"{r} {n}" for r, n in sorted(by.items(), key=lambda x: (-x[1], x[0]))[:6])
+    return [_f(WARN, "VIA_PLACE_MISSING", f"{len(shut)} of {need} pins have no place for a via beside them, most at {worst_}: run `via-room` before "
+               "the fanout, no router can open them", value=len(shut), limit=0)]
+
+
 def surface_pins(board):
     """-> (pins, routed). The SURFACE_ONLY pins a fan-out left for the router, as [{ref, pin, net}]. Read from `<board>.surface.json`
     (written by the route stage next to the routed board: routed=True) when present, else from the fan-out sidecar
@@ -740,6 +755,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     f += LGL.findings(B, cons)
     if collide:
         f += LGL.collisions(B, cons)
+        f += via_places(B, cons)
     plan_v = None
     if plan:
         from . import planroute as PL

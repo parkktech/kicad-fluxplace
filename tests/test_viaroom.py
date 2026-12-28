@@ -105,3 +105,19 @@ def test_what_the_check_before_the_route_newly_refuses_goes_back(tmp_path, monke
     b = G.board(tmp_path, grid_part("U1", 15, 15) + far_ends() + under("Q1", 15, 15))
     r = V.run(b, {}, None, str(tmp_path / "o.kicad_pcb"), via=0.45, clearance=0.13, **Q)
     assert r["back"] == ["Q1"] and not r["moves"]
+
+
+def test_the_check_before_the_route_names_pins_without_a_via_place(tmp_path):
+    """Found only after ten routes: small parts behind a grid had taken the via places. Asked by the gates, on a placement without copper."""
+    from fluxplace import preroute as PR
+    cons = {"fab": {"min_via_dia_mm": 0.45}, "route": {"min_clearance_mm": 0.13}}
+    body = grid_part("U1", 15, 15) + far_ends() + G.fp("TP99", 70, 40, [G.pad("1", 0, 0, "X1")], court=(-0.6, -0.6, 0.6, 0.6))
+    code = lambda B, **k: [f for f in PR.run(B, cons, **k)[0] if f["code"] == "VIA_PLACE_MISSING"]       # noqa: E731
+    assert not code(RD.load(G.board(tmp_path, body, name="free.kicad_pcb")), collide=True)
+    path = G.board(tmp_path, body + under("Q1", 15, 15), name="b.kicad_pcb")
+    B = RD.load(path)
+    got = code(B, collide=True)
+    assert [(f["level"], f["value"]) for f in got] == [("WARN", len(shut(path)))] and "most at U1 " in got[0]["msg"] and "via-room" in got[0]["msg"]
+    assert not code(B)                                           # the score of an optimiser does not pay for it
+    B["segs"] = [{"net": "X1", "a": (1, 1), "b": (2, 1), "w": 0.2, "layer": "F.Cu"}]
+    assert not code(B, collide=True)                             # with copper laid the pads alone no longer tell

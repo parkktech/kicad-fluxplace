@@ -29,7 +29,7 @@ Start: `fluxplace versions start-context`. Never script placement, copper or che
 | IC supports | `clusters BOARD` | `--apply --out OUT` |
 | place | `place --board B --strategy routable --out O` | `--objective plan` |
 | why not routed | `route-diagnose BOARD` | `--log --nets a,b --constraints --spec` |
-| last open nets | `open-nets window probe lay shove session` | `docs/AI-FINISH.md` |
+| open nets | `open-nets window probe lay shove session` | AI-FINISH, ROUTE-WITH-AI |
 | wait for a router | `route-wait STATUS`, `route-status` | `--timeout S` |
 | review | `--no-sourcing review --board B` | `--spec --waive` |
 | tuning | `tune --board B --out O` | `--constraints` |

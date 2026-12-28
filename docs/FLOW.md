@@ -21,6 +21,7 @@ After it, always: the **AI finish**. The run names `<board>.ai-finish.md`; an ag
 over all the routing ([AI-FINISH.md](AI-FINISH.md)).
 With `[placement.wl] enabled = true` the floorplan (and `place --strategy routable`) ends with `wl-refine`: shorter wires where fan-out, plan-route and intent stay
 at least as good as before ([commands/wl-refine.md](commands/wl-refine.md)).
+A dense board that the router does not finish in one go: [ROUTE-WITH-AI.md](ROUTE-WITH-AI.md), from the stackup on.
 What it does not prove: that the channels between the end points are wide enough (that is `plan-route`'s job, and routing's).
 A fan-out that passes in isolation can still fail at the site: the floorplan therefore claims each module's escape copper and
 re-runs the whole-board fan-out after every search.

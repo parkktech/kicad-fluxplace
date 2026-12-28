@@ -226,6 +226,24 @@ def _beside(P, what, moved, mm=3.0):
     return {min(near)[1]} if near and min(near)[0] <= mm else set()
 
 
+def via_rules(B, cons, via=None, clearance=None):
+    """(diameter, clearance) of the smallest via the constraints allow, mm."""
+    cfg, fab, rt = ((cons or {}).get(k) or {} for k in ("via_room", "fab", "route"))
+    return via or cfg.get("via_mm") or fab.get("min_via_dia_mm") or 0.45, clearance or rt.get("min_clearance_mm") or B.get("clearance") or 0.13
+
+
+def _room(B, cons, via, clr):
+    from . import legality as LGL
+    return Room(B, cons, via, clr, LGL.copper_edge_mm(B, cons), bool(((cons or {}).get("route") or {}).get("via_in_pad")))
+
+
+def shut_pins(B, cons):
+    """(pins that need a way out, [(ref, pin)] of those without a place for a via): the count of `via-room` without moving anything."""
+    room = _room(B, cons, *via_rules(B, cons))
+    n = {(r, q["num"]): room.places(r, k) for r, p in B["parts"].items() for k, q in enumerate(p["pads"])}
+    return sum(v is not None for v in n.values()), sorted(x for x, v in n.items() if v == 0)
+
+
 def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
     from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
@@ -234,11 +252,9 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
         raise SystemExit("via-room: the board has tracks or vias; run it on the placement, before the fanout")
     B = RD.load(board)
     P, cfg = B["parts"], (cons or {}).get("via_room") or {}
-    fab, rt = (cons or {}).get("fab") or {}, (cons or {}).get("route") or {}
-    via = via or cfg.get("via_mm") or fab.get("min_via_dia_mm") or 0.45
-    clr = clearance or rt.get("min_clearance_mm") or B.get("clearance") or 0.13
+    via, clr = via_rules(B, cons, via, clearance)
     L = LGL.Legal(B, cons)
-    room = Room(B, cons, via, clr, LGL.copper_edge_mm(B, cons), bool(rt.get("via_in_pad")))
+    room = _room(B, cons, via, clr)
     rigid = set()
     if IT.enabled(cons):
         rigid = {x for g in IT.items(B, cons)["group"] if g["rigid"] for x in g["refs"]}
