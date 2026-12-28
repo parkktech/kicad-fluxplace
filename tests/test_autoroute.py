@@ -1522,7 +1522,7 @@ def planned(tmp_path, monkeypatch, plan):
 @needs_cli
 def test_planned_supply_copper_is_fixed_copper_on_the_planes_too(tmp_path, monkeypatch):
     """`[flow.autoroute] supplies`: the planned areas and vias are on the board, and the area of another supply ends at them. A via
-    in the place the plan left open would stand on no copper of its net: the part beside it is joined outside the planned area."""
+    in the place the plan left open would stand on no copper of its net: the part beside it is joined outside the planned area, or by a track on a layer inside."""
     r, out, _ = planned(tmp_path, monkeypatch, Planned())
     assert r["status"] == "ran" and r["supplies"] == {"VP": "met"} and r["supply_fail"] == [], r
     assert violations(out) == ({}, 0)
@@ -1535,7 +1535,9 @@ def test_planned_supply_copper_is_fixed_copper_on_the_planes_too(tmp_path, monke
               if t.GetClass() == "PCB_VIA" and t.GetNetname() == n] for n in ("VP", "VA")}
     assert sorted(round(x, 1) for x, _ in at["VP"]) == [6.0, 34.0]
     x0, y0, x1, y1 = Planned.BOX
-    assert at["VA"] and not [p for p in at["VA"] if x0 < p[0] < x1 and y0 < p[1] < y1], "a via of VA where its area cannot reach"
+    ends = {(round(pcbnew.ToMM(q.x), 2), round(pcbnew.ToMM(q.y), 2)) for t in b.GetTracks() if t.GetClass() == "PCB_TRACK" and t.GetNetname() == "VA"
+            and t.GetLayer() not in (pcbnew.F_Cu, pcbnew.B_Cu) for q in (t.GetStart(), t.GetEnd())}
+    assert at["VA"] and not [p for p in at["VA"] if x0 < p[0] < x1 and y0 < p[1] < y1 and (round(p[0], 2), round(p[1], 2)) not in ends], "a via of VA that no copper reaches"
 
 
 @needs_rust
@@ -1629,7 +1631,7 @@ def test_the_time_limit_holds_inside_a_round_too(tmp_path):
     text, log = dense(150, 44, 1)[0], []
     first = engine(tmp_path, text, seconds=0)[0]
     said = []
-    for more in (1.5, 1.4, 1.6, 1.3):                                       # a limit can also fall between two rounds
+    for more in (1.5, 1.4, 1.6, 1.3, 1.8, 2.2):                             # a limit can also fall between two rounds
         r = engine(tmp_path, text, seconds=more * first["time"], log=log.append)[0]
         assert first["rounds"] == 1 and r["stopped"] == 1 and r["tracks"] > 0
         said = said or [m for ln in log for m in [re.search(r"route \d+: the time limit fell inside this round, (\d+) of (\d+)", ln)] if m]

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Router: tracks that only pass by keep off the outer layers when there are signal layers inside, so the pins are not shut in between them; the pushing
+  search starts at the pin that is shut in. Three small boards crowded on both sides: 24, 48 and 41 connections open before, 2, 0 and 5 now.
+- Router: the pieces of a supply are joined by tracks, a net with one walled-in pin is joined as far as it can be, and every board keeps nearly half of
+  the time for the repair if the search does not get all nets untangled.
+
 ## 0.37.1 - 2026-12-28
 
 - The repair starts with many short tries and lets each further turn look four times as far: a few long searches used up the time of hundreds of nets.
