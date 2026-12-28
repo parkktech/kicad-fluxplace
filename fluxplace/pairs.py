@@ -2020,7 +2020,7 @@ def stage(c, n, board):
 
 
 def add_parser(sub):
-    p = sub.add_parser("pairs", help="lay the differential pairs by construction (coupled, locked) before routing; PAIRS report")
+    p = sub.add_parser("pairs", help="lay pairs; the differential pairs by construction (coupled, locked) before routing; PAIRS report")
     p.add_argument("board")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)

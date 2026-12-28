@@ -285,7 +285,7 @@ def attempt(txt, sol, at, r, ways, out, cfg=None, log=None):
 
 
 def add_parser(sub):
-    p = sub.add_parser("jam", help="the last conflicts of a route: see who is in the way, draw another way, let the engine lay it")
+    p = sub.add_parser("jam", help="a stuck route; its last conflicts: see who is in the way, draw another way, let the engine lay it")
     p.add_argument("action", choices=("show", "try"))
     p.add_argument("sol", help="OUT.best.sol of an unclean route (OUT.best.txt beside it)")
     p.add_argument("--input", help="the engine's input, when it is not beside the solution")

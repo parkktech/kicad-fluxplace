@@ -4271,7 +4271,7 @@ def build_parser():
     pfc.add_argument("--json", default=None)
     pfc.set_defaults(fn=cmd_floorplan_check)
 
-    pst = sub.add_parser("seat", help="put named parts at exact positions on a (routed) board; nothing else moves")
+    pst = sub.add_parser("seat", help="seat parts exactly; named parts at exact positions on a (routed) board, nothing else moves")
     pst.add_argument("--board", required=True)
     pst.add_argument("--at", action="append", required=True, metavar="REF=X,Y[,ANGLE]")
     pst.add_argument("--out", required=True)
@@ -4743,7 +4743,7 @@ def build_parser():
     ppg.set_defaults(fn=cmd_progress)
 
     from fluxplace import versions as VS
-    pvr = sub.add_parser("versions", help="board-version registry: which board is current, step/accept/reject/new")
+    pvr = sub.add_parser("versions", help="board versions; registry: which board is current, step/accept/reject/new")
     VS.add_subparsers(pvr)
     pvr.set_defaults(fn=cmd_versions)
 

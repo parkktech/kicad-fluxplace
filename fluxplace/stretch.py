@@ -327,7 +327,7 @@ def cmd_stretch(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("stretch", help="grow the board by a little and share the new room out between the parts (placement without copper)")
+    p = sub.add_parser("stretch", help="grow the board; a little, the new room shared out between the parts (placement without copper)")
     p.add_argument("board")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)

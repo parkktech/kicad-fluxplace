@@ -87,7 +87,7 @@ def cmd_join(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("join-gaps", help="close small same-net copper gaps (track end <-> track/pad/via) with a legal segment")
+    p = sub.add_parser("join-gaps", help="close copper gaps; small ones of one net (track end <-> track/pad/via) with a legal segment")
     p.add_argument("board")
     p.add_argument("--out", required=True)
     p.add_argument("--gap", type=float, default=GAP, help="largest gap to close, mm (default 0.3)")
