@@ -6,6 +6,7 @@
   ball grid.
   No part comes to stand in the way out of a fine-pitch pin.
 - `fluxplace move-part BOARD --part REF=X,Y[,ANGLE]`: one part, or a few that trade places, by hand; refused where a rule would newly break.
+- `fluxplace more-layers BOARD --copper N`: more copper layers for a placed board, names on the board keep their meaning.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
 - `[flow.autoroute] share_supply_vias = 2.0`: before the board is routed, small parts between a signal and a supply give up their own supply via and use
