@@ -246,10 +246,11 @@ def shut_pins(B, cons):
 
 def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log=lambda t: print(t, flush=True)):
     """Writes `out`; -> {"before", "after", "moves", "back"}."""
-    from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, routediag as RD, stretch as ST
+    from . import boardwrite as BW, clusters as CL, escapeplan as EP, geom as GM, intent as IT, legality as LGL, lockat as LA, routediag as RD, stretch as ST
     text = open(board, errors="surrogateescape").read()
     if re.search(r"^\s*\((segment|via|arc)\s", text, re.M):
         raise SystemExit("via-room: the board has tracks or vias; run it on the placement, before the fanout")
+    LA.carry(board, out)                             # its rules go with it: the checks below read them beside `out`
     B = RD.load(board)
     P, cfg = B["parts"], (cons or {}).get("via_room") or {}
     via, clr = via_rules(B, cons, via, clearance)
@@ -409,6 +410,22 @@ def run(board, cons, spec, out, rounds=3, far=FAR, via=None, clearance=None, log
     return {"via_mm": via, "clearance_mm": clr, "before": len(first), "after": len(last), "back": sorted(back),
             "moves": {r: {"from": [round(v, 3) for v in start[r]], "to": [round(v, 3) for v in m]} for r, m in sorted(moves.items())},
             "left": sorted(f"{r}.{P[r]['pads'][k]['num']}" for r, k in last)}
+
+
+def before_fanout(board, cons, spec, out, log=lambda t: None):
+    """The step the flow takes by itself between placement and fanout: `run` when pins are shut, kept only when fewer are shut after it.
+    -> (board to go on with, line or None). `[via_room] auto = false` switches it off."""
+    from . import routediag as RD
+    if ((cons or {}).get("via_room") or {}).get("auto", True) is False:
+        return board, None
+    B = RD.load(board)
+    if B["vias"] or B["segs"] or len(B.get("copper") or ()) < 3 or not shut_pins(B, cons)[1]:
+        return board, None
+    r = run(board, cons, spec, out, log=log)
+    with open(os.path.splitext(out)[0] + ".via-room.json", "w") as fh:
+        json.dump(r, fh, indent=1)
+    better = r["after"] < r["before"] and os.path.exists(out)
+    return out if better else board, f"room for vias: pins without a place for one {r['before']} -> {r['after']}, " + (f"{len(r['moves'])} parts moved" if better else "placement kept")
 
 
 def cmd_via_room(a):

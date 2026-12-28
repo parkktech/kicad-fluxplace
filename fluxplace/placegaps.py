@@ -18,13 +18,13 @@ import zlib
 from . import events as EV
 
 ORDER = ("ghost-open", "row-cin-side", "row-template", "row-pin-bypass", "row-away", "row-flight", "row-edge", "row-rail",
-         "row-other", "support-far", "support-starved", "net-bound", "net-budget", "side-illegal", "via-forbidden", "ghost-costly", "ghost-hot", "part-datasheet", "part-stock")
+         "row-other", "support-far", "support-starved", "net-bound", "net-budget", "side-illegal", "via-forbidden", "via-shut", "ghost-costly", "ghost-hot", "part-datasheet", "part-stock")
 CLASS_RANK = {"hs-pair": 0, "rf": 1, "power": 2, "pair": 3, "plain": 4}
 SCOPE = {"ready": ("part-datasheet", "part-stock"),
          "floorplan": tuple(k for k in ORDER if not k.startswith(("part-", "ghost-"))),
          "placetour": tuple(k for k in ORDER if not k.startswith("part-"))}
 TERMS = ("hs_open", "rf_open", "power_open", "illegal", "hard_rows", "hard_mag", "decap_far", "support_far", "far_mm", "budget_over", "budget_mm",
-         "open", "hot", "hot_occ", "vias", "detour")
+         "via_shut", "open", "hot", "hot_occ", "vias", "detour")
 R6_TERMS = ("hs_open", "rf_open", "power_open", "illegal", "hard_rows")        # never worse, whatever the target gap gained
 DIAG_RUNGS = {"feasible"}                     # diagnosis-only rungs: no candidate by design, no "no-candidate" entry
 TARGET_MUST_GAIN = ("row-cin-side:", "row-template:", "row-pin-bypass:")
@@ -370,6 +370,21 @@ def detect_via_forbidden(ctx):
     return out
 
 
+@detector("via-shut")
+def detect_via_shut(ctx):
+    """A pin with no place for a via beside it, both sides counted: one row per part, mag = number of such pins (`viaroom`). Only a
+    placement without copper on three copper layers or more is counted."""
+    from . import viaroom as VR
+    B = ctx.B()
+    if B.get("vias") or B.get("segs") or len(B.get("copper") or ()) < 3:
+        return []
+    by = {}
+    for ref, num in VR.shut_pins(B, ctx.get("cons"))[1]:
+        by.setdefault(ref, []).append(num)
+    return [gap("via-shut", ref, "plain", len(v), (ref,), sorted({q["net"] for q in B["parts"][ref]["pads"] if q["num"] in v}),
+                at=B["parts"][ref]["pos"], detail=f"{len(v)} pin(s) without a place for a via: {', '.join(map(str, v[:8]))}") for ref, v in sorted(by.items())]
+
+
 @detector("part-datasheet", "part-stock")
 def detect_parts(ctx):
     """From partsgate.gate: needs datasheet -> part-datasheet; stock code PART_NO_STOCK -> part-stock (STOCK_UNCHECKED is a
@@ -450,7 +465,8 @@ def score_terms(gaps, state=None):
          "illegal": int(state.get("illegal", 0)), "hard_rows": len(rows), "hard_mag": round(sum(g["mag"] for g in rows if g["kind"].startswith("row-")), 3),
          "decap_far": sum(1 for g in far if g["class"] == "decap"), "support_far": sum(1 for g in far if g["class"] != "decap"),
          "far_mm": round(sum(g["mag"] for g in far), 3),
-         "budget_over": n(lambda g: g["kind"] == "net-budget"), "budget_mm": round(sum(g["mag"] for g in gaps if g["kind"] == "net-budget"), 3)}
+         "budget_over": n(lambda g: g["kind"] == "net-budget"), "budget_mm": round(sum(g["mag"] for g in gaps if g["kind"] == "net-budget"), 3),
+         "via_shut": int(sum(g["mag"] for g in gaps if g["kind"] == "via-shut"))}      # pins, before `open`: no router can bring them to an inner layer
     for k in ("open", "hot", "hot_occ", "vias", "detour"):
         t[k] = state.get(k, 0)
     return t

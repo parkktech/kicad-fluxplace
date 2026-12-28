@@ -121,3 +121,30 @@ def test_the_check_before_the_route_names_pins_without_a_via_place(tmp_path):
     assert not code(B)                                           # the score of an optimiser does not pay for it
     B["segs"] = [{"net": "X1", "a": (1, 1), "b": (2, 1), "w": 0.2, "layer": "F.Cu"}]
     assert not code(B, collide=True)                             # with copper laid the pads alone no longer tell
+
+
+def test_the_flow_makes_room_before_the_fanout_and_the_gap_table_counts_the_pins(tmp_path, monkeypatch):
+    """The step existed and nobody ran it: the flow takes it between placement and fanout, and the placer's own table names the parts."""
+    from types import SimpleNamespace
+    from fluxplace import pipeline as PL, placegaps as PG
+    cons = {"fab": {"min_via_dia_mm": 0.45}, "route": {"min_clearance_mm": 0.13}}
+    path = G.board(tmp_path, grid_part("U1", 15, 15) + far_ends() + under("Q1", 15, 15), name="b.kicad_pcb")
+    n = len(shut(path))
+    res = PG.detect(PG.Ctx(board=path, cons=cons, spec={}), ["via-shut"])
+    rows = [g for g in res["gaps"] if g["id"] == "via-shut:U1"]
+    assert n and rows and PG.score_terms(res["gaps"])["via_shut"] == n and "via-shut" in PG.SCOPE["floorplan"]
+    seen = []
+
+    def fake(argv, log):
+        seen.append(argv[1])
+        return 0, "fanout: OK"
+    monkeypatch.setattr(PL, "_run_cli", fake)
+    monkeypatch.setattr(PL, "_residual_fail", lambda res, c, d: res)
+    c = lambda **k: SimpleNamespace(dir=lambda n, name: str(tmp_path), cons=dict(cons, **k), spec={}, a=SimpleNamespace(track=None, clearance=None, router_name=None), cs=lambda: [], qs=lambda: [], cons_path=None)       # noqa: E731
+    r = PL.st_fanout(c(), 1, path)
+    assert seen[-1] != path and len(shut(seen[-1])) < n and "pins without a place for one" in r["line"]
+    PL.st_fanout(c(via_room={"auto": False}), 1, path)
+    assert seen[-1] == path
+    monkeypatch.setattr(V, "run", lambda *a, **k: 1 / 0)
+    r = PL.st_fanout(c(), 1, path)
+    assert seen[-1] == path and "not made (ZeroDivisionError" in r["line"]          # a fault here never costs the placement

@@ -97,7 +97,7 @@ row limits from the rows, heights from section 6.
 | 3 | `row-away` (intent away / region / `[[separation]]`), `row-flight` | floorplan, placetour | 5 |
 | 4 | `row-rail` | floorplan, placetour | 5 |
 | 5 | `support-far` (decap first, then other), `support-starved` | floorplan, placetour | 4 |
-| 6 | `side-illegal` | floorplan, placetour | 6 |
+| 6 | `side-illegal`, `via-shut` (counted only; `via-room` moves the parts before the fanout) | floorplan, placetour | 6 |
 | 7 | `ghost-open` class pair, plain; `ghost-costly`, `ghost-hot` (today's blame, unchanged moves) | placetour | 3 |
 | 8 | `part-datasheet`, `part-stock` | ready | 7 |
 

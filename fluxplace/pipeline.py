@@ -1557,6 +1557,11 @@ def st_fanout(c, n, board):
     from . import routerules as RR
     d = c.dir(n, "fanout")
     out = os.path.join(d, "board.kicad_pcb")
+    try:
+        from . import viaroom as VR
+        board, room = VR.before_fanout(board, c.cons, c.spec, os.path.join(d, "placed.kicad_pcb"))
+    except (Exception, SystemExit) as e:                # noqa: BLE001 - the placement stands as it was
+        room = f"room for vias: not made ({type(e).__name__}: {str(e)[:120]})"
     pours = bool(((c.cons or {}).get("plan") or {}).get("pour"))          # declared pours become real zones; only their pads are fanned out
     snv = ["--same-net-via-spacing", RR.same_net_via_spacing(c.cons, getattr(c.a, "router_name", None))]     # [route] same_net_via_spacing, else by the router
     # the copper must clear the clearance the router is given (routerules.request_clearance: the floor)
@@ -1574,6 +1579,8 @@ def st_fanout(c, n, board):
     # the gate line decides too: `fanout` returns its verdict code without exiting, so rc alone reads 0 on FANOUT_FAIL
     bad = rc != 0 or any(l.startswith(("fanout: FANOUT_FAIL", "fanout: FANOUT_DRC")) for l in text.splitlines())
     warn = any(l.startswith("fanout: FANOUT_WARN") for l in text.splitlines())      # waived / surface-only pins: left for the router
+    if room:
+        line = f"{line}; {room}"
     res = {"verdict": "fail" if bad else "warn" if warn else "pass", "line": line, "board": out if os.path.exists(out) else board}
     from . import fanout as FO
     if bad and FO.is_blocked_only(text) and rc == 1 and os.path.exists(out):

@@ -4,6 +4,8 @@
 
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
+- The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The
+  gap table of the placer has the new kind `via-shut`, counted in its score before the open connections. `via-room` takes the project file of the board along.
 - `route-ready` counts the pins of a placement that no via fits beside (`VIA_PLACE_MISSING`, a warning; boards with three copper layers or more, before any copper).
 - `fluxplace via-room BOARD`: small parts step aside for pins that cannot take a via because the parts of both sides leave no place for one, as behind a
   ball grid.

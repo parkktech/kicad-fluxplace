@@ -31,7 +31,7 @@ A fault of the placement that shows only in the route costs a whole round of the
 
 | step | who | what | leave the step when |
 |---|---|---|---|
-| 1 ready | tool | `route-ready BOARD`; `via-room` when pins have no place for a via; `fanout` | no FAIL left |
+| 1 ready | tool | `route-ready BOARD`; `via-room` when pins have no place for a via (the `pipeline` does it by itself); `fanout` | no FAIL left |
 | 2 route | tool | `route`, `[flow.autoroute] seconds` set; read the log lines below | the `result` line is there |
 | 3 judge | agent | compare the open connections of the **`result` line** with the best run so far | better: this board is the new best; else keep the old one |
 | 4 why | agent | group what is open by cause (table below) before touching copper | each group has a cause that was measured |
