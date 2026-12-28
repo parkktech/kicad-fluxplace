@@ -1,0 +1,263 @@
+"""`fluxplace stretch`: grow the board by a little and share the new room out between the parts.
+
+Growing an edge alone puts all the new ground into a strip where nothing is needed.  Here every part goes along with the edge in
+proportion to its distance from the line that stays put, so the gaps between the parts open evenly: that is where a dense board lacks
+room for vias.  Turned round no part, changed side none, and the order of the parts stays as it was.
+
+  * What keeps its place: `[stretch] hold` (globs), and every locked part that does not stand at a growing edge: hole patterns and
+    plugs that a second board fits on.  What rides with the edge: the parts at it (`planopts.edge_parts`) and `[stretch] edge` (globs).
+  * Parts that overlap on one side, and small parts behind a large one (its decoupling), move as one; so does each list of globs in
+    `[stretch] together`.
+  * One axis after the other.  A part moves at most so far that the gap to the next one ahead of it stays at least `keep_mm` (0.25), or
+    as it was when it was smaller.  Not moving is always allowed, so there is always an answer.
+  * A move that breaks a rule the input kept: parts that must stay near each other are tied together, others go half as far and at last
+    not at all.  The result breaks no rule that held before.
+
+Runs on a placement without copper: the first vias are set afterwards.  `[stretch.follow] REGION = "REF"` lets a named region of the
+constraints go with a part; `--constraints-out` writes the constraints with the new seats (`[lock.at]`) and regions."""
+import fnmatch
+import json
+import os
+import re
+
+STEP = 0.05                 # mm; all moves are whole steps
+KEEP = 0.25
+BIG = 40.0                  # mm2 of courtyard: what stands behind such a part goes with it
+
+
+def _groups(parts, sides, big=BIG):
+    """[ref] -> group number: overlapping courtyards on one side, and small parts behind a large one."""
+    import numpy as np
+    refs = sorted(parts)
+    c = np.array([parts[r]["court"] for r in refs], float)
+    s = np.array([[k in sides[r] for k in ("F", "B")] for r in refs])
+    area = (c[:, 2] - c[:, 0]) * (c[:, 3] - c[:, 1])
+    mid = (c[:, :2] + c[:, 2:]) / 2
+    top = list(range(len(refs)))
+
+    def find(i):
+        while top[i] != i:
+            top[i] = top[top[i]]
+            i = top[i]
+        return i
+    for i in range(len(refs)):
+        over = (np.minimum(c[:, 2], c[i, 2]) - np.maximum(c[:, 0], c[i, 0]) > 1e-3) & (np.minimum(c[:, 3], c[i, 3]) - np.maximum(c[:, 1], c[i, 1]) > 1e-3)
+        with_ = over & (s & s[i]).any(1)
+        if area[i] >= big:
+            with_ |= (area < area[i] / 4) & (mid[:, 0] > c[i, 0]) & (mid[:, 0] < c[i, 2]) & (mid[:, 1] > c[i, 1]) & (mid[:, 1] < c[i, 3])
+        for j in np.flatnonzero(with_):
+            top[find(int(j))] = find(i)
+    return refs, np.array([find(i) for i in range(len(refs))]), c, s
+
+
+def _solve(c, s, grp, want, ax, keep):
+    """Whole steps per part along axis `ax`, as near to `want` as the parts ahead allow."""
+    import numpy as np
+    o = 1 - ax
+    A, Z, L = [], [], []
+    for i in range(len(c)):                      # i lies before j along the axis and shares its band across it
+        j = np.flatnonzero((np.minimum(c[:, o + 2], c[i, o + 2]) - np.maximum(c[:, o], c[i, o]) > -keep) & (s & s[i]).any(1)
+                           & (c[:, ax] >= c[i, ax + 2] - 1e-3) & (grp != grp[i]))
+        gap = c[j, ax] - c[i, ax + 2]
+        near = gap < 2 * np.abs(want).max() * STEP + 2 * keep
+        A += [i] * int(near.sum())
+        Z += j[near].tolist()
+        L += np.floor((np.maximum(0.0, gap[near] - keep) + 1e-6) / STEP).tolist()
+    A, Z, L = grp[np.array(A, int)], grp[np.array(Z, int)], np.array(L, int)
+    g = np.zeros(len(c), int)
+    for k in np.unique(grp):
+        w = want[grp == k]
+        g[k] = w[np.abs(w).argmin()]
+    while len(A):
+        bad = g[A] - g[Z] > L
+        if not bad.any():
+            break
+        a, z, l = A[bad], Z[bad], L[bad]
+        new = g.copy()
+        fwd = g[a] > 0                           # the one behind waits; where it does not move forward, the one ahead comes back less far
+        np.minimum.at(new, a[fwd], np.maximum(0, g[z[fwd]] + l[fwd]))
+        np.maximum.at(new, z[~fwd], np.minimum(0, g[a[~fwd]] - l[~fwd]))
+        g = new
+    return g[grp]
+
+
+def _broken(B, cons, spec):
+    """{(kind, what): (how far off, the parts it names, whether they belong together)}: the rules that do not hold."""
+    from . import clusters as CL, intent as IT, legality as LGL
+    out, P = {}, B["parts"]
+    for kind, v in LGL.Legal(B, cons).issues().items():
+        for d in v:
+            out[(kind, d)] = (0.0, {x.split(".")[0] for x in re.split(r"[/ ]", d)} & set(P), False)
+    if not IT.enabled(cons):
+        return out
+    for r in IT.check(B, cons, spec, only_kinds=("edge", "near", "away", "region", "group")):
+        if r["met"] is not False:
+            continue
+        if r["kind"] == "region":                # one entry for each part in it: a new one must not hide behind an old one
+            for ref in r["refs"]:
+                out[("region", f"{r['name']}: {ref}")] = (0.0, {ref} & set(P), False)
+        else:
+            off = float(r["value"]) * (-1 if r["kind"] == "away" else 1)
+            out[(r["kind"], r["name"])] = (off, set(r["refs"]) & set(P), r["kind"] in ("near", "group"))
+    it = IT.items(B, cons)
+    cl, _links = CL.build(B, cons, spec)
+    for f in CL.graded_supports(cl, it["support"]["waive"], IT.near_refs(it)):
+        if f["dist"] > f["limit"] + 1e-6:
+            out[("support", f"{f['ref']} - {f['ic']}")] = (f["dist"], {f["ref"], f["ic"]} & set(P), True)
+    return out
+
+
+def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
+    """Writes `out`; -> {"moves", "held", "grow", "rounds"}."""
+    import numpy as np
+    from . import boardwrite as BW, legality as LGL, planopts as PO, routediag as RD
+    B = RD.load(board)
+    P = B["parts"]
+    cfg = (cons or {}).get("stretch") or {}
+    gl, gr, gt, gb = grow
+    text = open(board, errors="surrogateescape").read()
+    if re.search(r"^\s*\((segment|via|arc)\s", text, re.M):
+        raise SystemExit("stretch: the board has tracks or vias; run it on the placement, before the fanout")
+    x0, y0, x1, y1 = B["bbox"]
+    line = list(split or cfg.get("split") or (None, None))
+    line = [line[0] if line[0] is not None else (x1 if gl and not gr else x0 if not gl else x0 + (x1 - x0) * gl / (gl + gr)),
+            line[1] if line[1] is not None else (y1 if gt and not gb else y0 if not gt else y0 + (y1 - y0) * gt / (gt + gb))]
+    L0 = LGL.Legal(B, cons)
+    sides = {r: L0.M.sides(r) for r in P}
+    refs, grp, c, s = _groups(P, sides, float(cfg.get("big_mm2", BIG)))
+    n = len(refs)
+    at = {r: i for i, r in enumerate(refs)}
+    for names in cfg.get("together", []):        # one body by order
+        g = sorted({int(grp[i]) for i, r in enumerate(refs) if any(fnmatch.fnmatch(r, x) for x in names)})
+        if g:
+            grp[np.isin(grp, g)] = g[0]
+    fit = lambda key: np.array([any(fnmatch.fnmatch(r, g) for g in cfg.get(key, [])) for r in refs])
+    ep = PO.edge_parts(B, cons)
+    rides = np.zeros((n, 4), bool)
+    for i, r in enumerate(refs):
+        if r in ep:
+            rides[i] = ep[r]
+    for i in np.flatnonzero(fit("edge")):        # to the nearest growing edge
+        d = [c[i, 0] - x0 if gl else 1e9, x1 - c[i, 2] if gr else 1e9, c[i, 1] - y0 if gt else 1e9, y1 - c[i, 3] if gb else 1e9]
+        rides[i, int(np.argmin(d))] = True
+    hold = fit("hold")
+    locked = np.array([bool(P[r].get("locked")) for r in refs]) & ~(rides & (np.array(grow) > 0)).any(1)
+    hold |= locked
+    rides[hold] = False
+    share = np.ones((n, 2))                       # what is left of the wish after a broken rule
+    was = _broken(B, cons, spec)
+    log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before")
+    grown = PO.grow_text(text, B, grow, cons)
+    pos = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs}
+    for turn in range(1, 40):
+        cc, mv = c.copy(), np.zeros((n, 2), int)
+        for ax, (lo, hi) in enumerate(((gl, gr), (gt, gb))):
+            if not (lo or hi):
+                continue
+            a, z = (x0, x1) if ax == 0 else (y0, y1)
+            mid = (c[:, ax] + c[:, ax + 2]) / 2
+            w = np.where(mid < line[ax], -lo * (line[ax] - mid) / max(1e-9, line[ax] - a), hi * (mid - line[ax]) / max(1e-9, z - line[ax]))
+            w[rides[:, 2 * ax]] = -lo
+            w[rides[:, 2 * ax + 1]] = hi
+            w[hold] = 0
+            mv[:, ax] = _solve(cc, s, grp, np.fix(w * share[:, ax] / STEP + np.sign(w) * 1e-6).astype(int), ax, keep)
+            cc[:, [ax, ax + 2]] += mv[:, [ax]] * STEP
+        moves = {r: (round(pos[r][0] + mv[i, 0] * STEP, 6), round(pos[r][1] + mv[i, 1] * STEP, 6), pos[r][2]) for i, r in enumerate(refs)}
+        new, _ = BW.apply_moves(grown, moves)
+        with open(out, "w", errors="surrogateescape") as fh:
+            fh.write(new)
+        now_cons = follow(cons, cfg, {r: mv[i] * STEP for i, r in enumerate(refs)})
+        bad = {k: v for k, v in _broken(RD.load(out), now_cons, spec).items() if k not in was or v[0] > was[k][0] + STEP / 2}
+        if not bad:
+            break
+        tied = 0                                 # parts that belong together move together; what breaks a rule otherwise goes less far
+        less = set()
+        for _off, who, tie in bad.values():
+            g = {int(grp[at[r]]) for r in who}
+            if tie and len(g) > 1:
+                grp[np.isin(grp, sorted(g))] = min(g)
+                tied += 1
+            else:
+                less |= who
+        hit = np.isin(grp, grp[[at[r] for r in sorted(less)]]) & (mv != 0).any(1) if less else np.zeros(n, bool)
+        log(f"  turn {turn}: {len(bad)} rule(s) newly broken, {tied} times parts tied together, {int(hit.sum())} parts go less far: " + ", ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:6]))
+        if not tied and not hit.any() or turn > 30:
+            os.remove(out)
+            raise SystemExit("stretch: a rule breaks although the parts it names have not moved: " + "; ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:12]))
+        share[hit] = np.where(share[hit] > 0.3, share[hit] / 2, 0.0)
+    d = np.abs(mv) * STEP
+    return {"grow": list(grow), "turns": turn, "moves": {r: [round(float(v) * STEP, 3) for v in mv[i]] for i, r in enumerate(refs) if mv[i].any()},
+            "held": int(hold.sum()), "moved": int((mv != 0).any(1).sum()), "mean_mm": [round(float(v), 3) for v in d.mean(0)], "constraints": now_cons}
+
+
+def follow(cons, cfg, by):
+    """The constraints with the regions of `[stretch.follow]` moved with their parts."""
+    import copy
+    to = cfg.get("follow") or {}
+    out = copy.copy(cons or {})
+    if to and (out.get("intent") or {}).get("region"):
+        out["intent"] = dict(out["intent"])
+        out["intent"]["region"] = [dict(r, rect=shift(r["rect"], by[to[r["name"]]])) if r.get("name") in to and to[r["name"]] in by else r
+                                   for r in out["intent"]["region"]]
+    return out
+
+
+def shift(rect, d):
+    return [round(float(v) + float(d[k % 2]), 4) for k, v in enumerate(rect)]
+
+
+def constraints_text(text, cons, moves, cfg):
+    """The constraints file with the new seats and regions; everything else stays letter by letter."""
+    def seat(m):
+        d = moves.get(m.group(2).strip('"'))
+        if not d:
+            return m.group(0)
+        v = m.group(4).split(",")
+        return m.group(1) + m.group(2) + m.group(3) + ", ".join([f"{round(float(v[0]) + d[0], 4):g}", f"{round(float(v[1]) + d[1], 4):g}"] + [x.strip() for x in v[2:]]) + "]"
+    m = re.search(r"^\[lock\.at\]", text, re.M)
+    if m:
+        e = re.search(r"^\[", text[m.end():], re.M)
+        e = m.end() + e.start() if e else len(text)
+        text = text[:m.end()] + re.sub(r'^(\s*)("?[\w.+-]+"?)(\s*=\s*\[)([^\]]*)\]', seat, text[m.end():e], flags=re.M) + text[e:]
+    for name, ref in (cfg.get("follow") or {}).items():
+        if ref not in moves:
+            continue
+        for b in re.finditer(r"^\[\[intent\.region\]\].*?(?=^\[|\Z)", text, re.M | re.S):
+            if re.search(r'^\s*name\s*=\s*"' + re.escape(name) + '"', b.group(0), re.M):
+                new = re.sub(r"(^\s*rect\s*=\s*)\[([^\]]*)\]", lambda q: q.group(1) + str(shift(q.group(2).split(","), moves[ref])), b.group(0), count=1, flags=re.M)
+                text = text[:b.start()] + new + text[b.end():]
+                break
+    return text
+
+
+def cmd_stretch(a):
+    from . import plancli as PC
+    cons, spec = PC._ctx(a)
+    grow = tuple(float(v) for v in a.grow.split(","))
+    if len(grow) != 4 or min(grow) < 0 or not any(grow):
+        raise SystemExit("--grow needs four numbers L,R,T,B (mm), at least one above 0")
+    if os.path.abspath(a.out) == os.path.abspath(a.board):
+        raise SystemExit("stretch never overwrites its input: give another --out")
+    r = run(a.board, cons, spec, grow, a.out, split=[None if v in ("", "-") else float(v) for v in a.split.split(",")] if a.split else None, keep=a.keep)
+    r.pop("constraints")
+    cfg = (cons or {}).get("stretch") or {}
+    if a.constraints_out:
+        with open(a.constraints_out, "w") as fh:
+            fh.write(constraints_text(open(a.constraints).read(), cons, r["moves"], cfg))
+    with open(os.path.splitext(a.out)[0] + ".stretch.json", "w") as fh:
+        json.dump(r, fh, indent=1)
+    print(f"stretch: OK (exit 0) - grown L {grow[0]:g} R {grow[1]:g} T {grow[2]:g} B {grow[3]:g} mm, {r['moved']} parts moved, "
+          f"on average {r['mean_mm'][0]:.2f} mm across and {r['mean_mm'][1]:.2f} mm up or down, {r['turns']} turn(s), no rule newly broken")
+
+
+def add_parser(sub):
+    p = sub.add_parser("stretch", help="grow the board by a little and share the new room out between the parts (placement without copper)")
+    p.add_argument("board")
+    p.add_argument("--constraints", default=None)
+    p.add_argument("--spec", default=None)
+    p.add_argument("--grow", required=True, help="L,R,T,B mm")
+    p.add_argument("--split", default=None, help="X,Y of the lines that stay put (default: by the share of each side)")
+    p.add_argument("--keep", type=float, default=KEEP, help="gap between courtyards that is never closed further, mm (0.25)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--constraints-out", default=None, help="constraints with the new seats and regions")
+    p.set_defaults(fn=cmd_stretch)

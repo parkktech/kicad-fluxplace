@@ -1,0 +1,75 @@
+"""`fluxplace stretch`: the board grows a little and the room lands between the parts, not in a strip at the edge."""
+import re
+import pytest
+from fluxplace import legality as LGL, routediag as RD, stretch as S
+import pcbgen as G
+
+
+def grid(tmp_path, extra="", name="b.kicad_pcb", skip=()):
+    body = "".join(G.two(f"R{10 * j + i}", 6 + 9 * i, 6 + 9 * j, f"A{i}{j}", f"B{i}{j}", court=(-4, -4, 4, 4))
+                   for i in range(8) for j in range(4) if (i, j) not in skip)
+    return G.board(tmp_path, body + extra, name=name, outline=(0, 0, 76, 40))
+
+
+def gaps(B, row):
+    c = sorted(B["parts"][f"R{10 * row + i}"]["court"] for i in range(8))
+    return [round(b[0] - a[2], 3) for a, b in zip(c, c[1:])]
+
+
+def test_the_room_of_a_grown_edge_is_shared_between_the_parts(tmp_path):
+    b = grid(tmp_path)
+    out = str(tmp_path / "o.kicad_pcb")
+    r = S.run(b, {}, None, (0, 3, 0, 0), out, log=lambda *_: None)
+    A, B = RD.load(b), RD.load(out)
+    assert B["bbox"][2] - B["bbox"][0] == pytest.approx(79)
+    old, new = gaps(A, 0), gaps(B, 0)
+    assert all(n >= o for o, n in zip(old, new)) and sum(n > o + 0.1 for o, n in zip(old, new)) >= 6
+    assert max(new) - min(new) < 0.6                                  # evenly, not all of it in one gap
+    assert all(B["parts"][q]["pos"][1] == pytest.approx(A["parts"][q]["pos"][1]) for q in A["parts"])
+    assert not LGL.Legal(B, {}).issues()["overlap"] and r["moved"] >= 24
+
+
+def test_a_part_that_keeps_its_place_is_never_run_over(tmp_path):
+    b = grid(tmp_path)
+    out = str(tmp_path / "o.kicad_pcb")
+    S.run(b, {"stretch": {"hold": ["R5"], "split": [0.0, 0.0]}}, None, (0, 6, 0, 0), out, log=lambda *_: None)
+    A, B = RD.load(b), RD.load(out)
+    assert B["parts"]["R5"]["pos"] == pytest.approx(A["parts"]["R5"]["pos"])
+    assert min(gaps(B, 0)) >= S.KEEP - 1e-6 and not LGL.Legal(B, {}).issues()["overlap"]
+    assert B["parts"]["R7"]["pos"][0] > A["parts"]["R7"]["pos"][0] + 3          # what stands ahead of it goes on
+
+
+def test_small_parts_behind_a_large_one_go_with_it(tmp_path):
+    c = G.two("C1", 41, 15, "A", "B", court=(-0.5, -0.5, 0.5, 0.5), side="B")
+    u = G.two("U1", 38, 14, "A", "B", court=(-5, -5, 5, 5))
+    b = G.board(tmp_path, u + c, outline=(0, 0, 76, 40))
+    out = str(tmp_path / "o.kicad_pcb")
+    S.run(b, {}, None, (0, 8, 0, 0), out, log=lambda *_: None)
+    A, B = RD.load(b), RD.load(out)
+    d = [B["parts"][r]["pos"][0] - A["parts"][r]["pos"][0] for r in ("U1", "C1")]
+    assert d[0] == pytest.approx(d[1]) and d[0] > 1
+
+
+def test_a_region_no_part_may_enter_holds_the_part_back_and_a_region_can_follow_a_part(tmp_path):
+    b = grid(tmp_path)
+    B0 = RD.load(b)
+    x = B0["parts"]["R7"]["court"][2] + 0.2
+    text = ('[[intent.region]]\nname = "closed"\nrect = [%s, 0.0, 79.0, 9.0]\nside = "F"\nkeep = "out"\nhard = true\n'
+            '[[intent.region]]\nname = "room"\nrect = [20.0, 30.0, 22.0, 31.0]\nside = "F"\nkeep = "out"\nmax_height_mm = 99.0\nhard = true\n'
+            '[lock.at]\nR36 = [60.0, 33.0, "F", 0]\n' % x)
+    import tomllib
+    cons = tomllib.loads(text + '[stretch.follow]\nroom = "R36"\n')
+    out = str(tmp_path / "o.kicad_pcb")
+    r = S.run(b, cons, None, (0, 4, 0, 0), out, log=lambda *_: None)
+    B = RD.load(out)
+    assert B["parts"]["R7"]["court"][2] <= x + 0.02 and B["parts"]["R37"]["court"][2] > x + 1
+    d = r["moves"]["R36"][0]
+    t = tomllib.loads(S.constraints_text(text, cons, r["moves"], cons["stretch"]))
+    assert d > 1 and t["lock"]["at"]["R36"] == [pytest.approx(60 + d), 33, "F", 0]
+    assert t["intent"]["region"][1]["rect"] == pytest.approx([20 + d, 30, 22 + d, 31]) and t["intent"]["region"][0]["rect"][0] == pytest.approx(x)
+
+
+def test_a_board_with_tracks_is_refused(tmp_path):
+    b = grid(tmp_path, extra='(segment (start 1 1) (end 2 1) (width 0.2) (layer "F.Cu") (net "A00"))\n')
+    with pytest.raises(SystemExit, match="before the fanout"):
+        S.run(b, {}, None, (0, 1, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None)
