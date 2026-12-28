@@ -84,6 +84,38 @@ def _solve(c, s, grp, want, ax, keep, lead):
     return g[grp]
 
 
+def _shares(B, mid, line, dense, cell=2.0, wide=6.0, low=0.15):
+    """How much of the growth of its side each part goes along, 0 at the line that stays put, 1 at the edge -> (n, 2).
+    The room goes where pins without a hole stand closer than `dense` per cm2: the ground across a part counts by what is above that, so
+    the gaps open there and hardly elsewhere.  `wide`: mm over which the density is smoothed, `low`: what the ground counts at least."""
+    import numpy as np
+    x0, y0, x1, y1 = B["bbox"]
+    nx, ny = (max(2, int(math.ceil((b - a) / cell))) for a, b in ((x0, x1), (y0, y1)))
+    pins = np.zeros((nx, ny))
+    for p in B["parts"].values():
+        for q in p["pads"]:
+            i, j = int((q["x"] - x0) // cell), int((q["y"] - y0) // cell)
+            if not q.get("drill") and 0 <= i < nx and 0 <= j < ny:
+                pins[i, j] += 1
+    k = np.exp(-0.5 * (np.arange(-3 * wide, 3 * wide + 1e-9, cell) / wide) ** 2)
+    full = np.ones_like(pins)
+    for ax in (0, 1):
+        pins, full = (np.apply_along_axis(lambda v: np.convolve(v, k)[len(k) // 2:][:len(v)], ax, m) for m in (pins, full))
+    over = np.maximum(0.0, pins / full / (cell * cell / 100.0) - dense)
+    over = over / max(1e-9, over.max()) + low
+    out = np.zeros((len(mid), 2))
+    for ax, a in ((0, x0), (1, y0)):
+        m = over if ax == 0 else over.T
+        run = np.vstack([np.zeros(m.shape[1]), np.cumsum(m, 0)])                    # from the low edge up to each step
+        step = np.arange(run.shape[0]) * cell
+        for i, c in enumerate(mid):
+            col = run[:, min(m.shape[1] - 1, max(0, int((c[1 - ax] - (y0, x0)[ax]) // cell)))]
+            at, on = np.interp(c[ax] - a, step, col), np.interp(line[ax] - a, step, col)
+            whole = on if c[ax] < line[ax] else col[-1] - on
+            out[i, ax] = min(1.0, abs(at - on) / max(1e-9, whole))
+    return out
+
+
 def _owned(B, cons, spec):
     """The support parts with the pin each one serves, taken once: which pin is nearest may change on the way, whose part it is does not."""
     from . import clusters as CL, intent as IT
@@ -161,6 +193,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     hold |= locked
     rides[hold] = False
     share = np.ones((n, 2))                       # what is left of the wish after a broken rule
+    dense = cfg.get("dense")
+    far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense)) if dense else None
     owned = _owned(B, cons, spec)
     was = _broken(B, cons, spec, owned)
     log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before")
@@ -174,6 +208,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
             a, z = (x0, x1) if ax == 0 else (y0, y1)
             mid = (c[:, ax] + c[:, ax + 2]) / 2
             w = np.where(mid < line[ax], -lo * (line[ax] - mid) / max(1e-9, line[ax] - a), hi * (mid - line[ax]) / max(1e-9, z - line[ax]))
+            if far is not None:
+                w = np.where(mid < line[ax], -lo, hi) * far[:, ax]
             w[rides[:, 2 * ax]] = -lo
             w[rides[:, 2 * ax + 1]] = hi
             w[hold] = 0

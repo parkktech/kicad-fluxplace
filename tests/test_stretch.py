@@ -30,6 +30,21 @@ def test_the_room_of_a_grown_edge_is_shared_between_the_parts(tmp_path):
     assert not LGL.Legal(B, {}).issues()["overlap"] and r["moved"] >= 24
 
 
+def test_the_room_goes_where_the_pins_stand_closest(tmp_path):
+    """One part of the board is crowded with pins, the rest is not: with `dense` the gaps open there."""
+    pin = lambda k, x, y: G.two(f"R{k}", x, y, f"A{k}", f"B{k}", court=(-0.9, -0.5, 0.9, 0.5))          # noqa: E731
+    at = [(4 + 2.2 * i, 6 + 1.4 * j) for i in range(10) for j in range(20)] + [(30 + 8 * i, 6 + 7 * j) for i in range(6) for j in range(4)]
+    b = G.board(tmp_path, "".join(pin(k, *a) for k, a in enumerate(at)), outline=(0, 0, 76, 40))
+    got = {}
+    for dense in (0, 40):
+        out = str(tmp_path / f"o{dense}.kicad_pcb")
+        S.run(b, {"stretch": {"split": [0.0, 0.0], **({"dense": dense} if dense else {})}}, None, (0, 6, 0, 0), out, log=lambda *_: None)
+        B = RD.load(out)
+        assert B["bbox"][2] - B["bbox"][0] == pytest.approx(82) and not LGL.Legal(B, {}).issues()["overlap"]
+        got[dense] = B["parts"]["R190"]["pos"][0] - 23.8                 # how far the last column of the crowd has moved
+    assert got[40] > 1.8 * got[0] > 1, got
+
+
 def test_a_part_that_keeps_its_place_is_never_run_over(tmp_path):
     b = grid(tmp_path)
     out = str(tmp_path / "o.kicad_pcb")
