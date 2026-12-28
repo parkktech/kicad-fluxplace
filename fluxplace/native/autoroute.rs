@@ -1,7 +1,7 @@
 // autoroute: whole-board router with negotiated congestion, any number of signal and plane layers, no crates.
 // autoroute IN OUT [threads=N] [secs=S] [iters=N] [seed=N]      input and output: see fluxplace/autoroute.py
 // Steps: 1 static maps  2 copper areas of the supplies on the plane layers  3 via groups of heavy pads  4 all nets at once  5 own exact check
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::{collections::{BinaryHeap, HashMap}, env, collections::BTreeMap, fmt::Write as _, fs, time::Instant};
 type P2 = [f32; 2];
 const STEPS: [f32; 14] = [0.15, 0.2, 0.3, 0.4, 0.5, 0.8, 1.2, 1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]; // track widths, mm
@@ -169,6 +169,8 @@ fn full() -> String {
 }
 /// a round is told when the last line is this many seconds old
 const SAY: f32 = 10.;
+/// ms: a search that takes this long is a slow one, see negotiate()
+const SLUG: u32 = 300;
 /// on a board of WIDE pads and more the search heads for its goal AHEAD times as hard while overlap is still allowed: as overlap gets
 /// dearer an exact search spreads over the whole board for every net in a jam. What is laid in the end is laid again exactly. A small
 /// board can afford the exact search all along, and is 1 to 2 % neater for it.
@@ -263,13 +265,15 @@ type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
 const START: u8 = 63; const DONE: u32 = 64; const LAST: u32 = u32::MAX >> 7;
 impl Spot { fn par(self) -> u8 { (self.tag & 63) as u8 } fn done(self) -> bool { self.tag & DONE > 0 } }
 struct Thr { at: Vec<Spot>, goal: Vec<u32>, mark: Vec<u32>, cur: u32, mk: u32, heap: BinaryHeap<(std::cmp::Reverse<u32>, u32)>, pops: u64, part: bool, lax: bool, missed: usize, most: u64, end: Option<Instant>, late: bool,
+    /// when the last searches of a round are called off, in ms since `born`
+    shut: std::sync::Arc<AtomicU64>, born: Instant,
     /// this thread lays on free ground only, whatever the others do
     hard: bool,
     /// its number in repair(), from 1: the stamp of the ground it holds; 0 elsewhere
     who: u32,
     /// the same few steps for every gap: the short ones first
     near: bool }
-impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, hard: false, who: 0, near: false } }
+impl Thr { fn new(e: &Eng) -> Thr { let k = (e.nl + 1) * e.n; Thr { at: vec![Spot::default(); k], goal: vec![0; k], mark: vec![0; k], cur: 0, mk: 0, heap: BinaryHeap::new(), pops: 0, part: false, lax: false, missed: 0, most: u64::MAX, end: None, late: false, shut: std::sync::Arc::new(AtomicU64::new(u64::MAX)), born: Instant::now(), hard: false, who: 0, near: false } }
     /// The number of the next search. It has 25 bits beside the node's own; when they are used up the maps start afresh.
     fn next(&mut self) { self.cur += 1; if self.cur > LAST { self.at.fill(Spot::default()); self.goal.fill(0); self.cur = 1 } } }
 /// Large maps on huge pages: the search jumps between layers and rows, and with pages of 4 kB nearly every step of it misses the page table.
@@ -463,7 +467,7 @@ impl Eng {
                 aims[m / n].iter().fold(f32::INFINITY, |b, w| b.min(w.0 + (w.1[flat] * a + w.2 * both) * hs)) };
             for &q in &tree { let q = q as usize; t.at[q] = Spot { g: 0., tag: now | START as u32 }; t.heap.push((std::cmp::Reverse((h(q) * 256.) as u32), q as u32)) }
             let mut end = usize::MAX; let win = self.window_of(u, tb[0]); let enough = t.pops.saturating_add(if u.plane || t.near || t.most == u64::MAX { t.most } else { self.look(t.most, near[goal]) });
-            while let Some((std::cmp::Reverse(fq), q)) = t.heap.pop() { if t.pops > enough { break } if t.pops & 0xffff == 0xffff && t.end.map_or(false, |x| Instant::now() > x) { t.late = true; break }
+            while let Some((std::cmp::Reverse(fq), q)) = t.heap.pop() { if t.pops > enough { break } if t.pops & 0xffff == 0xffff && (t.end.map_or(false, |x| Instant::now() > x) || t.born.elapsed().as_millis() as u64 > t.shut.load(Relaxed)) { t.late = true; break }
                 let q = q as usize; let was = t.at[q]; let g = was.g; if q >= total { end = q; break } let k = q % n; if fq as f32 > (g + h(q)) * 256. + 1. { continue } t.pops += 1; if once { if was.done() { continue } t.at[q].tag |= DONE }
                 let l = q / n; let (x, y) = (k % self.nx, k / self.nx);
                 if !u.plane && x as i32 >= gb[0] && x as i32 <= gb[2] && y as i32 >= gb[1] && y as i32 <= gb[3] && t.goal[q] == cur { end = q; break }
@@ -1186,11 +1190,19 @@ impl Eng {
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.most = (LOOK * (0.1 / self.p).powi(2)) as u64; t }).collect(); let mut todo: std::collections::VecDeque<(usize, u8)> = out.into_iter().map(|i| (i, 0)).collect(); let mut laid = 0;
         while !todo.is_empty() && Instant::now() < until {
             // searched side by side, taken one after the other: a way that another has just closed is searched once more
-            let now: Vec<(usize, u8)> = todo.drain(..todo.len().min(threads)).collect(); let me = &*self; let seen = &*us; let fine = &sound;
-            let got: Vec<_> = std::thread::scope(|s| { let h: Vec<_> = th.iter_mut().zip(&now).map(|(t, &(i, _))| s.spawn(move || { t.pops = 0; let u = &seen[i];
+            let now: Vec<(usize, u8)> = todo.drain(..todo.len().min(if self.calm > 0 { threads * 4 } else { threads })).collect(); let me = &*self; let seen = &*us; let fine = &sound;
+            // on a large board several for each thread, and the last ones are called off after a quarter of the time: one long search
+            // would let all the other threads wait
+            let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born; t.late = false }
+            let one = |t: &mut Thr, i: usize| { t.pops = 0; let u = &seen[i];
                 let Some(good) = fine.get(&i).filter(|g| u.terms.len() > 2 && u.cap.is_none() && !g.is_empty()) else { return me.most(t, u) };
                 let good = me.sound(&Unit { paths: good.clone(), ..me.bare(u) }); let (kept, rest) = me.rest(u, good);
-                me.most(t, &rest).map(|(p, v, l, out)| { let (p, v) = me.with(kept, (p, v)); (p, v, l, out) }) })).collect(); h.into_iter().map(|h| h.join().unwrap()).collect() });
+                me.most(t, &rest).map(|(p, v, l, out)| { let (p, v) = me.with(kept, (p, v)); (p, v, l, out) }) };
+            let next = AtomicUsize::new(0); let mut got: Vec<_> = (0..now.len()).map(|_| None).collect();
+            { let (next, now, shut, one) = (&next, &now, &shut, &one); let calm = self.calm > 0;
+              let all: Vec<Vec<_>> = std::thread::scope(|s| { let h: Vec<_> = th.iter_mut().map(|t| s.spawn(move || { let mut v = vec![]; loop { let k = next.fetch_add(1, Relaxed); if k >= now.len() { if calm { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + 300, Relaxed); } break v }
+                  let r = one(t, now[k].0); if !t.late { v.push((k, r)) } } })).collect(); h.into_iter().map(|h| h.join().unwrap()).collect() });
+              for (k, r) in all.into_iter().flatten() { got[k] = r } }
             for ((i, tries), r) in now.into_iter().zip(got) { let Some((p, v, l, out)) = r else { continue }; if out > 0 && sound.get(&i).map_or(false, |s| s.len() >= p.len()) { continue } let u = &mut us[i]; u.paths = p; u.vias = v; u.len = l; self.stamp(&mut th[0], u);
                 if self.amiss(u) == 0 { sound.remove(&i); if out == 0 { u.sealed = 0; laid += 1 } continue }
                 self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); if tries < 3 { todo.push_back((i, tries + 1)) } }
@@ -1238,9 +1250,11 @@ impl Eng {
             if turns > TURNS { let sd = self.seed + turns as u32; v.sort_by(|&a, &b| (us[a].len * (1. + jitter(sd, a))).total_cmp(&(us[b].len * (1. + jitter(sd, b))))); self.pres = full * [1., 0.3, 0.1][turns % 3]; }
             for w in &WHY { w.store(0, Relaxed) }
             let (next, gain, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done) = (&*self, &v, &slots, &next, &gain, &done);
-              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed); if k >= v.len() { break }
-                  t.pops = 0; if e.push(t, slots, v[k], chain) { gain.fetch_add(1, Relaxed); } done.fetch_add(1, Relaxed); }); }) }
+            // when none waits any more the last searches are called off after a quarter of the turn: the next turn has work for all threads
+            let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
+            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, next, gain, done, shut) = (&*self, &v, &slots, &next, &gain, &done, &shut);
+              std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let k = next.fetch_add(1, Relaxed); if k >= v.len() { if e.calm > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + 300, Relaxed); } break }
+                  t.pops = 0; t.late = false; if e.push(t, slots, v[k], chain) { gain.fetch_add(1, Relaxed); } done.fetch_add(1, Relaxed); }); }) }
             // no thread at work: should two nets lie on each other all the same, one is taken out and counts as open, and no overlap is left behind
             for i in 0..us.len() { if us[i].fixed || us[i].stay || us[i].plane || us[i].paths.is_empty() || self.amiss(&us[i]) == 0 { continue } WHY[6].fetch_add(1, Relaxed);
                 let u = &mut us[i]; let good = self.sound(u); self.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.vias.clear();
@@ -1373,7 +1387,7 @@ impl Eng {
         let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); let seed = self.seed; let key = |i: usize| us[i].len * (1. + 0.3 * jitter(seed, i)); order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.lax = true; t }).collect(); let on = again.is_some(); match again { Some(v) => { for &i in &v { us[i].shove = true } order = v; self.pres = if self.calm > 0 { 30. } else { 2. } } None => for u in us.iter_mut() { if u.fixed || u.warm == 1 { self.stamp(&mut th[0], u) } } }
         let mut squares = if self.coarse && !on { let mut c = Coarse::new(self, us.len()); c.plan(self, us); Some(c) } else { None };
-        let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let mut spent = 0u64; let t0 = Instant::now(); let mut kept: Option<(usize, Vec<Unit>)> = None; let mut good: Option<(usize, Vec<Unit>)> = None; let (mut low, mut rest) = (usize::MAX, 0); let mut starts = 0u32; let mut said = 0f32; let mut gains: Vec<(f32, usize, usize)> = vec![];
+        let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let mut spent = 0u64; let t0 = Instant::now(); let mut kept: Option<(usize, Vec<Unit>)> = None; let mut good: Option<(usize, Vec<Unit>)> = None; let (mut low, mut rest) = (usize::MAX, 0); let mut starts = 0u32; let mut said = 0f32; let mut gains: Vec<(f32, usize, usize)> = vec![]; let took: Vec<AtomicU32> = (0..us.len()).map(|_| AtomicU32::new(0)).collect(); let mut cut = 0;
         if self.bus < 1. {
             self.hug = self.bus;
             self.lanes = (0..self.nl*self.n).map(|_|Default::default()).collect();
@@ -1384,25 +1398,32 @@ impl Eng {
         for it in 0..iters { self.rounds += 1; let until = self.turn.filter(|_| !on).map_or(until, |t| until.min(t));
             if it > 0 && !on { let mut twin = vec![]; for i in 0..us.len() { let m = us[i].mate; if m == usize::MAX || us[i].fixed || (it > 1 && !order.contains(&i)) || (it == 1 && m > i) { continue } if it == 1 { us[i].shove = true; if !order.contains(&i) { order.push(i) } } twin.push((i, m)) }
                 for (i, m) in twin { us[i].pull = self.pair_lane(&us[m], us[i].want); us[i].room = if self.near > 0. && !us[m].paths.is_empty() { self.beside(&us[i], &us[m]) } else { vec![] } } }
-            let next = AtomicUsize::new(0); let done = AtomicUsize::new(0); let pops = AtomicU64::new(0);
-            { let slots: Vec<std::sync::Mutex<&mut Unit>> = us.iter_mut().map(std::sync::Mutex::new).collect(); let e: &Eng = self; let (order, next, slots, done, pops) = (&order, &next, &slots, &done, &pops);
+            // A net of many pins, or one that finds no way, can take longer than all the others of a round together: with one thread at work
+            // and the rest idle a round lasts minutes. The slow ones go first, and once no unit waits any more the round is called off
+            // after a quarter of its time: what is not found by then keeps its old way for this round.
+            let calm = self.calm > 0 && (it > 0 || on); let shut = std::sync::Arc::new(AtomicU64::new(u64::MAX)); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
+            if calm { order.sort_by_key(|&i| std::cmp::Reverse(match took[i].load(Relaxed) { t if t >= SLUG => t, _ => 0 })) }
+            let next = AtomicUsize::new(0); let done = AtomicUsize::new(0); let pops = AtomicU64::new(0); let late = AtomicUsize::new(0);
+            { let slots: Vec<std::sync::Mutex<&mut Unit>> = us.iter_mut().map(std::sync::Mutex::new).collect(); let e: &Eng = self; let (order, next, slots, done, pops, took, shut, late) = (&order, &next, &slots, &done, &pops, &took, &shut, &late);
               // few units left: fewer threads, since units laid at the same moment do not see each other and swap places for ever
               let busy = (order.len() / 8).clamp(1, th.len());
-              std::thread::scope(|s| { for t in th.iter_mut().take(busy) { s.spawn(move || { t.pops = 0; t.late = false; t.end = if it > 0 || on { Some(until) } else { None }; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { break }
+              std::thread::scope(|s| { for t in th.iter_mut().take(busy) { s.spawn(move || { t.pops = 0; t.late = false; t.end = if it > 0 || on { Some(until) } else { None }; loop { let i = next.fetch_add(1, Relaxed); if i >= order.len() { if calm { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + 300, Relaxed); } break }
                 // a round can last minutes on a large board: from the second one on the limit counts inside it too, and what is not yet searched anew keeps its way
                 if (it > 0 || on) && Instant::now() > until { break }
                 let mut u = slots[order[i]].lock().unwrap(); let mut stay = vec![]; let mut old: Option<Unit> = None;
-                if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } if on && e.calm > 0 && !u.plane && u.terms.len() > 2 && u.cap.is_none() { stay = e.sound(&u) } old = Some(u.clone()); e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
+                if it > 0 || on { if !std::mem::take(&mut u.shove) && u.sealed == 0 && e.clash(&u, false) == 0 { continue } if (on && e.calm > 0 || calm && took[order[i]].load(Relaxed) >= SLUG) && !u.plane && u.terms.len() > 2 && u.cap.is_none() { stay = e.sound(&u) } old = Some(u.clone()); e.count(&u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() }
                 // a net laid as planned is on the maps already; a plan that only leads does so for this one search
                 let led = if it == 0 && !on { std::mem::take(&mut u.warm) } else { 0 }; if led == 1 { continue } u.plan = false; u.lead = led == 2;
-                done.fetch_add(1, Relaxed);
+                done.fetch_add(1, Relaxed); let go = Instant::now();
                 // without a way a unit is tried again one step narrower; the tries are counted anew at every step, so the last step gets its own
                 let (kept, found) = if stay.is_empty() { (stay, e.route(t, &u)) } else { let (k, rest) = e.rest(&u, stay); let f = e.route(t, &rest).map(|(p, v, l)| { let (p, v) = e.with(k.clone(), (p, v)); (p, v, l) }); (k, f) };
+                took[order[i]].store(go.elapsed().as_millis() as u32, Relaxed);
                 // out of time in the middle of a net: it keeps the way it had, and the others keep theirs
-                if t.late { if let Some(o) = old { **u = o; e.count(&u, true) } break }
+                if t.late { late.fetch_add(1, Relaxed); u.shove = true; if let Some(o) = old { **u = o; e.count(&u, true); u.shove = true } break }
                 // a pin that finds no way to the main piece of its area keeps the one it has, while that lies free: it still joins the pins around it
                 if found.is_none() && on && u.plane && e.far < f32::INFINITY && !u.paths.is_empty() && e.clash(&u, false) == 0 { u.sealed = 0; e.stamp(t, &mut u); continue }
                 match found { Some((p, v, l)) => { u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false } None => { (u.paths, u.vias) = e.with(kept, (vec![], vec![])); u.sealed += 1; if let Some(a) = u.alt.take() { u.cls = a; u.alt = e.down(a, u.net).filter(|_| !u.plane); u.sealed = 1 } } } if led == 2 { u.pull.clear(); u.lead = false; u.plan = u.sealed == 0 } e.stamp(t, &mut u) } pops.fetch_add(t.pops, Relaxed); }); } }); }
+            cut += late.load(Relaxed);
             let mut bad = vec![]; let mut sealed = 0; let mut c = 0; let mut moved = vec![false; us.len()]; for &i in &order { moved[i] = true }
             // every unit, not only those just laid: a route laid this round may have hit a previously clear neighbour
             for i in order.iter().copied().chain((0..us.len()).filter(|&i| !moved[i] && !us[i].fixed)) { let k = self.clash(&us[i], true); c += k; if us[i].sealed > 0 { sealed += 1 } if k > 0 && !(us[i].stay && us[i].sealed == 0) { bad.push(i) } }
@@ -1415,7 +1436,9 @@ impl Eng {
             if it == 0 && !on && self.calm == 0 && !self.names.is_empty() && pops.load(Relaxed) as f32 > SLOW * 1e6 { self.hurry() }
             left = bad.len(); let mark = if on && self.calm > 0 { left.div_ceil(2) } else { left } + sealed; let now = t0.elapsed().as_secs_f32(); if it % 5 == 0 || left == 0 || now - said > SAY { said = now;
                 println!("{tag} {it}: laid {} in conflict {left} ({c} places) shut in {sealed} pres {:.1} {:.1}M steps {now:.1} s, {:.0} s left", done.load(Relaxed), self.pres, pops.load(Relaxed) as f32 / 1e6, until.saturating_duration_since(Instant::now()).as_secs_f32());
-                if it >= 10 && left > 0 && !self.names.is_empty() { println!("{tag} {it}: most overlap in the 5 mm squares from {}", self.jams(us, &bad)) }
+                if (it >= 10 || self.calm > 0 && it > 3) && left > 0 && !self.names.is_empty() { println!("{tag} {it}: most overlap in the 5 mm squares from {}", self.jams(us, &bad)) }
+                let mut slow: Vec<(u32, usize)> = order.iter().map(|&i| (took[i].load(Relaxed), i)).filter(|w| w.0 >= SLUG).collect(); slow.sort_by(|a, b| b.cmp(a));
+                if !slow.is_empty() { println!("{tag} {it}: {} slow searches, {cut} called off so far, the longest: {}", slow.len(), slow.iter().take(5).map(|&(t, i)| format!("{} {:.1} s ({} pins)", us[i].label, t as f32 / 1e3, us[i].terms.len())).collect::<Vec<_>>().join(", ")) }
                 // who is shut in, while there is still time to stop the run and move a part
                 if sealed > 0 { let shut: Vec<&str> = us.iter().filter(|u| u.sealed > 0).map(|u| u.label.as_str()).collect(); println!("{tag} {it}: shut in: {}{}", shut.iter().take(12).cloned().collect::<Vec<_>>().join(", "), if shut.len() > 12 { format!(" and {} more", shut.len() - 12) } else { String::new() }) } }
             // a large board that gains nothing worth its time any more ends here: what is left has no room as the parts stand
