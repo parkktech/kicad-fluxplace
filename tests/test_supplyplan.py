@@ -1467,6 +1467,9 @@ def test_a_small_load_is_the_routers_before_routing_and_asked_for_after_it():
     short = {"VP": {"met": False, "why": "width", "via_over": 0, "sets": [one(["U2"], 0.0), one(["U3"], 0.0, 0.04)]}}
     SP._to_router(plan, short)
     assert not short["VP"]["met"] and short["VP"]["router"] == ["U3"]                 # a load the plan has a branch for is never excused
+    bare = {"VP": {"met": False, "why": "width", "via_over": 0, "sets": [one(["U2"], 0.0)]}}
+    SP._to_router({"edges": []}, bare)
+    assert not bare["VP"]["met"] and "router" not in bare["VP"]                         # nor any load of a supply that has no plan
 
 
 def test_a_load_its_own_track_carries_gets_no_branch(tmp_path):

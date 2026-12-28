@@ -126,6 +126,16 @@
   seated together with them by an exact search (0.25 mm grid, four angles, the sides the board allows). When no packing exists, one large
   movable part beside the pocket moves by 0.5 to 2 mm and the search runs again. A pocket without an answer is named: the parts that fill it, the large
   parts tried or held, and whether "no packing exists on this grid" or the search was "stopped by time". 90 s per pocket, 300 s per run.
+- `route-ready` warns (`PAIR_ORDER_CROSSED`) when pairs between two parts stand in another order at the second one, with both orders; the
+  repair loop does not spend time on the crossings they make.
+- Repair loop: says when the start has more hard faults than its time can cure, and when the first lay or a window ended by its time limit.
+- `ready` and `route-ready` fail (`AREA_NOT_LAID`) when `[flow.autoroute]` is on and a filled area on the board on a plane layer belongs to a net
+  that is neither a ground nor `pour = true` in `[power]`: the engine refused such a board only at routing time.
+- Repair loop (`[flow.loop]`): a net is joined on the copper that is there; unlocked tracks in its way are taken out piece by piece, also far
+  from the fault, and laid again (`coplace-through`, needs `rustc`). It comes before the lays that empty whole nets.
+- Repair loop (`[flow.loop]`): small parts in the way of a net are shifted, turned or swapped and the nets they touch laid again in one
+  native step (docs/COPLACE.md; needs `rustc`, else the older steps run). No repair moves a part more than 2 mm (a longer part: its own
+  length) from where it stood when the run began. A fault that is left names why no part was moved for it.
 - `schematic` refuses with the fault, the parts and the cure in its last line instead of "N undocumented part(s)".
 - `SUPPLY_NO_CAP` names the rail's capacitors and the pins they serve, or says that the netlist has none.
 - `PORT_DC_TOLERANCE`: a clamp to ground behind a series resistor may conduct for good when its facts `vbr_min_v`, `vbr_max_v` and `clamp_w` are stated;

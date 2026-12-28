@@ -12,7 +12,7 @@ This module only orders calls.  It knows no board format and no rule; the pieces
                                the last repair changed, None = everything.  not_checked is always the complete list.
                                final = the closing judge (KiCad's own check): run when all others pass; what it finds goes back in
                                as findings and is written down as an escape of the other checks.
-  Repair(rung, name, run, scope, kinds)  run(board, finding, variation, room) -> {"board": a NEW board, "changed": scope or None, "note"} or
+  Repair(rung, name, run, scope, kinds, but)  run(board, finding, variation, room) -> {"board": a NEW board, "changed": scope or None, "note"} or
                                None (cannot cure this, or no further variation: also none for any higher one).  The board handed in
                                is never changed: undo is dropping the new one, and the loop verifies it.  room = [(box, factor)]:
                                places where repairs kept failing, to be given more room.  Rungs "placement" and "board" get
@@ -21,7 +21,7 @@ This module only orders calls.  It knows no board format and no rule; the pieces
                                handed in), "group" (it and finding["like"], the other findings that ask for the same cure,
                                nearest first; finding["streak"] = how often in a row this repair was kept for this cure, so
                                that it may take more at once), or "board" (the whole board whatever the finding).  kinds = the kinds of finding
-                               it can cure (None: all); it is never asked about another.  finding["made"] = the hard faults
+                               it can cure (None: all), but = the rules of these it cannot; it is never asked about another.  finding["made"] = the hard faults
                                ({key, nets, refs, box, at}) that refused tries for this finding made with a net or a part
                                they did not take: they belong to the cure, and with a new one among them the same repair is
                                asked once more.  A step that did not help a finding is not asked for it again until a kept step changes
@@ -57,7 +57,7 @@ NEVER_FURTHER = ("place",)   # a hard rule of these kinds that is broken already
 DEMOTE_AFTER = 3            # a rung that never cured a kind of finding in this many tries is tried last for it
 
 Check = collections.namedtuple("Check", "name run final", defaults=(False,))
-Repair = collections.namedtuple("Repair", "rung name run scope kinds", defaults=("finding", None))
+Repair = collections.namedtuple("Repair", "rung name run scope kinds but", defaults=("finding", None, ()))
 Pieces = collections.namedtuple("Pieces", "boards checks repairs")
 
 
@@ -420,7 +420,7 @@ class Loop:
         for v in range(self.s["variation"] + 1):
             for rung in rungs:
                 for r in self.repairs[rung]:
-                    able = f is None or ((r.kinds is None or f["kind"] in r.kinds) and self._step(f, r, v) not in self._stuck(f)["steps"])
+                    able = f is None or ((r.kinds is None or f["kind"] in r.kinds) and f["rule"] not in r.but and self._step(f, r, v) not in self._stuck(f)["steps"])
                     if able and self._sig(f, r, v) not in self.tried:
                         yield r, v
 

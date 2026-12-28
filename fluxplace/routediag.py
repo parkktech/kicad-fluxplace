@@ -210,7 +210,7 @@ def load(path, track=None, clearance=None, project=None):
             x, y = BF._nums(xy)[:2]
             pts.append((x, y))
         return {"net": nm(BF._net(z)), "layers": lay, "pts": pts,
-                "keepout": bool(keep),
+                "keepout": bool(keep), "teardrop": bool(BF._first(BF._first(z, "attr") or [], "teardrop")),
                 "no_tracks": bool(keep) and any(
                     k[:2] == ["tracks", "not_allowed"] for k in keep if isinstance(k, list)),
                 "no_vias": bool(keep) and any(

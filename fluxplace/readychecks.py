@@ -72,6 +72,19 @@ def load_current_line(board, cons):
 
 
 # ------------------------------------------------------------------ stage table (K2)
+def area_lines(B, cons):
+    """[the "copper areas" line] while the routing engine is on: a filled area it would refuse at routing time is named here."""
+    from . import autoroute as AR
+    from .ready import _line, PASS, FAIL
+    if not AR.config(cons).get("enable"):
+        return []
+    lost = AR.area_findings(B, cons)
+    if not lost:
+        return [_line("copper areas", PASS, "the routing engine takes every filled area of the board")]
+    return [_line("copper areas", FAIL, f"the routing engine would refuse the board: filled area(s) of {', '.join(n for n, _ in lost)}",
+                  [f"AREA_NOT_LAID {n}: {cure}" for n, cure in lost])]
+
+
 def stage_table(cons, flow=None, noted=None):
     """-> [{stage, on, why, unset}]. `noted`: {stage: reason} the constraints record for a deliberate off ([ready.stage_off])."""
     from . import pipeline as PL

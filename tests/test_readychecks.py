@@ -104,3 +104,44 @@ def test_pair_budget_arithmetic_names_the_computed_need():
     assert b["status"] == "FAIL" and f"{need:.0f} min" in b["detail"] and d["pair_budget"]["need_min"] == need
     lines, _ = KO.stage_lines({"pairlay": {"budget_min": 200}}, npairs=21)
     assert [l for l in lines if l["name"] == "stage budgets"][0]["status"] == "PASS"
+
+
+# ---- filled areas the routing engine would refuse
+@pytest.mark.parametrize("power,planes,word", [
+    ({"VIN": {"max_current_ma": 500}}, ["In1.Cu"], 'set pour = true in [power."VIN"]'),
+    ({}, ["In1.Cu"], 'set pour = true in [power."VIN"]'),
+    ({"VIN": {"max_current_ma": 500}}, [], None),                      # an area on a signal layer stays as it is
+    ({"VIN": {"max_current_ma": 500, "pour": True}}, ["In1.Cu"], None),
+])
+def test_a_filled_area_the_engine_would_refuse_is_named_before_routing(tmp_path, power, planes, word):
+    """The answer before routing is the one of the engine at routing time, for both checks and whatever is waived."""
+    import pcbnew
+    import test_autoroute as TA, test_looppieces as TL
+    from fluxplace import autoroute as AR, gapmap as GM, preroute as PR
+    b = TA.rules(TA.make(tmp_path, PG.two("R1", 4, 4, "VIN", "A") + PG.two("R2", 10, 4, "VIN", "A"), (14, 8)))
+    TL.edit(b, lambda bd: (TL.pour(bd, "VIN", (1, 1, 13, 7), layer="In1.Cu"), pcbnew.ZONE_FILLER(bd).Fill(bd.Zones())))
+    on = {"flow": {"autoroute": {"enable": True}}, "preroute": {"plane_layers": planes}, "power": power}
+    B, refused = RD.load(b), AR.export(b, str(tmp_path / "in.txt"), on).get("refuse", "")
+    assert ("VIN" in refused) == bool(word)
+    line, = KO.area_lines(B, on)
+    rows = [x for x in PR.run(B, on, None, waivers=["AREA_NOT_LAID"], escape=False)[0] if x["code"] == "AREA_NOT_LAID"]
+    if word:
+        assert line["status"] == "FAIL" and "VIN" in line["detail"] and word in line["blockers"][0]
+        assert [x["level"] for x in rows] == ["FAIL"] and word in rows[0]["msg"] and GM.missing(["AREA_NOT_LAID"]) == []
+    else:
+        assert line["status"] == "PASS" and rows == []
+    off = dict(on, flow={})
+    assert KO.area_lines(B, off) == [] and AR.area_findings(B, off) == []
+
+
+def test_a_teardrop_and_ground_are_no_area_to_refuse(tmp_path):
+    import test_autoroute as TA, test_looppieces as TL
+    from fluxplace import autoroute as AR
+    b = TA.rules(TA.make(tmp_path, PG.two("R1", 4, 4, "GND", "A") + PG.two("R2", 10, 4, "GND", "A"), (14, 8)))
+    TL.edit(b, lambda bd: TL.pour(bd, "GND", (1, 1, 13, 7)))
+    t = open(b).read().rstrip()
+    open(b, "w").write(t[:-1] + TA.TEAR + ")\n")
+    on = {"flow": {"autoroute": {"enable": True}}, "preroute": {"plane_layers": ["In1.Cu"]}}
+    B = RD.load(b)
+    assert any(z["teardrop"] and z["net"] == "A" for z in B["zones"])
+    assert AR.area_findings(B, on) == [] and "refuse" not in AR.export(b, str(tmp_path / "in.txt"), on)

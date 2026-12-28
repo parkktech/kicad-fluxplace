@@ -1,5 +1,6 @@
 """looppieces: the repair loop on real boards with the pieces of this tree; faults are planted into laid boards, KiCad judges the end."""
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import pcbgen as PG
 import test_autoroute as TA
-from fluxplace import autoroute as AR, loop as L, looppieces as LP
+from fluxplace import coplace as CP, autoroute as AR, loop as L, looppieces as LP
 
 pcbnew = pytest.importorskip("pcbnew")
 pytestmark = [TA.needs_rust, TA.needs_cli]
@@ -127,7 +128,7 @@ def test_a_track_too_close_and_an_open_net_are_laid_again(tmp_path):
     lp_files = LP.Files(str(work))
     rec = L.Loop(without_signoff(c, lp_files, b, LP.Budget(150)), seconds=150).run(b)
     assert rec["state"] == L.PASSED and faults(rec["board"]) == []
-    assert {h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"} <= {"net:scoperoute-group", "net:scoperoute-nets", "area:scoperoute-area"}
+    assert {h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"} <= {"net:coplace-through", "net:scoperoute-group", "net:scoperoute-nets", "area:scoperoute-area"}
     assert rec["learned"]["cured"]
 
 
@@ -467,7 +468,8 @@ def test_a_fine_pin_boxed_in_gets_room_by_a_shifted_small_part_whose_feed_moves_
     rec = L.Loop(without_signoff(c, LP.Files(str(work)), b, LP.Budget(300)), seconds=300).run(b)
     kept = [h["step"].split("#")[0] for h in rec["history"] if h["kept"] and h["target"] != "-"]
     assert rec["state"] == L.PASSED and faults(rec["board"]) == [] and TA.violations(rec["board"]) == ({}, 0)
-    assert kept[-1] == "parts:make-room" and all(h["hard"] for h in rec["history"] if h["target"] != "-" and not h["step"].startswith("parts:make-room"))   # no lay of the net, the area or the board cures it
+    assert kept[-1] in ("parts:coplace", "parts:coplace-group", "parts:make-room")
+    assert all(h["hard"] for h in rec["history"] if h["target"] != "-" and not h["step"].startswith("parts:"))       # no lay of the net, the area or the board cures it
     bd = pcbnew.LoadBoard(rec["board"])
     moved = [r for r in was if bd.FindFootprintByReference(r).GetPosition() != was[r]]
     assert moved == ["C1"]
@@ -488,6 +490,80 @@ def test_a_part_the_constraints_hold_is_not_shifted_to_make_room(tmp_path):
     rec = L.Loop(p._replace(repairs=[r for r in p.repairs if r.name == "make-room"]), seconds=30).run(b)
     LP._name_locks(files, rec)                                                       # the fault that is left names the lock
     assert rec["state"] != L.PASSED and rec["left"][0]["hard"] and rec["left"][0].get("held") == ["C1", "C2"]
+
+
+@pytest.mark.parametrize("off,free", [(1.5, True), (2.1, False)])
+def test_no_shift_takes_a_part_further_than_the_limit_from_where_the_run_began(tmp_path, off, free):
+    """The two small parts stand `off` mm beside their first place already: over the limit every further step is one too many."""
+    b, c, files = boxed(tmp_path), cons(), LP.Files(str(tmp_path / "w"))
+
+    def back(bd):
+        for ref in ("C1", "C2"):
+            q = bd.FindFootprintByReference(ref)
+            q.SetPosition(q.GetPosition() + pcbnew.VECTOR2I(pcbnew.FromMM(-off), 0))
+    first = str(tmp_path / "first.kicad_pcb")
+    shutil.copy(b, first)
+    files.start(edit(first, back))
+    f = [f for f in LP.report_findings(LP.kicad_reports(files)(b)) if f["hard"]][0]
+    budget = LP.Budget(60)
+    room = LP.make_room(files, c, 1, budget).run(b, f, 0, [])
+    engine = LP.move_parts(files, c, 1, budget).run(b, f, 0, [])
+    assert bool(room) == free and (free is False or engine)
+    for r in [r for r in (room, engine) if r]:                                       # over the limit only the way back is open
+        for ref in ("C1", "C2"):
+            assert math.dist(at(r["board"], ref), at(first, ref)) <= max(off, CP.DRIFT_MM) + 1e-3
+    apart = LP.push_parts(files, c, 1, budget).run(b, L.finding("drc", "courtyards_overlap", at=(6.7, 6), refs=["C1", "C2"]), 0, [])
+    assert bool(apart) == free
+
+
+def fenced(tmp_path, locked=False):
+    """X lies in two halves, the open end in the middle of the board; each of its plugs stands behind a bow of another net, far
+    outside the box of the finding.  The straight way of both other nets would leave X room."""
+    one = lambda ref, x, y, n: PG.fp(ref, x, y, [PG.pad("1", 0, 0, n, 0.5, 0.5)], locked=True)     # noqa: E731
+    body = one("J1", 1.5, 6, "X") + one("J2", 28.5, 6, "X") + "".join(
+        one(f"K{i}", x, y, n) for i, (x, y, n) in enumerate(((6, 1.5, "A"), (6, 3.5, "A"), (24, 1.5, "B"), (24, 3.5, "B"))))
+    b = TA.rules(TA.make(tmp_path, body, (30, 8), layers=2))
+
+    def lay(bd):
+        for net, x, s in (("A", 6, 1), ("B", 24, -1)):
+            way = [(x, 1.5), (x + 2 * s, 1.5), (x + 2 * s, 7.4), (x, 7.4), (x, 3.5)]
+            for p, q in zip(way, way[1:]):
+                track(bd, net, p, q)
+        for t in bd.GetTracks():
+            t.SetLocked(locked)
+        z = pcbnew.ZONE(bd)                                                          # nothing on the back, no via: one layer to go
+        z.SetIsRuleArea(True)
+        z.SetDoNotAllowTracks(True), z.SetDoNotAllowVias(True), z.SetDoNotAllowPads(False), z.SetDoNotAllowZoneFills(False), z.SetDoNotAllowFootprints(False)
+        z.SetLayer(pcbnew.B_Cu)
+        z.Outline().NewOutline()
+        for p in ((0, 0), (30, 0), (30, 8), (0, 8)):
+            z.Outline().Append(pcbnew.VECTOR2I(pcbnew.FromMM(p[0]), pcbnew.FromMM(p[1])))
+        bd.Add(z)
+        track(bd, "X", (14, 6), (16, 6))
+    return edit(b, lay)
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_a_net_is_joined_through_blockers_outside_the_box_of_its_finding_unless_they_are_locked(tmp_path, locked):
+    b, files = fenced(tmp_path, locked), LP.Files(str(tmp_path / "w"))
+    files.start(b)
+    f = L.finding("open", "unconnected_items", at=(15, 6), nets=["X"], box=(14.5, 5.5, 15.5, 6.5))
+    f["like"] = []
+    r = LP.lay_through(files, cons(), 1, LP.Budget(60)).run(b, f, 0, [])
+    if locked:
+        assert r is None
+        return
+    places = lambda p: sorted((q.GetReference(), q.GetPosition().x, q.GetPosition().y) for q in pcbnew.LoadBoard(p).GetFootprints())     # noqa: E731
+    assert r and set(r["changed"]["nets"]) == {"A", "B", "X"} and r["changed"]["refs"] == [] and places(r["board"]) == places(b)
+    assert TA.violations(r["board"]) == ({}, 0)
+    small = LP._window(files, cons(), 1, LP.Budget(60), b, f, LP.WINDOWS_MM[0], steps=0)              # the box alone does not reach them
+    assert small is None
+
+
+def test_a_fault_of_courtyards_alone_is_not_for_the_engine_that_lays_nets():
+    f = L.finding("drc", "courtyards_overlap", at=(1, 1), refs=["R1", "R2"])
+    for r in (LP.move_parts(None, {}, 1, None), LP.move_group(None, {}, 1, None)):
+        assert f["kind"] in r.kinds and f["rule"] in r.but
 
 
 def at(path, ref):
@@ -934,3 +1010,49 @@ def test_a_board_name_with_a_dot_in_it_keeps_the_same_project_beside_the_result(
     (tmp_path / "out.rev1.kicad_pro").write_text(mine)
     LP.put(str(src), str(dst))
     assert dst.read_text() == "(kicad_pcb)" and (tmp_path / "out.rev1.kicad_pro").read_text() == mine
+
+
+def facing(tmp_path, order="BA"):
+    """Two chips with a row of pins each facing the other; the pairs A and B stand in `order` at the second one."""
+    row = lambda o: [f"{p}_{leg}" for p in o for leg in "PN"]                        # noqa: E731
+    chip = lambda ref, x, nets: PG.fp(ref, x, 5, [PG.pad(str(i + 1), 0, -1.5 + i, n, 0.8, 0.4) for i, n in enumerate(nets)])     # noqa: E731
+    return TA.rules(TA.make(tmp_path, chip("U1", 3, row("AB")) + chip("U2", 13, row(order)), (16, 10), layers=2))
+
+
+@pytest.mark.parametrize("order,crossed", [("BA", True), ("AB", False)])
+def test_pairs_in_crossed_order_are_reported_with_both_orders_and_not_repaired(tmp_path, order, crossed):
+    from fluxplace import preroute as PR, routediag as RD
+    b, files, asked = facing(tmp_path, order), LP.Files(str(tmp_path / "w")), []
+    B = RD.load(b)
+    rows = [x for x in PR.run(B, cons(), None, escape=False)[0] if x["code"] == "PAIR_ORDER_CROSSED"]
+    assert [(x["level"], x["refs"]) for x in rows] == ([("WARN", ["U1", "U2"])] if crossed else [])
+    r = LP._not_for_crossed(files, cons(), L.Repair("net", "any", lambda board, f, v, room: asked.append([g["nets"] for g in [f] + f["like"]]), "group"))
+    between, other = L.finding("drc", "tracks_crossing", at=(8, 5), nets=["A_P", "B_N"]), L.finding("drc", "clearance", at=(8, 5), nets=["A_P", "X"])
+    r.run(b, dict(between, like=[]), 0, [])
+    r.run(b, dict(other, like=[between]), 0, [])
+    if crossed:
+        why = files.said[L.key(between)]["why"]
+        assert "at U1 they stand A_P/A_N, B_P/B_N; at U2 B_P/B_N, A_P/A_N" in why and why in rows[0]["msg"]
+        assert asked == [[["A_P", "X"]]]                                             # neither itself nor in the group of another
+    else:
+        assert files.said == {} and asked == [[["A_P", "B_N"]], [["A_P", "X"], ["A_P", "B_N"]]]
+
+
+def test_a_start_with_more_faults_than_the_time_can_cure_is_said_and_still_repaired(tmp_path, monkeypatch):
+    assert LP._heavy(1700, 600) and "1700 hard faults" in LP._heavy(1700, 600) and LP._heavy(138, 600) is None
+    b, log, files = TA.crossing(tmp_path), [], LP.Files(str(tmp_path / "w"))
+    rough = str(tmp_path / "rough.kicad_pcb")
+    shutil.copy(b, rough)
+    monkeypatch.setattr(LP, "_whole", lambda *a: (None, {"status": "not clean", "stopped": 1, "conflicts": 40}))
+    monkeypatch.setattr(LP, "_rough", lambda *a: rough)
+    monkeypatch.setattr(LP, "CURES_PER_S", 0.0)
+    assert LP._first(files, cons(), b, LP.Budget(100), log.append)() == rough
+    assert any("time was used up" in m for m in log) and files.heavy and any(files.heavy in m for m in log)
+
+
+def test_a_window_that_ran_out_of_time_says_so_and_does_not_pass_for_a_cure_that_does_not_exist(tmp_path, monkeypatch):
+    b, files = TA.crossing(tmp_path), LP.Files(str(tmp_path / "w"))
+    rep = {"status": "nothing", "why": None, "moved": [], "kept": {}, "result": {"open": 1.0, "clash": 0.0, "kept": 0.0, "time": 20.0, "cut": "clock"}}
+    monkeypatch.setattr(CP, "cure", lambda *a, **k: dict(rep))
+    f = L.finding("open", "unconnected_items", at=(5, 5), nets=["A"])
+    assert LP._window(files, cons(), 1, LP.Budget(60), b, f, 3.0) is None and "ran out of time (20 s)" in files.said[L.key(f)]["why"]
