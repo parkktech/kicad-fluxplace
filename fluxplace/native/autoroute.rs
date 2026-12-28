@@ -223,7 +223,7 @@ fn nearby(e: &Eng, poly: &[P2], bb: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P
 }
 // a start of its own per seed: 0 for seed 1, else a fixed value in 0..1 per unit
 fn jitter(seed: u32, i: usize) -> f32 { if seed < 2 { return 0. } let mut h = (i as u32 + 1).wrapping_mul(0x9E3779B1) ^ seed.wrapping_mul(0x85EBCA6B); h ^= h >> 15; h = h.wrapping_mul(0xC2B2AE35); h ^= h >> 13; (h % 1000) as f32 / 1000. }
-struct Eng { calm: usize, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
+struct Eng { /** nets search in the corridors of a plan of the whole board, see Coarse */ coarse: bool, calm: usize, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
     hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU64>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, dive: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u16>>, neck_cls: Vec<usize>, shared_neck: std::collections::HashSet<(usize,usize,u16)>, land0: Vec<Vec<u16>>, lower: Vec<usize>, least: Vec<f32>, thin: usize, turn: Option<Instant>, ahead: f32, far: f32, names: Vec<String>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>,
     /// the via sizes on the board (half via, half drill), the size each net takes, and per size the maps `sv`, `ov`, `oh` and the
     /// discs: `dtv[v][b]` a via of size v against a track of class b, `dvv[a][b]` and `dvh[a][b]` via against via and hole against hole
@@ -232,7 +232,7 @@ struct Eng { calm: usize, near: f32, hold: std::collections::HashSet<usize>, lat
     /// is gone when the try comes to nothing. As `occ`, `ov` and `oh`; empty outside repair()
     kept: [Vec<Vec<AtomicU64>>; 3] }
 type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
-#[derive(Default, Clone)] struct Unit { /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
+#[derive(Default, Clone)] struct Unit { /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, stuck: u16, cap: Option<usize>, lay: u32, stay: bool,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8,
     /// laid as planned, or led by its plan, and not searched since: no later step draws it another way; and: this search is led by a plan
@@ -276,7 +276,7 @@ impl Eng {
         let dt = cls.iter().map(|a| cls.iter().map(|b| reach(clmax(*a, *b), p)).collect()).collect();
         let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1.max(v.2), p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32, f32), (f32, f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
         let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + a.2.max(b.2)).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
-        Eng { calm: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
+        Eng { coarse: false, calm: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
             soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, dive: 1., land: vec![], neck: vec![], neck_cls: vec![], shared_neck: Default::default(), land0: vec![], lower: vec![], least: vec![], thin: 0, turn: None, kept: Default::default(), ahead: 1., far: f32::INFINITY, names: vec![], gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
     }
     /// the via size of a net (the board's where nothing else is said)
@@ -1275,10 +1275,24 @@ impl Eng {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst); for x in &held { self.keep(&x.2, t.who, false) }
         false
     }
+    /// A pin that its own pads, areas and fixed tracks wall in finds no way whatever the others do, but the search only knows after it has
+    /// seen the whole board, for each such pin, round after round. They are found once, by a look around each pin, before anything is laid:
+    /// the other pins of the net are joined without it. -> the pins left out
+    fn walled(&self, us: &mut [Unit]) -> usize {
+        let mut gone = 0;
+        for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay && u.warm == 0 && u.mate == usize::MAX && u.terms.len() > 1) {
+            let mut thin = Unit { terms: u.terms.clone(), track_only: u.track_only, ..self.bare(u) }; while let Some(b) = self.down(thin.cls, u.net) { if u.alt.is_none() { break } thin.cls = b }
+            let ends = self.reachable(&thin); if ends.len() == u.terms.len() { continue } gone += u.terms.len() - ends.len();
+            if ends.len() < 2 { u.sealed = 3; u.stay = true; continue }
+            let (mut on, mut off) = (vec![], vec![]); for (i, t) in std::mem::take(&mut u.terms).into_iter().enumerate() { if ends.contains(&i) { on.push(t) } else { off.push(t) } } u.terms = on; u.shut = off
+        }
+        gone
+    }
     // all units at once: copper may overlap at first, overlap gets dearer until none is left
     fn negotiate(&mut self, us: &mut Vec<Unit>, threads: usize, iters: usize, steps: u64, until: Instant, tag: &str, again: Option<Vec<usize>>) -> usize {
         let mut order: Vec<usize> = (0..us.len()).filter(|&i| !us[i].fixed && !us[i].stay).collect(); let seed = self.seed; let key = |i: usize| us[i].len * (1. + 0.3 * jitter(seed, i)); order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.lax = true; t }).collect(); let on = again.is_some(); match again { Some(v) => { for &i in &v { us[i].shove = true } order = v; self.pres = if self.calm > 0 { 30. } else { 2. } } None => for u in us.iter_mut() { if u.fixed || u.warm == 1 { self.stamp(&mut th[0], u) } } }
+        let mut squares = if self.coarse && !on { let mut c = Coarse::new(self, us.len()); c.plan(self, us); Some(c) } else { None };
         let mut left = usize::MAX; let mut best = usize::MAX; let mut since = 0; let mut spent = 0u64; let t0 = Instant::now(); let mut kept: Option<(usize, Vec<Unit>)> = None; let mut good: Option<(usize, Vec<Unit>)> = None; let (mut low, mut rest) = (usize::MAX, 0); let mut starts = 0u32; let mut said = 0f32; let mut gains: Vec<(f32, usize, usize)> = vec![];
         if self.bus < 1. {
             self.hug = self.bus;
@@ -1343,6 +1357,7 @@ impl Eng {
             if self.calm > 0 && rest >= self.calm { low = usize::MAX;
                 if let Some((n, old)) = good.as_ref().filter(|g| g.0 < mark) { let _ = n; for u in us.iter().filter(|u| !u.fixed) { self.count(u, false) } *us = old.clone(); for u in us.iter().filter(|u| !u.fixed) { self.count(u, true) }
                     bad = (0..us.len()).filter(|&i| !us[i].fixed && self.clash(&us[i], false) > 0).collect() } }
+            if let Some(c) = &mut squares { c.again(self, us, &bad) }
             let k = it % bad.len().max(1); order = bad; if if self.calm == 0 { it >= 6 && it % 3 == 0 } else { rest >= self.calm } { let bin = |m: u32| { let k = m as usize % self.n; (k % self.nx / 24, k / self.nx / 24) }; let mut hot = std::collections::HashSet::new(); for &i in &order { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten().filter(|&&m| foreign(self.seen(u.cls, m as usize, id), id) > 0).chain(u.vias.iter().filter(|_| self.calm == 0)) { let b = bin(m); for y in 0..3 { for x in 0..3 { hot.insert((b.0 + x, b.1 + y)); } } } }
                 for i in 0..us.len() { if !us[i].fixed && !us[i].stay && !order.contains(&i) && us[i].paths.iter().flatten().chain(us[i].vias.iter()).any(|&m| { let b = bin(m); hot.contains(&(b.0 + 1, b.1 + 1)) }) { us[i].shove = true; order.push(i) } } if self.calm > 0 { rest = 0 } else if it < 30 || it % 9 == 0 { self.pres = self.pres.min(LET) } } order.rotate_left(k); for i in 0..us.len() { if us[i].sealed > 0 && (us[i].sealed < 3 || self.calm > 0 && !on && it % 5 == 4 && !us[i].stay && !us[i].fixed) && !order.contains(&i) { order.push(i) } }
             self.pres = (self.pres * 1.3).min(30.)
@@ -1370,6 +1385,73 @@ fn parea(p: &[P2]) -> f32 { (0..p.len()).map(|i| { let (a, b) = (p[i], p[(i + 1)
 
 /// Nets with layers of their own or a limit of vias (RF) are laid first, among themselves, and stay: the others go around them.
 /// One that cannot be laid beside the others of its kind is left open.
+/// The board in squares of a few tracks each: what fits across their sides, what the corridors of the nets take of it, and where the
+/// tracks met. A large board is first planned on these squares, all nets together, and each net then searches in its corridor only: it
+/// sees a small part of the board, and the nets are spread over it before the first track is laid.
+struct Coarse { gx: usize, gy: usize, sq: usize, cap: [Vec<f32>; 2], used: [Vec<f32>; 2], hist: [Vec<f32>; 2], hot: Vec<f32>, way: Vec<Vec<u32>>, g: Vec<f32>, tag: Vec<u32>, from: Vec<u32>, cur: u32 }
+impl Coarse {
+    fn new(e: &Eng, nu: usize) -> Coarse {
+        let sq = e.square(); let (gx, gy) = (e.nx / sq + 1, e.ny / sq + 1); let k = gx * gy; let c = e.thin; let (w, gap) = e.cls[c]; let lane = ((2. * w + gap) / e.p).max(1.);
+        // the free points on the right (0) and lower (1) side of each square, over all layers; a layer counts less across its direction
+        let low = e.dir.iter().flatten().fold(f32::MAX, |m, &v| m.min(v)); let mut cap = [vec![0f32; k], vec![0f32; k]];
+        for ty in 0..gy { for tx in 0..gx { let (x1, y1) = (((tx + 1) * sq).min(e.nx - 1), ((ty + 1) * sq).min(e.ny - 1));
+            for l in 0..e.nl { let part = |d: f32| (low / d).powi(3); let st = &e.st[c][l * e.n..(l + 1) * e.n];
+                let a = (ty * sq..y1).filter(|&y| st[y * e.nx + x1] == FREE).count(); let b = (tx * sq..x1).filter(|&x| st[y1 * e.nx + x] == FREE).count();
+                cap[0][ty * gx + tx] += a as f32 / lane * part(e.dir[l][0]); cap[1][ty * gx + tx] += b as f32 / lane * part(e.dir[l][1]) } } }
+        Coarse { gx, gy, sq, cap, used: [vec![0.; k], vec![0.; k]], hist: [vec![0.; k], vec![0.; k]], hot: vec![0.; k], way: vec![vec![]; nu], g: vec![0.; k], tag: vec![0; k], from: vec![0; k], cur: 0 }
+    }
+    /// the sides a step from square a to a neighbour b goes over
+    fn sides(&self, a: usize, b: usize) -> [Option<(usize, usize)>; 2] {
+        let (ax, ay, bx, by) = (a % self.gx, a / self.gx, b % self.gx, b / self.gx);
+        [(ax != bx).then(|| (0, ay * self.gx + ax.min(bx))), (ay != by).then(|| (1, ay.min(by) * self.gx + bx))]
+    }
+    fn count(&mut self, i: usize, by: f32) { let w = std::mem::take(&mut self.way[i]); for v in w.chunks(2) { for (d, k) in self.sides(v[0] as usize, v[1] as usize).into_iter().flatten() { self.used[d][k] += by } } self.way[i] = w }
+    fn full(&self, i: usize) -> bool { self.way[i].chunks(2).any(|v| self.sides(v[0] as usize, v[1] as usize).into_iter().flatten().any(|(d, k)| self.used[d][k] > self.cap[d][k])) }
+    fn price(&self, a: usize, b: usize) -> f32 {
+        let s = self.sides(a, b); let long = if s[0].is_some() && s[1].is_some() { 1.4142 } else { 1. };
+        long + self.hot[b] + s.into_iter().flatten().map(|(d, k)| { let (u, c) = (self.used[d][k] + 1., self.cap[d][k].max(0.5)); self.hist[d][k] + if u > c { 2. + 4. * (u - c) / c } else { u / c * 0.5 } }).sum::<f32>()
+    }
+    /// The way of unit i over the squares, pin after pin, the nearest one first; it replaces the one it had
+    fn lead(&mut self, e: &Eng, i: usize, u: &Unit) {
+        self.count(i, -1.); self.way[i].clear(); let (gx, gy, sq) = (self.gx, self.gy, self.sq);
+        let mut pins: Vec<usize> = u.terms.iter().filter_map(|t| t.first()).map(|&m| { let k = m as usize % e.n; k / e.nx / sq * gx + k % e.nx / sq }).collect(); if pins.is_empty() { return }
+        let mut tree = vec![pins.swap_remove(0)]; pins.sort(); pins.dedup();
+        let far = |a: usize, b: usize| { let (dx, dy) = ((a % gx).abs_diff(b % gx) as f32, (a / gx).abs_diff(b / gx) as f32); dx.max(dy) + 0.4142 * dx.min(dy) };
+        loop {
+            pins.retain(|p| !tree.contains(p)); let Some((j, _)) = pins.iter().enumerate().map(|(j, &p)| (j, tree.iter().map(|&t| far(t, p)).fold(f32::MAX, f32::min))).min_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            let goal = pins.swap_remove(j); self.cur += 1; let mut heap = BinaryHeap::new();
+            for &t in &tree { self.g[t] = 0.; self.tag[t] = self.cur; self.from[t] = t as u32; heap.push((std::cmp::Reverse((far(t, goal) * 1024.) as u32), t)) }
+            while let Some((std::cmp::Reverse(f), a)) = heap.pop() { if a == goal { break } let g = self.g[a]; if f as f32 > (g + far(a, goal)) * 1024. + 1. { continue } let (x, y) = ((a % gx) as i32, (a / gx) as i32);
+                for d in 0..8 { let (p, q) = (x + DX[d], y + DY[d]); if p < 0 || q < 0 || p >= gx as i32 || q >= gy as i32 { continue } let b = q as usize * gx + p as usize; let ng = g + self.price(a, b);
+                    if self.tag[b] != self.cur || ng < self.g[b] - 1e-4 { self.g[b] = ng; self.tag[b] = self.cur; self.from[b] = a as u32; heap.push((std::cmp::Reverse(((ng + far(b, goal)) * 1024.) as u32), b)) } } }
+            let mut b = goal; while self.from[b] as usize != b { let a = self.from[b] as usize; self.way[i].extend([a as u32, b as u32]); tree.push(b); b = a }
+        }
+        self.count(i, 1.);
+    }
+    /// the squares of the corridor with `wide` more on every side, and those around the pins
+    fn room(&self, e: &Eng, i: usize, u: &Unit, wide: usize) -> Vec<bool> {
+        let mut r = vec![false; self.gx * self.gy]; let pins = u.terms.iter().flatten().map(|&m| { let k = m as usize % e.n; k / e.nx / self.sq * self.gx + k % e.nx / self.sq }); let mut last = usize::MAX;
+        for t in self.way[i].iter().map(|&t| t as usize).chain(pins) { if t == last { continue } last = t; let (x, y) = (t % self.gx, t / self.gx);
+            for b in y.saturating_sub(wide)..(y + wide + 1).min(self.gy) { for a in x.saturating_sub(wide)..(x + wide + 1).min(self.gx) { r[b * self.gx + a] = true } } }
+        r
+    }
+    /// all units together: those that go over a side that is too full are led again at a higher price
+    fn plan(&mut self, e: &Eng, us: &mut [Unit]) {
+        let t0 = Instant::now(); let mut v: Vec<usize> = (0..us.len()).filter(|&i| Self::takes(&us[i])).collect(); v.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len)); let all = v.len(); let mut first = 0;
+        for turn in 0..12 { for &i in &v { self.lead(e, i, &us[i]) }
+            let mut over = 0; for d in 0..2 { for k in 0..self.hot.len() { if self.used[d][k] > self.cap[d][k] { over += 1; self.hist[d][k] += 0.5 } } } if turn == 0 { first = over }
+            v = (0..us.len()).filter(|&i| Self::takes(&us[i]) && self.full(i)).collect(); if v.is_empty() || turn == 11 { println!("corridors: {all} nets over squares of {:.1} mm, {first} sides too full at first, {over} after {} turns, {:.1} s", self.sq as f32 * e.p, turn + 1, t0.elapsed().as_secs_f32()); break } }
+        for i in 0..us.len() { if Self::takes(&us[i]) { us[i].room = self.room(e, i, &us[i], 1) } }
+    }
+    fn takes(u: &Unit) -> bool { !u.plane && !u.fixed && !u.stay && u.mate == usize::MAX && u.warm == 0 }
+    /// After a round: where the tracks met the way gets dearer, and the units in conflict get a new corridor, wider the longer they are in conflict
+    fn again(&mut self, e: &Eng, us: &mut [Unit], bad: &[usize]) {
+        let mut met = vec![0f32; self.hot.len()];
+        for &i in bad { let u = &us[i]; let id = (u.net + 1) as u32; for &m in u.paths.iter().flatten() { if foreign(e.seen(u.cls, m as usize, id), id) > 0 { let k = m as usize % e.n; met[k / e.nx / self.sq * self.gx + k % e.nx / self.sq] += 1. } } }
+        for (h, m) in self.hot.iter_mut().zip(&met) { *h = *h * 0.7 + 0.3 * (m / (4 * self.sq) as f32).min(8.) }
+        for &i in bad { if !Self::takes(&us[i]) { continue } let wide = 1 + us[i].stuck as usize / 4; if wide > 3 { us[i].room = vec![]; continue } self.lead(e, i, &us[i]); us[i].room = self.room(e, i, &us[i], wide) }
+    }
+}
 fn ruled_first(e: &mut Eng, us: &mut [Unit], threads: usize, iters: usize, until: Instant) {
     let ruled = |u: &Unit| !u.plane && !u.fixed && u.mate == usize::MAX && (u.cap.is_some() || u.lay != 0);
     let at: Vec<usize> = (0..us.len()).filter(|&i| ruled(&us[i])).collect(); if at.is_empty() { return }
@@ -1730,7 +1812,12 @@ fn main() {
     // on a large or slow board it goes on only while a quarter of its time still brings a tenth of the nets or a fifth of the places in conflict.
     // On every board it leaves nearly half of the time if it does not get there: what does not get untangled is better repaired net by net
     e.turn = Some(search - search.saturating_duration_since(Instant::now()).mul_f32(opt("mend", 0.45) as f32));
-    let mut left = e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None); let mend = search; e.turn = None;
+    let stood: Vec<bool> = us.iter().map(|u| u.stay).collect();
+    if opt("walled", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0. { let shut = e.walled(&mut us); if shut > 0 { println!("walled in by pads and fixed copper, left out of the search: {shut} pins") } }
+    e.coarse = opt("coarse", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
+    let mut left = e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None); let mend = search; e.turn = None; e.coarse = false;
+    // the corridors were for the search; what repairs it may look everywhere, and the pins left out are open connections again
+    for (u, was) in us.iter_mut().zip(&stood) { if u.mate == usize::MAX { u.room = vec![] } if !u.shut.is_empty() { u.terms.append(&mut u.shut); u.sealed = u.sealed.max(1) } if u.stay && !was { u.stay = false } }
     let spare = |u: Instant| u.max(Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.03));
     if left > 0 || us.iter().any(|u| u.sealed > 0) { let part = Instant::now() + mend.saturating_duration_since(Instant::now()).mul_f32(0.2); e.lift(&mut us, threads, spare(part)); e.repair(&mut us, threads, mend); left = 0 }
     // on a large board the areas and the pins they cut off need their share of the time: neatness gets two fifths of what is left

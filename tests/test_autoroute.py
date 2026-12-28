@@ -2186,3 +2186,32 @@ def test_tracks_keep_off_the_copper_ring_of_a_hole_that_is_not_plated(tmp_path):
     b = rules(make(tmp_path, ring + one("R1", 4) + one("R2", 20), (24, 16), layers=2))
     r, out, _ = run(b, tmp_path, cons())
     assert r["status"] == "ran" and violations(out) == ({}, 0)
+
+
+def engine(board, tmp_path, c, *opts):
+    """The engine alone with its inner settings, those a large board gets by its size: (the lines it says, the tracks and vias it lays)."""
+    txt, sol = str(tmp_path / "x.txt"), str(tmp_path / "x.sol")
+    r = AR.export(board, txt, c)
+    assert "refuse" not in r, r
+    said = subprocess.run([AR.binary(), txt, sol, "threads=1", "secs=300", "seed=1", *opts], capture_output=True, text=True, check=True).stdout
+    return said, open(sol).read()
+
+
+@needs_rust
+def test_nets_searched_in_the_corridors_of_a_plan_are_all_joined(tmp_path):
+    """A large board is planned on coarse squares first and every net searches in its corridor: nothing may be lost by it."""
+    b = supplies(tmp_path)
+    said, _ = engine(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1")
+    assert re.search(r"corridors: [1-9]\d* nets", said), said
+    assert re.search(r"conflicts 0 sealed 0 ", said), said
+
+
+@needs_rust
+def test_a_pin_walled_in_by_fixed_copper_is_left_out_of_the_search_and_stays_an_open_connection(tmp_path):
+    """Its net has two other pins: they are joined, and the third is counted as open."""
+    ring = "".join(f'(segment (start {x0} {y0}) (end {x1} {y1}) (width 0.3) (locked yes) (layer "{n}") (net "W"))\n' for n in ("F.Cu", "B.Cu")
+                   for x0, y0, x1, y1 in ((1, 3, 5, 3), (5, 3, 5, 7), (5, 7, 1, 7), (1, 7, 1, 3)))
+    b = make(tmp_path, PG.two("R1", 3, 5, "A", "B") + PG.two("R2", 10, 3, "A", "C") + PG.two("R3", 10, 8, "A", "D") + ring, (14, 10), layers=2)
+    said, _ = engine(b, tmp_path, cons(), "walled=1")
+    assert "left out of the search: 1 pins" in said, said
+    assert re.search(r"conflicts 0 sealed 1 .*open 1 ", said), said
