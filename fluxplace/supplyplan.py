@@ -410,17 +410,17 @@ def weights(cons, names):
     width, so the plan errs to more copper, and the measurement calls no supply met on a weight that is not declared."""
     from . import power as PW
     rows = [r for r in ((cons or {}).get("stackup") or {}).get("layers") or [] if isinstance(r, dict) and r.get("type", "copper") == "copper"]
-    said = {r.get("name"): _number(r.get("weight_oz")) for r in rows}
+    said, unused = PW.stated_oz(cons, names)
     outer, inner, how = PW._ozs(dict(cons or {}, stackup={}), names)
-    oz = {n: said[n] if said.get(n) and said[n] > 0 else None for n in names}
+    oz = {n: said.get(n) for n in names}
     blank = [n for n in names if oz[n] is None]
     oz.update({n: outer if n in (names[0], names[-1]) else inner for n in blank})
     notes = [f"copper weight of {', '.join(blank)} is not declared in [[stackup.layers]]: planned as {outer:g} oz outside and "
              f"{inner:g} oz inside ({how})"] if blank else []
-    strays = sorted(str(n) for n in said if n not in names)
+    strays = sorted({str(r.get("name")) for r in rows if r.get("name") not in names})
     if strays:
         notes.append(f"[[stackup.layers]] names no copper layer of the board: {', '.join(strays)}")
-    return oz, notes
+    return oz, notes + [why for n, why in unused if n not in strays]
 
 
 def _pairs(b, cons):
@@ -744,8 +744,8 @@ def judge_rows(board, cons, plan=None, nets=None):
     grounds = {r["net"] for rs in back.values() for r in rs}
     shapes, names, board_rule = copper(board, list(rails) + [n for n, w in word.items() if w in grounds])
     shapes, earth = [r for r in shapes if r.split()[1] not in grounds], [r for r in shapes if r.split()[1] in grounds]
-    oz = {r.get("name"): r.get("weight_oz") for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper"}
-    blank = [n for n in names if not isinstance(oz.get(n), (int, float)) or not oz[n] > 0]
+    oz, _ = PW.stated_oz(cons, names)
+    blank = [n for n in names if n not in oz]
     if blank:
         return [], {word.get(n, n): "copper_weight_unknown:" + ",".join(blank) for n in rails}, {}
     flow = ((cons.get("flow") or {}).get("autoroute") or {}).get("rise_c", PW.DEFAULT_RISE_C)

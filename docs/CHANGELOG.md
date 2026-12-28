@@ -84,6 +84,8 @@
   ground planes, less what the plated holes of its own pads carry`.
 - Supply planner: a `[[dcdrop]]` row on a ground `from` one part `to` another is one current. The parts it leaves the board through are measured apart, under `GROUND@return_out` (report: "returns to GROUND, where they leave the board"), and the width is no longer asked for the sum of both ends. The barrels asked beside each part stay as they were.
 - Supply planner: loose pieces of ground under 2 mm2 that the fill drops no longer fail the plan. The `ground LAYER` line names them ("N loose piece(s) under 2 mm2 dropped by the fill"). Larger ones, and those in an area that keeps its islands, fail as before.
+- Supply plan: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper for the plan and for its judge alike, and a weight that is not used is
+  named with its reason.
 
 ## 0.33.3 - 2026-12-26
 

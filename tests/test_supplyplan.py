@@ -670,6 +670,21 @@ def test_a_copper_weight_that_is_not_declared_is_not_met(tmp_path):
     assert "NOT MET (copper weight unknown:In3.Cu)" in "\n".join(SP.report(p))
 
 
+def test_a_copper_weight_needs_no_type_and_one_that_is_not_used_is_named(tmp_path):
+    """The plan and the judge read a stackup row with a weight and no type alike, as copper; a weight on a row of another type is named."""
+    board, c = SB.channel(tmp_path)
+    for r in c["stackup"]["layers"]:
+        r.pop("type")
+    rows, blank, _ = SP.judge_rows(board, c)
+    assert blank == {} and any(r.startswith("LAYER ") for r in rows)
+    names = [r["name"] for r in c["stackup"]["layers"]]
+    assert SP.weights(c, names)[1] == []
+    c["stackup"]["layers"][2]["type"] = "core"
+    notes = SP.weights(c, names)[1]
+    assert any(f"of {names[2]} in [[stackup.layers]] is not used" in n and "core" in n for n in notes), notes
+    assert SP.judge_rows(board, c)[1] == {"VP": f"copper_weight_unknown:{names[2]}"}
+
+
 # ---- the ground and the pairs, counted on KiCad's own fill ----
 
 def strip_on(p, layer, x0, x1, net="VP"):
