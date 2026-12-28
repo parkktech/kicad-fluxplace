@@ -4,6 +4,7 @@ carry the current, and a last resort only when no layout can."""
 import filecmp
 import json
 import math
+import re
 import os
 import shutil
 import subprocess
@@ -739,9 +740,9 @@ def test_a_supply_in_a_class_with_a_wide_clearance_leaves_no_ground_closed_in_be
     assert [(g["pieces_after"], g["loose_after"]) for g in p["ground_measured"]] == [(1, 0), (1, 0)] and p["fail"] == []
 
 
-@pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 1.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
+@pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 2.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
                                                              ("In1.Cu", 2.0, True, ["ground_cut", "ground_taken"], (2, 0))])
-def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):
+def test_a_piece_of_ground_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):
     board, c = SB.across_pins(tmp_path)
     p, _, _ = solve(tmp_path, (board, c))
     cut = frame_on(p, layer, (42.0, 6.0), hole, via)
@@ -750,9 +751,33 @@ def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_
     row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
     assert [f["kind"] for f in cut["fail"] if f["layer"] == layer] == kinds and (row["pieces_after"], row["loose_after"]) == after
     if not via:
-        assert row["parts_after"][1] < 0.5 and "is in 2 pieces (1645, 0.34 mm2), 1 before; 1 hang on no via (0.34 mm2 at 42.0, 6.0), 0 before" in cut["fail"][0]["text"]
+        assert 2.0 < row["parts_after"][1] < 3.0 and re.search(r"is in 2 pieces \(16\d\d, 2\.\d\d mm2\), 1 before; 1 hang on no via \(2\.\d\d mm2 at 42\.0, 6\.0\), 0 before", cut["fail"][0]["text"])
     said = [r for r in SP.report(cut) if r.startswith("ground " + layer)][0]
     assert ("1 cut off and held by a via or a pad, 0 hanging on nothing" if via else "0 cut off and held by a via or a pad, 1 hanging on nothing") in said
+
+
+@pytest.mark.parametrize("layer, keep, fails", [("In6.Cu", False, 0), ("In1.Cu", False, 0), ("In6.Cu", True, 1)])
+def test_a_crumb_of_ground_the_fill_drops_is_said_and_fails_nothing(tmp_path, layer, keep, fails):
+    """A loose piece under CRUMB_MM2 is no copper of the finished board: KiCad takes it away when it fills.  Where the area of
+    the file keeps its islands it stays there, and stays a FAIL."""
+    board, c = SB.across_pins(tmp_path)
+    if keep:
+        text = open(board).read()
+        assert "(fill yes" in text
+        open(board, "w").write(text.replace("(fill yes", "(fill yes (island_removal_mode 1)"))
+    p, _, _ = solve(tmp_path, (board, c))
+    cut = frame_on(p, layer, (42.0, 6.0), 1.0)
+    out = str(tmp_path / "cut.kicad_pcb")
+    SP.lay(board, cut, out, cons=c)
+    assert kicad_pieces(out, layer) == 2                                                       # counted with every piece kept
+    row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
+    assert [f["kind"] for f in cut["fail"] if f["layer"] == layer].count("ground_cut") == fails
+    said = [r for r in SP.report(cut) if r.startswith("ground " + layer)][0]
+    if keep:
+        assert (row["pieces_after"], row["loose_after"], row["dropped"]) == (2, 1, [])
+    else:
+        assert (row["pieces_after"], row["loose_after"], [d["mm2"] for d in row["dropped"]]) == (1, 0, [pytest.approx(0.34, abs=0.02)])
+        assert "1 loose piece(s) under 2 mm2 dropped by the fill (0.34 mm2 at 42.0, 6.0)" in said
 
 
 def test_a_branch_the_plane_cannot_give_to_reaches_what_the_other_layers_carry(tmp_path):

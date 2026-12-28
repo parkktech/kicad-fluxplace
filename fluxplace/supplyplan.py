@@ -904,6 +904,12 @@ def _barrels(b, net, layer):
     return out
 
 
+def _pads_at(b, net, layer):
+    """(place, half its smaller side) of every pad of `net` on `layer`."""
+    return [(p.GetPosition(), min(p.GetBoundingBox().GetWidth(), p.GetBoundingBox().GetHeight()) // 2)
+            for f in b.GetFootprints() for p in f.Pads() if p.GetNetname() == net and p.IsOnLayer(layer)]
+
+
 def _pieces(fill, barrels):
     """Every piece of a fill: {"mm2", "at" (the middle of its box), "box", "joined": a barrel touches it}."""
     import pcbnew
@@ -937,10 +943,21 @@ def _lift(b, p):
         b.Delete(item)
 
 
+CRUMB_MM2 = 2.0                                           # a loose piece of ground smaller than this is dropped by the fill, not a cut
+
+
+def _drops(z, mm2):
+    """Whether the area `z` loses a loose piece of `mm2` when KiCad fills it, by the area's own setting."""
+    import pcbnew
+    mode = z.GetIslandRemovalMode()
+    return mode == pcbnew.ISLAND_REMOVAL_MODE_ALWAYS or mode == pcbnew.ISLAND_REMOVAL_MODE_AREA and mm2 < z.GetMinIslandArea() / 1e12
+
+
 def ground(board, layers, clearance=0.2, without=None):
     """The ground on `layers` as KiCad fills it: {layer: {"pieces": every piece, however small, "mm2": all of it, "parts": [mm2
     of each piece, largest first], "loose": [the pieces that hang on nothing: not the largest, and no ground via or pad with
-    a hole touches them]}}.  A layer without a ground area in the file gets one over the whole board, below every other
+    a hole touches them], "dropped": [the loose pieces under CRUMB_MM2 that hold no pad and that the area's own setting drops:
+    the finished board has no copper there, so they are in none of the other figures]}}.  A layer without a ground area in the file gets one over the whole board, below every other
     area: what the router lays there after the supplies.  `without`: a plan whose areas and vias are taken off first, so the
     same board says what the ground was without them.  Nothing is written."""
     import pcbnew
@@ -966,24 +983,32 @@ def ground(board, layers, clearance=0.2, without=None):
                 o.Append(x, y)
             b.Add(z)
             zones.append(z)
+    drops = [_drops(z, CRUMB_MM2) for z in zones]
     for z in zones:
         z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)          # a piece cut off is counted, not dropped
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     out = {}
     for name in layers:
         parts = []
-        for z in (z for z in zones if z.IsOnLayer(ids[name])):
-            parts += _pieces(z.GetFilledPolysList(ids[name]), _barrels(b, z.GetNetname(), ids[name]))
+        for z, drop in ((z, drop) for z, drop in zip(zones, drops) if z.IsOnLayer(ids[name])):
+            fill = z.GetFilledPolysList(ids[name])
+            found, on = _pieces(fill, _barrels(b, z.GetNetname(), ids[name])), _pads_at(b, z.GetNetname(), ids[name]) if drop else ()
+            for i, d in enumerate(found):
+                d["drop"] = drop and d["mm2"] < CRUMB_MM2 and not d["joined"] and not any(fill.Contains(at, i, r) for at, r in on)
+            parts += found
         parts.sort(key=lambda d: (-d["mm2"], d["at"]))
+        crumbs = [d for d in parts[1:] if d["drop"]]
+        parts = parts[:1] + [d for d in parts[1:] if not d["drop"]]
         out[name] = {"pieces": len(parts), "mm2": round(sum(d["mm2"] for d in parts), 1), "parts": [d["mm2"] for d in parts],
-                     "loose": [d for d in parts[1:] if not d["joined"]]}
+                     "loose": [d for d in parts[1:] if not d["joined"]], "dropped": crumbs}
     return out
 
 
 def _ground_verdict(p, before, after):
     """Ground counted by KiCad before and after the plan -> (one row per ground plane, the FAIL findings).  More pieces than
     before is a FAIL on a ground plane that gives nothing; on one that gives area a piece may be cut off where a via or a pad
-    with a hole joins it to the ground, and every further piece that hangs on nothing is a FAIL.  Area of a supply on a
+    with a hole joins it to the ground, and every further piece that hangs on nothing is a FAIL.  The
+    crumbs the fill drops (see ground) are no pieces: they are named in the row under "dropped".  Area of a supply on a
     ground plane that does not give is a FAIL."""
     rows, fail = [], []
     for layer in sorted(before):
@@ -991,7 +1016,7 @@ def _ground_verdict(p, before, after):
         took = sorted({net for net, on, _ in p["areas"] if on == layer})
         rows.append({"layer": layer, "gives": role == "R", "pieces_before": was["pieces"], "pieces_after": now["pieces"],
                      "mm2_before": was["mm2"], "mm2_after": now["mm2"], "parts_after": now["parts"],
-                     "loose_before": len(was["loose"]), "loose_after": len(now["loose"]), "loose": now["loose"]})
+                     "loose_before": len(was["loose"]), "loose_after": len(now["loose"]), "loose": now["loose"], "dropped": now["dropped"]})
         if len(now["loose"]) > len(was["loose"]) if role == "R" else now["pieces"] > was["pieces"]:
             hang = "; ".join(f"{d['mm2']:.2f} mm2 at {d['at'][0]:.1f}, {d['at'][1]:.1f}" for d in now["loose"][:4])
             first = now["loose"][0] if now["loose"] else {}
@@ -1124,7 +1149,10 @@ def report(p):
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
                      f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after"
                      + (f" ({g['pieces_after'] - 1 - g['loose_after']} cut off and held by a via or a pad, {g['loose_after']} hanging on nothing)"
-                        if g["pieces_after"] > 1 else "") + ", as KiCad fills it")
+                        if g["pieces_after"] > 1 else "") + ", as KiCad fills it"
+                     + (f"; {len(g['dropped'])} loose piece(s) under {CRUMB_MM2:g} mm2 dropped by the fill ("
+                        + ", ".join(f"{d['mm2']:.2f} mm2 at {d['at'][0]:.1f}, {d['at'][1]:.1f}" for d in g["dropped"][:4])
+                        + (" ..." if len(g["dropped"]) > 4 else "") + ")" if g.get("dropped") else ""))
     lines += [f"FAIL {f['kind'].replace('_', ' ')}: {f['text']}" for f in p.get("fail") or []]
     for r in p.get("returns") or []:
         lines.append(f"return {r['part']}: {r['amps']:g} A to {r['net']}" + (f", peak {r['peak_a']:g} A for {r['peak_s']:g} s" if r["peak_a"] > r["amps"] else "")
