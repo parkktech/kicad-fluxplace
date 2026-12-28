@@ -3,6 +3,7 @@ import re
 import pytest
 from fluxplace import legality as LGL, routediag as RD, stretch as S
 import pcbgen as G
+import planboards as PB
 
 
 def grid(tmp_path, extra="", name="b.kicad_pcb", skip=()):
@@ -109,3 +110,18 @@ def test_a_recess_in_the_edge_goes_with_the_plug_in_it(tmp_path):
     P = S._corners(open(out).read(), RD.load(out))
     assert (round(50 + x, 3), 4.0) in P and (round(64 + x, 3), 4.0) in P and (94.0, -2.0) in P and (0.0, 40.0) in P
     assert not LGL.Legal(RD.load(out), {}).issues()["outside"]
+
+
+def test_a_capacitor_may_not_drift_past_the_limit_of_the_pin_it_serves(tmp_path):
+    """On a shared rail a capacitor serves the pin that lies within its limit, pad centre to pad centre. The allowance for a fine-pitch part
+    hid that it had left that range, and the gate then counted it to another part far away."""
+    ic = lambda ref, x, own: PB.fp(ref, x, 30, [PB.pad(str(i + 1), -3, (i - 3.5) * 0.5, n, 1.0, 0.25)      # noqa: E731
+                                                for i, n in enumerate(["V3", "GND"] + [f"{own}{k}" for k in range(6)])])
+    cap = PB.fp("C1", 22.3, 28.25, [PB.pad("1", 0, 0, "V3", 0.5, 0.5), PB.pad("2", -1, 0, "GND", 0.5, 0.5)])
+    B, cons = RD.load(PB.write(tmp_path, ic("U1", 30, "A") + ic("U2", 70, "B") + cap)), {"intent": {"enabled": True}}
+    own = S._owned(B, cons, None)
+    assert [(o, s["ref"], s["how"]) for o, s in own] == [("U1", "C1", "near")]
+    assert ("support", "C1 - U1") not in S._broken(B, cons, None, own)              # 4.7 mm of 5
+    for p in B["parts"]["C1"]["pads"]:
+        p["x"] -= 0.5
+    assert ("support", "C1 - U1") in S._broken(B, cons, None, own)                  # 5.2 mm; 4.6 with the allowance

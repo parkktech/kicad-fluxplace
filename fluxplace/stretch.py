@@ -17,6 +17,7 @@ Runs on a placement without copper: the first vias are set afterwards.  `[stretc
 constraints go with a part; `--constraints-out` writes the constraints with the new seats (`[lock.at]`) and regions."""
 import fnmatch
 import json
+import math
 import os
 import re
 
@@ -115,6 +116,8 @@ def _broken(B, cons, spec, owned):
         a = next(p for p in P[x["ref"]]["pads"] if p["num"] == x["via"])
         z = next(p for p in P[ic]["pads"] if p["num"] == x["pad"])
         d = CL.support_dist(x, a, z, CL.HALO_MM if CL._pitch(P[ic]) <= 0.5 else 0.0)
+        if x["how"] == "near":                   # it serves this pin only as long as the pin lies within the limit, pad to pad: past it, it is counted to another part
+            d = max(d, math.hypot(a["x"] - z["x"], a["y"] - z["y"]))
         if d > x["limit"] + 1e-6:
             out[("support", f"{x['ref']} - {ic}")] = (d, {x["ref"], ic}, True)
     return out
