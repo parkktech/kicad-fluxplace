@@ -2493,3 +2493,37 @@ def test_a_kept_via_place_can_be_worth_a_way_round(tmp_path):
         assert re.search(r"via places kept for \d+ pins, 0 have none", said), said
         return max(abs(float(t.split()[k]) - 9.5) for t in sol.splitlines() if t.startswith("SEG X ") for k in (4, 6))
     assert off() < 1 and off("guard=100") > 3
+
+
+def cross(amps, arm, size=40., more=()):
+    """A board like a plus sign, 1 oz: SUP1 goes from left to right and SUP2 from top to bottom, `amps` each. Both have to pass the
+    middle and one plane carries supplies, so SUP2 gets no area from end to end."""
+    a, b, m, w = (size - arm) / 2, (size + arm) / 2, size / 2, arm - 1.6
+    edge = [(a, 0), (b, 0), (b, a), (size, a), (size, b), (b, b), (b, size), (a, size), (a, b), (0, b), (0, a), (a, a)]
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 12 " + " ".join(f"{x} {y}" for x, y in edge), "NET GND G 0.2 0.2 0 - 0"] + [f"NET {n} P 0.2 0.2 {amps} - 0" for n in ("SUP1", "SUP2")]
+    for ref, x, y, net in (("Q1", 3.5, m, "SUP1"), ("Q2", size - 3.5, m, "SUP1"), ("Q3", m, 3.5, "SUP2"), ("Q4", m, size - 3.5, "SUP2")):
+        gx, gy = (x + (3 if x < m else -3), y) if net == "SUP1" else (x, y + (3 if y < m else -3))
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, *((3, w) if net == 'SUP1' else (w, 3)))}", f"PAD {ref} 2 GND 1 0 0 {gx} {gy} {rect(gx, gy, 0.8, 0.8)}"]
+    return "\n".join([*t, *more]) + "\n"
+
+
+@needs_rust
+def test_a_supply_without_an_area_is_joined_as_wide_as_its_current_needs(tmp_path):
+    """3 A over one plane that another supply crosses: a track joins the two ends, and it was 0.3 mm wide with one via, whatever the
+    current.  It takes the width the current needs on an outer layer and the vias of the current where it goes down."""
+    r, w, vias = engine(tmp_path, cross(3, 14))
+    assert clean(r), r
+    long = [s for s in segs(tmp_path, "SUP2") if abs(s[3] - s[1]) > 6]
+    assert long and min(s[4] for s in long) >= 1.4, segs(tmp_path, "SUP2")
+    assert vias["SUP2"] >= 9 and "SHORT" not in w["SUP2"][3], (vias, w["SUP2"])
+
+
+@needs_rust
+def test_a_supply_joined_by_a_thin_track_is_named_with_the_width_it_has(tmp_path):
+    """No room for a wide track beside the other supply: the thin one stays, and the measure goes through it instead of calling the
+    supply torn. The supply is counted as short, and the line names the track."""
+    r, w, _ = engine(tmp_path, cross(4, 14, more=[f"PAD H{i} 1 - 9 0 0 {x} 20 {rect(x, 20, 0.9, 12)}" for i, x in enumerate((13.9, 15.6, 17.3, 19, 21, 22.7, 24.4, 26.1))]))
+    need, got, _, line = w["SUP2"]
+    assert r["open"] == 0 and 0 < got < need and "SHORT" in line and "a track of" in line and "TORN" not in line, line
+    assert r["width_short"] >= 1

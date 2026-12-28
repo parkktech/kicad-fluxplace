@@ -52,6 +52,8 @@
   and capped; pins move on to their next place for one that would have none. The same board 2144 open, 2310 before (without the pins' own pads).
 - Router: one or two long searches held up all other threads at the end of each round, of the lift and of each repair turn. The slow ones go first and
   the last are called off; the log names the nets that took longest.
+- Router: where a supply has no area at a pad, the track that joins it carries its current: it is made as wide as that needs, with as many vias as that
+  needs. What stays too thin is measured, named with the width of the track and counted in `width_short`. New log line `joins: ...`.
 
 ## 0.37.1 - 2026-12-28
 
