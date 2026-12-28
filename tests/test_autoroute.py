@@ -2202,7 +2202,7 @@ def test_nets_searched_in_the_corridors_of_a_plan_are_all_joined(tmp_path):
     """A large board is planned on coarse squares first and every net searches in its corridor: nothing may be lost by it."""
     b = supplies(tmp_path)
     said, _ = engine(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1")
-    assert re.search(r"corridors: [1-9]\d* nets", said), said
+    assert re.search(r"search corridors: [1-9]\d* nets", said), said
     assert re.search(r"conflicts 0 sealed 0 ", said), said
 
 
@@ -2215,3 +2215,13 @@ def test_a_pin_walled_in_by_fixed_copper_is_left_out_of_the_search_and_stays_an_
     said, _ = engine(b, tmp_path, cons(), "walled=1")
     assert "left out of the search: 1 pins" in said, said
     assert re.search(r"conflicts 0 sealed 1 .*open 1 ", said), said
+
+
+@needs_rust
+def test_every_pin_that_has_to_change_layer_keeps_a_via_place(tmp_path):
+    """The places are held while the others are laid and given back in the end: the same board is joined as completely with them."""
+    b = supplies(tmp_path)
+    said, _ = engine(b, tmp_path, cons(("In2.Cu", "In5.Cu")), "coarse=1", "places=1")
+    m = re.search(r"via places kept for (\d+) pins, (\d+) have none", said)
+    assert m and int(m[1]) > 10 * int(m[2]), said
+    assert re.search(r"conflicts 0 sealed 0 ", said), said
