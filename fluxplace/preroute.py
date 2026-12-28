@@ -16,6 +16,8 @@ exactly like review findings (same matcher).
                              only hang on the surface pour, which routing may seal (pourtie durable ties; W16 C112.2 / L300.2)
   KEEPOUT_TRAPPED      FAIL  pad inside a track-forbidding rule area
   CONGESTION           FAIL  coarse global route: demand > capacity (2 mm cells)
+  COPPER_AT_EDGE       FAIL  a track or via already laid is nearer to the board edge than the project's rule
+  COPPER_IN_MASK_WINDOW FAIL a track or via already laid lies in a solder-mask window of another net (both follow the project's severities)
   RATSNEST_CROSSINGS   WARN  crossings between MST edges of different signal nets
   PLACE_ESCAPE_UNRESERVED FAIL  a power pin / a passive crowded by a controlled pair cannot own a via site + lane (escres.py)
   PLACEMENT_ILLEGAL    FAIL  same-side courtyard overlap, part outside the outline (edge connectors
@@ -52,7 +54,7 @@ FAIL, WARN, INFO = "FAIL", "WARN", "INFO"
 CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "ANCHOR_MISORIENTED", "PIN_ESCAPE_BLOCKED", "PAIR_ESCAPE_BLOCKED", "POUR_TIE_BLOCKED",
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY", "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED",
-         "COLLISION"]
+         "COLLISION", "COPPER_AT_EDGE", "COPPER_IN_MASK_WINDOW"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -600,6 +602,38 @@ def waived_pin_findings(B, cons):
     return out
 
 
+def laid_copper(B):
+    """Tracks and vias on the board that KiCad refuses whatever is routed next: no router moves what is laid (or locked)."""
+    from . import escapeplan as EP
+    out, sev, rule = [], B.get("severities"), B.get("edge_clearance", 0.0)
+    items = [("via", v["net"], (v["x"], v["y"]), (v["x"], v["y"]), v["d"] / 2, None) for v in B["vias"]]
+    items += [("track", s["net"], s["a"], s["b"], s["w"] / 2, s["layer"]) for s in B["segs"]]
+
+    def say(code, kind, bad, what):
+        if bad:
+            level = LGL._LEVEL.get((sev or {}).get(kind, "error"), FAIL)
+            where = ", ".join(f"{k} {n} at {a[0]:.3f} {a[1]:.3f}{x}" for k, n, a, x in bad[:5])
+            out.append(_f(level, code, f"{len(bad)} laid item(s) {what}: {where}{' ...' if len(bad) > 5 else ''}", value=len(bad), limit=rule if kind == "copper_edge_clearance" else 0))
+    near = []
+    for k, n, a, b, r, _ in items if rule > 0 else ():
+        gap = min((EP._seg_seg_gap(a, b, p, q) for p, q in B["edge"]), default=9e9) - r
+        if gap < rule - 1e-4:
+            near.append((k, n, a, f" ({gap:.3f} mm)"))
+    say("COPPER_AT_EDGE", "copper_edge_clearance", near, f"nearer than {rule:g} mm to the board edge")
+    bare = []
+    for w in B.get("mask_open", []):
+        grow, box = w.get("grow", 0.0), [f(p[i] for p in w["pts"]) for f in (min, max) for i in (0, 1)]
+        inside = [(k, n, a, f" ({w['name']})") for k, n, a, b, r, l in items
+                  if (l is None or l in w["layers"]) and min(a[0], b[0]) - r - grow < box[2] and max(a[0], b[0]) + r + grow > box[0]
+                  and min(a[1], b[1]) - r - grow < box[3] and max(a[1], b[1]) + r + grow > box[1]
+                  and any(GM.poly_near(w["pts"], a[0] + (b[0] - a[0]) * t / m, a[1] + (b[1] - a[1]) * t / m, r + grow - 1e-4)
+                          for m in [max(1, int(math.dist(a, b) / 0.1))] for t in range(m + 1))]
+        if w["owner"] or len({x[1] for x in inside}) > 1:         # one net alone in a window bridges nothing
+            bare += [x for x in inside if x[1] != w["owner"]]
+    say("COPPER_IN_MASK_WINDOW", "solder_mask_bridge", bare, "in a solder-mask window of another net")
+    return out
+
+
 def surface_pins(board):
     """-> (pins, routed). The SURFACE_ONLY pins a fan-out left for the router, as [{ref, pin, net}]. Read from `<board>.surface.json`
     (written by the route stage next to the routed board: routed=True) when present, else from the fan-out sidecar
@@ -683,6 +717,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     f += pour_tie_blocked(B, cons)
     f += keepout_trapped(B)
     f += waived_pin_findings(B, cons)
+    f += laid_copper(B)
     if surface is not None:                       # (pins, routed) from surface_pins(board): SURFACE_ONLY pins are listed / checked
         f += surface_findings(B, surface[0], surface[1])
     f += PCK.connector_blocked(B, cons)

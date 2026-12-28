@@ -352,7 +352,7 @@ class GlobalRoute:
             return
         from . import geom as GM
         from . import routediag as RD
-        m = self.pr["edge_clr_mm"]
+        m = EP.edge_mm(self.B, self.pr)
         bbs = [(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]), a, b) for a, b in edge]
         for c in range(self.N):
             cb = self._cell_box(c)

@@ -50,7 +50,7 @@ def params(cons, B=None):
     c = conf(cons)
     return {"track": max(pr["track_mm"], R["min_track"]), "clr": max(pr["clearance_mm"], R["min_clearance"]),
             "via": max(pr["via_mm"], R["min_via"]), "drill": max(pr["drill_mm"], R["min_drill"]),
-            "h2h": max(R["hole_to_hole"], 0.25), "hclr": max(pr["clearance_mm"], R["min_clearance"], float((B or {}).get("hole_clearance", 0.0) or 0.0)), "edge": pr["edge_clr_mm"], "pr": pr, **c}
+            "h2h": max(R["hole_to_hole"], 0.25), "hclr": max(pr["clearance_mm"], R["min_clearance"], float((B or {}).get("hole_clearance", 0.0) or 0.0)), "edge": EP.edge_mm(B, pr), "pr": pr, **c}
 
 
 def _layer(q):

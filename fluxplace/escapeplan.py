@@ -71,6 +71,11 @@ def plan_params(cons=None, **over):
     return pr
 
 
+def edge_mm(B, pr):
+    """what copper keeps from the board edge: the planner's own floor or the project's rule, the larger one"""
+    return max(pr["edge_clr_mm"], (B or {}).get("edge_clearance", 0.0))
+
+
 def prect(q):
     return (q["x"] - q["ex"], q["y"] - q["ey"], q["x"] + q["ex"], q["y"] + q["ey"])
 
@@ -242,7 +247,7 @@ class Obstacles:
             if not (vias or z["layers"] & layers) or (net and net == z["owner"]):
                 continue
             b = z["_bb"]
-            rr = r + GM.MASK_MARGIN
+            rr = r + GM.MASK_MARGIN + z.get("grow", 0.0)
             if b[0] - rr <= x <= b[2] + rr and b[1] - rr <= y <= b[3] + rr and GM.poly_near(z["pts"], x, y, rr):
                 return z["name"]
         return None
@@ -304,7 +309,7 @@ def lane_free(ob, B, pr, q, d, layers, length):
         if z:
             best, why = s, f"keep-out {z}"
             break
-        if not GM.in_outline(B, (x - 0.01, y - 0.01, x + 0.01, y + 0.01), pr["edge_clr_mm"]):
+        if not GM.in_outline(B, (x - 0.01, y - 0.01, x + 0.01, y + 0.01), edge_mm(B, pr)):
             best, why = s, "board edge"
             break
     return best, why
@@ -455,7 +460,7 @@ def plan_escapes(B, cons=None, cls=None, pr=None, ignore_routing=True, only_refs
         r = via_r + clr
         box = (x - r, y - r, x + r, y + r)
         allc = frozenset(B["copper"])
-        if not GM.in_outline(B, (x - via_r, y - via_r, x + via_r, y + via_r), pr["edge_clr_mm"]):
+        if not GM.in_outline(B, (x - via_r, y - via_r, x + via_r, y + via_r), edge_mm(B, pr)):
             ok = False
         elif ob.keepout_hit(x, y, allc, vias=True, r=via_r):
             ok = False
@@ -622,7 +627,7 @@ def _oversubscribed(B, pr, plan, parts, ob, fine_refs, site_ok, phase):
                 t = t0 + (k + 0.5) * (t1 - t0) / steps
                 x, y = (edge, t) if d[0] else (t, edge)
                 r = (x - 0.06, y - 0.06, x + 0.06, y + 0.06)
-                if ob.hits(r, pr["clearance_mm"], lay, "") or ob.keepout_hit(x, y, lay) or not GM.in_outline(B, r, pr["edge_clr_mm"]):
+                if ob.hits(r, pr["clearance_mm"], lay, "") or ob.keepout_hit(x, y, lay) or not GM.in_outline(B, r, edge_mm(B, pr)):
                     continue
                 free += (t1 - t0) / steps
             n_dir = sum(1 for q in qs if plan.pins[(ref, q["num"])].get("kind") == "direct")

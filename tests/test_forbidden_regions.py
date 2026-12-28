@@ -156,3 +156,65 @@ def test_fanout_with_a_covered_opening_may_put_the_via_under_the_window(tmp_path
     pin = [p for p in res["pins"] if p["ref"] == "C0" and p["net"] == "GND"][0]
     assert pin["ok"] and pin["via"] and 19.7 < pin["via"][0] < 40.3                    # under the window, as the thermal flow intends
     assert not _mask_polys(out)                                                         # the stage output carries no opening until recut
+
+
+def _window(net="", mask="B.Mask", attr=""):
+    """a part turned by 90 degrees with a window drawn in its own frame: 6 x 2 mm there, 2 x 6 mm on the board, round (30, 30)"""
+    pads = [PB.pad("1", 0, 0, net, 1, 1).replace('"F.Cu"', '"B.Cu"')] if net else []
+    return PB.fp("Q9", 30, 30, pads + [attr, f'(fp_poly (pts (xy -3 -1) (xy 3 -1) (xy 3 1) (xy -3 1)) (stroke (width 0.1) (type solid)) (fill yes) (layer "{mask}"))'], angle=90)
+
+
+def test_a_window_drawn_in_a_footprint_is_forbidden_too(tmp_path):
+    allc = frozenset(["F.Cu", "B.Cu"])
+    for net, free in (("", None), ("VX", "VX")):
+        B = load(tmp_path, _window(net) + (GND_ZONE if net else ""))             # the area round it does not own the window of a pad
+        assert len(B["mask_open"]) == 1 and B["mask_open"][0]["owner"] == net
+        ob = EP.Obstacles(B, EP.plan_params({}), True)
+        assert ob.keepout_hit(30, 32.5, allc, vias=True, net="GND", r=0.225) and not ob.keepout_hit(32.5, 30, allc, vias=True, net="GND", r=0.225)
+        assert not free or not ob.keepout_hit(30, 32.5, allc, vias=True, net=free, r=0.225)
+    assert not load(tmp_path, _window(attr="(attr smd allow_soldermask_bridges)"))["mask_open"]
+
+
+@pytest.mark.skipif(not HAVE, reason="pcbnew not available")
+def test_fanout_sets_no_via_in_the_window_of_another_footprint(tmp_path):
+    import re
+    import test_fanout as TF
+    body = "".join(TF._caps(n=5, y=30, x0=20)) + PB.fp("Q9", 30, 29, ['(fp_rect (start -12 0.6) (end 12 1.6) (stroke (width 0) (type solid)) (fill yes) (layer "B.Mask"))'])
+    _, out, _, res, _ = TF.go(tmp_path, body)
+    at = [(float(m[1]), float(m[2])) for m in re.finditer(r"\(via\s+\(at ([-\d.]+) ([-\d.]+)\)", open(out).read())]
+    assert at and not [p for p in at if 18 - 0.27 < p[0] < 42.27 and 29.6 - 0.27 < p[1] < 30.6 + 0.27]
+
+
+def test_the_planners_keep_the_edge_clearance_of_the_project(tmp_path):
+    """0.30 mm was built in: vias stood 0.30 to 0.395 mm from the edge of a board that asks for 0.5."""
+    import json
+    from fluxplace import breakout as BO
+    path = PB.write(tmp_path, "")
+    assert EP.edge_mm(RD.load(path), EP.plan_params({})) == 0.3
+    with open(path[:-len("kicad_pcb")] + "kicad_pro", "w") as fh:
+        json.dump({"board": {"design_settings": {"rules": {"min_copper_edge_clearance": 0.5}}}}, fh)
+    B = RD.load(path)
+    assert EP.edge_mm(B, EP.plan_params({})) == 0.5 and BO.params({}, B)["edge"] == 0.5
+
+
+def test_route_ready_refuses_laid_copper_that_kicad_refuses(tmp_path):
+    import json
+    from fluxplace import preroute as PR
+    via = lambda n, x, y: f'(via (at {x} {y}) (size 0.45) (drill 0.2) (layers "F.Cu" "B.Cu") (net "{n}"))\n'       # noqa: E731
+    body = _window("VX") + via("GND", 30, 32.5) + via("VX", 30, 28) + via("GND", 0.6, 40) + via("GND", 0.8, 50)
+    path = PB.write(tmp_path, body)
+    rules = {"min_copper_edge_clearance": 0.5}
+    for sev, level in (({}, "FAIL"), ({"copper_edge_clearance": "warning", "solder_mask_bridge": "warning"}, "WARN")):
+        with open(path[:-len("kicad_pcb")] + "kicad_pro", "w") as fh:
+            json.dump({"board": {"design_settings": {"rules": rules, "rule_severities": sev}}}, fh)
+        got = {f["code"]: (f["level"], f["value"]) for f in PR.laid_copper(RD.load(path))}
+        assert got == {"COPPER_AT_EDGE": (level, 1), "COPPER_IN_MASK_WINDOW": (level, 1)}
+    assert {"COPPER_AT_EDGE", "COPPER_IN_MASK_WINDOW"} <= {f["code"] for f in PR.run(RD.load(path))[0]}
+
+
+def test_a_window_over_a_part_of_a_pad_belongs_to_that_pad(tmp_path):
+    """Strips over the ends of a large pad: its centre lies in none of them, and the ground area round it does not own them."""
+    strip = '(fp_rect (start -1.8 {}) (end 1.8 {}) (stroke (width 0) (type solid)) (fill yes) (layer "B.Mask"))'
+    pad = PB.pad("1", 0, 0, "VX", 3, 3).replace('"F.Cu"', '"B.Cu"')
+    B = load(tmp_path, PB.fp("Q9", 30, 30, [pad, strip.format(-1.4, -0.5), strip.format(0.5, 1.4)]) + GND_ZONE)
+    assert [m["owner"] for m in B["mask_open"]] == ["VX", "VX"]

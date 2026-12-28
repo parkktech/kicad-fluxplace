@@ -201,13 +201,14 @@ class Model:
         self.bbox = (mmv(bb.GetLeft()), mmv(bb.GetTop()), mmv(bb.GetRight()), mmv(bb.GetBottom()))
 
     def _mask_openings(self, zs):
-        """board-level filled shapes on F.Mask / B.Mask are solder-mask openings: copper of any net but the one whose zone covers the opening
+        """filled shapes of the board and of its footprints on F.Mask / B.Mask are solder-mask openings: copper of any net but the one whose zone covers the opening
         (on that side's outer layer) is exposed there, so it joins the keep-outs (tracks on that layer, vias of every layer). Same model as
         routediag.mask_openings."""
         b = self.b
-        for s in b.Drawings():
+        shapes = [(s, None) for s in b.Drawings()] + [(s, f) for f in b.GetFootprints() if not f.AllowSolderMaskBridges() for s in f.GraphicalItems()]
+        for s, f in shapes:
             ml = b.GetLayerName(s.GetLayer())
-            if ml not in ("F.Mask", "B.Mask") or not self.cu or not s.IsAnyFill():
+            if s.GetClass() != "PCB_SHAPE" or ml not in ("F.Mask", "B.Mask") or not self.cu or not s.IsAnyFill():
                 continue
             ps = pcbnew.SHAPE_POLY_SET()
             if s.GetShape() == pcbnew.SHAPE_T_POLY:
@@ -233,9 +234,12 @@ class Model:
                 k = sum(1 for p in pts if z.Outline().Contains(p))
                 if k * 2 >= len(pts):
                     cover[z.GetNetname()] = max(cover.get(z.GetNetname(), 0), k)
-            owner = max(sorted(cover), key=lambda n: cover[n]) if cover else ""
+            own = {p.GetNetname() for p in f.Pads() if p.IsOnLayer(self.lid[lay]) and ps.Collide(p.GetEffectiveShape(self.lid[lay]), 0)} - {""} if f else set()
+            if len(own) > 1:                          # a window over pads of several nets is the footprint's own affair
+                continue
+            owner = "".join(own) or (max(sorted(cover), key=lambda n: cover[n]) if cover else "")
             self.keepouts.append({"name": f"{ml} opening", "tracks": True, "vias": True, "layers": {lay}, "poly": ps, "bb": ps.BBox(),
-                                  "owner": owner, "margin": MASK_MARGIN})
+                                  "owner": owner, "margin": MASK_MARGIN + mmv(max(0, s.GetWidth())) / 2})
         for w in self.job.get("forbid") or ():       # B7: the [thermal.*] mask windows stripped before routing stay forbidden to foreign copper
             ps = pcbnew.SHAPE_POLY_SET()
             ps.NewOutline()

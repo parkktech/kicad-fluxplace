@@ -52,7 +52,7 @@ def blocked(B, x, y, net, layer=None, via=True, r=0.0):
     for z in B.get("mask_open", []):
         if (net and net == z["owner"]) or len(z["pts"]) < 3 or not (via or layer in z["layers"]):
             continue
-        if GM.poly_near(z["pts"], x, y, r + GM.MASK_MARGIN):
+        if GM.poly_near(z["pts"], x, y, r + GM.MASK_MARGIN + z.get("grow", 0.0)):
             return z["name"]
     return None
 

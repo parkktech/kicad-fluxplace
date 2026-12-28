@@ -100,23 +100,58 @@ def _teardrop_flags(n):
     return en[:1] == ["yes"], ru[:1] == ["yes"]
 
 
-def mask_openings(root, zones, copper, nm=lambda n: n):
-    """Board-level filled graphics (gr_poly / gr_rect / gr_circle) on F.Mask / B.Mask: a deliberate solder-mask opening exposes the copper of
-    that side.  -> [{name, layers {outer Cu of that side}, pts, owner}] where owner is the net of the copper zone of that layer that covers
-    the opening (its copper may be exposed), "" when none does.  Pads carry their own apertures (footprint level) and are not listed."""
-    out = []
+def _drawn(root):
+    """(graphic, to board coordinates, pads as (corners, layers, net number)) of the board and of every footprint that does not
+    allow bridges in its own solder mask."""
     for g in root:
-        if not isinstance(g, list) or not g or g[0] not in ("gr_poly", "gr_rect", "gr_circle"):
+        if isinstance(g, list) and g and g[0].startswith("gr_"):
+            yield g, lambda p: tuple(p), []
+    for fp in BF._kids(root, "footprint"):
+        gs = [g for g in fp if isinstance(g, list) and g and g[0].startswith("fp_") and (BF._atoms(BF._first(g, "layer")) or [""])[0] in ("F.Mask", "B.Mask")]
+        if not gs or "allow_soldermask_bridges" in BF._atoms(BF._first(fp, "attr") or []):
+            continue
+        fx, fy, fang = _f(fp, "at", 3)
+
+        def at(p, fx=fx, fy=fy, fang=fang):
+            dx, dy = BF._rot(p[0], p[1], fang)
+            return fx + dx, fy + dy
+        pads = []
+        for q in BF._kids(fp, "pad"):
+            (x, y), (w, h), ang = at(_f(q, "at")), _f(q, "size"), _f(q, "at", 3)[2]
+            turn = [BF._rot(sx * (w / 2 - 0.01), sy * (h / 2 - 0.01), ang) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+            pads.append(([(x + a, y + b) for a, b in turn], "".join(BF._atoms(BF._first(q, "layers"))), BF._net(q)))
+        for g in gs:
+            yield g, at, pads
+
+
+def _overlap(p, q):
+    """do two polygons share area: a corner of one in the other, or sides that cross"""
+    if any(min(a[i] for a in p) > max(b[i] for b in q) or min(b[i] for b in q) > max(a[i] for a in p) for i in (0, 1)):
+        return False
+    side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])                                     # noqa: E731
+    return (GM.poly_has(p, *q[0]) or GM.poly_has(q, *p[0])
+            or any(side(p[i - 1], p[i], q[k - 1]) * side(p[i - 1], p[i], q[k]) < 0 and side(q[k - 1], q[k], p[i - 1]) * side(q[k - 1], q[k], p[i]) < 0
+                   for i in range(len(p)) for k in range(len(q))))
+
+
+def mask_openings(root, zones, copper, nm=lambda n: n):
+    """Filled graphics (poly / rect / circle) of the board and of its footprints on F.Mask / B.Mask: a deliberate solder-mask opening exposes the copper of
+    that side.  -> [{name, layers {outer Cu of that side}, pts, owner}] where owner is the net of the copper zone of that layer that covers
+    the opening (its copper may be exposed), or of the footprint's own pads in it if there are any, "" when there is neither.  An opening over pads
+    of several nets is the footprint's own affair and not listed, nor are the apertures of pads."""
+    out = []
+    for g, at, pads in _drawn(root):
+        if g[0][3:] not in ("poly", "rect", "circle"):
             continue
         ml = (BF._atoms(BF._first(g, "layer")) or [""])[0]
         if ml not in ("F.Mask", "B.Mask") or not copper:
             continue
-        fill = (BF._atoms(BF._first(g, "fill")) or ["yes" if g[0] == "gr_poly" else "no"])[0]
+        fill = (BF._atoms(BF._first(g, "fill")) or ["yes" if g[0][3:] == "poly" else "no"])[0]
         if fill in ("no", "none"):
             continue
-        if g[0] == "gr_poly":
+        if g[0][3:] == "poly":
             pts = [tuple(BF._nums(xy)[:2]) for xy in BF._kids(BF._first(g, "pts") or [], "xy")]
-        elif g[0] == "gr_rect":
+        elif g[0][3:] == "rect":
             (x0, y0), (x1, y1) = _f(g, "start"), _f(g, "end")
             pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
         else:
@@ -125,6 +160,7 @@ def mask_openings(root, zones, copper, nm=lambda n: n):
             pts = [(cx + rr * math.cos(a * math.pi / 12), cy + rr * math.sin(a * math.pi / 12)) for a in range(24)]
         if len(pts) < 3:
             continue
+        pts = [at(p) for p in pts]
         lay = copper[0] if ml == "F.Mask" else copper[-1]
         cover = {}
         for z in zones:
@@ -134,8 +170,12 @@ def mask_openings(root, zones, copper, nm=lambda n: n):
             if k * 2 >= len(pts):
                 cover[z["net"]] = max(cover.get(z["net"], 0), k)
         owner = max(sorted(cover), key=lambda n: cover[n]) if cover else ""
+        own = {nm(n) for box, ls, n in pads if n and (lay in ls or "*.Cu" in ls) and _overlap(pts, box)} - {""}
+        if len(own) > 1:
+            continue
+        owner = "".join(own) or owner                # its own pad, not the area round it
         out.append({"name": f"mask opening {min(p[0] for p in pts):g},{min(p[1] for p in pts):g}", "layers": {lay}, "pts": pts, "owner": owner,
-                    "mask": ml})
+                    "mask": ml, "grow": BF._shape_pts(g)[1]})
     return out
 
 
@@ -306,6 +346,7 @@ def load(path, track=None, clearance=None, project=None):
     bbox = (min(xs), min(ys), max(xs), max(ys)) if xs else (0, 0, 1, 1)
 
     dtrack, dclear = 0.15, 0.14
+    edge_clear = 0.0
     sev, hclear = {}, 0.25                     # DRC rule severities + hole clearance (collision gate, legality.collisions)
     # the rules come from the project beside the board unless `project` names one (the guard passes the source's)
     pro = project or os.path.splitext(path)[0] + ".kicad_pro"
@@ -314,6 +355,7 @@ def load(path, track=None, clearance=None, project=None):
             ds = json.load(open(pro)).get("board", {}).get("design_settings", {})
             sev = dict(ds.get("rule_severities") or {})
             hclear = float((ds.get("rules") or {}).get("min_hole_clearance", hclear))
+            edge_clear = float((ds.get("rules") or {}).get("min_copper_edge_clearance") or 0.0)
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         try:
@@ -328,7 +370,7 @@ def load(path, track=None, clearance=None, project=None):
             "diag": math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]),
             "track": track if track is not None else dtrack,
             "clearance": clearance if clearance is not None else dclear,
-            "severities": sev, "hole_clearance": hclear}
+            "severities": sev, "hole_clearance": hclear, "edge_clearance": edge_clear}
 
 
 def unrouted_nets(B):

@@ -33,6 +33,12 @@
   ],
   "versions": [
     {
+      "version": "0.36.3",
+      "status": "development",
+      "kicad_version": "10.0",
+      "changelog": "Fanout keeps the project's edge clearance and stays out of mask windows drawn in footprints; route-ready refuses laid copper that breaks either."
+    },
+    {
       "version": "0.36.2",
       "status": "development",
       "kicad_version": "10.0",

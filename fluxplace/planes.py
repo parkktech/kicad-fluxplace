@@ -239,16 +239,16 @@ MASK_MARGIN = 0.05         # mm: = geom.MASK_MARGIN (this module needs no other 
 
 def forbidden_regions(board):
     """[(poly SHAPE_POLY_SET, margin nm, owner net or None)] a via may not touch: rule areas that forbid vias (every layer they cover) and
-    solder-mask openings (board-level filled shapes on F.Mask / B.Mask; owner = net of the copper zone that covers them on that side).
+    solder-mask openings (filled shapes of the board and of its footprints on F.Mask / B.Mask; owner = net of the copper zone that covers them on that side).
     Same model as routediag.mask_openings / fanout_helper._mask_openings / escapeplan.Obstacles.keepout_hit."""
     out, zs = [], list(board.Zones())
     cu = list(board.GetEnabledLayers().CuStack())
     for z in zs:
         if z.GetIsRuleArea() and z.GetDoNotAllowVias():
             out.append((z.Outline(), 0, None))
-    for s in board.Drawings():
+    for s, f in [(s, None) for s in board.Drawings()] + [(s, f) for f in board.GetFootprints() if not f.AllowSolderMaskBridges() for s in f.GraphicalItems()]:
         ml = board.GetLayerName(s.GetLayer())
-        if ml not in ("F.Mask", "B.Mask") or not cu or not s.IsAnyFill():
+        if s.GetClass() != "PCB_SHAPE" or ml not in ("F.Mask", "B.Mask") or not cu or not s.IsAnyFill():
             continue
         ps = pcbnew.SHAPE_POLY_SET()
         if s.GetShape() == pcbnew.SHAPE_T_POLY:
@@ -273,8 +273,11 @@ def forbidden_regions(board):
             k = sum(1 for p in pts if z.Outline().Contains(p))
             if k * 2 >= len(pts):
                 cover[z.GetNetname()] = max(cover[z.GetNetname()], k)
-        owner = max(sorted(cover), key=lambda n: cover[n]) if cover else ""
-        out.append((ps, _mm(MASK_MARGIN), owner or ""))
+        own = {p.GetNetname() for p in f.Pads() if p.IsOnLayer(lay) and ps.Collide(p.GetEffectiveShape(lay), 0)} - {""} if f else set()
+        if len(own) > 1:                                 # a window over pads of several nets is the footprint's own affair
+            continue
+        owner = "".join(own) or (max(sorted(cover), key=lambda n: cover[n]) if cover else "")
+        out.append((ps, _mm(MASK_MARGIN) + max(0, s.GetWidth()) // 2, owner))
     return out
 
 

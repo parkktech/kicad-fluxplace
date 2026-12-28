@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.36.3 - 2026-12-27
+
+- Fanout, breakout templates and the escape planners keep the project's copper-to-edge clearance; 0.30 mm was built in, whatever the project asked.
+- They also keep out of solder-mask windows drawn in a footprint; only windows drawn on the board itself counted. A window belongs to the net of the
+  pad it opens, else to the area that covers it. Windows over pads of several nets, and footprints that allow mask bridges, are left alone.
+- `route-ready` refuses tracks and vias already on the board that are too near to the edge (`COPPER_AT_EDGE`) or in the mask window of another net
+  (`COPPER_IN_MASK_WINDOW`): no router moves what is laid. Both follow the severities of the project.
+
 ## 0.36.2 - 2026-12-27
 
 - The log names a grid that wastes room: tracks and gaps of 0.13 mm take 0.30 mm on a grid of 0.05 mm and 0.26 on one of 0.13. On a public board with
