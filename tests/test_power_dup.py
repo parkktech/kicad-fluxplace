@@ -79,7 +79,7 @@ def test_fanout_pin_with_a_claimed_escape_is_already_escaped(tmp_path):
     b = pcbnew.LoadBoard(src)
     for t in b.GetTracks():
         t.SetLocked(True)
-    fake = type("F", (), {"b": b})()
+    fake = type("F", (), {"b": b, "P": {}})()
     pad = {fp.GetReference(): list(fp.Pads())[0] for fp in b.GetFootprints()}
     assert FH.Fan.already(fake, None, pad["L1"], "VBAT") is True      # locked stub (one bend) to a via of the net: escaped
     assert FH.Fan.already(fake, None, pad["U1"], "VBAT") is False     # a locked stub that reaches no via is no escape
