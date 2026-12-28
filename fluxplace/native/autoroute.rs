@@ -1616,12 +1616,16 @@ const LET: f32 = 3.;
 /// searched anew, and nothing of it is locked. A plan that does not (a gap, a wall in its way, a via too many) leads the first
 /// search of its net along its points and is forgotten after it. Nets of areas, fixed nets and nets that are laid first keep no plan.
 /// -> the share of the nets that are laid as planned.
-fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
-    if q.traces.is_empty() { return 0. }
+///
+/// With `on` a plan of which more than half of the nets are laid is a board to go on with: then a net whose plan joins some of its pads
+/// is laid that far, the rest of it is open, and the search is left out (the second value is true). Searched anew, all those nets would
+/// push the others apart again.
+fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32, bool) {
+    if q.traces.is_empty() { return (0., false) } let mut parts: Vec<(usize, Vec<Vec<u32>>)> = vec![];
     let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64); let (mut laid, mut led, mut all) = (0, 0, 0);
     let cell = |p: P2| (((p[0] - e.o[0]) / e.p).round() as i64, ((p[1] - e.o[1]) / e.p).round() as i64);
     let mut of: HashMap<usize, Vec<&Trace>> = HashMap::new(); for t in &q.traces { of.entry(t.net).or_default().push(t) }
-    for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { all += 1;
+    for (i, u) in us.iter_mut().enumerate().filter(|(_, u)| !u.plane && !u.fixed && !u.stay) { all += 1; let nr = i;
         let Some(rows) = of.get(&u.net) else { continue };
         // every row as a path over the grid points nearest to its line, a change of layer as a via; a row that leaves the track
         // layers or the board is no path, and its net is not laid as planned
@@ -1685,12 +1689,31 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize]) -> f32 {
             for j in pad.get(&m).copied().into_iter().chain(rows_at[&m].iter().map(|&j| np + j)) { let (a, b) = (root(&mut up, np + i), root(&mut up, j)); up[a] = b }
         } }
         let one = (1..up.len()).all(|i| root(&mut up, i) == root(&mut up, 0));
+        if on && legal && !narrow { parts.push((nr, branches(&u.terms, &paths))) }
         if legal && one && !ring && !narrow { u.paths = paths; u.vias = vias; u.warm = 1; u.plan = true; laid += 1 }
         else { u.pull = lead; u.warm = 2; led += 1 }
     }
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
     println!("planned {} nets: {laid} laid as planned, {led} lead the first search, {} not used", nets.len(), nets.len() - laid - led);
-    laid as f32 / all.max(1) as f32
+    let share = laid as f32 / all.max(1) as f32; if !on || share <= 0.5 { return (share, false) }
+    for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { u.warm = 0; u.plan = false; u.pull.clear(); u.paths.clear(); u.vias.clear(); u.sealed = if u.terms.len() > 1 { 1 } else { 0 } }
+    for (i, v) in parts { let u = &mut us[i]; u.vias = v.iter().flat_map(|p| e.changes(p)).collect(); u.vias.sort(); u.vias.dedup(); u.sealed = (v.len() + 1 < u.terms.len()) as _; u.paths = v }
+    println!("the earlier board goes on: {} connections open in it, the search is left out", us.iter().filter(|u| !u.plane && !u.fixed && !u.stay).map(|u| e.missing(u)).sum::<usize>()); (share, true)
+}
+/// Laid ways as one path for each pad that joins the others, which is how the search lays them and how open connections are counted:
+/// from the pads joined so far along the ways to the nearest pad that is not
+fn branches(terms: &[Vec<u32>], paths: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
+    for w in paths.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] != w[1]) { nb.entry(w[0]).or_default().push(w[1]); nb.entry(w[1]).or_default().push(w[0]) }
+    let pad: HashMap<u32, usize> = terms.iter().enumerate().flat_map(|(i, t)| t.iter().map(move |&m| (m, i))).collect();
+    let (mut joined, mut out) = (vec![false; terms.len()], vec![]);
+    for s in 0..terms.len() { if joined[s] { continue } joined[s] = true; let mut tree: Vec<u32> = terms[s].clone();
+        loop { let mut from: HashMap<u32, u32> = tree.iter().map(|&m| (m, m)).collect(); let mut todo: std::collections::VecDeque<u32> = tree.iter().copied().filter(|m| nb.contains_key(m)).collect(); let mut hit = None;
+            while let Some(m) = todo.pop_front() { if let Some(&i) = pad.get(&m) { if !joined[i] { hit = Some((m, i)); break } }
+                for &b in nb.get(&m).map_or(&[][..], |v| v) { if !from.contains_key(&b) { from.insert(b, m); todo.push_back(b) } } }
+            let Some((mut m, i)) = hit else { break }; let mut way = vec![m]; while from[&m] != m { m = from[&m]; way.push(m) } way.reverse();
+            joined[i] = true; tree.extend(&way); tree.extend(&terms[i]); out.push(way) } }
+    out
 }
 
 fn main() {
@@ -1938,19 +1961,19 @@ fn main() {
     e.bend = opt("bend", 1.8) as f32; e.dive = opt("dive", 1.) as f32; e.jog = opt("jog", 5.) as f32;
     ruled_first(&mut e, &mut us, threads, iters, until);
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
-    let share = planned(&q, &e, &mut us, &sl); e.pres += (LET - e.pres) * share;
+    let on = opt("on", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.; let (share, on) = planned(&q, &e, &mut us, &sl, on); e.pres += (LET - e.pres) * share;
     // a large board keeps part of its time for what comes after the search
     let search = if q.pads.len() < WIDE { until } else { until - until.saturating_duration_since(Instant::now()).mul_f32(0.15) };
     // on a large or slow board it goes on only while a quarter of its time still brings a tenth of the nets or a fifth of the places in conflict.
     // On every board it leaves nearly half of the time if it does not get there: what does not get untangled is better repaired net by net
     e.turn = Some(search - search.saturating_duration_since(Instant::now()).mul_f32(opt("mend", 0.45) as f32));
     let stood: Vec<bool> = us.iter().map(|u| u.stay).collect();
-    if opt("walled", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0. { let shut = e.walled(&mut us); if shut > 0 { println!("walled in by pads and fixed copper, left out of the search: {shut} pins") } }
+    if !on && opt("walled", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0. { let shut = e.walled(&mut us); if shut > 0 { println!("walled in by pads and fixed copper, left out of the search: {shut} pins") } }
     if opt("places", if q.pads.len() >= WIDE && !e.dir.is_empty() && e.nl > 2 { 1. } else { 0. }) > 0. { let t = Instant::now(); e.toll = opt("toll", 2.) as f32; let (kept, none) = e.places(&us); println!("via places kept for {kept} pins, {none} have none within {REACH} mm, {:.1} s", t.elapsed().as_secs_f32()) }
     e.close = opt("close", 1.5) as f32;
     e.slug = opt("slug", if q.pads.len() >= WIDE { SLUG as f64 } else { 0. }) as u32;
     e.coarse = opt("coarse", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
-    let mut left = e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None); let mend = search; e.turn = None; e.coarse = false;
+    let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed || !u.paths.is_empty()) { e.count(u, false); e.stamp(&mut t, u) } 1 } else { e.negotiate(&mut us, threads, iters, u64::MAX, search, "route", None) }; let mend = search; e.turn = None; e.coarse = false;
     // the corridors were for the search; what repairs it may look everywhere, and the pins left out are open connections again
     for (u, was) in us.iter_mut().zip(&stood) { if u.mate == usize::MAX { u.room = vec![] } if !u.shut.is_empty() { u.terms.append(&mut u.shut); u.sealed = u.sealed.max(1) } if u.stay && !was { u.stay = false } }
     let spare = |u: Instant| u.max(Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.03));
