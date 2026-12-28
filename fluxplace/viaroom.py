@@ -409,7 +409,7 @@ def cmd_via_room(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("via-room", help="small parts make room for vias")
+    p = sub.add_parser("via-room", help="room for vias")
     p.add_argument("board")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)
