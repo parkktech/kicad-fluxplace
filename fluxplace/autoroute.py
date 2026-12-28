@@ -1005,13 +1005,16 @@ THIN = 0.8                    # a net may lose this much of its mean width at ne
 
 def no_better(old, new, was, d0=None, d1=None):
     """Why the routing of `new` is not taken for that of `old` -> text, "" when it is better: no more open connections, no error that was
-    not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`).
+    not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`).  Less than a quarter of the
+    connections still open is better in any case.
     d0, d1: KiCad's checks of the two where they were made already."""
     from . import drcguard as DG
     d0, d1 = d0 or DG.drc_json(old), d1 or DG.drc_json(new)
     n0, n1 = (len(d.get("unconnected_items") or []) for d in (d0, d1))
     if n1 > n0:
         return f"it would leave {n1} connections open instead of {n0}"
+    if 4 * n1 < n0:                                                    # the old copper was a start (a fan-out), not a routing: new errors are
+        return ""                                                      # reported and repaired, they do not take thousands of connections back
     had, got = (DG.keys_from_report(d, keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for d in (d0, d1))
     worse = DG.new_keys(had, got)
     if worse and sum(got.values()) >= sum(had.values()):
@@ -1063,6 +1066,10 @@ def command(board, out, cons):
         if why:
             from . import gaps as GP
             rec["why"], d = why, d_in
+            if os.path.exists(out):                                    # hours of work: never thrown away, it stands beside the result
+                rec["routed"] = stem + ".routed.kicad_pcb"
+                os.replace(out, rec["routed"])
+                GP._sidecars(board, rec["routed"])
             shutil.copyfile(board, out)
             GP._sidecars(board, out)
     if os.path.exists(out):
@@ -1094,7 +1101,8 @@ def command(board, out, cons):
     if was["mm"]:
         say = lambda m: f"{m['mm']:.0f} mm, {m['vias']} vias, {m['corners']} corners, {m['short']} short pieces"             # noqa: E731
         print(f"route: the board was routed: {say(was)}" + (f"; the engine: {say(rec['now'])}" if "now" in rec else ""))
-        print("route: the new routing is better and is taken" if rec["taken"] == "new" else f"route: the old routing stays: {rec['why']}")
+        print("route: the new routing is better and is taken" if rec["taken"] == "new" else f"route: the old routing stays: {rec['why']}"
+              + (f" (the new one: {rec['routed']})" if rec.get("routed") else ""))
     if routed and rec["kicad"]["error"] and not rec["kicad"]["router_errors"]:
         print("route: every error KiCad reports was in the input already; the router added none")
     if r.get("report"):
