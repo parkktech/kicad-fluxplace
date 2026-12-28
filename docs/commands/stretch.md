@@ -16,6 +16,8 @@ hold = ["H1", "J5*"]            # keeps its place: hole patterns and plugs a sec
 edge = ["J1", "H6"]             # rides with the nearest growing edge (edge connectors do so by themselves)
 split = [140.0, 200.0]          # the lines that stay put; default: by the share of each side
 together = [["NT1", "NT2"]]     # moves as one body
+dense = 60.0                    # the room goes where more pins than this stand on a cm2 (both sides together, pins without a hole);
+                                # left out: evenly over the board
 big_mm2 = 40.0                  # small parts behind a part of this courtyard go with it
 [stretch.follow]
 room-under-coil = "L1"          # the [[intent.region]] of this name goes with that part
