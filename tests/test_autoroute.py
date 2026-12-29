@@ -1885,7 +1885,7 @@ def test_a_via_in_a_pad_of_an_earlier_result_leads_to_its_pad(tmp_path):
 
 @needs_rust
 @needs_cli
-def test_an_earlier_result_with_fewer_layers_starts_the_board_with_more(tmp_path):
+def test_an_earlier_result_with_fewer_layers_starts_the_board_with_more(tmp_path, capsys):
     """More layers were added, and the inner signal layer has another name: its tracks lay on what is a plane now, so all of them
     were searched again. start_layers says the name it has here; a name the earlier board does not know, or two layers in one, is refused."""
     import pcbnew
@@ -1908,6 +1908,8 @@ def test_an_earlier_result_with_fewer_layers_starts_the_board_with_more(tmp_path
     for names in ({"In9.Cu": "In4.Cu"}, {"In2.Cu": "F.Cu"}):
         r = AR.repair(new, out, cons(start=first, start_layers=names), str(tmp_path))
         assert r["status"] == "not applicable" and "start_layers" in r["why"], r
+    assert AR.command(first, out, cons(start=first, start_layers={"In2.Cu": "F.Cu"})) == 1 and not os.path.exists(out)     # at once, no hand-over
+    assert "route: not applicable: [flow.autoroute] start_layers" in capsys.readouterr().out and not list(tmp_path.glob("*finish*"))
 
 
 @needs_rust

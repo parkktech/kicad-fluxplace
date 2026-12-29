@@ -1215,11 +1215,11 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         return {"status": "off"}
     if cfg.get("start") and traces is None:
         if not os.path.exists(cfg["start"]):
-            return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}"}
+            return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}", "setting": True}
         traces, names = ways(cfg["start"]), cfg.get("start_layers") or {}
         used = {la for _, _, pts in traces for la, _, _ in pts}
         if set(names) - used or len({names.get(la, la) for la in used}) < len(used):
-            return {"status": "not applicable", "why": f"[flow.autoroute] start_layers {names}: {cfg['start']} has tracks on {', '.join(sorted(used))}, and each needs a name of its own"}
+            return {"status": "not applicable", "why": f"[flow.autoroute] start_layers {names}: {cfg['start']} has tracks on {', '.join(sorted(used))}, and each needs a name of its own", "setting": True}
         traces = [(n, w, [(names.get(la, la), x, y) for la, x, y in pts]) for n, w, pts in traces]
     if float(cfg.get("share_supply_vias") or 0) > 0:
         from . import sharevias as SV
@@ -1450,6 +1450,11 @@ def command(board, out, cons):
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
         before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
         r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True), put_off=True)
+        if r.get("setting"):                                           # nothing was tried: said now, not behind the hand-over of a whole board
+            print(f"route: {r['status']}: {r['why']}; no board written", flush=True)
+            with open(stem + ".route.json", "w") as f:
+                json.dump({"engine": r, "kicad": None}, f, indent=1, default=str)
+            return 1
         if os.path.exists(out) and not many_open(r) and config(cons).get("close", True):
             r["closed"] = _close(out, cons, wd, lambda m: print("  " + m.rstrip()[:400], flush=True))
         best = os.path.join(wd, "autoroute.sol")
