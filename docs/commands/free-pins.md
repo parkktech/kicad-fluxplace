@@ -15,7 +15,9 @@ copper of a net may be taken out and laid again in several tiles at once: each k
 has none to spare; so each such pin gets its stub and via at the place where the fewest nets are in the way, and those (at most N) are
 cut there.  The router lays them again.  Only free tracks are cut: never a via, locked copper, a supply, a pair, or the way of another
 pin to its via.  Up to four passes; the one with the fewest pins shut in is taken.  Takes seconds; `--rounds 0 --cut N` does this alone.
-More connections are open afterwards than before.  Go on with `start` and `keep_ways_out`, else the router gives the new vias up again.
+More connections are open afterwards than before, and on a full board they do not all come back: on one with 14,000 connections and 270 pins
+shut in, a start with 215 to 390 nets cut stayed behind the same board without a cut (382 open against 287 after 15 repair turns).  Use it
+for a few pins, not for all.  Go on with `start` and `keep_ways_out`, else the router gives the new vias up again.
 
 Areas are filled again only if they were filled in `BOARD` (`route` writes them unfilled).
 
