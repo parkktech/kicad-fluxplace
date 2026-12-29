@@ -20,10 +20,35 @@
 - `fluxplace jam show` / `jam try`: the places where a route is stuck, every way there in a form that can be drawn anew, kept only when better.
 - A route that ends unclean leaves `OUT.best.sol` and its state; `[flow.autoroute] resume = FILE` goes on from exactly that. New settings beside it:
   `nice`, `starts`, `share_supply_layers`, `loosen`, `[[flow.autoroute.fill]]`, `via_in_pad = [pads]` with `[fab] filled_vias = true`.
-- `review` ends with the deal breakers in three groups (cannot be built, will not work as drawn, not shown yet) and grades matters of degree under
-  "Worth a second look"; the delivery text says the same.
+- `review` ends with the deal breakers in three groups (cannot be built, will not work as drawn, not shown yet) and explains matters of degree under
+  "Worth a second look"; the delivery text says the same. The level stays: `PAIR_SKEW`, `PAIR_STUB` and `PAIR_IMPEDANCE_OFF` past their hard limit
+  are a FAIL, between target and limit a WARN. No option changes that.
+- `review`: a via hole that opens into a solder pad is a FAIL (`VIA_IN_PAD`) unless `[fab] filled_vias = true` says that it is filled and capped.
+- `route` asks one question more, `layers`, when the copper layers do not do for the supplies or the tracks: keep, other roles, a larger board or more
+  layers, with the cost of each. Only a person answers it; `--assume-defaults` keeps the layers and says so.
+- The last steps of a clean route are on by default: supplies are solved and widened (`[flow.autoroute] carry`), loose copper goes and the mask windows
+  are cut again (`close`). `false` switches each off.
+- A supply that could not be measured counts as short: the result is "NOT clean" with exit code 1, where it passed without a word before.
+- `review`: a supply with a load of undeclared current keeps its `POWER_WIDTH` / `POWER_VIAS` FAIL, and the row names the load. Where the solve
+  cannot run (no scipy or Pillow, KiCad fails) the rows stay as they are with "not solved: why"; `route` ends normally with its record.
+- `route`: `supplies_short_ok` takes off each accepted supply once, however many lines it has; another short one no longer disappears behind it.
+- `route`: a net given up after the search counts in `open`, in the last line and in the exit code. The number is KiCad's own.
+- `route`: a missing `resume` or `start` file is refused before the older result at `--out` is removed. When nothing of the earlier state fits, the log
+  says so and the search starts at its usual price. `area_layers = "In4.Cu"` is one layer.
+- Parts and tracks together (`coplace`): a net with a filled area can be asked for at a wider track; before, the engine stopped on it.
+- Pairs: a net name with a blank in it no longer stops the pairs engine.
+- `review`: the ways out of pins are taken as given only where the open connections were measured.
+- Supply planner: a `[[dcdrop]]` row on a ground `from` one part `to` another is one current. The parts it leaves the board through are measured apart, under `GROUND@return_out` (report: "returns to GROUND, where they leave the board"), and the width is no longer asked for the sum of both ends. The barrels asked beside each part stay as they were.
+- Supply planner: loose pieces of ground under 2 mm2 that the fill drops no longer fail the plan. The `ground LAYER` line names them ("N loose piece(s) under 2 mm2 dropped by the fill"). Larger ones, and those in an area that keeps its islands, fail as before.
+- **A short supply says why** — `route` names for each branch of a supply that
+  falls short what keeps it from its width: no room for its vias, no room even
+  alone on the board, or its way taken by other supplies, and by which. The search
+  for a better order ends when no order can help or four in a row gained nothing.
+  `[flow.autoroute] supplies_partial = true` writes the supplies of a failed plan
+  to `NAME.supplies.kicad_pcb`; the route stays failed.
 - `silk`: `[silk.pins]` and `[silk.labels]` name the pins of a connector and the connector; `[[deliver.option]]` lists the parts of an option apart.
-- `sync-nets` takes a pin off its net when the schematic no longer connects it; `tune` finds pairs named only in `[pairs.*]`; `versions accept` sees
+- `sync-nets` takes a pin off its net when the schematic no longer connects it, and also a pad the schematic does not list at all: read its output
+  when a board carries pads that are only in the layout; `tune` finds pairs named only in `[pairs.*]`; `versions accept` sees
   other part numbers, values, 3D bodies and a moved reference; `sourcing` reads price steps from the packaging on hand; `seat` puts named parts at
   exact positions on a routed board.
 - The two lines of a pair are given up last: on a board without room for all nets they stay while single nets leave their lane, the repair takes them
@@ -46,7 +71,7 @@
 - `fluxplace via-room BOARD`: small parts step aside for pins that cannot take a via because the parts of both sides leave no place for one, as behind a
   ball grid.
   No part comes to stand in the way out of a fine-pitch pin.
-- `fluxplace move-part BOARD --part REF=X,Y[,ANGLE]`: one part, or a few that trade places, by hand; refused where a rule would newly break.
+- `fluxplace move-part BOARD --part REF=X,Y[,ANGLE[,SIDE]]`: one part, or a few that trade places, by hand; SIDE (F or B) turns it to the other side; refused where a rule would newly break.
 - `fluxplace more-layers BOARD --copper N`: more copper layers for a placed board, names on the board keep their meaning.
 - `fluxplace cut-out` / `put-back`: a rectangle of a large board as a board of its own, for `window`, `lay`, `unlay` and `suggest` in seconds instead of
   minutes; only the edit goes back, and nothing the check on the piece could not see.
@@ -210,7 +235,7 @@
   (0.5) around their pads, no longer with its whole courtyard. Mounting holes, stand-offs and footprints with a courtyard on both faces count whole as before.
 - Router: a supply that runs as tracks has a width for each layer, what its current needs in the copper there. The width of the thinnest copper inside was
   asked on every layer before, and where that had no room the track stayed thin. New log line `track widths by layer, as the current needs them: ...`.
-- Router: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper, and a weight that is not used is named in a `CHECK:` line with its reason.
+- Router, supply plan and its judge: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper, and a weight that is not used is named in a `CHECK:` line with its reason.
   The layers there may have the names the board shows, as in `[preroute]`.
 - `floorplan` on a board that holds every part: a pin the fan-out check or the breakout gate plans no escape for, but that has a free way out, is "not proven, the router decides" (named, counted, exit 0); a pin that is shut in still fails. A through-hole signal pin counts as reached by its barrel and gets no fan-out copper (docs/commands/floorplan.md, docs/commands/fanout.md).
 
@@ -303,16 +328,6 @@
   and a `CHECK:` line says so.
 - One net with a wide clearance no longer takes the fine pins of all other nets their way out: every net keeps its own clearance to pads, tracks and vias.
 - A net laid as planned stays as planned, limits of vias and layers of a net are kept, and a net keeps the width it needs at its neck.
-- Supply planner: a `[[dcdrop]]` row on a ground `from` one part `to` another is one current. The parts it leaves the board through are measured apart, under `GROUND@return_out` (report: "returns to GROUND, where they leave the board"), and the width is no longer asked for the sum of both ends. The barrels asked beside each part stay as they were.
-- Supply planner: loose pieces of ground under 2 mm2 that the fill drops no longer fail the plan. The `ground LAYER` line names them ("N loose piece(s) under 2 mm2 dropped by the fill"). Larger ones, and those in an area that keeps its islands, fail as before.
-- Supply plan: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper for the plan and for its judge alike, and a weight that is not used is
-  named with its reason.
-- **A short supply says why** — `route` names for each branch of a supply that
-  falls short what keeps it from its width: no room for its vias, no room even
-  alone on the board, or its way taken by other supplies, and by which. The search
-  for a better order ends when no order can help or four in a row gained nothing.
-  `[flow.autoroute] supplies_partial = true` writes the supplies of a failed plan
-  to `NAME.supplies.kicad_pcb`; the route stays failed.
 
 ## 0.33.3 - 2026-12-26
 

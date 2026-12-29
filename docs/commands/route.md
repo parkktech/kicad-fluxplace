@@ -238,6 +238,7 @@ copper there) is a wall for the areas of every other net on that layer, and on t
 
 A supply narrower than its current needs, with too few vias at a layer change, or not measured, makes the result "NOT clean" (exit code 1), also when
 every connection is made. `[flow.autoroute] supplies_short_ok = ["VBAT"]` names those that may stay so.
+A net given up at the end is open: the last line and the record's `open` carry KiCad's count of what is missing.
 Where pins stand too close for the width a supply needs, further tracks are laid beside it through the next gaps; its `width` line then says
 "tracks beside each other carry it". A run that goes on from an earlier result (`start`) keeps the widths, via rows and
 further tracks that result has, so repeated runs add up; further tracks are given up only where connections would stay open for them.
@@ -355,5 +356,6 @@ With the engine on (`[flow.autoroute]`) a clean route goes on by itself (`raildr
    round the tracks that are there now.
 
 The review judges a solved net by the same currents: `POWER_WIDTH` / `POWER_VIAS` FAIL only above the laminate's sourced limit (the target of
-20 C is a WARN), `POWER_SOLVED` says that all is within, and a `[[dcdrop]]` row reads the solved drop instead of one path. The way back through
+20 C is a WARN), `POWER_SOLVED` says that all is within, and a `[[dcdrop]]` row reads the solved drop instead of one path. A net with a load of undeclared current keeps its FAIL and
+the row names the load; without scipy or Pillow, or when KiCad fails, the rows stay with "not solved: why". The way back through
 the ground, solder joints and the heating of the copper itself are not in it.
