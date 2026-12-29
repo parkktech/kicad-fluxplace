@@ -1094,7 +1094,8 @@ def test_a_wide_track_gives_up_its_width_one_step_at_a_time(tmp_path, gap, least
     held. The opening holds the thin track, three clearances and `least`."""
     r, _, _ = engine(tmp_path, gate(gap))
     said = [ln for ln in r["notes"] if ln.startswith("width W ")]
-    assert clean(r) and r["width_short"] == 1 and len(said) == 1 and said[0].endswith("SHORT"), r
+    # where a second track finds its way too, the two carry the current together
+    assert clean(r) and len(said) == 1 and (said[0].endswith("SHORT") if r["width_short"] else "tracks beside each other carry it" in said[0]), r
     assert max(s[4] for s in segs(tmp_path, "W")) >= least, said
 
 
@@ -1108,12 +1109,15 @@ def test_a_result_cut_by_the_time_limit_says_so(tmp_path):
 
 
 @needs_rust
-def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short(tmp_path):
+def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short_or_gets_another_beside_it(tmp_path):
     fence = [(f"F{i}_{x}", "AB"[i % 2], x, 1.0 + 1.8 * i, 0.8, 0.8, 0.4) for i in range(11) for x in (20, 24)]
     r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + fence))
     said = [ln for ln in r["notes"] if ln.startswith("width W ")]
-    assert clean(r) and r["width_short"] == 1 and len(said) == 1 and said[0].endswith("SHORT")
-    assert float(re.search(r"reaches ([0-9.]+) mm", said[0]).group(1)) == max(s[4] for s in segs(tmp_path, "W"))
+    assert clean(r) and len(said) == 1
+    if not r["width_short"]:                                # a further track through the next gap carries the rest
+        assert "tracks beside each other carry it" in said[0]
+        return
+    assert said[0].endswith("SHORT") and float(re.search(r"reaches ([0-9.]+) mm", said[0]).group(1)) == max(s[4] for s in segs(tmp_path, "W"))
 
 
 @needs_rust
@@ -1283,19 +1287,78 @@ def test_a_track_changes_layer_through_the_vias_its_current_needs(tmp_path):
 def test_the_further_vias_of_a_layer_change_are_found_beside_pins_that_stand_in_their_row(tmp_path):
     """Pins 2.4 mm apart leave room for five vias, but not for five in one line. Only the eight straight directions were looked at,
     so the supply kept four of the five its current needs and was reported as short, with free ground beside it."""
-    pads, nets, y = [("J1", "W", 4, 10, 2, 2), ("J2", "W", 36, 10, 2, 2, "B")], {"W": (0.2, 0.2, 2.5)}, 2.7
+    r, _, vias = engine(tmp_path, pin_field("W", 2.5))
+    assert vias["W"] >= math.ceil(2.5 / PW.via_current_a(0.2, 20, 10)) == 5 and clean(r) and r["width_short"] == 0, (r, vias)
+    # a run that goes on takes the side ways to these vias as they lay: they are thinner than the supply
+    (tmp_path / "h.txt.state").write_text((tmp_path / "h.sol.state").read_text())
+    p = subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=2", "secs=20", "seed=1", "resume=1"], capture_output=True, text=True).stdout
+    assert "state: 1 of 1 units as they lay" in p and " vias 5 " in p, p[-2000:]
+
+
+def laid_again(tmp_path, text):
+    """The input again with everything the last engine() laid as its planned ways, the way a run goes on from an earlier result."""
+    rows, at = [], collections.defaultdict(set)
+    for ln in open(tmp_path / "h.sol"):
+        w = ln.split()
+        if w and w[0] == "SEG":
+            rows.append(f"TRACE {w[1]} {w[7]} {w[2]} {w[3]} {w[4]} {w[2]} {w[5]} {w[6]}")
+        elif w and w[0] == "VIA":
+            rows.append(f"TRACE {w[1]} 0 F.Cu {w[2]} {w[3]} B.Cu {w[2]} {w[3]}")
+    return text + "\n".join(rows) + "\n"
+
+
+def pin_field(net, amps):
+    """Two parts on opposite sides, five vias or a wide track between them, and a field of single pins 2.4 mm apart in the way."""
+    pads, nets, y = [("J1", net, 4, 10, 2, 2), ("J2", net, 36, 10, 2, 2, "B")], {net: (0.2, 0.2, amps)}, 2.7
     while y < 18.6:
         for x in (1.5 + 2.4 * i for i in range(16)):
             if abs(y - 10) >= 2.2 or min(abs(x - 4), abs(x - 36)) >= 2.2:
                 nets[f"N{len(pads)}"] = (0.2, 0.2, 0)
                 pads.append((f"K{len(pads)}", f"N{len(pads)}", round(x, 3), round(y, 3), 0.8, 0.8, 0.3))
         y += 2.4
-    r, _, vias = engine(tmp_path, two((40, 20), nets, pads))
-    assert vias["W"] >= math.ceil(2.5 / PW.via_current_a(0.2, 20, 10)) == 5 and clean(r) and r["width_short"] == 0, (r, vias)
-    # a run that goes on takes the side ways to these vias as they lay: they are thinner than the supply
-    (tmp_path / "h.txt.state").write_text((tmp_path / "h.sol.state").read_text())
-    p = subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=2", "secs=20", "seed=1", "resume=1"], capture_output=True, text=True).stdout
-    assert "state: 1 of 1 units as they lay" in p and " vias 5 " in p, p[-2000:]
+    return two((40, 20), nets, pads)
+
+
+@needs_rust
+def test_going_on_from_a_result_keeps_the_further_vias_of_a_supply(tmp_path):
+    """The row of vias at a layer change closes rings, and copper with a ring was taken for a way that is none: each run that went on
+    from the last one threw the supplies with enough vias away and had to find them again."""
+    text = pin_field("W", 2.5)
+    r, _, first = engine(tmp_path, text, 60)
+    assert clean(r) and r["width_short"] == 0 and first["W"] >= 5, (r, first)
+    r, _, then = engine(tmp_path, laid_again(tmp_path, text), 60)
+    assert "planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used" in r["notes"], r["notes"]
+    assert clean(r) and r["width_short"] == 0 and then["W"] >= 5, (r, then)
+
+
+@needs_rust
+def test_further_tracks_beside_it_carry_what_a_supply_lacks_between_pins(tmp_path):
+    """The gaps in a row of pins let a track of 0.4 mm through where the current needs 0.7. No search finds a wider one; a second
+    track through the next gap carries the rest, and the line says which tracks do it."""
+    pads, nets = [("J1", "W", 4, 10, 2, 2, 1.0), ("J2", "W", 26, 10, 2, 2, 1.0)], {"W": (0.2, 0.2, 2.0)}
+    for i in range(9):
+        nets[f"N{i}"] = (0.2, 0.2, 0)
+        pads.append((f"K{i}", f"N{i}", 15, round(0.88 + 2.28 * i, 3), 1.45, 1.45, 0.8))
+    r, _, _ = engine(tmp_path, two((30, 20), nets, pads), 60)
+    said = [n for n in r["notes"] if n.startswith("width W")]
+    assert clean(r) and r["width_short"] == 0 and any("tracks beside each other carry it" in n for n in said), (r, said)
+
+
+@needs_rust
+def test_a_supply_that_is_narrow_between_the_pads_of_a_part_is_taken_over_so(tmp_path):
+    """A wide track may be narrow between the pads of a part, where no wider one fits. Going on from such a result the same place
+    was measured with the full width and the whole supply was refused as not free."""
+    pads, nets = [("J1", "W", 4, 10, 2, 2), ("U1", "W", 26, 10, 0.3, 1.5)], {"W": (0.2, 0.2, 2.0)}
+    for k in (-3, -2, -1, 1, 2, 3):
+        nets[f"N{k}"] = (0.2, 0.2, 0)
+        pads.append(("U1", f"N{k}", round(26 + 0.65 * k, 3), 10, 0.3, 1.5))
+    text = two((30, 20), nets, pads)
+    r, _, _ = engine(tmp_path, text, 60)
+    wide = {s[4] for s in segs(tmp_path, "W")}
+    assert clean(r) and len(wide) > 1, (r, wide)
+    r, _, _ = engine(tmp_path, laid_again(tmp_path, text), 60)
+    assert "planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used" in r["notes"], r["notes"]
+    assert clean(r) and len({s[4] for s in segs(tmp_path, "W")}) > 1
 
 
 @needs_rust
@@ -2854,6 +2917,16 @@ def test_the_ends_of_a_supply_come_from_its_drop_budget(tmp_path):
                              {"net": "SUP1", "current_a": 5, "from": "J1"}, {"net": "OTHER", "current_a": 5, "from": "J1", "to": "R2"}])
     _, rows = lines(b, tmp_path, c, "ENDS")
     assert rows == [["ENDS", "SUP1", "5.000", "J1.1", "R2"], ["ENDS", "SUP1", "1.500", "J1.1", "R3"]]
+
+
+def test_a_sense_tap_of_no_current_is_no_end_of_its_supply(tmp_path):
+    """A load stated with 0 A got the whole current of the rail, so a sense tap of half a millimetre was named as a supply that is far
+    too narrow. What says nothing about its current still gets that of the rail."""
+    b = make(tmp_path, PG.two("J1", 3, 2, "SUP1", "GND") + PG.two("R2", 3, 8, "SUP1", "GND") + PG.two("NT1", 10, 5, "SUP1", "GND"), (14, 10))
+    load, tap = {"net": "SUP1", "current_a": 5, "from": "J1", "to": "R2"}, {"net": "SUP1", "from": "J1", "to": "NT1"}
+    for row, n in ((dict(tap, current_a=0), 1), (dict(tap, current_a=5, to_a={"NT1": 0}), 1), (dict(tap, current_a=2), 2), (tap, 2)):
+        _, rows = lines(b, tmp_path, dict(cons(), power={"SUP1": {"current_a": 5}}, dcdrop=[load, row]), "ENDS")
+        assert len(rows) == n and rows[0] == ["ENDS", "SUP1", "5.000", "J1", "R2"], (row, rows)
 
 
 GROUND = [f"PAD J1 {i + 1} GND 9 1 0 {x} {y} {rect(x, y, 1.7, 1.7)} -1" for i, (x, y) in enumerate([(4, 4), (4, 8), (8, 4), (8, 8)])]

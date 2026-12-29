@@ -151,14 +151,15 @@ def binary(cache=None):
 
 
 def _ends(cons, word, rails):
-    """ENDS rows: from where to where the current of a net flows, one row per load of its [[dcdrop]] rows with `from` and `to`. The
+    """ENDS rows: from where to where the current of a net flows, one row per load of its [[dcdrop]] rows with `from` and `to`, none for a load of 0 A. The
     engine measures the width between these; without them it takes the parts with the most copper on the net."""
     many = lambda v: [str(x) for x in ([v] if isinstance(v, str) else v or [])]                  # noqa: E731
     out = []
     for d in cons.get("dcdrop") or []:
         n, per = d.get("net"), d.get("to_a") if isinstance(d.get("to_a"), dict) else {}
         for to in many(d.get("to")) if n in word and d.get("from") else []:
-            amps = per.get(to) or d.get("current_a") or (rails.get(n) or {}).get("current_a") or 0
+            # a stated 0 A is a stated current: a sense tap is not an end the whole current of the rail flows to
+            amps = next((a for a in (per.get(to), d.get("current_a"), (rails.get(n) or {}).get("current_a")) if a is not None), 0)
             if amps:
                 out.append(f"ENDS {word[n]} {float(amps):.3f} {','.join(many(d['from'])).replace(' ', '_')} {to.replace(' ', '_')}")
     return out
