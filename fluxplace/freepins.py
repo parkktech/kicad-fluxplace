@@ -186,10 +186,16 @@ def _bend(i):
         return {"i": i, "rows": f.read(), "names": win["names"], "refs": win["refs"], "idx": win["idx"], "moved": [], "out": [o["g"]["pins"]]}
 
 
+def worn_out(passes):
+    """The last two passes of `bend`, each (groups shut in, tried, freed), freed one pin at most and had a place to try for few of the groups: on a
+    large board each pass costs a minute, however few it tries."""
+    return len(passes) > 1 and all(freed < 2 and tried * 10 < shut for shut, tried, freed in passes[-2:])
+
+
 def bend(cur, sc, work, most, secs, seed, threads, log):
     """A via for each pin that is still shut in, and the tracks that pass there (at most `most` nets) laid round it at once; where they do
     not all find a way, everything stays as it was. -> (board, scene, {nets laid again}).  A pass takes outlets that do not touch each other."""
-    tried, nets, k = {}, set(), 0
+    tried, nets, k, passes = {}, set(), 0, []
     write = lambda src, sols, name: (CP.apply(src, os.path.join(work, "all.sol"), os.path.join(work, name), _join(sols, os.path.join(work, "all.sol")), False), os.path.join(work, name))[1]      # noqa: E731
     while not sc.refuse:
         count, shut = groups(sc)
@@ -227,6 +233,9 @@ def bend(cur, sc, work, most, secs, seed, threads, log):
         log(f"free-pins: bend {k}: {len(shut)} groups shut in, {len(todo)} tried, {len(got)} got a via with the tracks laid round it")
         if got:
             cur, sc = nxt, new
+        passes.append((len(shut), len(todo), len(got)))
+        if worn_out(passes):
+            break
     return cur, sc, nets
 
 

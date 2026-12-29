@@ -159,3 +159,10 @@ def test_a_scene_read_again_is_the_scene_of_the_new_copper(tmp_path):
     assert FP.groups(a) == FP.groups(b) != FP.groups(old)
     assert a.rows == b.rows and a.net == b.net and a.over == b.over and a.kept == b.kept and a.want == b.want
     assert CP.window(a, (1, 1, 39, 23), ["S0"], steps=False)["text"] == CP.window(b, (1, 1, 39, 23), ["S0"], steps=False)["text"]
+
+
+def test_bend_ends_when_its_passes_gain_next_to_nothing():
+    """Sixteen passes of a minute each on a dense board: the last eight freed one pin."""
+    seen = [(157, 43, 15), (142, 26, 10), (117, 7, 2), (116, 7, 1), (115, 4, 0)]
+    assert [FP.worn_out(seen[:n]) for n in range(6)] == [False] * 5 + [True]
+    assert not FP.worn_out([(2, 1, 0), (2, 1, 0)])                         # a small board: every group gets all its tries
