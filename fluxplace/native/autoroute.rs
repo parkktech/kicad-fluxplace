@@ -264,7 +264,7 @@ struct Eng { /** a board with the ways of an earlier one goes on from there */ g
     /// is gone when the try comes to nothing. As `occ`, `ov` and `oh`; empty outside repair()
     kept: [Vec<Vec<AtomicU64>>; 3] }
 type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
-#[derive(Default, Clone)] struct Unit { /** a further track of a supply beside its first one, see twins(): not a connection of its own */ twin: bool, /** the share of the current it is laid for; 0: all of it */ part: f32, /** a bit for every node it keeps off, for it is on its own copper there */ bar: Vec<u64>, /** a supply pin that uses the via it came with: `vias` names it, nothing is laid or written for it */ rest: bool, /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, /** a pad that asks for nothing but a way out to any place where a via may stand */ any: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, /** the nodes only the side ways to its further vias run over: they carry a share of the current, see beside a layer change in add_rows() */ slim: Vec<u32>, stuck: u16, /** rounds running in which its search was called off */ off: u16, cap: Option<usize>, lay: u32, stay: bool, /** the pad it starts from */ pin: Option<usize>, /** the current it has to carry where it stands in for the area of a supply, see joins() */ amps: f32,
+#[derive(Default, Clone)] struct Unit { /** a further track of a supply beside its first one, see twins(): not a connection of its own */ twin: bool, /** the share of the current it is laid for; 0: all of it */ part: f32, /** a bit for every node it keeps off, for it is on its own copper there */ bar: Vec<u64>, /** a supply pin that uses the via it came with: `vias` names it, nothing is laid or written for it */ rest: bool, /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, /** a narrow corridor of plan(), laid together with the others */ light: bool, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, /** a pad that asks for nothing but a way out to any place where a via may stand */ any: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, /** the nodes only the side ways to its further vias run over: they carry a share of the current, see beside a layer change in add_rows() */ slim: Vec<u32>, stuck: u16, /** rounds running in which its search was called off */ off: u16, cap: Option<usize>, lay: u32, stay: bool, /** the pad it starts from */ pin: Option<usize>, /** the current it has to carry where it stands in for the area of a supply, see joins() */ amps: f32,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8,
     /// laid as planned, or led by its plan, and not searched since: no later step draws it another way; and: this search is led by a plan
@@ -2853,8 +2853,8 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
             else if before { if q.nets[i].pads.len() >= 12 {
                 let mut by: std::collections::BTreeMap<(i32, i32), Vec<u32>> = Default::default();
                 for (t, _) in &terms { let a = c.xy(t[0] as usize % cn); by.entry(((a[0] / BLOCK) as i32, (a[1] / BLOCK) as i32)).or_default().extend(t) }
-                if by.len() > 1 { us.push(Unit { net: i, terms: by.into_values().collect(), want: 0.3, mate: usize::MAX, len: 1e6, ..Default::default() }) } } }
-            else { us.push(Unit { net: i, terms: terms.into_iter().map(|t| t.0).collect(), want: 0.3, mate: usize::MAX, len: 1e6, ..Default::default() }) }
+                if by.len() > 1 { us.push(Unit { net: i, terms: by.into_values().collect(), want: 0.3, mate: usize::MAX, len: 1e6, light: true, ..Default::default() }) } } }
+            else { us.push(Unit { net: i, terms: terms.into_iter().map(|t| t.0).collect(), want: 0.3, mate: usize::MAX, len: 1e6, light: true, ..Default::default() }) }
         }
         if tight > 0 { println!("areas: {tight} vias stand too close to other nets for an area to reach them") }
         if us.is_empty() { heavy.push(vec![]); continue }
@@ -2874,7 +2874,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
                 if got.is_none() { t.lax = true; t.missed = 0; got = c.route(&mut t, &us[i]); t.lax = false; println!("corridor {}: {} of {} large pads walled in", q.nets[us[i].net].name, t.missed, us[i].terms.len()) }
                 let Some((paths, vias, _)) = got else { continue };
                 // a branch that gets no more than the narrowest corridor is laid together with those
-                if us[i].cls <= 1 && joins.contains(&i) { us[i].len = 1e6; continue }
+                if us[i].cls <= 1 && joins.contains(&i) { us[i].len = 1e6; us[i].light = true; continue }
                 us[i].paths = paths; us[i].vias = vias; us[i].fixed = true;
             }
             c.stamp(&mut t, &mut us[i]);
@@ -2930,7 +2930,7 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
         }
         if before { us.retain(|u| !u.paths.is_empty()); for u in us.iter_mut() { u.fixed = true } }
         // on a board that goes on the narrow ones are planned again later, through the vias that stand then
-        heavy.push(us.iter().filter(|u| u.fixed && !(before && e.goes && u.len >= 1e6)).cloned().collect());
+        heavy.push(us.iter().filter(|u| u.fixed && !(before && e.goes && u.light)).cloned().collect());
         // growth: every free cell goes to the net that needs it most, measured in its own width
         let mut own = vec![0u16; nl * cn];
         let mut cost = vec![f32::MAX; nl * cn];

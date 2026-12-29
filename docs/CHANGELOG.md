@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `route`: a large board that goes on from an earlier result (`start`) keeps every connection the earlier board had. Vias on the line of a narrow supply
+  corridor, vias in the middle of a straight track and nets of one via only were dropped before.
+- `route`: a tight place at a small part no longer narrows the whole corridor of a supply between two large pads.
 - `route` calls a board with a supply below the width or the vias its current needs "NOT clean" (exit code 1); `[flow.autoroute] supplies_short_ok`
   names those that may stay so. Such a supply is laid anew at the end, with all its vias, while thinner nets make way.
 - Where pins leave no room for the width a supply needs, `route` lays up to three further tracks beside it. A run that goes on from an earlier result

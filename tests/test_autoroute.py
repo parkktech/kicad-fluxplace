@@ -2057,6 +2057,72 @@ def test_the_rules_file_starts_from_an_earlier_result_and_limits_the_rounds(tmp_
     assert AR.repair(b, again, c, str(tmp_path))["status"] == "not applicable"
 
 
+def test_a_via_in_the_middle_of_a_track_is_read_back(tmp_path):
+    """A straight track that ran on past a via has no end there, so the via had one layer only and was dropped: its branch hung in
+    the air on the board that started from it."""
+    import pcbnew
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, "A", w=0.8, h=0.8)]) for ref, x in (("R1", 5), ("R2", 25)))
+    b = pcbnew.LoadBoard(make(tmp_path, body, (30, 20), layers=2))
+    net, at = b.FindNet("A"), lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    for la, p, q in (("F.Cu", (5, 10), (25, 10)), ("B.Cu", (15.05, 10), (15.05, 4))):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(at(*p)), t.SetEnd(at(*q)), t.SetWidth(pcbnew.FromMM(0.2)), t.SetLayer(b.GetLayerID(la)), t.SetNet(net), b.Add(t)
+    for x, y in ((15.05, 10), (20, 10.3)):  # on the track, and beside it
+        v = pcbnew.PCB_VIA(b)
+        v.SetPosition(at(x, y)), v.SetDrill(pcbnew.FromMM(0.2)), v.SetWidth(pcbnew.FromMM(0.45)), v.SetNet(net), b.Add(v)
+    out = str(tmp_path / "laid.kicad_pcb")
+    b.Save(out)
+    assert [w for _, wide, w in AR.ways(out) if not wide] == [[("F.Cu", 15.05, 10.0), ("B.Cu", 15.05, 10.0)]]
+
+
+def told(tmp_path, text, *opts):
+    """All the lines the engine prints. With "on=1" the board goes on from the ways in its input, as a large board does."""
+    (tmp_path / "g.txt").write_text(text)
+    return subprocess.run([AR.binary(), str(tmp_path / "g.txt"), str(tmp_path / "g.sol"), "threads=1", "secs=60", "seed=1", *opts],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+@needs_rust
+def test_going_on_keeps_a_net_that_is_one_via_only(tmp_path):
+    """Two pads face to face, joined by a via: a way without a track has no width, and that counted as narrower than asked for."""
+    pads = "".join(f"PAD {r}1 1 A {m} 0 0 6 6 {rect(6, 6, 0.8, 0.8)}\n" for r, m in (("R", 1), ("S", 128)))
+    text = heavy((12, 12), {"VA": 0.3}, [("C1", 3, 3, 1, 0.8, "VA")]).replace("PAD C1 1", "INPAD 0\nNET A S 0.2 0.2 0 - 0\nPAD C1 1", 1)
+    said = told(tmp_path, text + pads + "TRACE A 0 F.Cu 6 6 B.Cu 6 6\n", "on=1")
+    assert any(ln.startswith("planned 1 nets: 1 laid as planned, 0 lead") for ln in said), said
+
+
+@needs_rust
+def test_going_on_keeps_the_vias_on_the_line_of_a_narrow_corridor(tmp_path):
+    """The corridor of a light supply along a row of parts is planned again later, through the vias that stand then. It stood as a
+    wall at once: the vias of the earlier board on its line were refused, and their finished nets were open again."""
+    xs = [5 + 4.4 * i for i in range(13)]
+    text = heavy((63, 32), {"VA": 1.0}, [(f"C{i}", x, 16, 1.0, 0.8, "VA") for i, x in enumerate(xs)])
+    text = text.replace("PAD C0 1", "\n".join(f"NET S{i} S 0.2 0.2 0 - 0" for i in range(12)) + "\nPAD C0 1", 1)
+    for i, x in enumerate(round(x + 2.2, 2) for x in xs[:-1]):
+        for ref, m, y, la in (("A", 1, 13, "F.Cu"), ("B", 128, 19, "B.Cu")):
+            text += f"PAD {ref}{i} 1 S{i} {m} 0 0 {x} {y} {rect(x, y, 0.6, 0.6)}\nTRACE S{i} 0.2 {la} {x} {y} {la} {x} 16.4\n"
+        text += f"TRACE S{i} 0 F.Cu {x} 16.4 B.Cu {x} 16.4\n"
+    said = told(tmp_path, text, "on=1")
+    assert any(ln.startswith("planned 12 nets: 12 laid as planned, 0 lead") for ln in said), said
+    assert any(ln.startswith("result ") and " conflicts 0 " in ln and " open 0 " in ln for ln in said), said[-1]
+
+
+@needs_rust
+def test_a_tight_part_does_not_narrow_the_corridor_between_two_large_pads(tmp_path):
+    """9 A from one large pad to another, and a part with small pads on the same supply behind a ring of drilled pads. The part was an
+    end of the corridor, and the gap in the ring set the width of all of it: 0.6 mm of 8.1. It joins with a branch of its own."""
+    ring = [(24.6 + 2 * i, y) for i in range(7) for y in (22.8, 30.8)] + [(x, 22.8 + 2 * j) for j in (1, 2, 3) for x in (24.6, 36.6)]
+    text = heavy((64, 33), {"VP": 9}, [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")])
+    text = text.replace("PAD Q1 1", "\n".join(f"NET H{i} S 0.2 0.2 0 - 0" for i in range(len(ring))) + "\nPAD Q1 1", 1)
+    small = [(29 + 1.6 * i, 26 + 1.6 * j) for i in range(3) for j in range(2)]
+    text += "".join(f"PAD U1 {k + 1} VP 1 0 0 {x:.2f} {y:.2f} {rect(x, y, 1, 1)}\n" for k, (x, y) in enumerate(small))
+    text += f"PAD U1 9 GND 1 0 0 33.8 26.8 {rect(33.8, 26.8, 1, 1)}\n"
+    text += "".join(f"PAD K{i} 1 H{i} 255 1.0 0 {x:.2f} {y:.2f} {rect(x, y, 1.4, 1.4)}\n" for i, (x, y) in enumerate(ring))
+    said = told(tmp_path, text)
+    wide = [float(m.group(1)) for n in said for m in [re.match(r"corridor VP 9.0 A: ([0-9.]+) mm wide", n)] if m]
+    assert wide and max(wide) >= 7 and " conflicts 0 " in said[-1] and " open 0 " in said[-1], (wide, said[-1])
+
+
 def crossed():
     """Two nets without vias whose pads stand crosswise at the board edges, where nothing passes behind a pad, and a plain net."""
     t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10, 10, 20, 20)}"]
