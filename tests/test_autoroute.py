@@ -405,6 +405,19 @@ def test_a_net_given_up_after_the_search_counts_as_open(tmp_path, monkeypatch, c
 
 
 @needs_rust
+def test_a_net_given_up_counts_as_open_when_no_board_is_written_either(tmp_path, monkeypatch, capsys):
+    """KiCad finds a new error on the board without the net: the board is taken back, and the record is all there is to read."""
+    from fluxplace import drcguard as DG
+    monkeypatch.setattr(AR, "give_up", lambda notes: ["A"])
+    monkeypatch.setattr(DG, "new_keys", lambda had, got: {("clearance", "a new error"): 1})
+    b, out = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb")
+    assert AR.command(b, out, cons()) == 1 and not os.path.exists(out)
+    rec, last = json.load(open(tmp_path / "one.route.json"))["engine"], capsys.readouterr().out.strip().splitlines()[-1]
+    n = int(rec["open"])
+    assert rec["status"] == "not clean" and rec["given_up"] == ["A"] and n > 0 and f"{n} connections are open" in last and "no board written" in last, (rec, last)
+
+
+@needs_rust
 def test_a_missing_file_to_go_on_from_is_said_before_the_older_result_goes(tmp_path, capsys):
     b, out = rules(crossing(tmp_path)), tmp_path / "one.kicad_pcb"
     out.write_text("the older result")

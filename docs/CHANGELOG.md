@@ -35,6 +35,7 @@
   cannot run (no scipy or Pillow, KiCad fails) the rows stay as they are with "not solved: why"; `route` ends normally with its record.
 - `route`: `supplies_short_ok` takes off each accepted supply once, however many lines it has; another short one no longer disappears behind it.
 - `route`: a net given up after the search counts in `open`, in the last line and in the exit code. The number is KiCad's own.
+  This holds also when that board is refused and none is written.
 - `route`: a missing `resume` or `start` file is refused before the older result at `--out` is removed. When nothing of the earlier state fits, the log
   says so and the search starts at its usual price. `area_layers = "In4.Cu"` is one layer.
 - Parts and tracks together (`coplace`): a net with a filled area can be asked for at a wider track; before, the engine stopped on it.
