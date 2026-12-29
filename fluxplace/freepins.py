@@ -182,7 +182,7 @@ def _join(got, path):
 
 
 def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True)):
-    """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) by KiCad, "left": [pins]}."""
+    """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) without the nets that have areas, "left": [pins]}."""
     cons, keep = cons or {}, work is not None
     work = work or tempfile.mkdtemp(prefix="free-pins-")
     threads = threads or max(1, (os.cpu_count() or 2) - 4)
@@ -194,10 +194,11 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                 raise SystemExit("free-pins: REFUSED - " + sc.refuse)
             count, shut = groups(sc)
             if first is None:
-                first = (len(shut), sc.open)
+                first = (len(shut), sum(c - 1 for c in count.values()))
+                full = any(z.IsFilled() for z in sc.b.Zones())             # the router writes its areas unfilled: then they stay so
                 mm = sc.pcb.ToMM
                 origins = {r: (mm(f.GetPosition().x), mm(f.GetPosition().y)) for r, f in sc.parts.items()}
-                log(f"free-pins: {len(shut)} groups of pins cannot leave their side, {sc.open} connections open")
+                log(f"free-pins: {len(shut)} groups of pins cannot leave their side, {first[1]} connections open without the nets that have areas")
             sc.origins = origins
             todo = tiles(sc, shut, tile, k)
             if not todo:
@@ -212,7 +213,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
             took = sorted((r for r in got if r.get("out")), key=lambda r: r["i"])
             while took:
                 nxt = os.path.join(work, f"round{k}.kicad_pcb")
-                CP.apply(cur, os.path.join(work, "all.sol"), nxt, _join(took, os.path.join(work, "all.sol")))
+                CP.apply(cur, os.path.join(work, "all.sol"), nxt, _join(took, os.path.join(work, "all.sol")), False)
                 refs = {r["refs"][m["part"]] for r in took for m in r["moved"]}
                 bad = set().union(*(b for _, b in CP.guard(sc, nxt, refs))) if refs else set()
                 new = CP.Scene(nxt, cons, work, spec)
@@ -236,11 +237,16 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
         count, shut = groups(sc)
         if cur != board:
             from . import gaps as GP
-            shutil.copy(cur, out)
+            if full:
+                none = os.path.join(work, "none.sol")
+                open(none, "w").close()
+                CP.apply(cur, none, out, _join([], none))
+            else:
+                shutil.copy(cur, out)
             GP._sidecars(board, out)
         mm = sc.pcb.ToMM
         at = {r: (round(mm(sc.parts[r].GetPosition().x), 3), round(mm(sc.parts[r].GetPosition().y), 3)) for r in moved}
-        return {"before": first[0], "after": len(shut), "moved": {r: (origins[r], at[r]) for r in sorted(at)}, "open": (first[1], sc.open),
+        return {"before": first[0], "after": len(shut), "moved": {r: (origins[r], at[r]) for r in sorted(at)}, "open": (first[1], sum(c - 1 for c in count.values())),
                 "left": sorted(p for g in shut for p in g["pins"]), "written": cur != board}
     finally:
         if not keep:

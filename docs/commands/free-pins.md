@@ -11,6 +11,8 @@ The engine of [coplace](../COPLACE.md) lays that way out, takes out and lays aga
 is not enough (`--steps 0`: no part moves).  The board is cut into tiles that are solved side by side; each round cuts elsewhere.  The
 copper of a net is taken out in one tile only, and a part moves only where all its nets may be laid.
 
+Areas are filled again only if they were filled in `BOARD` (`route` writes them unfilled).
+
 What stays: locked copper and parts, pairs, nets with filled areas.  A tile goes back when a part it moved breaks a rule of the
 constraints, or when a net it touched has more separate groups than before.
 

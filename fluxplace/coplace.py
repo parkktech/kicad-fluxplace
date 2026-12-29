@@ -490,9 +490,9 @@ def _pose(f, row, want, pcbnew):
     return False
 
 
-def apply(board, sol, out, win):
+def apply(board, sol, out, win, fill=True):
     """`board` with what the engine changed -> `out`: copper gone, parts and their feeds at their new places, new copper, the
-    areas filled again."""
+    areas filled again (`fill` False: left as they are)."""
     import pcbnew
     from . import gaps as GP
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
@@ -528,7 +528,7 @@ def apply(board, sol, out, win):
         elif w[0] == "VIA":
             b.Add(SR._track(b, {"kind": "via", "net": names[w[1]], "pts": [(float(w[2]), float(w[3]))], "d": float(w[4]), "drill": float(w[5])}))
             n["vias"] += 1
-    if len(b.Zones()):
+    if fill and len(b.Zones()):
         pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.BuildConnectivity()
     n["open"] = b.GetConnectivity().GetUnconnectedCount(False)
