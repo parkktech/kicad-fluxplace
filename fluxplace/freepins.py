@@ -22,6 +22,10 @@ from . import coplace as CP, firmways as FW, scoperoute as SR
 TILE_MM = 24.0
 APART_MM = 1.2             # between two tiles
 CUTS = 4                   # passes of `cut`
+BENDS = 4                  # so many nets may pass where `bend` sets a via
+ROOM_MM = 2.0              # what `bend` may lay again: this far round the new stub and via
+TRIES = 3                  # places `bend` tries for one group
+BEND_SECS = 15
 SHIFT = ((0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5))          # where a round cuts, in tiles
 _JOB = {}                  # what the workers read: set before they are started
 
@@ -162,9 +166,73 @@ def _join(got, path):
     return win
 
 
-def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True), cut=0):
+def _bend(i):
+    """One outlet of `FW.apart` on the board that has all of them: the nets it cut are laid round it. -> a solution for _join, or None."""
+    j = _JOB
+    sc, o = j["sc"], j["tiles"][i]
+    if not o["cut"]:
+        return {"i": i, "rows": "", "names": {}, "refs": {}, "idx": {}, "moved": [], "out": [o["g"]["pins"]]}
+    win = CP.window(sc, o["box"], o["cut"], None, (), False, sc.rule[0], (o["g"]["net"],))
+    if win.get("refuse"):
+        return None
+    txt, sol = (os.path.join(j["work"], f"bend{i}.{e}") for e in ("txt", "sol"))
+    with open(txt, "w") as f:
+        f.write(win["text"])
+    rep = CP.solve(txt, sol, steps=0, secs=j["secs"], seed=j["seed"], log=txt[:-3] + "log")
+    if "skipped" in rep:
+        return None
+    if any(rep["result"][k] > rep["start"][k] for k in ("clash", "short")) or any(rep["nets"].get(sc.word[n], {"open": (0, 99)})["open"][1] >= j["count"][n] for n in o["cut"]):
+        return None
+    with open(sol) as f:
+        return {"i": i, "rows": f.read(), "names": win["names"], "refs": win["refs"], "idx": win["idx"], "moved": [], "out": [o["g"]["pins"]]}
+
+
+def bend(cur, sc, cons, spec, work, most, secs, seed, threads, log):
+    """A via for each pin that is still shut in, and the tracks that pass there (at most `most` nets) laid round it at once; where they do
+    not all find a way, everything stays as it was. -> (board, scene, {nets laid again}).  A pass takes outlets that do not touch each other."""
+    tried, nets, k = {}, set(), 0
+    write = lambda src, sols, name: (CP.apply(src, os.path.join(work, "all.sol"), os.path.join(work, name), _join(sols, os.path.join(work, "all.sol")), False), os.path.join(work, name))[1]      # noqa: E731
+    while not sc.refuse:
+        count, shut = groups(sc)
+        for g in shut:
+            g["not"] = tried.get(tuple(g["pins"]), [])
+        todo = FW.apart(sc, [g for g in shut if len(g["not"]) < TRIES], most, ROOM_MM, threads)
+        if not todo:
+            break
+        k += 1
+        first = lambda ks: [dict(o["win"], i=i, rows=o["rows"]) for i, o in enumerate(todo) if i in ks]                          # noqa: E731
+        base = write(cur, first(range(len(todo))), f"bend{k}a.kicad_pcb")
+        _JOB.update(sc=CP.Scene(base, cons, work, spec), tiles=todo, work=work, secs=secs, seed=seed, count=count)
+        n = min(threads, len(todo))
+        if n < 2:
+            got = [_bend(i) for i in range(len(todo))]
+        else:
+            with mp.get_context("fork").Pool(n) as p:
+                got = p.map(_bend, range(len(todo)), 1)
+        got = {r["i"]: r for r in got if r}
+        while got:
+            nxt = write(write(cur, first(got), f"bend{k}b.kicad_pcb"), list(got.values()), f"bend{k}.kicad_pcb")
+            new = CP.Scene(nxt, cons, work, spec)
+            now, _ = groups(new)
+            more = {n for n, c in now.items() if c > count.get(n, c)}
+            wrong = [i for i, r in got.items() if more & (set(todo[i]["cut"]) | CP._touched_rows(r["rows"], r) | {todo[i]["g"]["net"]})]
+            if not more:
+                break
+            for i in wrong or list(got):
+                del got[i]
+        for i, o in enumerate(todo):
+            tried.setdefault(tuple(o["g"]["pins"]), []).append(o["via"])
+            if i in got:
+                nets |= set(o["cut"])
+        log(f"free-pins: bend {k}: {len(shut)} groups shut in, {len(todo)} tried, {len(got)} got a via with the tracks laid round it")
+        if got:
+            cur, sc = nxt, new
+    return cur, sc, nets
+
+
+def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True), cut=0, bends=BENDS):
     """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) without the nets that have areas, "left": [pins],
-    "cut": [nets that lost a piece to `cut`: firmways.py]}."""
+    "cut": [nets that lost a piece to `cut`: firmways.py], "bent": [nets laid round a new via by `bend`]}."""
     cons, keep = cons or {}, work is not None
     work = work or tempfile.mkdtemp(prefix="free-pins-")
     threads = threads or max(1, (os.cpu_count() or 2) - 4)
@@ -215,6 +283,9 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                     for m in r["moved"]:
                         moved[r["refs"][m["part"]]] = True
                 cur, sc, idle = nxt, new, 0
+        bent = set()
+        if bends and not sc.refuse:
+            cur, sc, bent = bend(cur, sc, cons, spec, work, bends, min(secs, BEND_SECS), seed, threads, log)
         count, shut = groups(sc)
         best, at, lost = (len(shut), cur, sc, count, shut, set()), cur, set()
         for k in range(CUTS if cut else 0):                                # a pin that was joined by a cut track alone asks in the next pass
@@ -245,7 +316,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
         mm = sc.pcb.ToMM
         at = {r: (round(mm(sc.parts[r].GetPosition().x), 3), round(mm(sc.parts[r].GetPosition().y), 3)) for r in moved}
         return {"before": first[0], "after": len(shut), "moved": {r: (origins[r], at[r]) for r in sorted(at)}, "open": (first[1], sum(c - 1 for c in count.values())),
-                "left": sorted(p for g in shut for p in g["pins"]), "cut": sorted(gone), "written": cur != board}
+                "left": sorted(p for g in shut for p in g["pins"]), "cut": sorted(gone), "bent": sorted(bent), "written": cur != board}
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
@@ -256,7 +327,7 @@ def cmd_free_pins(a):
     if os.path.abspath(a.out) == os.path.abspath(a.board):
         raise SystemExit("free-pins never overwrites its input: give another --out")
     cons, spec = PC._ctx(a)
-    r = run(a.board, cons, a.out, spec, a.rounds, a.tile, a.steps, a.secs, a.threads, a.seed, cut=a.cut)
+    r = run(a.board, cons, a.out, spec, a.rounds, a.tile, a.steps, a.secs, a.threads, a.seed, cut=a.cut, bends=a.bend)
     if not r["written"]:
         print(f"free-pins: NOTHING (exit 1) - none of {r['before']} groups of pins could be freed; nothing written")
         raise SystemExit(1)
@@ -279,4 +350,5 @@ def add_parser(sub):
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--cut", type=int, default=0, metavar="N", help="then cut up to N nets for each pin that is still shut in; the router lays them again (0 = no)")
+    p.add_argument("--bend", type=int, default=BENDS, metavar="N", help="set a via where up to N nets pass and lay those round it at once, or leave all as it was (4; 0 = no)")
     p.set_defaults(fn=cmd_free_pins)

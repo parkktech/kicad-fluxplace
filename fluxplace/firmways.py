@@ -14,6 +14,7 @@ from . import coplace as CP, scoperoute as SR
 GRID_MM = 0.05
 REACH_MM = 2.5             # how far from the pin the via may stand
 STEP = 0.02                # what a step of the grid costs, in nets cut
+ELSE_MM = 0.3              # a second try of `apart` takes a place at least so far from the first
 AGAIN = 0.3                # a net that is cut already
 EPS = 1e-3
 _JOB = {}                  # what the workers read: set before they are started
@@ -284,8 +285,8 @@ class Ground:
         return {"pts": pts, "via": (round(float(X[best[1]]), 4), round(float(Y[best[1]]), 4)), "cost": best[0], "items": cut_here,
                 **{k: f[k] for k in ("word", "half", "ring", "hole", "cl", "side", "g")}}
 
-    def rest(self, i, ways):
-        """What is left of the track `i` beside the new outlets: [(x, y, x, y)]."""
+    def rest(self, i, ways, box=None):
+        """What is left of the track `i` beside the new outlets: [(x, y, x, y)]; with `box` only what lies outside it."""
         np = self.np
         _, net, on, lines, r, _, cl, _, _ = self.items[i]
         ax, ay, bx, by = lines[0]
@@ -298,6 +299,8 @@ class Ground:
             ok &= self.far(x, y, at, w["hole"], False) >= r + self.hc + 0.01
             if w["pts"] and w["side"] == on:
                 ok &= self.far(x, y, np.array([[*a, *b] for a, b in zip(w["pts"], w["pts"][1:])]), w["half"], False) >= r + gap + 0.01
+        if box:
+            ok &= (x < box[0]) | (x > box[2]) | (y < box[1]) | (y > box[3])
         out, first = [], None
         for j in range(n + 1):
             if j < n and ok[j] and first is None:
@@ -313,16 +316,41 @@ def _field(k):
     return _JOB["f"](k)
 
 
-def plan(sc, shut, most, reach=REACH_MM, threads=None):
-    """An outlet for each group of `shut` that needs no more than `most` nets cut. -> (rows for coplace.apply, its `win`, [groups that got one], nets cut)"""
-    ground = Ground(sc)
+def _fields(ground, shut, reach, threads):
     _JOB["f"] = lambda k: ground.field(shut[k], reach)
     if len(shut) > 20:                                                         # the workers are forked: they see the ground as it stands
         with mp.get_context("fork").Pool(min(threads or 4, len(shut))) as pool:
             fields = pool.map(_field, range(len(shut)), chunksize=4)
     else:
         fields = [_field(k) for k in range(len(shut))]
-    fields = [f for f in fields if f["own"].any()]
+    return [f for f in fields if f["own"].any()]
+
+
+def _rows(sc, ground, ways, boxes=None):
+    """-> (rows for coplace.apply, its `win`): the outlets, and what they leave of the tracks they cut."""
+    names = {sc.word[n]: n for n in sc.word}
+    layer = [str(sc.b.GetLayerName(i)) for i in sc.ids]
+    rows, idx = [], {}
+    of = collections.defaultdict(list)
+    for k, w in enumerate(ways):
+        for i in w["items"]:
+            of[i].append(k)
+    for i, ks in sorted(of.items()):
+        _, net, on, _, r, *_, num = ground.items[i]
+        idx[num] = SR._key(next(t for k, t in sc.tracks[names[net]] if k == num))
+        rows.append(f"GONE {num}")
+        rows += [f"SEG {net} {layer[on.bit_length() - 1]} " + " ".join(f"{v:.4f}" for v in q) + f" {2 * r:.4f}" for q in ground.rest(i, [ways[k] for k in ks], boxes and boxes[ks[0]])]
+    for w in ways:
+        la = layer[w["side"].bit_length() - 1]
+        rows += [f"SEG {w['word']} {la} {a[0]:.4f} {a[1]:.4f} {b[0]:.4f} {b[1]:.4f} {2 * w['half']:.4f}" for a, b in zip(w["pts"], w["pts"][1:])]
+        rows.append(f"VIA {w['word']} {w['via'][0]:.4f} {w['via'][1]:.4f} {2 * w['ring']:.4f} {2 * w['hole']:.4f}")
+    return rows, {"names": names, "refs": {}, "idx": idx}
+
+
+def plan(sc, shut, most, reach=REACH_MM, threads=None):
+    """An outlet for each group of `shut` that needs no more than `most` nets cut. -> (rows for coplace.apply, its `win`, [groups that got one], nets cut)"""
+    ground = Ground(sc)
+    fields = _fields(ground, shut, reach, threads)
     fields.sort(key=lambda f: int((f["via"] & f["track"]).sum()))              # the one with the least choice first
     ways, cut = [], set()
     for f in fields:
@@ -333,20 +361,29 @@ def plan(sc, shut, most, reach=REACH_MM, threads=None):
         if w and len({ground.items[i][1] for i in w["items"]}) <= most:
             ways.append(w)
             cut |= {ground.items[i][1] for i in w["items"]}
-    names = {sc.word[n]: n for n in sc.word}
-    layer = [str(sc.b.GetLayerName(i)) for i in sc.ids]
-    rows, idx = [], {}
-    of = collections.defaultdict(list)
-    for w in ways:
-        for i in w["items"]:
-            of[i].append(w)
-    for i, ws in sorted(of.items()):
-        _, net, on, _, r, *_, num = ground.items[i]
-        idx[num] = SR._key(next(t for k, t in sc.tracks[names[net]] if k == num))
-        rows.append(f"GONE {num}")
-        rows += [f"SEG {net} {layer[on.bit_length() - 1]} " + " ".join(f"{v:.4f}" for v in q) + f" {2 * r:.4f}" for q in ground.rest(i, ws)]
-    for w in ways:
-        la = layer[w["side"].bit_length() - 1]
-        rows += [f"SEG {w['word']} {la} {a[0]:.4f} {a[1]:.4f} {b[0]:.4f} {b[1]:.4f} {2 * w['half']:.4f}" for a, b in zip(w["pts"], w["pts"][1:])]
-        rows.append(f"VIA {w['word']} {w['via'][0]:.4f} {w['via'][1]:.4f} {2 * w['ring']:.4f} {2 * w['hole']:.4f}")
-    return rows, {"names": names, "refs": {}, "idx": idx}, [w["g"] for w in ways], {names[n] for n in cut}
+    rows, win = _rows(sc, ground, ways)
+    return rows, win, [w["g"] for w in ways], {win["names"][n] for n in cut}
+
+
+def apart(sc, shut, most, room, threads=None, reach=REACH_MM):
+    """Outlets that do not touch each other: the box of each, `room` mm round it, holds no other, and no net is cut by two of them.
+    -> [{"g", "via", "box", "cut": [nets], "rows", "win"}], the ones that cut the fewest nets first.  A place named in g["not"] is not taken again."""
+    ground, got, nets = Ground(sc), [], set()
+    ways = []
+    for f in _fields(ground, shut, reach, threads):
+        for x, y in f["g"].get("not", ()):
+            f["via"] &= ground.np.hypot(f["X"] - x, f["Y"] - y) > ELSE_MM
+        w = ground.way(f, ())
+        if w:
+            cut = {ground.items[i][1] for i in w["items"]}
+            if len(cut) <= most:
+                ways.append((w["cost"], w["g"]["pins"], w, cut))
+    for _, _, w, cut in sorted(ways, key=lambda q: q[:2]):
+        pts = w["pts"] + [w["via"]]
+        box = (min(p[0] for p in pts) - room, min(p[1] for p in pts) - room, max(p[0] for p in pts) + room, max(p[1] for p in pts) + room)
+        if (cut | {w["word"]}) & nets or any(box[0] < o["box"][2] and o["box"][0] < box[2] and box[1] < o["box"][3] and o["box"][1] < box[3] for o in got):
+            continue
+        nets |= cut | {w["word"]}
+        rows, win = _rows(sc, ground, [w], [box])
+        got.append({"g": w["g"], "via": w["via"], "box": box, "cut": sorted(win["names"][n] for n in cut), "rows": "\n".join(rows), "win": win})
+    return got

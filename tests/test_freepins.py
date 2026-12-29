@@ -93,14 +93,36 @@ def test_one_seed_gives_one_board(tmp_path):
 def test_with_cut_the_nets_in_the_way_are_cut_and_every_pin_has_its_via(tmp_path):
     """No round of the engine: only the outlets, and what they take away."""
     board, out = shut_in(tmp_path), str(tmp_path / "out.kicad_pcb")
-    r = FP.run(board, CONS, out, rounds=0, cut=1, **Q)
+    r = FP.run(board, CONS, out, rounds=0, bends=0, cut=1, **Q)
     assert r["written"] and not {p for p in r["left"] if p[0] == "R"} and {"L0", "L1", "L2"} <= set(r["cut"])
     bad, _ = judge(out, board)
     assert not set(bad) - {"via_dangling", "track_dangling"}
 
 
+def test_tracks_that_pass_where_a_via_goes_are_laid_round_it_at_once(tmp_path):
+    """No round of the engine and nothing left cut: the via is there and every net that gave way is whole."""
+    board, out = shut_in(tmp_path), str(tmp_path / "out.kicad_pcb")
+    r = FP.run(board, CONS, out, rounds=0, **Q)
+    assert r["written"] and not {p for p in r["left"] if p[0] == "R"} and r["bent"] and not r["cut"] and r["open"][1] <= r["open"][0]
+    bad, left = judge(out, board)
+    bad.pop("via_dangling", None)
+    assert bad == {} and left == 3
+
+
+def test_where_the_tracks_find_no_way_round_everything_stays(tmp_path, monkeypatch):
+    """One of three outlets cannot be closed again: it goes, with what it cut, and the other two stay."""
+    real = FP._bend
+    monkeypatch.setattr(FP, "_bend", lambda i: None if "R1.1" in FP._JOB["tiles"][i]["g"]["pins"] else real(i))
+    board, out = shut_in(tmp_path), str(tmp_path / "out.kicad_pcb")
+    r = FP.run(board, CONS, out, rounds=0, **dict(Q, threads=1))
+    assert {p for p in r["left"] if p[0] == "R"} == {"R1.1"} and "L1" not in r["bent"] and {"L0", "L2"} <= set(r["bent"])
+    bad, left = judge(out, board)
+    bad.pop("via_dangling", None)
+    assert bad == {} and left == 3
+
+
 def test_locked_copper_and_the_way_of_another_pin_to_its_via_are_never_cut(tmp_path):
-    assert not FP.run(shut_in(tmp_path, locked=True), CONS, str(tmp_path / "a.kicad_pcb"), rounds=0, cut=9, **Q)["cut"]
+    assert not FP.run(shut_in(tmp_path, locked=True), CONS, str(tmp_path / "a.kicad_pcb"), rounds=0, bends=0, cut=9, **Q)["cut"]
 
 
 def test_the_way_of_a_pin_to_its_via_is_the_short_one():
