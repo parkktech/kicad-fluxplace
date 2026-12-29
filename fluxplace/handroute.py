@@ -1580,7 +1580,7 @@ def shove(board, net, out=None, ids=None, window_box=None, chain=False, constrai
         from . import constraints as CN_lp, lockpolicy as LP
         cons_lp = CN_lp.load(constraints) if isinstance(constraints, str) else (constraints or {})
         names_lp = sorted({o.net for o in M.obs if o.net})
-        lv = {o.net: LP.level(o.net, cons_lp, names_lp) for o in locked}       # PHASE3I F6: hard / soft / free
+        lv = LP.levels({o.net for o in locked}, cons_lp, names_lp)       # PHASE3I F6: hard / soft / free
         hard = [o for o in locked if lv[o.net] == LP.HARD]
         if hard and not allow_locked:
             raise ValueError("refused, hard-locked copper selected (high-speed pair, RF or controlled net): " + ", ".join(f"{o.kind} {_sid(o.id, M)} at {_fmtp(o.g[1])}" for o in hard[:6]))

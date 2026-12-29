@@ -136,3 +136,17 @@ def test_locked_lay_across_the_only_escape_of_a_neighbour_pad_is_refused(tmp_pat
     r = H.lay(p, "N2", "F.Cu: 17.2,14 17.2,25", out=out, width=0.2, lock=True, constraints=cons)
     assert not r["accepted"] and "lock blocks the last escape of" in r["reason"] and "U1." in r["reason"]
     assert not os.path.exists(out)
+
+
+def test_many_nets_are_judged_as_one_by_one_and_the_pairs_are_looked_for_once(monkeypatch):
+    """A board with thousands of nets: the pairs were looked for again for every net, minutes before each route."""
+    from fluxplace import netclass as NC
+    nets = NETS | {f"SIG_{i}" for i in range(40)} | {"XHS_P", "XHS_N", "CTRL1", "MIC_AUDIO_OUT"}
+    cons = {**CONS, "pairs": {"XHS_": {}}, "route": {"controlled": ["CTRL1"]}}
+    ask = sorted(nets) + ["NOT_ON_THE_BOARD", "LED_P"]
+    one = {n: LP.level(n, cons, nets) for n in ask}
+    seen, real = [], NC.lock_facts
+    monkeypatch.setattr(NC, "lock_facts", lambda *a, **k: seen.append(1) or real(*a, **k))
+    assert LP.levels(ask, cons, nets) == one and set(one.values()) == {LP.HARD, LP.SOFT, LP.FREE}
+    assert len(seen) == 3                                       # the board once, and each net that is not on it
+    assert set(LP.levels(ask, {}, nets).values()) == set(LP.levels(ask, cons, None).values()) == {LP.HARD}

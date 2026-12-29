@@ -944,7 +944,7 @@ def _protect_levels(board, cons):
     """PHASE3I F6: {net: lock level} of every net of `board` (lockpolicy.level)."""
     from . import lockpolicy as LP, drcguard as DG, handroute as HR
     names = DG.snap_nets(HR._snap(board))
-    return {n: LP.level(n, cons, names) for n in names}
+    return LP.levels(names, cons, names)
 
 
 def _r_handrepair(base, out, gaps, ctx):
@@ -2035,7 +2035,7 @@ def _soft_nets(base, ctx):
         from . import lockpolicy as LP, routediag as RD
         B = RD.load(base)
         names = sorted({x["net"] for x in B["segs"]} | {x["net"] for x in B["vias"]} | {x["net"] for x in B["pads"] if x.get("net")})
-        return {n for n in prot if LP.level(n, ctx.get("cons") or {}, names) == LP.SOFT}
+        return {n for n, lv in LP.levels(prot, ctx.get("cons") or {}, names).items() if lv == LP.SOFT}
     except Exception:                                      # noqa: BLE001 - unknown: fail closed
         return set()
 

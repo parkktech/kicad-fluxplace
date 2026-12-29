@@ -367,25 +367,31 @@ def controlled_map(cls, cons, names=()):
     return out
 
 
-def lock_level(net, cons, names=None, protected=None, ctl=None):
-    """hard | soft | free: how a locked copper item of `net` may be ripped (lockpolicy.level). No names or no constraints -> hard."""
+def lock_facts(cons, names, protected=None, ctl=None):
+    """What lock_level needs to know of a board with these nets: worked out once for all of them."""
+    from . import review as RV, krtchain as K, constraints as C
+    names = sorted(names)
+    dp = G.diff_pairs(names, exclude=C.not_pairs(cons))
+    pn = set(K.pair_nets(cons, names, None))
+    gated = {x for slave, master in dp.items() if RV.pair_gated(cons, master) for x in (slave, master)}
+    return {"names": set(names), "rf": set(((cons or {}).get("rf") or {}).get("nets") or []), "legs": set(dp) | set(dp.values()) | pn,
+            "gated": gated | {x for x in pn if RV.pair_gated(cons, x)},
+            "protected": protected_set(cons, names) if protected is None else protected,
+            "ctl": controlled_map(None, cons, names) if ctl is None else ctl}
+
+
+def lock_level(net, cons, names=None, facts=None):
+    """hard | soft | free: how a locked copper item of `net` may be ripped (lockpolicy.level). No names or no constraints -> hard.
+    `facts`: lock_facts of the board; a net it does not know is judged with facts of its own."""
     if names is None or not cons:
         return "hard"
-    from . import review as RV, krtchain as K, constraints as C
-    names = set(names) | {net}
-    rf = set(((cons or {}).get("rf") or {}).get("nets") or [])
-    dp = G.diff_pairs(sorted(names), exclude=C.not_pairs(cons))
-    pn = set(K.pair_nets(cons, sorted(names), None))
-    legs = set(dp) | set(dp.values()) | pn
-    gated = {x for slave, master in dp.items() if RV.pair_gated(cons, master) for x in (slave, master)}
-    gated |= {x for x in pn if RV.pair_gated(cons, x)}
-    protected = protected_set(cons, sorted(names)) if protected is None else protected
-    ctl = controlled_map(None, cons, sorted(names)) if ctl is None else ctl
-    if net in protected and (net in rf or RV.is_rf(net) or net in gated):
+    from . import review as RV
+    f = facts if facts is not None and net in facts["names"] else lock_facts(cons, set(names) | {net})
+    if net in f["protected"] and (net in f["rf"] or RV.is_rf(net) or net in f["gated"]):
         return "hard"
-    if net in ctl and ctl[net] != "plain copper":
+    if net in f["ctl"] and f["ctl"][net] != "plain copper":
         return "hard"
-    if net in protected and net in legs:
+    if net in f["protected"] and net in f["legs"]:
         return "soft"
     if pair_kind(net) == "audio":
         return "soft"
@@ -420,7 +426,7 @@ def contract(B, cons=None, spec=None, cls=None, board=None, lock=True):
     names = sorted(set(cls) | {p["net"] for p in B["pads"] if p["net"]})
     prot = protected_set(cons, names)
     ctl = controlled_map(cls, cons, names)
-    ctl_lock = controlled_map(None, cons, names)          # lockpolicy has always judged by the constraints only (no class-controlled nets)
+    facts = lock_facts(cons, names, prot) if lock and cons else None          # lockpolicy has always judged by the constraints only (no class-controlled nets)
     from . import review as RV, power as PWR
     rfn = set((cons.get("rf") or {}).get("nets") or []) | {n for n in names if RV.is_rf(n)} | {n for n, i in cls.items() if i["class"] == "rf"}
     copper = list(B.get("copper") or [])
@@ -453,7 +459,7 @@ def contract(B, cons=None, spec=None, cls=None, board=None, lock=True):
         elif n in prot:
             c = "pair"
         e = {"class": c, "owner": OWNER.get(c, "router"), "protected": n in prot, "controlled": ctl.get(n),
-             "lock": lock_level(n, cons, names, prot, ctl_lock) if lock else None, "rank": CRIT_RANK.get(c),
+             "lock": lock_level(n, cons, names, facts) if lock else None, "rank": CRIT_RANK.get(c),
              "layers": None, "width": None, "width_min": None, "width_tol": wtol, "neck_mm": neck}
         if c == "rf":
             e["layers"] = list(outer)

@@ -82,7 +82,7 @@ def export(board, txt, cons, moves=True):
     pads = [p for f in b.GetFootprints() for p in f.Pads()]
     names = {str(n) for n in b.GetNetsByName().keys() if str(n)}
     word = _words(names)
-    fixed = {n for n in names if LP.level(n, cons, names) == LP.HARD}
+    fixed = {n for n, lv in LP.levels(names, cons, names).items() if lv == LP.HARD}
     count = {}
     for p in pads:
         if p.GetNetname():
