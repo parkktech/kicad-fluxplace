@@ -14,6 +14,8 @@
 - `sync-nets` takes a pin off its net when the schematic no longer connects it; `tune` finds pairs named only in `[pairs.*]`; `versions accept` sees
   other part numbers, values, 3D bodies and a moved reference; `sourcing` reads price steps from the packaging on hand; `seat` puts named parts at
   exact positions on a routed board.
+- The two lines of a pair are given up last: on a board without room for all nets they stay while single nets leave their lane, the repair takes them
+  first and with its whole budget of steps, and a try may cost one single net for a line of a pair but not the other way round.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
 - The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The

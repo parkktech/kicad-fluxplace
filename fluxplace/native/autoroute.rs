@@ -179,7 +179,7 @@ const SLUG: u32 = 300;
 const AHEAD: f32 = 3.; const WIDE: usize = 2000;
 /// mm around its partner in which one net of a pair searches; rounds without gain before a jam on such a board gets room again; steps of
 /// the first round (millions) from which a smaller board is searched like a large one: at that size a round takes ten seconds soon after
-const BESIDE: f32 = 2.; const CALM: usize = 6; const CHAIN: usize = 4; const SLOW: f32 = 5.; const TURNS: usize = 6; const IDLE: usize = 3; const WIDER: usize = 2;
+const BESIDE: f32 = 2.; const CALM: usize = 6; const CHAIN: usize = 4; const PAIR: usize = 3; const SLOW: f32 = 5.; const TURNS: usize = 6; const IDLE: usize = 3; const WIDER: usize = 2;
 /// and a pin that looks for a way down to its area looks no farther than this (mm): hundreds of cut-off pins
 /// that each search the whole board take longer than the board
 const FAR: f32 = 15.;
@@ -248,7 +248,7 @@ impl Places {
         for y in c.1.saturating_sub(r)..=c.1 + r { for x in c.0.saturating_sub(r)..=c.0 + r { for &i in self.tile.get(&(x, y)).into_iter().flatten() { let h = self.held[i].as_ref().unwrap();
             if h.id as usize != id && (h.near.binary_search(&(k as u32)).is_ok() || way.iter().any(|m| h.at.binary_search(m).is_ok())) { v.push(i) } } } } v }
 }
-struct Eng { /** a via place for every pin that has to leave its layer, see places() */ holds: Vec<Hold>, spot: Vec<u16>, toll: f32, /** > 0: a kept place is worth this share of the pressure on overlaps, and comes back when its pin is open again */ guard: f32, /** repair(): how often each net was tried in vain; empty: an open net is never traded for another */ vain: Vec<AtomicU64>, trade: bool, /** nets search in the corridors of a plan of the whole board, see Coarse */ coarse: bool, calm: usize, /** ms, 0 = off: from here on a search is a slow one, and the last ones of a round are called off */ slug: u32, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
+struct Eng { /** a via place for every pin that has to leave its layer, see places() */ holds: Vec<Hold>, spot: Vec<u16>, toll: f32, /** > 0: a kept place is worth this share of the pressure on overlaps, and comes back when its pin is open again */ guard: f32, /** repair(): how often each net was tried in vain; empty: an open net is never traded for another */ vain: Vec<AtomicU64>, trade: bool, /** the two lines of a pair go before single nets, see lift() and push() */ pairs: bool, /** nets search in the corridors of a plan of the whole board, see Coarse */ coarse: bool, calm: usize, /** ms, 0 = off: from here on a search is a slow one, and the last ones of a round are called off */ slug: u32, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
     hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU64>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, dive: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u16>>, neck_cls: Vec<usize>, shared_neck: std::collections::HashSet<(usize,usize,u16)>, land0: Vec<Vec<u16>>, lower: Vec<usize>, least: Vec<f32>, thin: usize, turn: Option<Instant>, ahead: f32, /** the aim of the last rounds, see negotiate() */ close: f32, far: f32, names: Vec<String>, gnd: u16, dt: Vec<Vec<Vec<(i32, i32)>>>,
     /// the via sizes on the board (half via, half drill), the size each net takes, and per size the maps `sv`, `ov`, `oh` and the
     /// discs: `dtv[v][b]` a via of size v against a track of class b, `dvv[a][b]` and `dvh[a][b]` via against via and hole against hole
@@ -311,7 +311,7 @@ impl Eng {
         let dt = cls.iter().map(|a| cls.iter().map(|b| reach(clmax(*a, *b), p)).collect()).collect();
         let dtv = vcl.iter().map(|v| cls.iter().map(|a| reach(a.0 + v.0 + a.1.max(v.2), p)).collect()).collect(); let per = |f: &dyn Fn((f32, f32, f32), (f32, f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
         let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + a.2.max(b.2)).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
-        Eng { holds: vec![], spot: vec![], toll: 0., guard: 0., vain: vec![], trade: false, coarse: false, close: 0., calm: 0, slug: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
+        Eng { holds: vec![], spot: vec![], toll: 0., guard: 0., vain: vec![], trade: false, pairs: false, coarse: false, close: 0., calm: 0, slug: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
             soft: vec![], bias: vec![], vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, dive: 1., land: vec![], neck: vec![], neck_cls: vec![], shared_neck: Default::default(), land0: vec![], lower: vec![], least: vec![], thin: 0, turn: None, kept: Default::default(), ahead: 1., far: f32::INFINITY, names: vec![], gnd: 0, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
     }
     /// the via size of a net (the board's where nothing else is said)
@@ -1193,14 +1193,15 @@ impl Eng {
         let mut out = vec![]; let mut sound: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
         for stay in [false, true] {
             let mut bad: Vec<(usize, usize)> = (0..us.len()).filter(|&i| !us[i].fixed && us[i].stay == stay).map(|i| (self.amiss(&us[i]), i)).filter(|w| w.0 > 0).collect();
-            bad.sort_by_key(|w| (std::cmp::Reverse(w.0), w.1));
+            // the long lines of a pair cross the most others: they went first, and the short single nets kept the only lane wide enough for two
+            bad.sort_by_key(|w| (self.pairs && us[w.1].mate != usize::MAX, std::cmp::Reverse(w.0), w.1));
             for (_, i) in bad { if self.amiss(&us[i]) == 0 { continue }
                 if !us[i].plane { sound.insert(i, self.sound(&us[i])); }
                 self.count(&us[i], false); let u = &mut us[i];
                 u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear(); u.sealed = 3; out.push(i) }
         }
         if out.is_empty() { return }
-        let all = out.len(); out.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len)); self.hard = true;
+        let all = out.len(); out.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len)); if self.pairs { out.sort_by_key(|&i| us[i].mate == usize::MAX) } self.hard = true;
         let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.most = (LOOK * (0.1 / self.p).powi(2)) as u64; t }).collect(); let mut todo: std::collections::VecDeque<(usize, u8)> = out.into_iter().map(|i| (i, 0)).collect(); let mut laid = 0;
         while !todo.is_empty() && Instant::now() < until {
             // searched side by side, taken one after the other: a way that another has just closed is searched once more
@@ -1263,6 +1264,8 @@ impl Eng {
             let chain = (CHAIN << turns.min(TURNS)).min(32) << wide; turns += 1; let before = now;
             // the same try fails the same way: later turns take the nets in another order and let them push for another price
             if turns > TURNS { let sd = self.seed + turns as u32; v.sort_by(|&a, &b| (us[a].len * (1. + jitter(sd, a))).total_cmp(&(us[b].len * (1. + jitter(sd, b))))); self.pres = full * [1., 0.3, 0.1][turns % 3]; }
+            // pairs before all others, and with the whole of the steps from the first turn on: their ways are long, and room for two is scarce
+            let two: Vec<bool> = us.iter().map(|u| self.pairs && u.mate != usize::MAX).collect(); v.sort_by_key(|&i| !two[i]);
             // traded for one another the open nets wander over the board, and short chains, of which there are many more in the same time, find the gap
             let chain = if self.trade && turns > TURNS { [8, 16, 32][turns / 3 % 3] } else { chain };
             let size = ([1.5, 2.5, 4.][squares % 3] / self.p) as i32; if anew { squares += 1; self.pres = full }
@@ -1276,7 +1279,7 @@ impl Eng {
             // when none waits any more the last searches are called off after a quarter of the turn: the next turn has work for all threads
             // laying squares anew takes ten times as long for each net: it gets no more time than the last turn of the other way took
             let shut = std::sync::Arc::new(AtomicU64::new(if anew { took } else { u64::MAX })); let born = Instant::now(); for t in th.iter_mut() { t.shut = shut.clone(); t.born = born }
-            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, gain, done, shut, seats, work) = (&*self, &v, &slots, &gain, &done, &shut, &seats, &work);
+            { let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, v, slots, gain, done, shut, seats, work, two) = (&*self, &v, &slots, &gain, &done, &shut, &seats, &work, &two);
               let pick = move |me: usize| { let mut w = work.lock().unwrap(); let (todo, at) = &mut *w; at[me] = None;
                   let far = |k: usize| at.iter().flatten().map(|a| (a.0 - seats[k].0).pow(2) + (a.1 - seats[k].1).pow(2)).min().unwrap_or(i64::MAX);
                   let mut best = (-1, 0); for (j, &(k, _)) in todo.iter().enumerate().take(600) { let d = far(k); if d > best.0 { best = (d, j) } if d >= away { break } }
@@ -1285,6 +1288,7 @@ impl Eng {
                   // a net that met one another thread was at work on is tried again when all have had their turn
                   let Some((k, met)) = pick(t.who as usize - 1) else { if e.slug > 0 { shut.fetch_min(born.elapsed().as_millis() as u64 * 5 / 4 + e.slug as u64, Relaxed); } break };
                   // one pin more at a time, for as long as it goes
+                  if two[v[k]] { (t.most, t.near) = (far.max((LOOK * (0.1 / e.p).powi(2)) as u64), false) } else { (t.most, t.near) = (far, turns <= 3) }
                   for n in 0.. { t.pops = 0; t.late = false; t.from = turns + n; let more = if anew { e.renew(t, slots, v[k], size) } else { e.push(t, slots, v[k], chain) }; done.fetch_add(1, Relaxed); if !more { if t.met && met < 3 { work.lock().unwrap().0.push_back((k, met + 1)) } break }
                       gain.fetch_add(1, Relaxed); if Instant::now() >= until || slots[v[k]].try_read().map_or(true, |u| u.sealed == 0) { break } } }); }) }
             // no thread at work: should two nets lie on each other all the same, one is taken out and counts as open, and no overlap is left behind
@@ -1309,9 +1313,11 @@ impl Eng {
     fn push(&self, t: &mut Thr, slots: &[Slot], first: usize, chain: usize) -> bool {
         let take = |i: usize| (0..200).find_map(|_| slots[i].try_write().ok().or_else(|| { std::hint::spin_loop(); None }));
         let clear = |u: &mut Unit| { u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear() };
+        // a line of a pair weighs more than one single net: it may cost one, and is not given up for one
+        let short = |u: &Unit| self.missing(u) * if self.pairs && u.mate != usize::MAX { PAIR } else { 1 };
         t.met = false; let Some(g) = take(first) else { t.met = true; return false }; let was = Unit::clone(&g); self.keep(&was, t.who, true); let mut held = vec![(first, g, was, 0u8)];
         let mut todo = std::collections::VecDeque::from([0usize]); let mut steps = 0; let mut fine = true;
-        while let Some(h) = todo.pop_front() { steps += 1; let before: usize = held.iter().map(|x| self.missing(&x.2)).sum();
+        while let Some(h) = todo.pop_front() { steps += 1; let before: usize = held.iter().map(|x| short(&x.2)).sum();
             let (_, u, was, tries) = &mut held[h]; let lacked = self.missing(was); *tries += 1; let pushes = h == 0 && *tries == 1 || steps <= chain && *tries < 3; t.short = false;
             let good = if u.plane { vec![] } else { self.sound(u) }; self.count(u, false); clear(u);
             let (kept, rest) = if good.is_empty() { (good, Unit::clone(u)) } else { self.rest(u, good) };
@@ -1328,7 +1334,7 @@ impl Eng {
             if t.late { fine = gave_up(1); break }
             match r { Some((p, v, l, out)) => { u.paths = p; u.vias = v; u.len = l; u.rows = false; u.sealed = if out == 0 { 0 } else { u.sealed.max(1) } } None => { u.paths = kept.clone(); for k in &kept { let c = self.changes(k); u.vias.extend(c) } u.vias.sort(); u.vias.dedup(); u.sealed = u.sealed.max(3) } }
             if !u.paths.is_empty() { self.stamp(t, u) }
-            let lost: usize = held.iter().map(|x| self.missing(&x.1)).sum(); if h == 0 && steps == 1 && self.missing(&held[0].1) >= self.missing(&held[0].2) { fine = gave_up(if t.short { 7 } else { 0 }); break }
+            let lost: usize = held.iter().map(|x| short(&x.1)).sum(); if h == 0 && steps == 1 && self.missing(&held[0].1) >= self.missing(&held[0].2) { fine = gave_up(if t.short { 7 } else { 0 }); break }
             if lost >= before + 3 { fine = gave_up(2); break }
             let u = &held[h].1; if u.paths.is_empty() || self.clash(u, true) == 0 { continue }
             // whom it lies on: those are laid again after it
@@ -1340,7 +1346,7 @@ impl Eng {
             if held.len() + more.len() > chain || steps > 3 * chain { fine = gave_up(3); break }
             for i in more { let Some(g) = take(i) else { t.met = true; fine = gave_up(4); break }; let was = Unit::clone(&g); self.keep(&was, t.who, true); todo.push_back(held.len()); held.push((i, g, was, 0)) } if !fine { break }
         }
-        let before: usize = held.iter().map(|x| self.missing(&x.2)).sum(); let lost: usize = held.iter().map(|x| self.missing(&x.1)).sum();
+        let before: usize = held.iter().map(|x| short(&x.2)).sum(); let lost: usize = held.iter().map(|x| short(&x.1)).sum();
         // as many open as before, but shorter ones: those find a way sooner. The sum of the open ways only falls, so no swap comes back
         let way = |u: &Unit| self.missing(u) as f32 * self.span(u); let (old, new): (f32, f32) = (held.iter().map(|x| way(&x.2)).sum(), held.iter().map(|x| way(&x.1)).sum());
         // or as many open, but others: nets that were tried in vain less often. The one that never finds a way gets one at last, and the open one
@@ -2118,7 +2124,7 @@ fn main() {
     if !on && !probe && opt("walled", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0. { let shut = e.walled(&mut us); if shut > 0 { println!("walled in by pads and fixed copper, left out of the search: {shut} pins") } }
     if opt("places", if q.pads.len() >= WIDE && !e.dir.is_empty() && e.nl > 2 { 1. } else { 0. }) > 0. { let t = Instant::now(); e.toll = opt("toll", 2.) as f32; e.guard = opt("guard", 0.) as f32; let (kept, none) = e.places(&us); println!("via places kept for {kept} pins, {none} have none within {REACH} mm, {:.1} s", t.elapsed().as_secs_f32()) }
     e.close = opt("close", 1.5) as f32;
-    e.trade = opt("trade", 0.) > 0.;
+    e.trade = opt("trade", 0.) > 0.; e.pairs = opt("pairs", 1.) > 0.;
     e.slug = opt("slug", if q.pads.len() >= WIDE { SLUG as f64 } else { 0. }) as u32;
     e.coarse = opt("coarse", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
     let mut left = if on { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.fixed && !u.rest || !u.paths.is_empty()) { e.stamp(&mut t, u) } drop(t);
