@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `route` with `start`: the wide supply corridors and the vias that join the areas of a supply keep off the tracks and vias of the earlier board where
+  there is other room, and those vias come back where they stood.
+
 - `route` and every step that reads the lock class of all nets: the pairs and controlled nets of a board are looked for once, not once per net. On a
   board with 3,300 nets that was most of the minute before each run, now under a second; the classes are the same.
 - `[flow.autoroute] keep_ways_out = true` (with `start`): the stub and via of an open pin on the earlier board are fixed copper during the run, so a pin

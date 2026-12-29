@@ -2168,7 +2168,12 @@ def test_a_via_in_the_middle_of_a_track_is_read_back(tmp_path):
         v.SetPosition(at(x, y)), v.SetDrill(pcbnew.FromMM(0.2)), v.SetWidth(pcbnew.FromMM(0.45)), v.SetNet(net), b.Add(v)
     out = str(tmp_path / "laid.kicad_pcb")
     b.Save(out)
-    assert [w for _, wide, w in AR.ways(out) if not wide] == [[("F.Cu", 15.05, 10.0), ("B.Cu", 15.05, 10.0)]]
+    # the one beside it joins no tracks: it stood between the areas of its net, and is handed over as a place, not as a way
+    points = [w for _, wide, w in AR.ways(out) if not wide]
+    assert sorted(points, key=len, reverse=True) == [[("F.Cu", 15.05, 10.0), ("B.Cu", 15.05, 10.0)], [("F.Cu", 20.0, 10.3)]]
+    AR.export(out, str(tmp_path / "in.txt"), cons(), traces=AR.ways(out))
+    rows = [ln.split() for ln in open(tmp_path / "in.txt")]
+    assert [r for r in rows if r[0] == "STOOD"] == [["STOOD", "A", "20.0000", "10.3000"]] and sum(r[0] == "TRACE" for r in rows) == 3
 
 
 def told(tmp_path, text, *opts):
@@ -2201,6 +2206,48 @@ def test_going_on_keeps_the_vias_on_the_line_of_a_narrow_corridor(tmp_path):
     said = told(tmp_path, text, "on=1")
     assert any(ln.startswith("planned 12 nets: 12 laid as planned, 0 lead") for ln in said), said
     assert any(ln.startswith("result ") and " conflicts 0 " in ln and " open 0 " in ln for ln in said), said[-1]
+
+
+def goes_on(nets, ways):
+    """Input of a board that goes on with 9 A from one large pad to another, and light nets with their earlier ways."""
+    text = heavy((64, 32), {"VP": 9}, [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")])
+    return text.replace("PAD Q1 1", "\n".join(f"NET S{i} S 0.2 0.2 0 - 0" for i in range(nets)) + "\nPAD Q1 1", 1) + ways
+
+
+@needs_rust
+@pytest.mark.parametrize("line", (17, 18, 19))
+def test_a_wide_corridor_of_a_board_that_goes_on_leaves_the_earlier_vias(tmp_path, line):
+    """The wide corridors were planned anew without a look at the vias that stood: straight across a row of them, with free ground
+    on both sides. All nine nets were refused as "not free", or taken out again right after, and searched from nothing."""
+    ways = ""
+    for i, x in enumerate(range(20, 47, 3)):
+        for ref, m, la in (("A", 1, "F.Cu"), ("B", 128, "B.Cu")):
+            ways += f"PAD {ref}{i} 1 S{i} {m} 0 0 {x} 3 {rect(x, 3, 0.5, 0.5)}\nTRACE S{i} 0.2 {la} {x} 3 {la} {x} {line}\n"
+        ways += f"TRACE S{i} 0 F.Cu {x} {line} B.Cu {x} {line}\n"
+    said = told(tmp_path, goes_on(9, ways), "on=1", "guard=0.25")
+    assert any(ln.startswith("planned 9 nets: 9 laid as planned, 0 lead") for ln in said), said
+    assert not [ln for ln in said if ln.startswith("lifted: ")], said
+    assert " conflicts 0 " in said[-1] and " open 0 width_short 0 " in said[-1], said[-1]
+
+
+@needs_rust
+def test_the_vias_at_a_large_pad_leave_the_earlier_tracks_and_come_back_where_they_stood(tmp_path):
+    """The vias that join the areas of a supply at its large pad took the nearest places, also on the vias of finished nets. Free
+    ground comes first; and before that the places where such vias stood on the earlier board (STOOD)."""
+    ways = ""
+    for i in range(6):
+        y = round(13 + 1.2 * i, 2)
+        ways += f"PAD A{i} 1 S{i} 1 0 0 8.5 {y} {rect(8.5, y, 0.5, 0.5)}\nPAD B{i} 1 S{i} 128 0 0 10.5 {y} {rect(10.5, y, 0.5, 0.5)}\n"
+        ways += f"TRACE S{i} 0.2 F.Cu 8.5 {y} F.Cu 9.5 {y} B.Cu 9.5 {y} B.Cu 10.5 {y}\n"
+
+    def vias(stood):
+        said = told(tmp_path, goes_on(6, ways + "".join(f"STOOD VP {x} {y}\n" for x, y in stood)), "on=1", "guard=0.25")
+        assert any(ln.startswith("planned 6 nets: 6 laid as planned, 0 lead") for ln in said) and " conflicts 0 " in said[-1], said
+        return [(float(w[2]), float(w[3])) for w in map(str.split, open(tmp_path / "g.sol")) if w[:2] == ["VIA", "VP"]]
+    def kept(stood, got):
+        return sum(any(math.dist(p, v) < 0.08 for v in got) for p in stood)
+    stood = [(2.3, 12.9), (4.1, 12.9), (5.9, 12.9)]
+    assert kept(stood, vias(())) < 3 == kept(stood, vias(stood))
 
 
 @needs_rust
