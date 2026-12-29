@@ -1,15 +1,25 @@
 """`fluxplace stretch`: the board grows a little and the room lands between the parts, not in a strip at the edge."""
 import re
+import uuid
 import pytest
 from fluxplace import legality as LGL, routediag as RD, stretch as S
 import pcbgen as G
 import planboards as PB
+from test_autoroute import rules
+
+
+def kicad(path):
+    """With two copper layers: the usual three are no board KiCad itself loads."""
+    text = open(path).read()
+    with open(path, "w") as f:
+        f.write(re.sub(r"\(layers \(0 .*", '(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))', text, count=1))
+    return path
 
 
 def grid(tmp_path, extra="", name="b.kicad_pcb", skip=()):
     body = "".join(G.two(f"R{10 * j + i}", 6 + 9 * i, 6 + 9 * j, f"A{i}{j}", f"B{i}{j}", court=(-4, -4, 4, 4))
                    for i in range(8) for j in range(4) if (i, j) not in skip)
-    return G.board(tmp_path, body + extra, name=name, outline=(0, 0, 76, 40))
+    return kicad(G.board(tmp_path, body + extra, name=name, outline=(0, 0, 76, 40)))
 
 
 def gaps(B, row):
@@ -174,11 +184,11 @@ def test_a_wished_near_rule_does_not_lift_the_limit_of_the_pin_a_part_serves(tmp
 
 
 def track(a, b, net, layer="F.Cu", lock=False):
-    return (f'(segment (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (width 0.13) {"(locked yes) " if lock else ""}(layer "{layer}") (net "{net}"))\n')
+    return (f'(segment (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (width 0.13) {"(locked yes) " if lock else ""}(layer "{layer}") (net "{net}") (uuid "{uuid.uuid4()}"))\n')
 
 
 def via(x, y, net, lock=False):
-    return f'(via (at {x} {y}) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") {"(locked yes) " if lock else ""}(net "{net}"))\n'
+    return f'(via (at {x} {y}) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") {"(locked yes) " if lock else ""}(net "{net}") (uuid "{uuid.uuid4()}"))\n'
 
 
 def test_tracks_go_along_with_the_parts_they_end_on_and_the_others_with_the_ground(tmp_path):
@@ -201,12 +211,54 @@ def test_tracks_go_along_with_the_parts_they_end_on_and_the_others_with_the_grou
         assert s["a"] == pytest.approx((p["x"], p["y"]), abs=1e-4) and s["b"] == pytest.approx((p["x"], p["y"] + 2.2), abs=1e-4)
         v = next(x for x in B["vias"] if x["locked"])
         assert (v["x"], v["y"]) == pytest.approx((p["x"], p["y"] + 2.2), abs=1e-4)
-        free = [x for x in B["segs"] if not x["locked"]]
+        free = sorted((x for x in B["segs"] if not x["locked"]), key=lambda x: x["a"][0])
         for a, z in zip(free[0]["a"] + free[0]["b"], free[1]["a"] + free[1]["b"]):
             assert abs(z - a) < 1e-6 or z - a > 0.26667
         move = [(x["a"][0] - x0) / step for x, x0 in zip(free, (60.0, 60.26668))]
         assert all(m > 1 and m == pytest.approx(round(m), abs=1e-3) for m in move)
         assert len(B["vias"]) == (1 if path == out else 2)
+
+
+def test_locked_vias_that_came_too_close_slide_or_are_left_to_the_router(tmp_path):
+    """A stretched board has parts of the other side where a via went to.  A single supply via goes, the vias in a pad slide inside it, and a
+    signal via slides with its stub; what stands well stays."""
+    parts = G.two("R1", 6, 6, "A", "GND") + G.two("R2", 6, 14, "A", "GND") + G.two("R3", 16, 6, "B", "C")
+    b = G.board(tmp_path, parts, outline=(0, 0, 24, 20))
+    B = RD.load(b)["parts"]
+    at = lambda r, n: next((q["x"], q["y"]) for q in B[r]["pads"] if q["net"] == n)              # noqa: E731
+    (gx, gy), (hx, hy), (cx, cy) = at("R1", "GND"), at("R2", "GND"), at("R3", "C")
+    cu = "".join(track(p, (p[0], p[1] + 1.6), n, lock=True) + via(p[0], p[1] + 1.6, n, lock=True) for p, n in (((gx, gy), "GND"), ((hx, hy), "GND"), ((cx, cy), "C")))
+    near = track((gx - 2, gy + 1.9), (gx + 2, gy + 1.9), "B", "B.Cu") + track((cx - 2, cy + 1.9), (cx + 2, cy + 1.9), "A", "B.Cu")
+    board = kicad(G.board(tmp_path, parts + cu + near, outline=(0, 0, 24, 20), name="s.kicad_pcb"))
+    rules(board)
+    got = S.settle(board, {"power": {"VCC": {}}}, 0.1, log=lambda *_: None)
+    assert len(got["gone"]) == 1 and got["slid"] == 1 and got["fewer"] == [] and got["left"] == []
+    now = RD.load(board)
+    assert {v["net"] for v in now["vias"]} == {"GND", "C"} and len(now["vias"]) == 2
+    c = next(v for v in now["vias"] if v["net"] == "C")
+    s = next(x for x in now["segs"] if x["net"] == "C")
+    assert c["y"] < cy + 1.6 - 0.05 and (c["x"], c["y"]) == pytest.approx(s["b"], abs=1e-4) and s["a"] == pytest.approx((cx, cy), abs=1e-4)
+    assert next(v for v in now["vias"] if v["net"] == "GND")["y"] == pytest.approx(hy + 1.6, abs=1e-4)
+    assert S.settle(board, {"power": {"VCC": {}}}, 0.1, log=lambda *_: None) == {"gone": [], "slid": 0, "fewer": [], "pairs": [], "left": []}
+
+
+def test_a_laid_pair_with_copper_too_close_comes_off_whole_and_the_other_pair_stays(tmp_path):
+    lay = "".join(track((3, y + d), (20, y + d), n + s, "B.Cu", lock=True) for n, y in (("X_", 5), ("Y_", 12)) for s, d in (("P_A", 0), ("N_A", 0.4)))
+    body = G.two("R1", 6, 9, "A", "B") + "".join(G.two(f"R{i}", 6 + 5 * i, 16, f"{n}P_A", f"{n}N_A") for i, n in ((2, "X_"), (3, "Y_")))
+    board = rules(kicad(G.board(tmp_path, body + lay + via(10, 5.1, "A", lock=True), outline=(0, 0, 30, 20), name="s.kicad_pcb")))
+    got = S.settle(board, {"power": {"VCC": {}}, "pairs": {"X_": {}, "Y_": {}}}, 0.1, reach=0.1, log=lambda *_: None)
+    assert got["pairs"] == [["X_P_A", "X_N_A"]] and got["left"] == []
+    assert sorted(s["net"] for s in RD.load(board)["segs"]) == ["Y_N_A", "Y_P_A"]
+
+
+def test_a_via_that_ended_up_on_a_pin_of_another_net_keeps_its_own_net(tmp_path):
+    """KiCad names it after the pin when it loads the board: the ground via would turn into copper of the signal."""
+    body = G.two("R1", 6, 9, "A", "GND") + G.two("R2", 20, 9, "B", "GND")
+    x = next(q["x"] for q in RD.load(G.board(tmp_path, body, outline=(0, 0, 30, 20)))["parts"]["R2"]["pads"] if q["net"] == "B")
+    board = rules(kicad(G.board(tmp_path, body + via(x, 9.2, "GND", lock=True), outline=(0, 0, 30, 20), name="s.kicad_pcb")))
+    got = S.settle(board, {"power": {"VCC": {}}}, 0.1, log=lambda *_: None)
+    v = RD.load(board)["vias"]
+    assert got["slid"] == 1 and v[0]["net"] == "GND" and abs(v[0]["y"] - 9.2) > 0.2
 
 
 def test_a_plug_a_second_board_fits_on_keeps_its_place_along_one_edge(tmp_path):

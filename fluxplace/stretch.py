@@ -20,10 +20,12 @@ import json
 import math
 import os
 import re
+import shutil
 
 STEP = 0.05                 # mm; all moves are whole steps
 KEEP = 0.25
 BIG = 40.0                  # mm2 of courtyard: what stands behind such a part goes with it
+REACH = 0.8                 # mm a locked via may slide to a free place
 
 
 def _groups(parts, sides, big=BIG):
@@ -264,6 +266,168 @@ def _num(v):
     return f"{v:.6f}".rstrip("0").rstrip(".")
 
 
+def _as_written(b, path):
+    """KiCad gives copper that touches a pad or track of another net that net's name when it loads a board: the names in the file count."""
+    text = open(path, errors="surrogateescape").read()
+    names = dict(re.findall(r'^\s*\(net (\d+) "([^"]*)"\)', text, re.M))
+    of = {}
+    for s, e, _kind in _tracks(text):
+        node = text[s:e]
+        net, uid = re.search(r'\(net\s+(?:"((?:[^"\\]|\\.)*)"|(\d+))', node), re.search(r'\((?:uuid|tstamp)\s+"?([0-9a-fA-F-]{36})', node)
+        if net and uid:
+            of[uid[1].lower()] = net[1] if net[1] is not None else names.get(net[2])
+    n = 0
+    for t in b.GetTracks():
+        name = of.get(t.m_Uuid.AsString().lower())
+        if name is not None and name != t.GetNetname() and b.FindNet(name):
+            t.SetNet(b.FindNet(name))
+            n += 1
+    return n
+
+
+def settle(board, cons, step, reach=REACH, was=(), look=False, log=print):
+    """Locked copper of `board` (written in place) that came too close to other copper is put right, for no router moves it.  The parts of
+    the two sides do not go the same way everywhere, so a via beside a pin of one side can end up at a pin of the other.
+      * A supply via that stands alone beside its one pad goes, with its stub: the router lays such a pin itself.
+      * Any other via slides to the nearest free place, its tracks along: inside its pad when it stood in one, outside all pads when it did not.
+      * A supply via that finds no place goes, one of several or the only one, and so does a supply track; the router joins the pin again.
+      * Vias of a declared pair never slide: that changes its length.  A pair with copper too close comes off whole, to be laid anew by `pairs`.
+    `was`: what stood too close to an outline, a drawing or a closed region before the stretch (its uuid) may do so still.
+    -> {"gone": [...], "slid": n, "fewer": [...], "pairs": [...], "left": [...]}; `fewer`: of a piece with several vias or a stub of its own width; `left`: still
+    too close, for a hand to put right.  `look`: change nothing, -> the uuids of what stands too close now."""
+    import collections
+    import pcbnew
+    from . import autoroute as AR, constraints as C, graph as GR, power as PW, sharevias as SV
+    b = pcbnew.LoadBoard(board)
+    if b is None:
+        raise SystemExit(f"stretch: KiCad cannot load {board}")
+    _as_written(b, board)
+    mm, ds, at = pcbnew.ToMM, b.GetDesignSettings(), collections.defaultdict(list)
+    sides = list(b.GetEnabledLayers().CuStack())
+    xy = lambda v: (mm(v.x), mm(v.y))                                                                # noqa: E731
+    ident = lambda t: t.m_Uuid.AsString()                                                            # noqa: E731
+    ground, space, least, _ = SV.copper(b, sides, at)
+    pads, holes = collections.defaultdict(list), SV.Ground()
+    feet = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
+    for f, p in feet:
+        box = p.GetBoundingBox()
+        for i in range(int(mm(box.GetLeft()) - 1), int(mm(box.GetRight()) + 1) + 1):
+            for j in range(int(mm(box.GetTop()) - 1), int(mm(box.GetBottom()) + 1) + 1):
+                pads[(i, j)].append(p)
+        drill = mm(max(p.GetDrillSize().x, p.GetDrillSize().y))
+        if drill:
+            holes.add(0, "\0", xy(p.GetPosition()), xy(p.GetPosition()), drill / 2, mm(ds.m_HoleToHoleMin))
+    vias, lines, bore = [], collections.defaultdict(list), {}
+    for t in b.GetTracks():
+        if t.Type() == pcbnew.PCB_VIA_T:
+            bore[ident(t)] = holes.add(0, ident(t), xy(t.GetPosition()), xy(t.GetPosition()), mm(t.GetDrillValue()) / 2, mm(ds.m_HoleToHoleMin))
+            if t.IsLocked():
+                vias.append(t)
+        elif t.IsLocked():
+            for e in {(t.GetStart().x, t.GetStart().y), (t.GetEnd().x, t.GetEnd().y)}:
+                lines[(t.GetNetname(), *e)].append(t)
+    hit = lambda v, more=0: [p for p in pads[(int(mm(v.x)), int(mm(v.y)))] if p.HitTest(v, more)]    # noqa: E731
+
+    def free(t, p, home, **how):
+        """Can the via stand at `p`?  `home`: the pads it stood in."""
+        net, half = t.GetNetname(), mm(t.GetWidth(pcbnew.F_Cu)) / 2
+        own = max(space.get(net, least), mm(t.GetDrillValue()) / 2 + mm(ds.m_HoleClearance) - half)
+        if any(q.GetNetname() != net for q in hit(p)) or not holes.free(0, ident(t), xy(p), xy(p), mm(t.GetDrillValue()) / 2, mm(ds.m_HoleToHoleMin)):
+            return False
+        if p != t.GetPosition() and (not any(q.HitTest(p) for q in home) if home else hit(p, t.GetWidth(pcbnew.F_Cu) // 2)):
+            return False
+        return all(ground.free(la, net, xy(p), xy(p), half, own, **how) for la in sides)
+
+    def lies(t, a, z, **how):
+        return ground.free(t.GetLayer(), t.GetNetname(), xy(a), xy(z), mm(t.GetWidth()) / 2, space.get(t.GetNetname(), least), **how)
+
+    def stands(t):
+        how = dict(slack=0.002, but="\0") if ident(t) in was else {}                 # 0.002: a round pad is looked at as a polygon round it
+        return free(t, t.GetPosition(), [], **how) if t.Type() == pcbnew.PCB_VIA_T else lies(t, t.GetStart(), t.GetEnd(), **how)
+    if look:
+        return {ident(t) for t in b.GetTracks() if t.IsLocked() and not stands(t)}
+
+    def away(t):
+        for i in at.pop(ident(t), ()):
+            ground.drop(i)
+        if ident(t) in bore:
+            holes.drop(bore.pop(ident(t)))
+
+    def back(t):
+        half = mm(t.GetWidth(pcbnew.F_Cu) if t.Type() == pcbnew.PCB_VIA_T else t.GetWidth()) / 2
+        for la in sides if t.Type() == pcbnew.PCB_VIA_T else [t.GetLayer()]:
+            at[ident(t)].append(ground.add(la, t.GetNetname(), xy(t.GetStart()), xy(t.GetEnd()), half, space.get(t.GetNetname(), least)))
+        if t.Type() == pcbnew.PCB_VIA_T:
+            bore[ident(t)] = holes.add(0, ident(t), xy(t.GetPosition()), xy(t.GetPosition()), mm(t.GetDrillValue()) / 2, mm(ds.m_HoleToHoleMin))
+    name = lambda t: f"{t.GetNetname()} @{mm(t.GetPosition().x):.2f},{mm(t.GetPosition().y):.2f}"    # noqa: E731
+    gone, dead, slid, fewer = [], set(), 0, []
+
+    def remove(ts):
+        for t in ts:
+            away(t)
+            dead.add(ident(t))
+    for v, ts in SV.loose(b, cons):
+        if not all(stands(t) for t in [v] + ts):
+            gone.append(name(v))
+            remove([v] + ts)
+    names = {str(n) for n in b.GetNetsByName().keys() if str(n)}
+    said = tuple(k for k, v in ((cons or {}).get("pairs") or {}).items() if isinstance(v, dict))
+    couples = {(p, n) for n, p in GR.diff_pairs(names, C.not_pairs(cons or {})).items()} | {(n, n[:-1] + "-") for n in names if n[-1] == "+" and n[:-1] + "-" in names}
+    couples = sorted({two for two in couples if two[0].startswith(said)} | set(AR.declared_pairs(names, cons or {})))
+    paired = {n for two in couples for n in two}
+    pour = {n for n in (cons or {}).get("power") or {} if (PW.rail(cons, n, layers=len(sides)) or {}).get("pour")}
+    _, of, _ = SV.served(feet, [t for t in b.GetTracks() if ident(t) not in dead], lambda n: bool(n) and (AR.is_ground(n) or n in pour))
+    piece = {ident(t): k for k, ts in of.items() for t in ts}
+    count = collections.Counter(piece.values())
+    n = int(reach / step + 1e-6)
+    spots = sorted(((i, j) for i in range(-n, n + 1) for j in range(-n, n + 1) if (i or j) and math.hypot(i, j) * step <= reach + 1e-6),
+                   key=lambda s: (s[0] ** 2 + s[1] ** 2, s))
+    supply = lambda t: t.GetNetname() not in paired and (AR.is_ground(t.GetNetname()) or t.GetNetname() in pour)      # noqa: E731
+    bad = [t for t in vias if ident(t) not in dead and not stands(t)]
+    for last in (False, True):                          # one that found no place may find one when its neighbours have gone to theirs
+        for t in sorted(bad, key=lambda t: (t.GetNetname(), t.GetPosition().x, t.GetPosition().y)):
+            here = t.GetPosition()
+            if ident(t) in dead or stands(t):
+                continue
+            home, ts = [p for p in hit(here) if p.GetNetname() == t.GetNetname()], [s for s in lines[(t.GetNetname(), here.x, here.y)] if ident(s) not in dead]
+            to = None
+            if t.GetNetname() not in paired:
+                for i, j in spots:
+                    p = pcbnew.VECTOR2I(here.x + pcbnew.FromMM(i * step), here.y + pcbnew.FromMM(j * step))
+                    if free(t, p, home) and all(lies(s, *(p if e == here else e for e in (s.GetStart(), s.GetEnd()))) for s in ts):
+                        to = p
+                        break
+            if to is not None:
+                for s in [t] + ts:
+                    away(s)
+                t.SetPosition(to)
+                for s in ts:
+                    a = s.GetStart() == here
+                    lines[(s.GetNetname(), to.x, to.y)].append(s)
+                    s.SetStart(to) if a else s.SetEnd(to)
+                for s in [t] + ts:
+                    back(s)
+                slid += 1
+            elif last and supply(t):
+                (fewer if ts or count[piece.get(ident(t))] > 1 else gone).append(name(t))
+                count[piece.get(ident(t))] -= 1
+                remove([t] + ts)
+    for t in [t for t in b.GetTracks() if t.IsLocked() and ident(t) not in dead and t.Type() != pcbnew.PCB_VIA_T and supply(t) and not stands(t)]:
+        fewer.append(name(t))
+        remove([t])
+    broken = {t.GetNetname() for t in b.GetTracks() if t.IsLocked() and ident(t) not in dead and not stands(t)}
+    off = [two for two in couples if broken & set(two)]
+    remove([t for t in b.GetTracks() if t.IsLocked() and ident(t) not in dead and any(t.GetNetname() in two for two in off)])
+    for t in [t for t in b.GetTracks() if ident(t) in dead]:
+        b.Delete(t)
+    left = [name(t) for t in b.GetTracks() if t.IsLocked() and not stands(t)]
+    pcbnew.SaveBoard(board, b)
+    if log:
+        log(f"  locked copper: {len(gone)} supply vias left to the router, {slid} vias slid to a free place, {len(fewer)} of several or with a stub of their own taken off, {len(off)} pairs to lay anew, {len(left)} still too close"
+            + (": " + ", ".join(left[:12]) if left else "") + (f"; fluxplace pairs --nets {','.join(n for two in off for n in two)}" if off else ""))
+    return {"gone": gone, "slid": slid, "fewer": fewer, "pairs": [list(two) for two in off], "left": left}
+
+
 def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=None, step=STEP, copper=False, routed=None, routed_out=None):
     """Writes `out`; -> {"moves", "held", "grow", "rounds"}.  `copper`: the tracks of the board go along (`carry`).  `routed`: a routed
     board of the same placement; it is stretched just the same, tracks and all, into `routed_out`."""
@@ -377,6 +541,10 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     if laid:
         with open(out, "w", errors="surrogateescape") as fh:
             fh.write(carry(new, B, by_ref, step))
+        pro = [os.path.splitext(v)[0] + ".kicad_pro" for v in (board, out)]          # the clearances of the nets
+        if os.path.exists(pro[0]) and not os.path.exists(pro[1]):
+            shutil.copy(*pro)
+        put = settle(out, cons, step, was=settle(board, cons, step, look=True), log=log)
     if routed:
         text = open(routed, errors="surrogateescape").read()
         new, _ = BW.apply_moves(PO.grow_text(text, B, grow, cons, outline=(go(0, x0, x1, gl, gr), go(1, y0, y1, gt, gb))), moves)
@@ -384,7 +552,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
             fh.write(carry(new, B, by_ref, step))
     d = np.abs(mv) * step
     return {"grow": list(grow), "turns": turn, "moves": {r: [round(float(v) * step, 3 if step == STEP else 6) for v in mv[i]] for i, r in enumerate(refs) if mv[i].any()},
-            "held": int(hold.sum()), "moved": int((mv != 0).any(1).sum()), "mean_mm": [round(float(v), 3) for v in d.mean(0)], "constraints": now_cons}
+            "held": int(hold.sum()), "moved": int((mv != 0).any(1).sum()), "mean_mm": [round(float(v), 3) for v in d.mean(0)], "constraints": now_cons,
+            **({"locked_copper": put} if laid else {})}
 
 
 def _corners(text, B):

@@ -15,7 +15,9 @@ each one.
 same to a routed board of this very placement.  Then `[flow.autoroute] start = R2` goes on from there: what was routed stays routed, and
 the open connections find new room.  Give `--step` the grid of the router (`grid_mm`) and `--grow` whole steps of it.  An end in a pad goes with
 its part; locked copper goes with the part it hangs on; free tracks go with the ground between the parts, step by step on the grid.
-Tracks may have come too close here and there: the board is one to go on from, never a finished one.  Areas are not moved, the
+Locked copper that came too close to other copper is put right: a single supply via beside its pad goes (the router lays that pin), any other via slides
+to a free place, a pair comes off whole and is named, to be laid anew with `pairs`; what is left is listed in `O.stretch.json` under `locked_copper`.
+The free tracks of R2 may have come too close here and there: it is a board to go on from, never a finished one.  Areas are not moved, the
 next route lays them again.  Measure the lengths of laid pairs afterwards.
 
 ```toml

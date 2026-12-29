@@ -59,13 +59,18 @@ class Ground:
         for x in range(math.floor(min(a[0], b[0]) - far), math.floor(max(a[0], b[0]) + far) + 1):
             for y in range(math.floor(min(a[1], b[1]) - far), math.floor(max(a[1], b[1]) + far) + 1):
                 self.at[(side, x, y)].add(i)
+        return i
 
-    def free(self, side, net, a, b, half, own):
+    def drop(self, i):
+        self.items[i] = None
+
+    def free(self, side, net, a, b, half, own, slack=1e-4, but=None):
+        """Is there room?  `but`: copper under this name is not looked at."""
         near = set()
         for x in range(math.floor(min(a[0], b[0])), math.floor(max(a[0], b[0])) + 1):
             for y in range(math.floor(min(a[1], b[1])), math.floor(max(a[1], b[1])) + 1):
                 near |= self.at.get((side, x, y), set())
-        return all(o[0] == net or gap(a, b, o[1], o[2]) >= o[3] + half + max(own, o[4]) - 1e-4 for o in (self.items[i] for i in near))
+        return all(o[0] in (net, but) or gap(a, b, o[1], o[2]) >= o[3] + half + max(own, o[4]) - slack for o in (self.items[i] for i in near) if o)
 
 
 def served(pads, tracks, supply):
@@ -165,23 +170,15 @@ def release(board, out, cons, log=None):
     return {"free": free}
 
 
-def share(board, out, cons, reach, traces=(), log=None):
-    """Write `board` to `out` without the supply vias that a neighbour's via can stand in for. -> {"shared": n, "gone": {(net, x, y)}}.
-    `traces`: ways of an earlier result; the new tracks keep off them, so nothing that is laid is lost."""
+def copper(b, sides, at=None):
+    """The `Ground` of the loaded board `b` on the copper layers `sides`. -> (ground, {net: clearance}, the least one, half the widest via).
+    `at`: gets the items of every track and via in it, by its uuid."""
     import pcbnew
-    mm, b = pcbnew.ToMM, pcbnew.LoadBoard(board)
+    mm, ds, ground = pcbnew.ToMM, b.GetDesignSettings(), Ground()
     xy = lambda v: (mm(v.x), mm(v.y))                                                                # noqa: E731
-    ds, sides = b.GetDesignSettings(), (pcbnew.F_Cu, pcbnew.B_Cu)
-    power = set((cons or {}).get("power") or {})
-    supply = lambda n: bool(n) and (is_ground(n) or n in power or n.rsplit("/", 1)[-1] in power)      # noqa: E731
     space = {str(n): mm(max(v.GetNetClassSlow().GetClearance(), ds.m_MinClearance)) for n, v in b.GetNetsByName().items()}
-    least = mm(ds.m_MinClearance)
-    usual = ds.m_NetSettings.GetDefaultNetclass().GetTrackWidth()
-    wide = lambda n: b.FindNet(n).GetNetClassSlow().GetTrackWidth() > usual                           # noqa: E731
-    amps = lambda n: float((((cons or {}).get("nets") or {}).get(n) or {}).get("current_a") or 0)     # noqa: E731
-    pads = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
-    plugged = {p.GetNetname() for f, p in pads if PLUG.match(f.GetReference())}
-    ground, tracks = Ground(), list(b.GetTracks())
+    least, at = mm(ds.m_MinClearance), collections.defaultdict(list) if at is None else at
+    masks = {pcbnew.F_Cu: pcbnew.F_Mask, pcbnew.B_Cu: pcbnew.B_Mask}
 
     def shape(side, net, poly, own):
         for k in range(poly.OutlineCount()):
@@ -194,21 +191,21 @@ def share(board, out, cons, reach, traces=(), log=None):
         ps = pcbnew.SHAPE_POLY_SET()
         item.TransformShapeToPolygon(ps, layer, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
         return ps
-    for f, p in pads:
+    for p in (p for f in b.GetFootprints() for p in f.Pads()):
         for la in sides:
             if p.IsOnLayer(la):
                 own = max(space.get(p.GetNetname(), least), mm(p.GetOwnClearance(la)))
                 shape(la, p.GetNetname() or "\0", poly(p, la), own)
                 # the opening of the mask can be wider than the pad: no copper of another net in it
                 window = mm(p.GetSolderMaskExpansion(la)) + 0.01
-                if window > own:
+                if window > own and la in masks:
                     shape(la, p.GetNetname() or "\0", poly(p, la), window)
         if max(p.GetDrillSize().x, p.GetDrillSize().y) and p.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH:
             for la in sides:
                 ground.add(la, "\0", xy(p.GetPosition()), xy(p.GetPosition()), mm(max(p.GetDrillSize().x, p.GetDrillSize().y)) / 2, mm(ds.m_HoleClearance))
     for d in list(b.GetDrawings()) + [d for f in b.GetFootprints() for d in f.GraphicalItems()]:
-        for la, mask in zip(sides, (pcbnew.F_Mask, pcbnew.B_Mask)):
-            for i in (la, mask):
+        for la in sides:
+            for i in (la, masks.get(la, la)):
                 if d.IsOnLayer(i):
                     shape(la, "\0", poly(d, i), least)
         if d.IsOnLayer(pcbnew.Edge_Cuts):
@@ -219,13 +216,32 @@ def share(board, out, cons, reach, traces=(), log=None):
             if z.IsOnLayer(la) and (z.GetIsRuleArea() and z.GetDoNotAllowTracks() or not z.GetIsRuleArea() and z.GetParentFootprint()):
                 shape(la, "\0", pcbnew.SHAPE_POLY_SET(z.Outline()), 0)
     ring = 0
-    for t in tracks:
+    for t in b.GetTracks():
         via = t.Type() == pcbnew.PCB_VIA_T
         for la in sides:
             if via or t.GetLayer() == la:
                 half = mm(t.GetWidth(la) if via else t.GetWidth()) / 2
                 ring = max(ring, half if via else 0)
-                ground.add(la, t.GetNetname(), xy(t.GetStart()), xy(t.GetEnd()), half, space.get(t.GetNetname(), least))
+                at[t.m_Uuid.AsString()].append(ground.add(la, t.GetNetname(), xy(t.GetStart()), xy(t.GetEnd()), half, space.get(t.GetNetname(), least)))
+    return ground, space, least, ring
+
+
+def share(board, out, cons, reach, traces=(), log=None):
+    """Write `board` to `out` without the supply vias that a neighbour's via can stand in for. -> {"shared": n, "gone": {(net, x, y)}}.
+    `traces`: ways of an earlier result; the new tracks keep off them, so nothing that is laid is lost."""
+    import pcbnew
+    mm, b = pcbnew.ToMM, pcbnew.LoadBoard(board)
+    xy = lambda v: (mm(v.x), mm(v.y))                                                                # noqa: E731
+    ds, sides = b.GetDesignSettings(), (pcbnew.F_Cu, pcbnew.B_Cu)
+    power = set((cons or {}).get("power") or {})
+    supply = lambda n: bool(n) and (is_ground(n) or n in power or n.rsplit("/", 1)[-1] in power)      # noqa: E731
+    usual = ds.m_NetSettings.GetDefaultNetclass().GetTrackWidth()
+    wide = lambda n: b.FindNet(n).GetNetClassSlow().GetTrackWidth() > usual                           # noqa: E731
+    amps = lambda n: float((((cons or {}).get("nets") or {}).get(n) or {}).get("current_a") or 0)     # noqa: E731
+    pads = [(f, p) for f in b.GetFootprints() for p in f.Pads()]
+    plugged = {p.GetNetname() for f, p in pads if PLUG.match(f.GetReference())}
+    tracks = list(b.GetTracks())
+    ground, space, least, ring = copper(b, sides)
     outer = {str(b.GetStandardLayerName(la)): la for la in sides}
     for n, w, pts in traces or ():
         for (la, x, y), (_, u, v) in zip(pts, pts[1:] or pts):
