@@ -423,7 +423,7 @@ def export(board, txt, cons, traces=None):
     grounds = sorted((n for n in count if n and is_ground(n) and size(n) > 3), key=size, reverse=True)
     every = {str(n) for n in b.GetNetsByName().keys() if str(n)}
     laid = {t.GetNetname() for t in b.GetTracks()}
-    hard = {n for n in every if LP.level(n, cons, every) == LP.HARD}
+    hard = {n for n, lv in LP.levels(every, cons, every).items() if lv == LP.HARD}
     fixed = hard & laid                                              # RF, gated pairs, controlled nets: copper that is there stays
     word = words(every)
     name = lambda n: "-" if not n or n in fixed else word[n]                                      # noqa: E731

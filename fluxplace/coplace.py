@@ -287,11 +287,14 @@ def _windows(sc):
     return parts, out
 
 
-def window(sc, box, nets, want=None, still=(), steps=True, grid=None):
-    """The engine's input for a box of the scene. -> {"text", "still": {part: why}, "names": {word: net}} or {"refuse": why}."""
+def window(sc, box, nets, want=None, still=(), steps=True, grid=None, hold=(), leave=()):
+    """The engine's input for a box of the scene. -> {"text", "still": {part: why}, "names": {word: net}} or {"refuse": why}.
+    `hold`: nets whose copper stays here.  `leave`: groups of pins that only have to reach the layer `to`, wherever that is, each
+    {"word", "net", "pads": {(part, pin, x, y) as in the rows}, "items": {track number}, "to": layer number}; such a group is a net of
+    its own for the engine."""
     pcb, mm, rules = sc.pcb, sc.pcb.ToMM, sc.rules
     ask = [n for n in nets if n in sc.word and (n not in sc.kept or n in sc.pours)]
-    if not ask:
+    if not ask and not leave:
         return {"refuse": "; ".join(f"{n} {sc.kept.get(n, 'is not on the board')}" for n in nets) or "no net to cure"}
     f4 = lambda *v: " ".join(f"{x:.4f}" for x in v)                                                # noqa: E731
     out_box, want = _grown(box, REACH_MM), dict(sc.want, **(want or {}))
@@ -331,17 +334,18 @@ def window(sc, box, nets, want=None, still=(), steps=True, grid=None):
     def lies(t):
         bb = t.GetBoundingBox()
         return near([mm(v) for v in (bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom())])
-    inside = {n for n, ts in sc.tracks.items() if n and n not in sc.kept and any(SR.within(box, SR._pts(t)) for _, t in ts)}
+    pin_as, copper_as = {q: g["word"] for g in leave for q in g["pads"]}, {i: g["word"] for g in leave for i in g["items"]}
+    inside = {n for n, ts in sc.tracks.items() if n and n not in sc.kept and n not in hold and any(SR.within(box, SR._pts(t)) for _, t in ts)}
     whole = {sc.word[n] for n in inside | set(ask)}
     whole |= {w[3] for w in sc.rows if w[0] == "PAD" and w[1] in refs and refs[w[1]] not in stay and w[3] != "-"}
-    whole -= {sc.word[n] for n in sc.kept if n in sc.word}
+    whole -= {sc.word[n] for n in set(sc.kept) | set(hold) if n in sc.word}
     none = max([mm(sc.b.GetDesignSettings().m_NetSettings.GetDefaultNetclass().GetClearance()), mm(sc.b.GetDesignSettings().m_MinClearance)])
     for w in sc.rows:
         if w[0] == "PAD" and (w[3] in whole or near(SR._rowbox(w, 9))):
             owner = w[1] if w[1] in refs else "-"
             n = 2 * int(w[9])
             cl = 0.0 if w[4] == "0" else max(sc.over.get((w[1], w[2], w[7], w[8]), 0.0), sc.net[w[3]]["cl"] if w[3] in sc.net else none)
-            body.append(f"PAD {owner} {w[2]} {w[3]} {w[4]} {w[5]} {cl:.4f} {w[7]} {w[8]} {int(w[1][:1] != '@' and w[4] != '0')} {' '.join(w[9:10 + n])}")
+            body.append(f"PAD {owner} {w[2]} {pin_as.get((w[1], w[2], w[7], w[8]), w[3])} {w[4]} {w[5]} {cl:.4f} {w[7]} {w[8]} {int(w[1][:1] != '@' and w[4] != '0')} {' '.join(w[9:10 + n])}")
             used.add(w[3])
         elif w[0] == "AREA" and near(SR._rowbox(w, 4)):
             body.append(" ".join(w))
@@ -354,16 +358,17 @@ def window(sc, box, nets, want=None, still=(), steps=True, grid=None):
             if not (net and sc.word[net] in whole) and not lies(t):
                 continue
             through, arc = _through(t, pcb), t.Type() == pcb.PCB_ARC_T
-            loose = bool(net) and net not in sc.kept and not t.IsLocked() and through and not arc and SR.within(box, SR._pts(t))
-            cl, own, used = sc.net.get(word(net), {}).get("cl", none), goes.get(i, "-"), used | {word(net)}
+            loose = bool(net) and net not in sc.kept and net not in hold and not t.IsLocked() and through and not arc and SR.within(box, SR._pts(t))
+            cl, own, name = sc.net.get(word(net), {}).get("cl", none), goes.get(i, "-"), copper_as.get(i, word(net))
+            used.add(word(net))
             idx[i] = SR._key(t)
             if arc or not through:
-                body.append(_odd(t, word(net), cl, sc))
+                body.append(_odd(t, name, cl, sc))
             elif t.Type() == pcb.PCB_VIA_T:
-                body.append(f"VIA {i} {own} {word(net)} {f4(mm(t.GetWidth(sc.ids[0])), mm(t.GetDrillValue()), cl)} {int(loose)} {f4(*SR._pts(t)[0])}")
+                body.append(f"VIA {i} {own} {name} {f4(mm(t.GetWidth(sc.ids[0])), mm(t.GetDrillValue()), cl)} {int(loose)} {f4(*SR._pts(t)[0])}")
             else:
                 (a, c), k = SR._pts(t), sc.ids.index(t.GetLayer())
-                body.append(f"SEG {i} {own} {word(net)} {1 << k} {f4(mm(t.GetWidth()), cl)} {int(loose)} {f4(*a, *c)}")
+                body.append(f"SEG {i} {own} {name} {1 << k} {f4(mm(t.GetWidth()), cl)} {int(loose)} {f4(*a, *c)}")
     for z in list(sc.b.Zones()) + [z for f in sc.b.GetFootprints() for z in f.Zones()]:
         if z.GetIsRuleArea() and (z.GetDoNotAllowFootprints() or z.GetDoNotAllowPads()):
             side = sum(1 << k for k, i in enumerate((sc.ids[0], sc.ids[-1])) if z.IsOnLayer(i))
@@ -375,7 +380,12 @@ def window(sc, box, nets, want=None, still=(), steps=True, grid=None):
     for w in sorted(used - {"-"}):
         n = sc.net.get(w) or dict(w=0.1, cl=none, vd=sc.rule[1], vh=sc.rule[2])
         net_rows.append(f"NET {w} {f4(n['w'], max(n['w'], want.get(names[w], 0)), n['cl'], n['vd'], n['vh'])} {int(w in whole)}")
-    asks = _fills(sc, used, out_box) + [f"ASK {sc.word[n]}" for n in ask]
+    for g in leave:
+        n = sc.net[sc.word[g["net"]]]
+        net_rows.append(f"NET {g['word']} {f4(n['w'], n['w'], n['cl'], n['vd'], n['vh'])} 0")
+        names[g["word"]] = g["net"]
+    asks = _fills(sc, used, out_box) + [f"FILL {g['word']} {1 << g['to']} 1 {AR._poly(_rect(out_box))}" for g in leave]
+    asks += [f"ASK {sc.word[n]}" for n in ask] + [f"ASK {g['word']}" for g in leave]
     text = top + net_rows + asks + part_rows + body + keeps + _limit_rows(sc, refs, f4)
     return {"text": "\n".join(text) + "\n", "still": stay, "names": names, "refs": refs, "idx": idx}
 
@@ -480,9 +490,9 @@ def _pose(f, row, want, pcbnew):
     return False
 
 
-def apply(board, sol, out, win):
+def apply(board, sol, out, win, fill=True):
     """`board` with what the engine changed -> `out`: copper gone, parts and their feeds at their new places, new copper, the
-    areas filled again."""
+    areas filled again (`fill` False: left as they are)."""
     import pcbnew
     from . import gaps as GP
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
@@ -518,7 +528,7 @@ def apply(board, sol, out, win):
         elif w[0] == "VIA":
             b.Add(SR._track(b, {"kind": "via", "net": names[w[1]], "pts": [(float(w[2]), float(w[3]))], "d": float(w[4]), "drill": float(w[5])}))
             n["vias"] += 1
-    if len(b.Zones()):
+    if fill and len(b.Zones()):
         pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.BuildConnectivity()
     n["open"] = b.GetConnectivity().GetUnconnectedCount(False)
@@ -585,15 +595,23 @@ def cure(sc, out, box, nets, work, want=None, grid=None, **budget):
 
 def _touched(sol, win, sc):
     """The nets whose copper or pads the engine changed."""
-    got, key = set(), {i: k[1] for i, k in win["idx"].items()}
     with open(sol) as f:
+        got = _touched_rows(f.read(), win)
+        f.seek(0)
         for w in (ln.split() for ln in f):
-            if w[0] in ("GONE", "ALONG"):
-                got.add(key[int(w[1])])
-            elif w[0] in ("SEG", "VIA"):
-                got.add(win["names"][w[1]])
-            elif w[0] == "PART":
+            if w[0] == "PART":
                 got |= {p.GetNetname() for p in sc.parts[win["refs"][w[1]]].Pads() if p.GetNetname()}
+    return got
+
+
+def _touched_rows(rows, win):
+    """The nets whose copper these lines of a solution take out, take along or lay."""
+    got, key = set(), {i: k[1] for i, k in win["idx"].items()}
+    for w in (ln.split() for ln in rows.splitlines()):
+        if w[0] in ("GONE", "ALONG"):
+            got.add(key[int(w[1])])
+        elif w[0] in ("SEG", "VIA"):
+            got.add(win["names"][w[1]])
     return got
 
 

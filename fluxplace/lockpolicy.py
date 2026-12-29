@@ -15,6 +15,12 @@ def level(net, cons, names=None):
     return NC.lock_level(net, cons, names)
 
 
+def levels(nets, cons, names=None):
+    """{net: lock class}.  For many nets of one board: what `level` works out anew for every net is worked out once."""
+    facts = NC.lock_facts(cons, names) if cons and names is not None else None
+    return {n: NC.lock_level(n, cons, names, facts) for n in nets}
+
+
 def hard_locked(nets, cons, names=None):
     """The nets among `nets` whose locked copper is hard: a rip of them needs the explicit opt-in."""
-    return sorted({n for n in nets if level(n, cons, names) == HARD})
+    return sorted(n for n, lv in levels(set(nets), cons, names).items() if lv == HARD)

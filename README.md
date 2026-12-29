@@ -7,7 +7,7 @@ Place, route, review, fab for KiCad 10.
 ## Install ([INSTALL](docs/INSTALL.md))
 
     pip install -e .
-    fluxplace doctor      # missing deps
+    fluxplace doctor
 
 ## Pipeline
 
@@ -84,6 +84,7 @@ cut-out           a piece of a board
 put-back          the piece back
 move-part         move parts by hand
 more-layers       more copper layers
+free-pins         free pins
 join-gaps         close copper gaps
 intent            INTENT gate: every...
 intent-draft      propose an [intent] section from...
