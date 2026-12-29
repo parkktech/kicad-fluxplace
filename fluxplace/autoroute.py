@@ -14,6 +14,7 @@ Every number comes from the board file and the constraints:
   [review] return_path_nets / return_via_mm   with the pairs and RF nets: a ground via stands this near to each of their layer changes
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   [flow.autoroute] iters = N                  at most N rounds of the search; what is open or in conflict then goes to the repair
+  [flow.autoroute] keep_ways_out = true      with `start`: an open pin that has a way to another layer keeps it, see waysout.py
   [flow.autoroute] share_supply_vias = 2.0       small parts use a neighbour's supply via over a track of that length at most, see sharevias.py
   [flow.autoroute] guard_places = 0.25           a via place kept for a pin is worth this share of the price of an overlap; its pin gets it back when it is open again
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
@@ -1231,7 +1232,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     `out` gets the copper of these nets alone, locked; the others may be in conflict ("part"; the caller judges what was written).
     `caps`: {net: the most vias it may have}.  put_off: a board that is `far_from_done` is written with its areas not filled, and
     "unchecked" in the record says why."""
-    from . import dealbreaker as DB, gaps as GP
+    from . import dealbreaker as DB, gaps as GP, waysout as WO
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
@@ -1251,6 +1252,14 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         at = {(n, round(x, 3), round(y, 3)) for n, x, y in gone}
         traces = traces and [t for t in traces if t[1] or (t[0], round(t[2][0][1], 3), round(t[2][0][2], 3)) not in at]
         base = few
+    held = None
+    if traces and WO.used(cfg):
+        if log:
+            log("ways out: looked for on the board to go on from")
+        base, was = os.path.join(work, "waysout.kicad_pcb"), base
+        held = WO.hold(was, cfg["start"], base)
+        if log:
+            log(f"ways out: {sum(k[0] == 'via' for k in held)} vias of open pins are kept with their stubs")
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
     if cfg.get("loosen") and traces is None:                           # laid pairs lead, and make room where another net needs it
         base, traces = _loosened(base, cons, work)
@@ -1324,6 +1333,9 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         s["unchecked"] = (f"{s['open']:.0f} connections are open; on a board of this size KiCad needs an hour or more for both, "
                           "spent when it is nearly done ([flow.autoroute] check_unfinished = true: always)")
     s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons), fill="unchecked" not in s), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    if held:
+        s["ways_out"] = {"kept": len(held), "unused": WO.free(out, held)}
+        done(f"ways out: {s['ways_out']['unused']} of {len(held)} tracks and vias kept for open pins were not used and are gone")
     if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
         from . import drcguard as DG
         s["given_up"] = drop
