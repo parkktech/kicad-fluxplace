@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `route --out`: a large board (over 20,000 tracks and vias) with more than 100 connections open is handed over at once, its areas not filled and
+  KiCad's check not run; the output says so and the exit code is 1. Where the board was routed before and the check has to choose between the two
+  routings it still runs. `[flow.autoroute] check_unfinished = true` fills and checks always.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
 - The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The

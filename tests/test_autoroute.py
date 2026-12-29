@@ -622,6 +622,30 @@ def test_a_routed_board_is_checked_once_and_not_filled_again(tmp_path, monkeypat
     assert sorted(seen) == [("one.kicad_pcb", True), ("two.kicad_pcb", False)]
 
 
+@needs_rust
+@needs_cli
+def test_a_large_board_far_from_done_is_handed_over_at_once(tmp_path, monkeypatch, capsys):
+    """KiCad fills and checks a large board for hours; one with hundreds of connections open is routed on anyway, and the next run
+    waited for that. It is handed over unfilled, never as a pass; where an old routing competes the check still decides."""
+    from fluxplace import drcguard as DG
+    b, one, two, three = supplies(tmp_path, nx=3, ny=2), *(str(tmp_path / f"{n}.kicad_pcb") for n in ("one", "two", "three"))
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    real, seen = DG.drc_json, []
+    monkeypatch.setattr(DG, "drc_json", lambda x, *a, **k: seen.append(os.path.basename(x)) or real(x, *a, **k))
+    monkeypatch.setattr(AR, "many_open", lambda r: True)
+    monkeypatch.setattr(AR, "far_from_done", lambda r: True)
+    assert AR.command(b, one, c) == 1
+    said, rec = capsys.readouterr().out, json.load(open(tmp_path / "one.route.json"))
+    assert "one.kicad_pcb" not in seen and "filled_polygon" not in open(one).read() and "(zone" in open(one).read()
+    assert "KiCad's check NOT run" in said and "NOT finished" in said and "clean by KiCad" not in said
+    assert rec["kicad"] is None and rec["unchecked"] and rec["engine"]["tracks"]
+    AR.command(one, two, c)                                             # its input is routed already
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert "two.kicad_pcb" in seen and rec["kicad"] and "filled_polygon" in open(rec.get("routed", two)).read()
+    AR.command(b, three, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), check_unfinished=True))
+    assert "three.kicad_pcb" in seen and "filled_polygon" in open(three).read()
+
+
 def test_what_a_result_costs():
     text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
     m = AR.measure([ln.split() for ln in text.splitlines()])
@@ -2374,6 +2398,8 @@ def test_a_grid_that_wastes_room_is_named(tmp_path):
 def test_a_board_with_much_left_open_is_not_fitted_and_its_check_does_not_fill_again():
     """Every full check of a large board fills all its areas again, a quarter of an hour each on one of 5,000 parts."""
     assert AR.many_open({"open": 101}) and not AR.many_open({"open": 100}) and not AR.many_open({})
+    large = {"open": 101, "tracks": 15000, "vias": 6000}
+    assert AR.far_from_done(large) and not AR.far_from_done(dict(large, open=100)) and not AR.far_from_done(dict(large, vias=600))
 
 
 @needs_rust
