@@ -94,3 +94,6 @@ def test_a_way_out_of_a_pin_is_no_longer_asked_for_once_everything_is_connected(
     assert RV._escaped([f], {"net_tracks": {}}) == [f]
     both = [f, dict(f, code="UNROUTED")]
     assert RV._escaped(both, {"net_tracks": {"A": 1}}) == both
+    # nothing counted the open connections: no word on whether the pin got its way
+    blind = [f, dict(f, code="UNROUTED_UNAVAILABLE", level="WARN")]
+    assert RV._escaped(blind, {"net_tracks": {"A": 1}}) == blind
