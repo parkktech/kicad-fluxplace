@@ -5,8 +5,9 @@ for the whole way at once and gives the net up.  Here only the first step is ask
 reach another layer.  The engine of coplace.py lays that, takes out and lays again what is in the way, and moves small parts where that
 is not enough.  The board is cut into tiles that are solved side by side; the next round cuts elsewhere.
 
-What makes the tiles fit together: they stand apart, the copper of a net may be taken out in one tile only, and a part may move only
-where its nets may be laid."""
+What makes the tiles fit together: they stand apart, and each keeps every net it lays again as whole as it was, whatever the net does
+outside.  A net may be laid again in several of them: held to one, the copper and most small parts beside a shut-in pin could not give
+way.  The whole board is looked at after each round, and what did not fit goes back."""
 import collections
 import functools
 import json
@@ -101,45 +102,24 @@ def tiles(sc, shut, size, k):
     return sorted(got.items())
 
 
-def share(sc, boxes):
-    """[(nets held, parts held)] per box: a net may be laid again in the box that has the most of its copper, a part may move only
-    where all its nets may."""
-    most, some = {}, [set() for _ in boxes]
-    for n, ts in sc.tracks.items():
-        if not n or n in sc.kept:
-            continue
-        have = collections.Counter()
-        for _, t in ts:
-            p = SR._pts(t)
-            for i, b in enumerate(boxes):
-                if SR.within(b, p):
-                    have[i] += 1
-                    some[i].add(n)
-                    break
-        if have:
-            most[n] = min(have, key=lambda i: (-have[i], i))
-    # a net without loose copper anywhere is laid where its first pad is
-    mm, held = sc.pcb.ToMM, [({n for n in s if most[n] != i}, set()) for i, s in enumerate(some)]
-    spots = {}
-    for ref, f in sorted(sc.parts.items()):
-        at = [(mm(f.GetPosition().x), mm(f.GetPosition().y))]
-        i = next((i for i, b in enumerate(boxes) if SR.within(b, at)), None)
-        if i is not None:
-            spots[ref] = i
-            for p in f.Pads():
-                if p.GetNetname() and p.GetNetname() not in sc.kept:
-                    most.setdefault(p.GetNetname(), i)
-    for ref, i in spots.items():
-        if any(most.get(p.GetNetname(), i) != i for p in sc.parts[ref].Pads()):
-            held[i][1].add(ref)
-    return held
+def back(took, bad, more):
+    """Which solutions of a round go back: every one that moved a part of `bad` (a rule of the placement), and for a net of `more` (it
+    came apart) one of those that laid it again, the one that freed the fewest pins.  Each tile alone keeps a net whole; two that lay
+    the same net again can take it apart only where it runs in a loop through both, so nearly always one of them may stay."""
+    out = [r for r in took if {r["refs"][m["part"]] for m in r["moved"]} & bad]
+    left = [(CP._touched_rows(r["rows"], r), r) for r in took if r not in out]
+    for n in sorted(more):
+        did = [r for nets, r in left if n in nets and r not in out]
+        if did:
+            out.append(min(did, key=lambda r: (len(r["out"]), r["i"])))
+    return out
 
 
 def _solve(i):
     j = _JOB
-    sc, (box, gs), (nets, parts) = j["sc"], j["tiles"][i], j["held"][i]
+    sc, (box, gs) = j["sc"], j["tiles"][i]
     leave = [dict(g, word=f"@OUT{k}", to=_to(sc, g["side"])) for k, g in enumerate(gs)]
-    win = CP.window(sc, box, [], None, parts | j["still"], j["steps"] > 0, sc.rule[0], nets, leave)
+    win = CP.window(sc, box, [], None, j["still"], j["steps"] > 0, sc.rule[0], (), leave)
     if win.get("refuse"):
         return {"i": i, "refuse": win["refuse"]}
     txt, sol = (os.path.join(j["work"], f"tile{i}.{e}") for e in ("txt", "sol"))
@@ -154,8 +134,8 @@ def _solve(i):
     return {"i": i, "rows": rows, "names": win["names"], "refs": win["refs"], "idx": win["idx"], "moved": rep["moved"], "out": out, "asked": len(gs), "cut": "cut none" not in rep["log"]}
 
 
-def _work(sc, todo, held, still, work, steps, secs, seed, threads):
-    _JOB.update(sc=sc, tiles=todo, held=held, still=still, work=work, steps=steps, secs=secs, seed=seed)
+def _work(sc, todo, still, work, steps, secs, seed, threads):
+    _JOB.update(sc=sc, tiles=todo, still=still, work=work, steps=steps, secs=secs, seed=seed)
     sc.placing()                                                       # the model is built once, before the workers part
     n = min(threads, len(todo))
     order = sorted(range(len(todo)), key=lambda i: -len(todo[i][1]))
@@ -206,8 +186,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                 if not shut or idle >= len(SHIFT):
                     break
                 continue
-            held = share(sc, [b for b, _ in todo])
-            got = _work(sc, todo, held, still, work, steps, secs, seed + k, threads)
+            got = _work(sc, todo, still, work, steps, secs, seed + k, threads)
             if any("skipped" in r for r in got):
                 raise SystemExit("free-pins: " + next(r["skipped"] for r in got if "skipped" in r))
             took = sorted((r for r in got if r.get("out")), key=lambda r: r["i"])
@@ -219,8 +198,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                 new = CP.Scene(nxt, cons, work, spec)
                 now, _ = groups(new)
                 more = {n for n, c in now.items() if c > count.get(n, c)}
-                # a rule of the placement or a net that lost more than it had: the tiles that did it are left out
-                wrong = [r for r in took if {r["refs"][m["part"]] for m in r["moved"]} & bad or CP._touched_rows(r["rows"], r) & more]
+                wrong = back(took, bad, more)
                 if not wrong:
                     break
                 still |= bad

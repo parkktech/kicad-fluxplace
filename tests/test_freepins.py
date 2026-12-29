@@ -50,12 +50,27 @@ def test_copper_that_is_locked_stays_and_the_pin_is_named(tmp_path):
     assert {"R0.1", "R1.1", "R2.1"} <= set(r["left"])
 
 
-def test_a_net_may_be_laid_again_in_one_tile_only(tmp_path):
-    """The loop of one net lies in two tiles: only one of them may take its copper out."""
-    body = seg("L", (4, 4), (10, 4)) + seg("L", (24, 4), (34, 4)) + part("R1", 20, 20, [("1", 0, 0, "L", 0.5, 0.5)]) + part("R2", 4, 4, [("1", 0, 0, "L", 0.5, 0.5)])
-    sc = CP.Scene(make(tmp_path, body, SIZE, areas=()), CONS, str(tmp_path))
-    a, b = FP.share(sc, [(0, 0, 19, 24), (21, 0, 40, 24)])
-    assert ("L" in a[0]) != ("L" in b[0])
+def two_loops(tmp_path):
+    """The nets round two shut-in pins are one net, and the pins lie in two tiles."""
+    body = "".join(part(f"R{i}", x, 8, [("1", 0, 0, f"S{i}", 0.5, 0.5)], locked=True) + ring(x, 8, 0.55, "L") + part(f"T{i}", x, 18, [("1", 0, 0, f"S{i}", 0.5, 0.5)], locked=True)
+                   + part(f"J{i}", x - 3.05, 8, [("1", 0, -0.6, "L", 0.5, 0.5), ("2", 0, 0.6, "L", 0.5, 0.5)], locked=True)
+                   + seg("L", (x - 3.05, 7.4), (x - 2.55, 7.7)) + seg("L", (x - 3.05, 8.6), (x - 2.55, 8.3)) for i, x in enumerate((8, 30)))
+    return make(tmp_path, body, SIZE, areas=())
+
+
+def test_a_net_in_the_way_in_two_tiles_gives_way_in_both(tmp_path):
+    """Held to one tile, the net kept the other pin shut in for the whole round."""
+    r = FP.run(two_loops(tmp_path), CONS, str(tmp_path / "out.kicad_pcb"), rounds=1, tile=20, **Q)
+    assert r["written"] and not {p for p in r["left"] if p[0] == "R"} and r["open"][1] <= r["open"][0]
+
+
+def test_of_two_tiles_that_took_a_net_apart_the_one_that_freed_more_stays():
+    win = lambda i, out, rows, moved=(): {"i": i, "out": out, "rows": rows, "moved": [{"part": p} for p in moved], "refs": {"P": "P"}, "idx": {1: (0, "A"), 2: (0, "B")}, "names": {}}   # noqa: E731
+    a, b, c = win(0, ["x", "y"], "GONE 1\nGONE 2"), win(1, ["z"], "GONE 1"), win(2, ["u"], "", ["P"])
+    assert FP.back([a, b, c], set(), {"A"}) == [b]
+    assert FP.back([a, b, c], set(), {"A", "B"}) in ([b, a], [a])
+    assert FP.back([a, b, c], {"P"}, set()) == [c]
+    assert FP.back([a, b, c], set(), set()) == []
 
 
 def test_tiles_stand_apart_and_hold_the_whole_group(tmp_path):
