@@ -568,6 +568,8 @@ def export(board, txt, cons, traces=None):
     # a planned way of a net that is laid here, in the order given; a net that keeps its copper or is not on the board has none
     lines += [f"TRACE {word[n]} {w:.4f} " + " ".join(f"{layer} {x:.4f} {y:.4f}" for layer, x, y in pts)
               for n, w, pts in traces or () if n in word and n not in fixed and len(pts) > 1]
+    # a via of the earlier result that no track needs: the place where such a via of its net has room
+    lines += [f"STOOD {word[n]} {x:.4f} {y:.4f}" for n, w, pts in traces or () if not w and len(pts) == 1 and n in word and n not in fixed for _, x, y in pts]
     with open(txt, "w") as f:
         f.write("\n".join(lines) + "\n")
     return {"areas_kept": lost, "layers": table[0], "layer_notes": table[1], "nets": len(nets), "pads": len(pads), "signal": signal, "planes": planes, "grounds": grounds, "pairs": len(pairs) // 2,
@@ -850,7 +852,8 @@ def _in_the_way(b, vias, laid):
 
 def ways(board):
     """The tracks and vias of a routed board as planned ways (`traces` of export): one per track, and one per via through the layers
-    on which its net has a track or a pad there (a via in a pad has no track on the pad's own layer)."""
+    on which its net has a track or a pad there (a via in a pad has no track on the pad's own layer).  A via that joins less than two
+    layers this way has one point only: it stands between areas, and is no way but a place where such a via has room."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
     mm, at, rows, holes = pcbnew.ToMM, collections.defaultdict(set), [], []
@@ -886,6 +889,8 @@ def ways(board):
         las = sorted(at.get((n, x, y), ()), key=order.get)
         if len(las) > 1:
             rows.append((n, 0.0, [(la, mm(x), mm(y)) for la in las]))
+        elif n and rows:                                               # no track needs it: it joins the areas of its net
+            rows.append((n, 0.0, [(las[0] if las else rows[0][2][0][0], mm(x), mm(y))]))
     return sorted(rows)
 
 

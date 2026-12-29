@@ -128,7 +128,7 @@ def share(board, out, cons, reach, traces=(), log=None):
                 ground.add(la, t.GetNetname(), xy(t.GetStart()), xy(t.GetEnd()), half, space.get(t.GetNetname(), least))
     outer = {str(b.GetStandardLayerName(la)): la for la in sides}
     for n, w, pts in traces or ():
-        for (la, x, y), (_, u, v) in zip(pts, pts[1:]):
+        for (la, x, y), (_, u, v) in zip(pts, pts[1:] or pts):
             for side in sides if w == 0 else [outer[la]] if la in outer else []:
                 ground.add(side, n, (x, y), (u, v), w / 2 or ring, space.get(n, least))
     # each locked via, its stubs and the pads it serves: all locked copper of a supply that touches is one piece
