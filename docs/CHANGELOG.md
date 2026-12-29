@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `free-pins`: new command. On a routed board whose repair gains no more, pins that cannot leave their side get a via; what is in the way is laid
+  again and small parts step aside. The router goes on from the result.
 - `pairs`: the two legs of a pair are evened out over the whole path (also through a protection part) and by the length KiCad counts, the run inside the
   pads included. Before, each section was judged by itself and without that run.
 - `route-ready`, `PLACE_ESCAPE_UNRESERVED`: a pair or clock that is laid already crowds what lies beside its tracks, not beside the straight line between its

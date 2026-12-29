@@ -251,7 +251,7 @@ def cmd_free_pins(a):
 
 
 def add_parser(sub):
-    p = sub.add_parser("free-pins", help="vias for shut-in pins")
+    p = sub.add_parser("free-pins", help="free pins")
     p.add_argument("board")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)

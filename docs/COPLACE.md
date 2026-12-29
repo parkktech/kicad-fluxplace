@@ -1,6 +1,6 @@
 # coplace: parts and copper in one engine
 
-`fluxplace/native/coplace.rs` (engine), `fluxplace/coplace.py` (reads the board, writes the result). No command and no flag: the
+`fluxplace/native/coplace.rs` (engine), `fluxplace/coplace.py` (reads the board, writes the result). The command `free-pins` uses it on a routed board; the
 repair loop (`[flow.loop]`) calls it on the rung `net` for copper alone, and on the rung `parts` before the older Python pieces
 `push-apart` and `make-room`.
 
