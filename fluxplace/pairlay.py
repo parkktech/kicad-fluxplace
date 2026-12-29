@@ -489,8 +489,11 @@ def stub(B, items, base_n, ignore, pad, e, layer, w, net, clr, skip_old, step=0.
 
 
 def _eff(pts, pad):
-    inside = [k for k, q in enumerate(pts) if RC._in_pad(pad, q[0], q[1], 0.02)]      # the audit measures from the last joint in the pad
-    return G.length(pts[max(inside, default=0):])
+    """length of a break-out as KiCad counts it: a run inside the pad counts straight from the pad centre to the last joint in the pad, the
+    rest in full.  (Leaving the part in the pad out made two legs "equal" that differed by all of it: one leg may run 0.8 mm inside its pad.)"""
+    inside = [k for k, q in enumerate(pts) if RC._in_pad(pad, q[0], q[1], 0.02)]
+    k = max(inside, default=0)
+    return math.hypot(pts[k][0] - pts[0][0], pts[k][1] - pts[0][1]) + G.length(pts[k:])
 
 
 def breakout(items, pads, ends, t, layer, w, nets, clr, skip_old, bias=0.0, fallback=None, gap=None):

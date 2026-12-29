@@ -527,7 +527,7 @@ def lay_section(ctx, D, O, ta, tb, rule, nets, plan_only=False, ring=None, prese
         _claim(items, cp, nets[0])
         _claim(items, cn, nets[1])
         t0, t1 = runs[0]["t0"], runs[-1]["t1"]
-        skew = PL.piece_len(cp) - PL.piece_len(cn) + ta.get("bias", 0.0) + tb.get("bias", 0.0)
+        skew = PL.piece_len(cp) - PL.piece_len(cn) + ta.get("bias", 0.0) + tb.get("bias", 0.0) + ctx.get("carry", 0.0)      # carry: what the sections before this one left
         fb = lambda pad, e, layer, net: PL.stub(grid.B, items, ctx["base_n"], ctx["ign"], pad, e, layer, wl[layer], net, clr, ctx["skip"])
         ba = PL.breakout(items, (ta["p"], ta["n"]), (p0, n0), t0, runs[0]["layer"], wl[runs[0]["layer"]], nets, clr, ctx["skip"], bias=skew, fallback=fb, gap=geo[runs[0]["layer"]][1])
         if ba[0] is None:
@@ -567,6 +567,7 @@ def lay_section(ctx, D, O, ta, tb, rule, nets, plan_only=False, ring=None, prese
         _claim(items, Np, nets[1])
         return {"ok": True, "P": Pp, "N": Np, "vias": len(vias), "layers": [r["layer"] for r in runs],
                 "lenP": PL.piece_len(Pp), "lenN": PL.piece_len(Np), "skew": round(abs(skew) if abs(skew) <= ctx["tol"](nets[0]) else left_mm, 3),
+                "total": skew if abs(skew) <= ctx["tol"](nets[0]) else math.copysign(left_mm, skew),
                 "uncompensated": round(left_mm, 3), "rebump": rb if rb and left_mm <= 0.02 else None}
     return {"ok": False, "reason": reason, "blockers": blockers}
 
@@ -1029,9 +1030,12 @@ def _lay_pair(ctx, pr, info, rule, plan_only):
             e["twin_join"] = {"at": t["name"], "pieces": sum(len(v) for v in jn.values())}
             if plan_only:
                 e.setdefault("join_pcs", {}).update({net: [list(p) for p in pcs] for net, pcs in jn.items()})
+    ends = [t for ab in secs for t in ab]
+    chain = len(secs) > 1 and max(map(ends.count, ends)) <= 2       # one path through all sections: the pair is judged end to end, so each section
+    total = 0.0                                                     # evens out what the ones before it left (two legs just inside the tolerance added up to a pair outside its limit)
     for a, b in secs:
         ta, tb = terms[a], terms[b]
-        r = _section(ctx, D, O, ta, tb, rule, pr, plan_only, ctx.get("preset", {}).get((pr, a, b)))
+        r = _section(dict(ctx, carry=total) if chain else ctx, D, O, ta, tb, rule, pr, plan_only, ctx.get("preset", {}).get((pr, a, b)))
         s = {"from": ta["name"], "to": tb["name"], "ok": r["ok"], "mm": round(math.hypot(ta["c"][0] - tb["c"][0], ta["c"][1] - tb["c"][1]), 2)}
         if r["ok"] and plan_only:
             s.update(corridor=r["corridor"], vias=r["vias"], layers=r["layers"], via_exit=r.get("exit", []),
@@ -1050,7 +1054,11 @@ def _lay_pair(ctx, pr, info, rule, plan_only):
                     for net, pcs in parts.items():
                         out["pcs"][net] += pcs
             out["keep"] += [x for x in r.get("keep", []) if not any(x[1] is y[1] for y in out["keep"])]
-            out["skew"] += r.get("skew") or 0.0
+            if chain:
+                total = r["total"] if r.get("total") is not None else total + r["lenP"] - r["lenN"]
+                out["skew"] = abs(total)
+            else:
+                out["skew"] += r.get("skew") or 0.0
             s.update(vias=r["vias"], layers=r["layers"], lenP=round(r["lenP"], 3), lenN=round(r["lenN"], 3), direct=bool(r.get("direct")), skew=r.get("skew"),
                      uncompensated=r.get("uncompensated", 0.0), via_exit=r.get("exit", []))
             grid.put(D, O, r["P"], pr[0], "reserved")           # the next section of this pair sees this one

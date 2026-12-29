@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `pairs`: the two legs of a pair are evened out over the whole path (also through a protection part) and by the length KiCad counts, the run inside the
+  pads included. Before, each section was judged by itself and without that run.
 - `route`: a large board that goes on from an earlier result (`start`) keeps every connection the earlier board had. Vias on the line of a narrow supply
   corridor, vias in the middle of a straight track and nets of one via only were dropped before.
 - `route`: a tight place at a small part no longer narrows the whole corridor of a supply between two large pads.

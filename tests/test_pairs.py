@@ -112,6 +112,35 @@ def test_series_caps_make_two_sections(tmp_path):
     assert clean(B, {"TX_P", "TX_N", "RX_P", "RX_N"}) >= CLR
 
 
+@pytest.mark.skipif(not shutil.which("kicad-cli"), reason="kicad-cli")
+@pytest.mark.parametrize("mid,end", [((42, 34), (54, 40)), ((45, 30), (45, 45))])
+def test_a_pair_through_a_protection_part_is_even_over_its_whole_path(tmp_path, mid, end):
+    """each leg was evened out by itself, without the run inside the pads: every leg said 0.00 mm, and KiCad found the pair 0.44 mm apart."""
+    from fluxplace import netlen as NL
+    b = PB.write(tmp_path, duo("J1", 30, 30, "DP", "DM") + duo("D1", *mid, "DP", "DM") + duo("U1", *end, "DP", "DM"))
+    out = str(tmp_path / "o.kicad_pcb")
+    row = PR.run(b, {"pairs": {"D": {"skew_mm": 0.5, "skew_max_mm": 1.0}}, "pairlay": {"workers": 1}}, None, out, fallback=False)["pairs"][0]
+    assert row["status"] == "complete" and len(row["sections"]) == 2, row
+    kl = NL.pair_lengths(out, [("DP", "DM")])[("DP", "DM")]
+    assert abs(kl["skew"]) < 0.15, kl
+
+
+def test_what_one_section_leaves_is_evened_out_by_the_next(tmp_path, monkeypatch):
+    """two legs just inside the tolerance add up to a pair outside its limit: the second one is laid against the rest of the first."""
+    seen, real = [], PR.lay_section
+
+    def spy(ctx, *a, **k):
+        r = real(ctx, *a, **k)
+        if r.get("ok") and "total" in r:
+            seen.append((ctx.get("carry", 0.0), r["total"]))
+            r["total"] = 0.4 if len(seen) == 1 else r["total"]        # the first leg ends 0.4 mm uneven, inside the tolerance of 0.5 mm
+        return r
+    monkeypatch.setattr(PR, "lay_section", spy)
+    body = duo("J1", 30, 30, "DP", "DM") + duo("D1", 42, 34, "DP", "DM") + duo("U1", 54, 40, "DP", "DM")
+    PR.run(PB.write(tmp_path, body), {"pairs": {"D": {"skew_mm": 0.5}}, "pairlay": {"workers": 1}}, None, str(tmp_path / "o.kicad_pcb"), fallback=False)
+    assert seen[0][0] == 0.0 and seen[1][0] == 0.4, seen
+
+
 def test_blocked_pair_is_reported_not_dropped(tmp_path):
     cage = PB.keepout(17, 16.5, 23.5, 17) + PB.keepout(17, 23, 23.5, 23.5) + PB.keepout(17, 16.5, 17.5, 23.5) + PB.keepout(23, 16.5, 23.5, 23.5)
     rep, B, txt = lay(tmp_path, duo("U1", 20, 20, "D_P", "D_N") + duo("J1", 60, 40, "D_P", "D_N") + cage)

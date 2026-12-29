@@ -2,6 +2,7 @@
 a SPLIT terminal (foreign pad + its fan-out via between the P and N pads), a twin receptacle whose tap via stands in the exit,
 and a tap via on a leg in the audit."""
 import os
+import shutil
 import sys
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 import planboards as PB
+from fluxplace import netlen as NL
 from fluxplace import pairaudit as PA
 from fluxplace import pairgeo as G
 from fluxplace import pairlay as PL
@@ -48,9 +50,10 @@ def test_pair_parts_round_the_foreign_via_between_the_pads_of_a_split_terminal(t
     rep = PR.run(b, {"pairlay": {"workers": 1}}, None, out, fallback=False)
     row = rep["pairs"][0]
     assert row["open"] == [0, 0] and row["status"] == "complete", row
-    B = RD.load(out)
-    lens = [PA.profile(B, n)["length"] for n in ("DP", "DM")]
-    assert abs(lens[0] - lens[1]) < 0.15, lens                        # the legs part symmetrically: no long way round for one of them
+    assert abs(row["sections"][0]["lenP"] - row["sections"][0]["lenN"]) < 0.15, row["sections"]      # no long way round for one leg, all copper counted
+    if shutil.which("kicad-cli"):
+        kl = NL.pair_lengths(out, [("DP", "DM")])[("DP", "DM")]
+        assert abs(kl["skew"]) < 0.05, kl                             # as KiCad counts it (0.38 mm while the run inside the pads was left out)
 
 
 def test_exact_check_refusal_shuts_the_centre_line_cells_of_the_fouling_leg(tmp_path):
