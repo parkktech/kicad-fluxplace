@@ -247,41 +247,66 @@ def rails(board, cons, temp_c=20.0, nets=None, jobs=4):
 _SOLVED = {}
 
 
-def solved(board, cons):
-    """rails() of a board file, kept for as long as the file and the supply rows stay the same; {} when it cannot be solved."""
+def tried(board, cons):
+    """-> (rails() of a board file, why it could not be solved: "" when it was).  Kept for as long as the file and the supply rows
+    stay the same.  numpy, scipy, Pillow and a Rust compiler are optional: without them the caller goes on with what it has."""
     if not (isinstance(board, str) and os.path.exists(board) and (cons or {}).get("power")):
-        return {}
+        return {}, ""
     key = (os.path.abspath(board), os.stat(board).st_mtime_ns, repr(cons.get("power")), repr(cons.get("dcdrop")), repr(cons.get("stackup")))
     if key not in _SOLVED:
         _SOLVED.clear()
-        _SOLVED[key] = rails(board, cons)
+        try:
+            _SOLVED[key] = rails(board, cons), ""
+        except Exception as e:                                         # noqa: BLE001 - whatever it is, it is said and not taken for a pass
+            _SOLVED[key] = {}, f"{type(e).__name__}: {e}"[:200]
     return _SOLVED[key]
+
+
+def solved(board, cons):
+    """rails() of a board file; {} when it cannot be solved."""
+    return tried(board, cons)[0]
 
 
 def settle(findings, board, cons):
     """The review's POWER_WIDTH and POWER_VIAS rows of every net that could be solved, judged by the solved currents: gone when no
-    track and no via is over (one INFO row says so), else the places that are.  Other rows stay."""
+    track and no via is over (one INFO row says so), else the places that are.  Other rows stay.
+    A net with a load whose current nobody declared keeps its rows: what it draws is not in the solved currents.  Both ways judge
+    tracks and vias; neither judges a neck of a filled area by its width, the row says so."""
     from . import power as PW, supplyplan as SP
+    mine = lambda f, nets: f["code"] in ("POWER_WIDTH", "POWER_VIAS") and f["level"] == "FAIL" and f.get("refs") and f["refs"][0] in nets       # noqa: E731
     ask = {f["refs"][0] for f in findings if f["code"] in ("POWER_WIDTH", "POWER_VIAS") and f["level"] == "FAIL" and f.get("refs")}
-    got = {n: r for n, r in solved(board, cons).items() if n in ask and not r["cut"]} if ask else {}
+    res, why = tried(board, cons) if ask else ({}, "")
+    if why:
+        return [dict(f, msg=f"{f['msg']}; not solved: {why}") if mine(f, ask) else f for f in findings]
+    got = {n: r for n, r in res.items() if n in ask and not r["cut"]}
     if not got:
         return findings
     oz = {r.get("name"): r.get("weight_oz") for r in SP._copper_rows(cons)}
-    out = [f for f in findings if not (f["code"] in ("POWER_WIDTH", "POWER_VIAS") and f["level"] == "FAIL" and f.get("refs") and f["refs"][0] in got)]
+    out = [f for f in findings if not mine(f, got)]
     for net, r in sorted(got.items()):
         hard = PW.hard_rise_c(cons)
         ts, vs = overloads(r, oz, hard[0]) if hard and hard[0] > PW.DEFAULT_RISE_C else overloads(r, oz, PW.DEFAULT_RISE_C)
         said = f"{net}: {r['amps']:.2f} A solved on all of its copper, worst drop {max(r['drop'].values(), default=0.0):.0f} mV"
-        said += f"; no declared current for {', '.join(r['unknown'])}" if r["unknown"] else ""
+        rows = []
         if ts:
             where = "; ".join(f"{t['layer']} {t['w']:.2f} mm at {t['at'][0]:.1f}, {t['at'][1]:.1f} carries {t['amps']:.2f} A, needs {t['need']:.2f}" for t in ts[:4])
-            out.append({"level": "FAIL", "code": "POWER_WIDTH", "refs": [net], "value": round(sum(t["mm"] * (1 - t["w"] / t["need"]) for t in ts), 3),
-                        "msg": f"{said}; {len(ts)} track(s) too narrow: {where}"})
+            rows.append({"level": "FAIL", "code": "POWER_WIDTH", "refs": [net], "value": round(sum(t["mm"] * (1 - t["w"] / t["need"]) for t in ts), 3),
+                         "msg": f"{said}; {len(ts)} track(s) too narrow: {where}"})
         if vs:
             where = "; ".join(f"{v['at'][0]:.1f}, {v['at'][1]:.1f} {v['amps']:.2f} of {v['limit']:.2f} A" for v in vs[:4])
-            out.append({"level": "FAIL", "code": "POWER_VIAS", "refs": [net], "value": len(vs), "msg": f"{said}; {len(vs)} via(s) over: {where}"})
-        if not ts and not vs:
-            out.append({"level": "INFO", "code": "POWER_SOLVED", "refs": [net], "msg": f"{said}; every track and via within its current"})
+            rows.append({"level": "FAIL", "code": "POWER_VIAS", "refs": [net], "value": len(vs), "msg": f"{said}; {len(vs)} via(s) over: {where}"})
+        if r["unknown"]:
+            blank = f"the current of {', '.join(r['unknown'])} is not declared: state it in [[dcdrop]] (current_a) or [power], then the solved currents judge this net"
+            stay = [f for f in findings if mine(f, {net})]
+            out += [dict(f, msg=f"{f['msg']}; {blank}") for f in stay]
+            out += [dict(x, msg=f"{x['msg']}; {blank}") for x in rows if x["code"] not in {f["code"] for f in stay}]
+            if not stay and not rows:
+                out.append({"level": "INFO", "code": "POWER_SOLVED", "refs": [net], "msg": f"{said}; {blank}"})
+            continue
+        out += rows
+        if not rows:
+            out.append({"level": "INFO", "code": "POWER_SOLVED", "refs": [net],
+                        "msg": f"{said}; every track and via within its current (a neck of a filled area counts in the drop, its width is not judged)"})
             warm = overloads(r, oz, PW.DEFAULT_RISE_C)
             if any(warm):
                 out.append({"level": "WARN", "code": "POWER_WIDTH_TARGET", "refs": [net], "value": sum(map(len, warm)),

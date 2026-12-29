@@ -767,10 +767,7 @@ def _solved_drop(board, cons, d, loads):
     if not str(board.GetFileName()) or d["net"] not in (cons.get("power") or {}):
         return None
     from . import raildrop as RD
-    try:
-        r = RD.solved(str(board.GetFileName()), cons).get(d["net"])
-    except (ImportError, OSError, RuntimeError):
-        return None
+    r = RD.solved(str(board.GetFileName()), cons).get(d["net"])
     refs = [str(x).split(".")[0] for x in loads]
     if not r or not refs or any(x not in r["drop"] and x not in r["source"] for x in refs) or float(d.get("temp_c", 20.0)) != 20.0:
         return None

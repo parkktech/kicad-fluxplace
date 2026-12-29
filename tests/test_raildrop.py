@@ -1,5 +1,6 @@
 import math
 import os
+import subprocess
 import sys
 
 import pytest
@@ -101,3 +102,52 @@ def test_a_via_with_no_room_beside_it_is_drilled_wider(tmp_path):
     assert RD._thicker(b, "V+", v, pcbnew.FromMM(0.115))
     via = next(t for t in b.GetTracks() if t.GetClass() == "PCB_VIA")
     assert 0.2 < pcbnew.ToMM(via.GetDrillValue()) <= 0.4 and pcbnew.ToMM(via.GetWidth(pcbnew.F_Cu) - via.GetDrillValue()) == pytest.approx(0.26)
+
+
+ROW = {"level": "FAIL", "code": "POWER_WIDTH", "refs": ["V+"], "msg": "V+ is 0.2 mm wide"}
+
+
+def test_a_load_without_a_declared_current_keeps_the_failure(tmp_path):
+    """The solved currents leave out what nobody declared: such a net was judged "within its current" and its FAIL became an INFO."""
+    b = outline(make([(10, 10, 30, 10, 2.0)]))
+    f = pcbnew.FOOTPRINT(b)
+    f.SetReference("U3")
+    p = pcbnew.PAD(f)
+    p.SetAttribute(pcbnew.PAD_ATTRIB_SMD); p.SetShape(pcbnew.PAD_SHAPE_RECT); p.SetNumber("1")              # noqa: E702
+    p.SetSize(V(1, 1)); p.SetLayerSet(p.SMDMask()); p.SetPosition(V(20, 10)); p.SetNet(b.FindNet("V+"))     # noqa: E702
+    f.Add(p)
+    b.Add(f)
+    with_u3, without = str(tmp_path / "three.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
+    b.Save(with_u3)
+    outline(make([(10, 10, 30, 10, 2.0)])).Save(without)
+    cons = dict(CONS, dcdrop=[dict(CONS["dcdrop"][0], current_a=1.0)])
+    assert [f["code"] for f in RD.settle([ROW], without, cons)] == ["POWER_SOLVED"]
+    got = RD.settle([ROW], with_u3, cons)
+    assert RD.solved(with_u3, cons)["V+"]["unknown"] == ["U3"]
+    assert [(f["level"], f["code"]) for f in got] == [("FAIL", "POWER_WIDTH")] and "current of U3 is not declared" in got[0]["msg"], got
+
+
+@pytest.mark.parametrize("fault", [ImportError("No module named 'PIL'"), subprocess.CalledProcessError(101, ["solver"])])
+def test_a_supply_that_cannot_be_solved_keeps_its_rows_and_the_route_its_board(tmp_path, monkeypatch, fault):
+    """Pillow and scipy are optional and a solver may fail: the review and the route ended with a traceback, the routed board without
+    its check and its record."""
+    from fluxplace import autoroute as AR, channel as CH
+
+    def fails(*a, **k):
+        raise fault
+    board = str(tmp_path / "b.kicad_pcb")
+    outline(make([(10, 10, 30, 10, 0.2)])).Save(board)
+    monkeypatch.setattr(RD, "rails", fails)
+    RD._SOLVED.clear()
+    got = RD.settle([ROW], board, CONS)
+    assert [(f["level"], f["code"]) for f in got] == [("FAIL", "POWER_WIDTH")] and f"not solved: {type(fault).__name__}" in got[0]["msg"]
+    assert CH._solved_drop(pcbnew.LoadBoard(board), CONS, CONS["dcdrop"][0], ["U2"]) is None
+    RD._SOLVED.clear()
+    before = open(board, "rb").read()
+
+    def half(b, cons, out, work, log=None):
+        with open(out, "w") as f:
+            f.write("half a board")
+        raise fault
+    monkeypatch.setattr(RD, "cure", half)
+    assert type(fault).__name__ in AR._carry(board, CONS, str(tmp_path), None)["not_solved"] and open(board, "rb").read() == before

@@ -1328,8 +1328,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         s["fit"] = {"kept": False, "nets": [], "why": f"{s['open']:.0f} connections are open; the board is fitted when it is nearly done"}
     else:
         if cons.get("power") and cfg.get("carry", True):               # a supply that loses too much on its way gets more copper
-            from . import raildrop as RL
-            s["carry"] = RL.cure(out, cons, out, work, log=log)
+            s["carry"] = _carry(out, cons, work, log)
             done("supplies measured from source to load")
         s["fit"] = _fit(out, cons, work)
         done("lengths, widths and spokes fitted to KiCad's check")
@@ -1347,6 +1346,22 @@ SLOW_FILL = 20000             # tracks and vias from which KiCad's filling and c
 def far_from_done(r):
     """A large board that is routed again anyway."""
     return many_open(r) and (r.get("tracks") or 0) + (r.get("vias") or 0) > SLOW_FILL
+
+
+def _carry(out, cons, work, log):
+    """More copper where a supply loses too much (raildrop.cure).  The routed board stands without it: numpy, Pillow and the solver
+    are optional, and a failure is said, never the end of the route."""
+    from . import raildrop as RL
+    keep = os.path.join(work, "before-carry.kicad_pcb")
+    shutil.copyfile(out, keep)
+    try:
+        return RL.cure(out, cons, out, work, log=log)
+    except Exception as e:                                             # noqa: BLE001
+        shutil.copyfile(keep, out)
+        why = f"supplies not solved: {type(e).__name__}: {e}"[:240]
+        if log:
+            log(why)
+        return {"not_solved": why}
 
 
 def _fit(out, cons, work):
