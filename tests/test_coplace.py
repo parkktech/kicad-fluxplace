@@ -402,25 +402,27 @@ def test_a_move_a_gate_refuses_is_taken_back_and_the_part_stays(tmp_path, monkey
 
 @pytest.fixture(scope="module")
 def planted(tmp_path_factory):
-    """partsboards.dense laid by the whole-board engine, then small parts set a little aside, their copper left where it was."""
+    """partsboards.dense laid by the whole-board engine, then small parts set a little aside, their copper left where it was.  One
+    thread and more time than it needs: the same board on every machine and under every load."""
     import partsboards as PB
     d = tmp_path_factory.mktemp("dense")
     with pytest.MonkeyPatch.context() as m:                 # this fixture comes before the cache of a single test: one of its own
         m.setenv("FLUXPLACE_CACHE_HOME", str(d / "cache"))
-        b, r = PB.laid(d)
+        b, r = PB.laid(d, seconds=600, threads=1)
     assert r["status"] == "ran" and judge(b, b) == ({}, 0)
     bad = str(d / "bad.kicad_pcb")
     PB.displace(b, bad, 8)
     return bad
 
 
-def test_a_dense_board_with_planes_is_cured_in_one_step_and_what_stays_stays(tmp_path, planted):
+def test_a_dense_board_with_planes_is_cured_in_one_step_and_what_stays_stays(tmp_path, planted, monkeypatch):
     """Four layers, two planes, 118 parts, a 48-pin chip at 0.5 mm: one group step cures every fault, moving a part where copper
     alone does not do; planes, their other vias, the pair and all parts not named stay as they were."""
     import partsboards as PB
     import pcbnew
     from fluxplace import loop as L, looppieces as LP
-    files, budget, c = LP.Files(str(tmp_path)), LP.Budget(200), PB.cons(5)
+    monkeypatch.setattr(LP, "WINDOW_S", 200.0)               # the steps bound the work of a window, not the load of the machine
+    files, budget, c = LP.Files(str(tmp_path)), LP.Budget(1200), PB.cons(5)
     files.start(planted)
     hard = lambda p: [f for f in LP.report_findings(LP.kicad_reports(files)(p)) if f["hard"]]      # noqa: E731
     was = hard(planted)

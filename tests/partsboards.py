@@ -115,12 +115,15 @@ def dense(tmp, seed=1, mix=0):
     return write(tmp, body)
 
 
-def laid(tmp, seed=1, seconds=60):
-    """dense() laid by the whole-board engine. -> (board, its record)"""
+def laid(tmp, seed=1, seconds=60, threads=4):
+    """dense() laid by the whole-board engine. -> (board, its record).  With one thread and time to spare it is the same board
+    every time; with four it came out another one in each of four runs."""
     from fluxplace import autoroute as AR
     b = dense(tmp, seed)
     out = str(tmp / "laid.kicad_pcb")
-    r = AR.repair(b, out, cons(seconds), str(tmp))
+    c = cons(seconds)
+    c["flow"]["autoroute"]["threads"] = threads
+    r = AR.repair(b, out, c, str(tmp))
     return (out if os.path.exists(out) else None), r
 
 
