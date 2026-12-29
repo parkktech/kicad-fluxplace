@@ -1,4 +1,4 @@
-"""`fluxplace move-part BOARD --part REF=X,Y[,ANGLE]`: single parts to a named place, by hand (docs/commands/move-part.md).
+"""`fluxplace move-part BOARD --part REF=X,Y[,ANGLE[,F|B]]`: single parts to a named place, by hand (docs/commands/move-part.md).
 
 The place is asked before anything is written: legality (outline, courtyards, holes, keep-outs), the distance rules of the constraints and the
 copper of other nets under the new pads. What was wrong before may stay so, nothing new may be. Tracks do not follow: take them off first with
@@ -10,10 +10,10 @@ import shutil
 
 
 def _wish(text):
-    m = re.fullmatch(r"([^=]+)=(-?[\d.]+),(-?[\d.]+)(?:,(-?[\d.]+))?", text.strip())
+    m = re.fullmatch(r"([^=]+)=(-?[\d.]+),(-?[\d.]+)(?:,(-?[\d.]+)(?:,([FB]))?)?", text.strip())
     if not m:
-        raise SystemExit(f"move-part: --part {text!r}: write REF=X,Y or REF=X,Y,ANGLE in mm and degrees")
-    return m[1], float(m[2]), float(m[3]), None if m[4] is None else float(m[4])
+        raise SystemExit(f"move-part: --part {text!r}: write REF=X,Y or REF=X,Y,ANGLE or REF=X,Y,ANGLE,SIDE in mm and degrees, SIDE F or B")
+    return m[1], float(m[2]), float(m[3]), None if m[4] is None else float(m[4]), m[5]
 
 
 def _hits(B, refs, clr):
@@ -35,28 +35,36 @@ def _hits(B, refs, clr):
 
 
 def move(board, wishes, out, cons=None, spec=None):
-    """`wishes`: [(ref, x, y, angle or None)]. Writes `out`; -> (moves, [what is wrong now and was not before]); with faults nothing is written."""
-    from . import boardwrite as BW, legality as LGL, routediag as RD, stretch as ST
+    """`wishes`: [(ref, x, y, angle or None, side or None)]. Writes `out`; -> (moves, [what is wrong now and was not before]); with faults nothing is written."""
+    from . import boardwrite as BW, flip as FL, legality as LGL, routediag as RD, stretch as ST
     if os.path.abspath(board) == os.path.abspath(out):
         raise SystemExit("move-part never overwrites its input: give another --out")
     with open(board, errors="surrogateescape") as fh:
         text = fh.read()
     B = RD.load(board)
-    P, moves = B["parts"], {}
-    for ref, x, y, a in wishes:
+    P, moves, over = B["parts"], {}, []
+    for ref, x, y, a, side in wishes:
         if ref not in P:
             raise SystemExit(f"move-part: no part {ref} on this board")
         if P[ref].get("locked"):
             raise SystemExit(f"move-part: {ref} is locked")
         moves[ref] = (x, y, P[ref]["angle"] if a is None else a)
+        if side and P[ref]["side"] != side + ".Cu":
+            over.append(ref)
     owned = ST._owned(B, cons, spec)
     was = ST._broken(B, cons, spec, owned)
     issues = {r: set(LGL.Legal(B, cons).part_issues(r)) for r in moves}
-    new, done = BW.apply_moves(text, moves)
     tmp = os.path.splitext(out)[0] + ".tmp.kicad_pcb"
-    with open(tmp, "w", errors="surrogateescape") as fh:
-        fh.write(new)
     try:
+        if over:                                                            # turned over where it stands, then moved
+            wrong = FL.verify(B, tmp, over, FL.flip_file(board, tmp, over))
+            if wrong:
+                raise SystemExit("move-part: the part did not turn over cleanly: " + "; ".join(wrong[:4]))
+            with open(tmp, errors="surrogateescape") as fh:
+                text = fh.read()
+        new, done = BW.apply_moves(text, moves)
+        with open(tmp, "w", errors="surrogateescape") as fh:
+            fh.write(new)
         N = RD.load(tmp)
         legal = LGL.Legal(N, cons)
         bad = [f"{r}: {k} {d}" for r in moves for k, d in sorted(set(legal.part_issues(r)) - issues[r])]
@@ -89,7 +97,7 @@ def cmd_move_part(a):
 def add_parser(sub):
     p = sub.add_parser("move-part", help="move parts by hand")
     p.add_argument("board")
-    p.add_argument("--part", action="append", required=True, metavar="REF=X,Y[,ANGLE]", help="repeat for parts that trade places")
+    p.add_argument("--part", action="append", required=True, metavar="REF=X,Y[,ANGLE[,F|B]]", help="repeat for parts that trade places")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)
     p.add_argument("--out", required=True)

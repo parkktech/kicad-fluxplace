@@ -4,7 +4,7 @@ import os
 import pcbgen as G
 import pytest
 
-from fluxplace import movepart as M, routediag as RD
+from fluxplace import flip as FL, movepart as M, routediag as RD
 
 
 def _r(ref, x, y, a, b, **kw):
@@ -59,3 +59,19 @@ def test_a_distance_rule_holds(tmp_path):
 def test_a_locked_part_stays(tmp_path):
     with pytest.raises(SystemExit, match="locked"):
         go(tmp_path, "R3=20,14")
+
+
+@pytest.mark.skipif(not FL.available(), reason="needs KiCad's pcbnew")
+def test_a_part_goes_to_the_other_side_where_the_front_is_taken(tmp_path):
+    """R2 holds the place on the front; on the back it is free, and the pads go along."""
+    b, out = G.four_layers(G.board(tmp_path, BODY)), str(tmp_path / "o.kicad_pcb")
+    assert M.move(b, [M._wish("R1=14,10,90")], out, {})[1]
+    _, bad = M.move(b, [M._wish("R1=14,10,90,B")], out, {})
+    p = RD.load(out)["parts"]["R1"]
+    assert not bad and p["side"] == "B.Cu" and tuple(p["pos"]) == (14, 10) and p["angle"] == 90
+    assert all(q["layers"] == {"B.Cu"} for q in p["pads"]) and not list(tmp_path.glob("*.tmp.*"))
+
+
+def test_a_side_that_is_none_is_refused():
+    with pytest.raises(SystemExit, match="SIDE"):
+        M._wish("R1=14,10,90,X")
