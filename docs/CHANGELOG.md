@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `free-pins --bend N` (on, 4): a pin that is still shut in gets its stub and via on a fine grid where at most N nets pass, and those are laid round it
+  at once; where one of them does not come back whole, everything stays as it was. The tiles are smaller (`--tile 12`, was 24): a large tile spent its
+  time limit on a few pins.
 - `route`: a supply whose areas were cut apart is joined again, or named as open, wherever it was cut. The vias at large pads and layer changes of a
   supply passed for joined to each other, so the repair never heard of some of the pieces. Pieces no pin stands on get no track any more.
 - `route` with `start`: the wide supply corridors and the vias that join the areas of a supply keep off the tracks and vias of the earlier board where

@@ -149,3 +149,13 @@ def test_the_way_of_a_pin_to_its_via_is_the_short_one():
     for t in ts:
         b.Add(t)
     assert FW.outlets(pcbnew, [pcbnew.F_Cu, pcbnew.B_Cu], [p], ts) == {0: [3, 0]}
+
+
+def test_a_scene_read_again_is_the_scene_of_the_new_copper(tmp_path):
+    board, out = shut_in(tmp_path), str(tmp_path / "out.kicad_pcb")
+    old = CP.Scene(board, CONS, str(tmp_path))
+    FP.run(board, CONS, out, rounds=0, **Q)
+    a, b = old.again(out), CP.Scene(out, CONS, str(tmp_path))
+    assert FP.groups(a) == FP.groups(b) != FP.groups(old)
+    assert a.rows == b.rows and a.net == b.net and a.over == b.over and a.kept == b.kept and a.want == b.want
+    assert CP.window(a, (1, 1, 39, 23), ["S0"], steps=False)["text"] == CP.window(b, (1, 1, 39, 23), ["S0"], steps=False)["text"]

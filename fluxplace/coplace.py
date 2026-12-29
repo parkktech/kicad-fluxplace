@@ -147,6 +147,16 @@ class Scene:
         self.model = None
         self.over = self._overrides()
 
+    def again(self, board):
+        """The scene of `board`, which differs from this one in tracks and vias only: just these are read again."""
+        import copy
+        new = copy.copy(self)
+        new.path, new.b, new.open = board, self.pcb.LoadBoard(board), None
+        new.tracks, new.parts = collections.defaultdict(list), {f.GetReference(): f for f in new.b.GetFootprints()}
+        for i, t in enumerate(new.b.GetTracks()):
+            new.tracks[t.GetNetname()].append((i, t))
+        return new
+
     def _overrides(self):
         """{(part, pad, x, y): clearance} of the pads that ask for more than their net."""
         mm, out = self.pcb.ToMM, {}

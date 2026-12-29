@@ -187,7 +187,7 @@ def _bend(i):
         return {"i": i, "rows": f.read(), "names": win["names"], "refs": win["refs"], "idx": win["idx"], "moved": [], "out": [o["g"]["pins"]]}
 
 
-def bend(cur, sc, cons, spec, work, most, secs, seed, threads, log):
+def bend(cur, sc, work, most, secs, seed, threads, log):
     """A via for each pin that is still shut in, and the tracks that pass there (at most `most` nets) laid round it at once; where they do
     not all find a way, everything stays as it was. -> (board, scene, {nets laid again}).  A pass takes outlets that do not touch each other."""
     tried, nets, k = {}, set(), 0
@@ -203,7 +203,7 @@ def bend(cur, sc, cons, spec, work, most, secs, seed, threads, log):
         k += 1
         first = lambda ks: [dict(o["win"], i=i, rows=o["rows"]) for i, o in enumerate(todo) if i in ks]                          # noqa: E731
         base = write(cur, first(range(len(todo))), f"bend{k}a.kicad_pcb")
-        _JOB.update(sc=CP.Scene(base, cons, work, spec), tiles=todo, work=work, secs=secs, seed=seed, count=count)
+        _JOB.update(sc=sc.again(base), tiles=todo, work=work, secs=secs, seed=seed, count=count)
         n = min(threads, len(todo))
         if n < 2:
             got = [_bend(i) for i in range(len(todo))]
@@ -213,7 +213,7 @@ def bend(cur, sc, cons, spec, work, most, secs, seed, threads, log):
         got = {r["i"]: r for r in got if r}
         while got:
             nxt = write(write(cur, first(got), f"bend{k}b.kicad_pcb"), list(got.values()), f"bend{k}.kicad_pcb")
-            new = CP.Scene(nxt, cons, work, spec)
+            new = sc.again(nxt)
             now, _ = groups(new)
             more = {n for n, c in now.items() if c > count.get(n, c)}
             wrong = [i for i, r in got.items() if more & (set(todo[i]["cut"]) | CP._touched_rows(r["rows"], r) | {todo[i]["g"]["net"]})]
@@ -286,7 +286,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                 cur, sc, idle = nxt, new, 0
         bent = set()
         if bends and not sc.refuse:
-            cur, sc, bent = bend(cur, sc, cons, spec, work, bends, min(secs, BEND_SECS), seed, threads, log)
+            cur, sc, bent = bend(cur, sc, work, bends, min(secs, BEND_SECS), seed, threads, log)
         count, shut = groups(sc)
         best, at, lost = (len(shut), cur, sc, count, shut, set()), cur, set()
         for k in range(CUTS if cut else 0):                                # a pin that was joined by a cut track alone asks in the next pass
