@@ -8,6 +8,7 @@ is not enough.  The board is cut into tiles that are solved side by side; the ne
 What makes the tiles fit together: they stand apart, the copper of a net may be taken out in one tile only, and a part may move only
 where its nets may be laid."""
 import collections
+import functools
 import json
 import math
 import multiprocessing as mp
@@ -23,48 +24,59 @@ SHIFT = ((0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5))          # where a roun
 _JOB = {}                  # what the workers read: set before they are started
 
 
+def _joined(sc, items):
+    """What hangs together among the pads, tracks and vias of one net, as KiCad sees it: an end or the middle of the one lies in the
+    other.  Not asked from KiCad's connectivity, which goes through the whole board for every item."""
+    import pcbnew
+    at = []
+    for x in items:
+        box = x.GetBoundingBox()
+        ends = [x.GetStart(), x.GetEnd()] if x.Type() in (pcbnew.PCB_TRACE_T, pcbnew.PCB_ARC_T) else [x.GetPosition()]
+        at.append((sum(1 << k for k, i in enumerate(sc.ids) if x.IsOnLayer(i)), ends, (box.GetLeft(), box.GetTop(), box.GetRight(), box.GetBottom())))
+    up = list(range(len(items)))
+
+    def top(i):
+        while up[i] != i:
+            up[i] = up[up[i]]
+            i = up[i]
+        return i
+    for i, (la, ea, a) in enumerate(at):
+        for j in range(i):
+            lb, eb, b = at[j]
+            if not la & lb or a[0] > b[2] or b[0] > a[2] or a[1] > b[3] or b[1] > a[3] or top(i) == top(j):
+                continue
+            if any(items[j].HitTest(p) for p in ea) or any(items[i].HitTest(p) for p in eb):
+                up[top(i)] = top(j)
+    got = collections.defaultdict(list)
+    for i in range(len(items)):
+        got[top(i)].append(i)
+    return [(g, {k for i in g for k in range(len(sc.ids)) if at[i][0] >> k & 1}) for g in got.values()]
+
+
 def groups(sc):
     """({net: number of its separate groups}, [group that cannot leave its side]) of the nets that may be laid.  A group is what hangs
     together by copper; it is shut in when it has copper on one outer layer only and the net has another group."""
-    pcb, mm, conn = sc.pcb, sc.pcb.ToMM, sc.b.GetConnectivity()
-    pads, number = collections.defaultdict(list), {}
+    mm, pads = sc.pcb.ToMM, collections.defaultdict(list)
     for f in sc.b.GetFootprints():
         for p in f.Pads():
             n = p.GetNetname()
-            if n in sc.word and n not in sc.kept and p.GetLayerSet().CuStack():
+            if n in sc.word and n not in sc.kept and p.IsOnCopperLayer():
                 pads[n].append((f.GetReference(), p))
     count, shut = {}, []
     for n, ps in sorted(pads.items()):
         if len(ps) < 2:
             continue
-        uid = lambda x: x.m_Uuid.AsString()                                                        # noqa: E731
-        number = {uid(t): i for i, t in sc.tracks.get(n, ())}
-        of, seen, all_ = {uid(p): (r, p) for r, p in ps}, set(), []
-        for _, p in ps:
-            if uid(p) in seen:
-                continue
-            g, todo = [], [p]
-            seen.add(uid(p))
-            while todo:
-                x = todo.pop()
-                g.append(x)
-                for q in conn.GetConnectedItems(x):
-                    if uid(q) not in seen and (uid(q) in of or uid(q) in number):
-                        seen.add(uid(q))
-                        todo.append(q)
-            all_.append(g)
+        ts = list(sc.tracks.get(n, ()))
+        all_ = [(g, on) for g, on in _joined(sc, [p for _, p in ps] + [t for _, t in ts]) if min(g) < len(ps)]
         count[n] = len(all_)
-        if len(all_) < 2:
-            continue
-        for g in all_:
-            on = {k for x in g for k, i in enumerate(sc.ids) if x.IsOnLayer(i)}
+        for g, on in all_ if len(all_) > 1 else ():
             if len(on) != 1 or not on & {0, len(sc.ids) - 1}:
                 continue
-            own = [of[uid(x)] for x in g if uid(x) in of]
+            own = [ps[i] for i in g if i < len(ps)]
             at = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for _, p in own]
             shut.append({"net": n, "side": min(on), "pins": sorted(f"{r}.{p.GetNumber()}" for r, p in own), "at": at,
                          "pads": {(r.replace(" ", "_") or "?", (p.GetNumber() or "_").replace(" ", "_"), f"{x:.4f}", f"{y:.4f}") for (r, p), (x, y) in zip(own, at)},
-                         "items": {number[uid(x)] for x in g if uid(x) in number}})
+                         "items": {ts[i - len(ps)][0] for i in g if i >= len(ps)}})
     return count, shut
 
 
@@ -169,7 +181,7 @@ def _join(got, path):
     return win
 
 
-def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=print):
+def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True)):
     """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) by KiCad, "left": [pins]}."""
     cons, keep = cons or {}, work is not None
     work = work or tempfile.mkdtemp(prefix="free-pins-")
