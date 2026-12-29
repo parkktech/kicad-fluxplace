@@ -399,9 +399,32 @@ def _way_out(B, items, S, part, pad, net, clr):
     return False
 
 
+def _set_free(B, cons):
+    """`B` without the supply vias the router may move (`[flow.autoroute] free_supply_vias`), or None when the option is off or none is there."""
+    cfg = ((cons or {}).get("flow") or {}).get("autoroute") or {}
+    if not isinstance(cfg, dict) or not cfg.get("free_supply_vias") or not os.path.isfile(B.get("file") or ""):
+        return None
+    import pcbnew
+    from . import sharevias as SV
+    b = pcbnew.LoadBoard(B["file"])
+    if b is None:                                                                                  # KiCad cannot read it: every via counts
+        return None
+    at = lambda p: (round(pcbnew.ToMM(p.x), 3), round(pcbnew.ToMM(p.y), 3))                         # noqa: E731
+    near = lambda x, y: (round(x, 3), round(y, 3))                                                  # noqa: E731
+    vias, stubs = set(), set()
+    for v, ts in SV.loose(b, cons):
+        vias.add((v.GetNetname(), at(v.GetPosition())))
+        stubs |= {(t.GetNetname(), b.GetLayerName(t.GetLayer()), frozenset((at(t.GetStart()), at(t.GetEnd())))) for t in ts}
+    if not vias:
+        return None
+    return dict(B, vias=[v for v in B["vias"] if (v["net"], near(v["x"], v["y"])) not in vias],
+                segs=[s for s in B["segs"] if (s["net"], s["layer"], frozenset((near(*s["a"]), near(*s["b"])))) not in stubs])
+
+
 def findings(B, cons, spec, cls=None):
     """route-ready findings: PLACE_ESCAPE_UNRESERVED (FAIL) per pin that cannot own an escape.  A run that goes on from an earlier board takes its
-    ways over: a pin whose way out there is still free needs no second one."""
+    ways over: a pin whose way out there is still free needs no second one.  Where the router may move the supply vias of the fan-out, a pin is
+    stuck only when it has no way out without them either."""
     if not params(cons)["enabled"]:
         return []
     r = plan(B, cons, spec, cls)
@@ -410,6 +433,10 @@ def findings(B, cons, spec, cls=None):
         items, clr = (G.Items.of_board(B), G.Items.of_board(S)), float(B["clearance"])
         pad = lambda x: next((q for q in B["parts"][x["ref"]]["pads"] if str(q["num"]) == str(x["pin"]) and q["net"] == x["net"]), None)
         r["unreserved"] = [x for x in r["unreserved"] if not (pad(x) and _way_out(B, items, S, B["parts"][x["ref"]], pad(x), x["net"], clr))]
+    F = _set_free(B, cons) if r["unreserved"] else None
+    if F:
+        still = {(x["ref"], str(x["pin"])) for x in plan(F, cons, spec, cls)["unreserved"]}
+        r["unreserved"] = [x for x in r["unreserved"] if (x["ref"], str(x["pin"])) in still]
     return [{"level": "FAIL", "code": "PLACE_ESCAPE_UNRESERVED", "refs": [x["ref"]], "value": None, "limit": None, "cls": None,
              "msg": f"{x['ref']}.{x['pin']} ({x['net']}, {x['why']}) has no reservable via site + lane; crowded by {x['crowd']}"}
             for x in r["unreserved"]]

@@ -109,7 +109,7 @@ def test_reserved_vias_of_one_net_keep_hole_to_hole(tmp_path):
     assert gap[0.0] < 1.2 < 9.0 and gap[0.0] < gap[1.0] and gap[1.0] >= 0.2 + 1.0 - 1e-6
 
 
-def _walled(tmp_path, windows, name, caps=(("C1", 50, "VA"), ("C2", 53, "VB")), ends=(44.0, 59.0)):
+def _walled(tmp_path, windows, name, caps=(("C1", 50, "VA"), ("C2", 53, "VB")), ends=(44.0, 59.0), more=""):
     """`caps` with one supply pad each, by default pads of C1 (VA) at x 50 and C2 (VB) at x 53 on the front; the back is one wall of foreign pads with `windows` (centres) that hold one via each."""
     h = 0.5
     xs = sorted({*ends, *(x + s for x, _y in windows for s in (-h, h))})
@@ -121,7 +121,25 @@ def _walled(tmp_path, windows, name, caps=(("C1", 50, "VA"), ("C2", 53, "VB")), 
             if not any(abs(cx - x) < h and abs(cy - y) < h for x, y in windows):
                 wall.append(G.pad(str(len(wall) + 1), round(cx - 50, 4), round(cy - 40, 4), "GND", round(x1 - x0, 4), round(y1 - y0, 4)))
     one = lambda ref, x, net: G.fp(ref, x, 40, [G.pad("1", 0, 0, net), G.pad("2", 0, -9, "GND")])
-    return RD.load(G.board(tmp_path, "".join(one(*c) for c in caps) + G.fp("W1", 50, 40, wall, side="B"), name=name))
+    return RD.load(G.board(tmp_path, "".join(one(*c) for c in caps) + G.fp("W1", 50, 40, wall, side="B") + more, name=name))
+
+
+@pytest.mark.parametrize("option, locked, pads, stuck", [(False, True, 1, ["C1"]), (True, True, 1, []), (True, False, 1, ["C1"]), (True, True, 2, ["C1"])])
+def test_a_supply_via_the_router_may_move_does_not_shut_a_pin_in(tmp_path, option, locked, pads, stuck):
+    """the only place for the via of C1 holds the ground via of the pad beside it. `free_supply_vias` lets the router move a locked via with one pad;
+    one that serves two pads stays, and so does one that is not of the fan-out."""
+    from fluxplace import escres as ER
+    lk = "(locked yes)" if locked else ""
+    seg = lambda x0, x1: f'(segment (start {x0} 40) (end {x1} 40) (width 0.2) {lk} (layer "F.Cu") (net "GND"))'
+    more = "".join(G.fp(f"R{i}", 53.5 + 2 * i, 40, [G.pad("1", 0, 0, "GND")]) for i in range(pads)) + "".join(seg(51.5 + 2 * i, 53.5 + 2 * i) for i in range(pads))
+    more += f'(via (at 51.5 40) (size 0.45) (drill 0.2) {lk} (layers "F.Cu" "B.Cu") (net "GND"))'
+    B = _walled(tmp_path, [(51.5, 40)], "free.kicad_pcb", caps=(("C1", 50, "VA"),), more=more)
+    text = open(B["file"]).read().replace('(4 "In1.Cu" signal)', '(4 "In1.Cu" signal) (6 "In2.Cu" signal)')              # KiCad itself reads this one
+    with open(B["file"], "w") as h:
+        h.write(text)
+    B = RD.load(B["file"])
+    cons = {"power": {"VA": {}}, "flow": {"autoroute": {"free_supply_vias": option}}}
+    assert [x["refs"] for x in ER.findings(B, cons, None)] == [[r] for r in stuck]
 
 
 def test_a_reservation_gives_way_when_the_next_pin_has_no_other_site(tmp_path):

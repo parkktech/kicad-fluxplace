@@ -122,14 +122,12 @@ def served(pads, tracks, supply):
     return serves, vias, lines
 
 
-def release(board, out, cons, log=None):
-    """Write `board` to `out` without the locked supply vias that stand beside the one pad they serve, and without their stubs: the
-    router lays these pins itself, and can move their vias when another net needs the place.  -> {"free": n}.  What stays: a via in its
-    pad, a piece with several vias or pads (heat, or a current that needs them), a via larger or a stub wider than the class of the net
-    asks for, and all copper of a net without an area or with a lock of its own."""
+def loose(b, cons):
+    """[(via, [stub])] of the loaded board `b`: the locked supply vias that stand beside the one pad they serve.  Not among them: a via in
+    its pad, a piece with several vias or pads (heat, or a current that needs them), a via larger or a stub wider than the class of the
+    net asks for, and all copper of a net without an area or with a lock of its own."""
     import pcbnew
     from . import lockpolicy as LP, power as PW
-    b = pcbnew.LoadBoard(board)
     cons, ds = cons or {}, b.GetDesignSettings()
     nets = {str(n) for n in b.GetNetsByName().keys() if str(n)}
     hard = {n for n, lv in LP.levels(nets, cons, nets).items() if lv == LP.HARD}
@@ -137,7 +135,7 @@ def release(board, out, cons, log=None):
     pour = {n for n in cons.get("power") or {} if (PW.rail(cons, n, layers=cu) or {}).get("pour")}
     supply = lambda n: bool(n) and n not in hard and (is_ground(n) or n in pour)                      # noqa: E731
     serves, vias, lines = served([(f, p) for f in b.GetFootprints() for p in f.Pads()], list(b.GetTracks()), supply)
-    free = 0
+    out = []
     for k, v in vias.items():
         ps, ts = serves.get(k, ()), lines.get(k, [])
         if len(v) != 1 or len(ps) != 1 or not all(t.IsLocked() for t in ts):
@@ -147,10 +145,21 @@ def release(board, out, cons, log=None):
             continue
         if any(t.GetWidth() > max(c.GetTrackWidth(), ds.m_TrackMinWidth) for t in ts):
             continue
-        free += 1
-        for t in v + ts:
+        out.append((v[0], ts))
+    return out
+
+
+def release(board, out, cons, log=None):
+    """Write `board` to `out` without the vias of `loose` and their stubs: the router lays these pins itself, and can move their vias
+    when another net needs the place.  -> {"free": n}"""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    found = loose(b, cons)
+    for v, ts in found:
+        for t in [v] + ts:
             b.Delete(t)
     pcbnew.SaveBoard(out, b)
+    free = len(found)
     if log:
         log(f"autoroute: {free} locked supply vias beside their pad are free, the router lays these pins itself")
     return {"free": free}

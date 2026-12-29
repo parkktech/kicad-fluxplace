@@ -8,6 +8,7 @@
   a way round was free; the repair starts with less to do and ends with fewer connections open.
 - `[flow.autoroute] free_supply_vias = true`: a supply pin with one locked via beside its pad, on a net with an area, loses that via and its stub before
   the route; the router lays the pin itself and can move its via when another net needs the place. Vias in pads, shared, larger or doubled ones stay.
+  `route-ready` knows this: a pin shut in only by such vias is no fault (PLACE_ESCAPE_UNRESERVED).
 - `move-part --places-of START`: brings the input of the next route to the places of the routed board it goes on from, judged against the copper of that board.
 - `placetour`: a candidate that takes a track between two parts off no longer loses the rest of the board.
 - `route`: on a large board the supply pins that vias cut off from their area are joined again one by one, each judged for itself; the search that may
