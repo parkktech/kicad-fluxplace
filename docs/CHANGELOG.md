@@ -16,6 +16,10 @@
   exact positions on a routed board.
 - The two lines of a pair are given up last: on a board without room for all nets they stay while single nets leave their lane, the repair takes them
   first and with its whole budget of steps, and a try may cost one single net for a line of a pair but not the other way round.
+- `stretch --jams ROUTED.autoroute.txt` puts the room of a growing board where the last route of this placement left connections open. Pin density alone
+  can send it to a part of the board that the router had no trouble with.
+- `stretch`, `via-room` and `move-part` keep the support distance of a part that has only a soft `near` rule, as `route-ready` asks it. Before, such a
+  part could leave its limit without a word.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,
   how to clear a place by hand on a cut-out piece, when an edit becomes a rule, what brought how much, and what is not proven yet.
 - The `pipeline` makes room for vias (`via-room`) between placement and fanout when pins have no place for one; `[via_room] auto = false` switches it off. The

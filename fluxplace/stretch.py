@@ -84,19 +84,30 @@ def _solve(c, s, grp, want, ax, keep, lead):
     return g[grp]
 
 
-def _shares(B, mid, line, dense, cell=2.0, wide=6.0, low=0.15):
+def jams(path):
+    """Where the last route left connections open: the `sealed ... at X,Y` lines of its `<board>.autoroute.txt` -> [(x, y)]."""
+    with open(path, errors="replace") as fh:
+        at = [(float(m[1]), float(m[2])) for m in re.finditer(r"^sealed .* at (-?[\d.]+),(-?[\d.]+) \S+$", fh.read(), re.M)]
+    if not at:
+        raise SystemExit(f"stretch: {path} names no open connection; give the .autoroute.txt beside a board that `route` left unfinished")
+    return at
+
+
+def _shares(B, mid, line, dense, stuck=None, cell=2.0, wide=6.0, low=0.15):
     """How much of the growth of its side each part goes along, 0 at the line that stays put, 1 at the edge -> (n, 2).
     The room goes where pins without a hole stand closer than `dense` per cm2: the ground across a part counts by what is above that, so
-    the gaps open there and hardly elsewhere.  `wide`: mm over which the density is smoothed, `low`: what the ground counts at least."""
+    the gaps open there and hardly elsewhere.  With `stuck`, the places the last route left open, their number counts instead of the pins.
+    `wide`: mm over which the density is smoothed, `low`: what the ground counts at least."""
     import numpy as np
     x0, y0, x1, y1 = B["bbox"]
     nx, ny = (max(2, int(math.ceil((b - a) / cell))) for a, b in ((x0, x1), (y0, y1)))
     pins = np.zeros((nx, ny))
-    for p in B["parts"].values():
-        for q in p["pads"]:
-            i, j = int((q["x"] - x0) // cell), int((q["y"] - y0) // cell)
-            if not q.get("drill") and 0 <= i < nx and 0 <= j < ny:
-                pins[i, j] += 1
+    if stuck:
+        dense, low = 0.0, 0.05
+    for x, y in stuck or [(q["x"], q["y"]) for p in B["parts"].values() for q in p["pads"] if not q.get("drill")]:
+        i, j = int((x - x0) // cell), int((y - y0) // cell)
+        if 0 <= i < nx and 0 <= j < ny:
+            pins[i, j] += 1
     k = np.exp(-0.5 * (np.arange(-3 * wide, 3 * wide + 1e-9, cell) / wide) ** 2)
     full = np.ones_like(pins)
     for ax in (0, 1):
@@ -122,7 +133,8 @@ def _owned(B, cons, spec):
     if not IT.enabled(cons):
         return []
     it = IT.items(B, cons)
-    out = IT.near_refs(it) | set(it["support"]["waive"])
+    # a `near` rule takes the place of the limit only when it is a hard one, as in the check before the route: a wish does not
+    out = IT.near_refs({"near": [n for n in it["near"] if n["hard"]]}) | set(it["support"]["waive"])
     return [(c["ic"], s) for c in CL.build(B, cons, spec)[0] for s in c["supports"] if s["ref"] not in out and (s["sure"] or s["how"] == "spread")]
 
 
@@ -155,7 +167,7 @@ def _broken(B, cons, spec, owned):
     return out
 
 
-def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
+def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=None):
     """Writes `out`; -> {"moves", "held", "grow", "rounds"}."""
     import numpy as np
     from . import boardwrite as BW, legality as LGL, planopts as PO, routediag as RD
@@ -194,7 +206,7 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print):
     rides[hold] = False
     share = np.ones((n, 2))                       # what is left of the wish after a broken rule
     dense = cfg.get("dense")
-    far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense)) if dense else None
+    far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense or 0), stuck) if dense or stuck else None
     owned = _owned(B, cons, spec)
     was = _broken(B, cons, spec, owned)
     log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before"
@@ -314,7 +326,8 @@ def cmd_stretch(a):
         raise SystemExit("--grow needs four numbers L,R,T,B (mm), at least one above 0")
     if os.path.abspath(a.out) == os.path.abspath(a.board):
         raise SystemExit("stretch never overwrites its input: give another --out")
-    r = run(a.board, cons, spec, grow, a.out, split=[None if v in ("", "-") else float(v) for v in a.split.split(",")] if a.split else None, keep=a.keep)
+    r = run(a.board, cons, spec, grow, a.out, split=[None if v in ("", "-") else float(v) for v in a.split.split(",")] if a.split else None, keep=a.keep,
+            stuck=jams(a.jams) if a.jams else None)
     r.pop("constraints")
     cfg = (cons or {}).get("stretch") or {}
     if a.constraints_out:
@@ -334,6 +347,7 @@ def add_parser(sub):
     p.add_argument("--grow", required=True, help="L,R,T,B mm")
     p.add_argument("--split", default=None, help="X,Y of the lines that stay put (default: by the share of each side)")
     p.add_argument("--keep", type=float, default=KEEP, help="gap between courtyards that is never closed further, mm (0.25)")
+    p.add_argument("--jams", default=None, help="the .autoroute.txt of the last route of this placement: the room goes where it left connections open")
     p.add_argument("--out", required=True)
     p.add_argument("--constraints-out", default=None, help="constraints with the new seats and regions")
     p.set_defaults(fn=cmd_stretch)

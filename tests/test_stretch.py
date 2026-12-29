@@ -45,6 +45,26 @@ def test_the_room_goes_where_the_pins_stand_closest(tmp_path):
     assert got[40] > 1.8 * got[0] > 1, got
 
 
+def test_the_room_goes_where_the_last_route_got_stuck(tmp_path):
+    """An even board whose last route left its connections open in one place: with `jams` the gaps open there, not by the pins and not all over."""
+    b = grid(tmp_path)
+    (tmp_path / "last.autoroute.txt").write_text("result conflicts 0 open 6\nsealed A33 A33 (no way on its layers) at 33.0,15.0 F.Cu\n"
+                                                 + "".join(f"sealed A{k} A{k} at {31 + k}.5,14.0 B.Cu\n" for k in range(5)) + "pair A B: 1 / 1 mm\n")
+    at = S.jams(str(tmp_path / "last.autoroute.txt"))
+    assert len(at) == 6 and at[0] == (33.0, 15.0)
+    got = {}
+    for name, stuck in (("even", None), ("jams", at)):
+        out = str(tmp_path / f"{name}.kicad_pcb")
+        S.run(b, {"stretch": {"split": [0.0, 0.0]}}, None, (0, 6, 0, 0), out, log=lambda *_: None, stuck=stuck)
+        B = RD.load(out)
+        assert B["bbox"][2] - B["bbox"][0] == pytest.approx(82) and not LGL.Legal(B, {}).issues()["overlap"]
+        got[name] = [n - o for o, n in zip(gaps(RD.load(b), 1), gaps(B, 1))]
+    assert sum(got["jams"][2:4]) > 1.8 * sum(got["even"][2:4]) and sum(got["jams"][2:4]) > 2.4, got
+    with pytest.raises(SystemExit, match="names no open connection"):
+        (tmp_path / "none.txt").write_text("result conflicts 0 open 0\n")
+        S.jams(str(tmp_path / "none.txt"))
+
+
 def test_a_part_that_keeps_its_place_is_never_run_over(tmp_path):
     b = grid(tmp_path)
     out = str(tmp_path / "o.kicad_pcb")
@@ -140,3 +160,14 @@ def test_a_capacitor_may_not_drift_past_the_limit_of_the_pin_it_serves(tmp_path)
     for p in B["parts"]["C1"]["pads"]:
         p["x"] -= 0.5
     assert ("support", "C1 - U1") in S._broken(B, cons, None, own)                  # 5.2 mm; 4.6 with the allowance
+
+
+def test_a_wished_near_rule_does_not_lift_the_limit_of_the_pin_a_part_serves(tmp_path):
+    """The check before the route lets only a hard `near` rule take the place of the limit. Here any did: a resistor with a wish went past
+    its limit while the board grew, and nothing was said before the last step."""
+    ic = PB.fp("U1", 30, 30, [PB.pad(str(i + 1), -3, (i - 3.5) * 0.5, n, 1.0, 0.25) for i, n in enumerate(["V3", "GND"] + [f"A{k}" for k in range(6)])])
+    cap = PB.fp("C1", 22.3, 28.25, [PB.pad("1", 0, 0, "V3", 0.5, 0.5), PB.pad("2", -1, 0, "GND", 0.5, 0.5)])
+    B = RD.load(PB.write(tmp_path, ic + cap))
+    for hard, held in ((False, ["C1"]), (True, [])):
+        cons = {"intent": {"enabled": True, "near": [{"name": "wish", "refs": ["C1"], "to": "U1", "max_mm": 12.0, "hard": hard}]}}
+        assert [s["ref"] for _ic, s in S._owned(B, cons, None)] == held

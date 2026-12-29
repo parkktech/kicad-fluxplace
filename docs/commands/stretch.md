@@ -1,7 +1,7 @@
 # `stretch` - grow the board by a little and share the new room out between the parts
 
 ```
-fluxplace stretch BOARD --grow L,R,T,B --constraints C --spec S --out O [--split X,Y] [--keep 0.25] [--constraints-out C2]
+fluxplace stretch BOARD --grow L,R,T,B --constraints C --spec S --out O [--split X,Y] [--jams ROUTED.autoroute.txt] [--keep 0.25] [--constraints-out C2]
 ```
 For a placement that is legal but too dense to route: there is no room for vias between the parts.  Growing an edge alone puts
 the new ground into a strip where nobody needs it.  Here every part goes along with the edge in proportion to its distance from
@@ -22,6 +22,8 @@ big_mm2 = 40.0                  # small parts behind a part of this courtyard go
 [stretch.follow]
 room-under-coil = "L1"          # the [[intent.region]] of this name goes with that part
 ```
+- `--jams FILE`: the room goes where the last route of this very placement left connections open (its `<board>.autoroute.txt`), before `dense`:
+  what stopped the router says more than how close the pins stand.  Route, stretch by its jams, route again.
 - Locked parts keep their place, unless they stand at a growing edge.
 - Parts whose courtyards overlap on one side move as one.  A recess in the outline goes with the plug that stands in it.
 - A gap between two courtyards is never closed below `--keep` mm, or below what it was.
