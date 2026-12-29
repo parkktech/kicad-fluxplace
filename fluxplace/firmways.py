@@ -365,8 +365,8 @@ def plan(sc, shut, most, reach=REACH_MM, threads=None):
     return rows, win, [w["g"] for w in ways], {win["names"][n] for n in cut}
 
 
-def apart(sc, shut, most, room, threads=None, reach=REACH_MM):
-    """Outlets that do not touch each other: the box of each, `room` mm round it, holds no other, and no net is cut by two of them.
+def apart(sc, shut, most, threads=None, reach=REACH_MM):
+    """Outlets that do not touch each other: the box of each, g["room"] mm round it, holds no other, and no net is cut by two of them.
     -> [{"g", "via", "box", "cut": [nets], "rows", "win"}], the ones that cut the fewest nets first.  A place named in g["not"] is not taken again."""
     ground, got, nets = Ground(sc), [], set()
     ways = []
@@ -379,7 +379,7 @@ def apart(sc, shut, most, room, threads=None, reach=REACH_MM):
             if len(cut) <= most:
                 ways.append((w["cost"], w["g"]["pins"], w, cut))
     for _, _, w, cut in sorted(ways, key=lambda q: q[:2]):
-        pts = w["pts"] + [w["via"]]
+        pts, room = w["pts"] + [w["via"]], w["g"]["room"]
         box = (min(p[0] for p in pts) - room, min(p[1] for p in pts) - room, max(p[0] for p in pts) + room, max(p[1] for p in pts) + room)
         if (cut | {w["word"]}) & nets or any(box[0] < o["box"][2] and o["box"][0] < box[2] and box[1] < o["box"][3] and o["box"][1] < box[3] for o in got):
             continue

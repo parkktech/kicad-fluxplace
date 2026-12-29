@@ -19,12 +19,12 @@ import tempfile
 
 from . import coplace as CP, firmways as FW, scoperoute as SR
 
-TILE_MM = 24.0
+TILE_MM = 12.0             # small: a tile asks for a few pins at a time and ends by itself, a large one ran into its time limit
 APART_MM = 1.2             # between two tiles
 CUTS = 4                   # passes of `cut`
 BENDS = 4                  # so many nets may pass where `bend` sets a via
 ROOM_MM = 2.0              # what `bend` may lay again: this far round the new stub and via
-TRIES = 3                  # places `bend` tries for one group
+TRIES = 4                  # of `bend` for one group: two places, each with ROOM_MM and with twice that
 BEND_SECS = 15
 SHIFT = ((0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5))          # where a round cuts, in tiles
 _JOB = {}                  # what the workers read: set before they are started
@@ -194,9 +194,10 @@ def bend(cur, sc, cons, spec, work, most, secs, seed, threads, log):
     write = lambda src, sols, name: (CP.apply(src, os.path.join(work, "all.sol"), os.path.join(work, name), _join(sols, os.path.join(work, "all.sol")), False), os.path.join(work, name))[1]      # noqa: E731
     while not sc.refuse:
         count, shut = groups(sc)
-        for g in shut:
-            g["not"] = tried.get(tuple(g["pins"]), [])
-        todo = FW.apart(sc, [g for g in shut if len(g["not"]) < TRIES], most, ROOM_MM, threads)
+        for g in shut:                                                     # a place that failed is asked once more with twice the room
+            was = tried.get(tuple(g["pins"]), [])
+            g.update(tries=len(was), room=ROOM_MM * (1 + len(was) % 2), **{"not": was[:len(was) // 2 * 2]})
+        todo = FW.apart(sc, [g for g in shut if g["tries"] < TRIES], most, threads)
         if not todo:
             break
         k += 1
@@ -344,7 +345,7 @@ def add_parser(sub):
     p.add_argument("--spec", default=None)
     p.add_argument("--out", required=True)
     p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--tile", type=float, default=TILE_MM, help="side of a tile, mm (24)")
+    p.add_argument("--tile", type=float, default=TILE_MM, help="side of a tile, mm (12)")
     p.add_argument("--steps", type=int, default=200, help="part moves tried per tile; 0 = no part moves (200)")
     p.add_argument("--secs", type=float, default=60, help="time limit per tile (60)")
     p.add_argument("--threads", type=int, default=None)
