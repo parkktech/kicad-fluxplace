@@ -1995,10 +1995,20 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
         req = sum(v["req"] for v in per.values())
         ok = sum(v["ok"] for v in per.values())
         blocked = [p for v in per.values() for p in v["blocked"]]
+        unproven = []
+        if blocked and P.fixed.all():            # nothing can make room: a pin fails only when it is shut in, one with a way out is the router's
+            from . import wayout as WO
+            pads_ = [p for p in blocked if p.get("need")]            # an exposed pad without room for its vias is no estimate
+            unproven, _shut = WO.split(out_path, pads_, getattr(args, "constraints", None), log=lambda t: print(f"  [{tag}] {t}", flush=True))
+            free_ = {(p["ref"], str(p["pin"])) for p in unproven}
+            blocked = [p for p in blocked if not p.get("need") or (p["ref"], str(p["pin"])) not in free_]
         print(f"  [{tag}] round {rd}: fan-out {ok}/{req}, blocked {len(blocked)}: " + ", ".join(f"{p['ref']}.{p['pin']}" for p in blocked[:8]), flush=True)
+        if unproven:
+            print(f"  [{tag}] FANOUT_NOT_PROVEN no part is left to move: {len(unproven)} pin(s) without a planned escape have a free way out, "
+                  f"the router decides: {WO.names(unproven)}", flush=True)
         res["rounds"].append({"round": rd, "escaped": ok, "required": req, "blocked": [f"{p['ref']}.{p['pin']}" for p in blocked],
-                              "why": [f"{p['ref']}.{p['pin']} {p['net']} {p.get('blocker')}" for p in blocked[:8]]})
-        if not blocked or rd == args.rounds:
+                              "unproven": [f"{p['ref']}.{p['pin']}" for p in unproven], "why": [f"{p['ref']}.{p['pin']} {p['net']} {p.get('blocker')}" for p in blocked[:8]]})
+        if not blocked or rd == args.rounds or P.fixed.all():
             break
         # halo the modules that own a blocked pin, the module whose pad or escape blocks it, and the movable modules within
         # 3 mm of the pin; each of those that can move is re-seated at the nearest legal pose outside the halo
@@ -2029,6 +2039,7 @@ def _one(board, cons, spec, grow, args, text_in, workdir, tag, start, log=print)
         anneal(P, iters=max(500, args.iters // 3), seed=args.seed + rd + 1, t0=1.0)
     res["escaped"], res["required"] = ok, req
     res["blocked"] = [p for v in per.values() for p in v["blocked"]]
+    res["unproven"] = [f"{p['ref']}.{p['pin']}" for p in unproven]
     res["fanout_ok"] = not blocked
     res["board"] = out_path
     iss = LGL.Legal(Bn, cons, MD.fixed_set(Bn, cons)).issues()
@@ -2248,7 +2259,7 @@ def cmd_floorplan(a):
         g_ = [x + y for x, y in zip(asked, cur)]
         res["grow"] = g_
         print(f"floorplan grow L{g_[0]:g} R{g_[1]:g} T{g_[2]:g} B{g_[3]:g}: {'FANOUT_OK' if passes(res) else 'FAIL'} - "
-              f"fan-out {res['escaped']}/{res['required']}, {res['moved_modules']}/{res['movable']} modules moved, "
+              f"fan-out {res['escaped']}/{res['required']}{', not proven ' + str(len(res['unproven'])) if res.get('unproven') else ''}, {res['moved_modules']}/{res['movable']} modules moved, "
               f"cross {res['source']['cross']} -> {res['annealed']['cross']}, wl {res['source']['wl']:.0f} -> {res['annealed']['wl']:.0f}, "
               f"{res['secs']} s; {res['why_not']}")
         LV.candidate("floorplan", tag, Bn, {"modules": P.mods, "of": P.of} if P is not None else None, _live_key(res), _live_crit(res), cons, ex, board=res["board"],
@@ -2309,7 +2320,8 @@ def cmd_floorplan(a):
         Bn = RD.load(out)
     rp = os.path.splitext(out)[0] + ".floorplan.json"
     json.dump({"history": [{k: v for k, v in h.items() if k != "blocked"} for h in history], "final": best["tag"], "placed_first": main_parts, "partial": AN.partial(cons)}, open(rp, "w"), indent=1, default=str)
-    print(f"floorplan: {'PASS' if passes(best) else 'FAIL'} at grow {best['grow']}; wrote {out}; report {rp}; total {time.time() - t0:.0f} s")
+    np_ = f" ({len(best['unproven'])} fan-out pin(s) not proven, the router decides)" if best.get("unproven") else ""
+    print(f"floorplan: {'PASS' if passes(best) else 'FAIL'}{np_} at grow {best['grow']}; wrote {out}; report {rp}; total {time.time() - t0:.0f} s")
     print(f"  metrics: RF_EXT {best['metrics'].get('RF_EXT')} mm; pair spans {span_summary(best['metrics']['pair_spans'])}")
     try:
         a0, a1 = plan_summary(a.board, cons, spec), plan_summary(out, cons, spec)
@@ -2406,7 +2418,7 @@ def cmd_floorplan(a):
               f"{len(qm['twisted_pairs'])} pair(s) with crossing legs; picture {os.path.splitext(out)[0]}.placement.svg", flush=True)
     except Exception as e:                                     # noqa: BLE001 - a report never loses a board
         print(f"floorplan: quality report unavailable ({type(e).__name__}: {str(e)[:80]})", flush=True)
-    brc = BO.gate_file(out, cons, spec, rp)
+    brc = BO.gate_file(out, cons, spec, rp, held=not best["movable"], cons_path=a.constraints)
     irc = IT.gate(out, cons, spec) if IT.section(cons) or IT.items(Bn, cons)["edge"] else 0     # --- INTENT gate
     refused = not passes(best) or bool(irc or brc) or ill or not nw_ok
     hon = RDY.stage_honoured("floorplan", spec, cons, rows_in, out, RD.load(out), failed=refused, ds_dir=ds_dir)

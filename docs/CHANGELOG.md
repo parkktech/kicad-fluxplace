@@ -65,6 +65,7 @@
   asked on every layer before, and where that had no room the track stayed thin. New log line `track widths by layer, as the current needs them: ...`.
 - Router: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper, and a weight that is not used is named in a `CHECK:` line with its reason.
   The layers there may have the names the board shows, as in `[preroute]`.
+- `floorplan` on a board that holds every part: a pin the fan-out check or the breakout gate plans no escape for, but that has a free way out, is "not proven, the router decides" (named, counted, exit 0); a pin that is shut in still fails. A through-hole signal pin counts as reached by its barrel and gets no fan-out copper (docs/commands/floorplan.md, docs/commands/fanout.md).
 
 ## 0.37.1 - 2026-12-28
 

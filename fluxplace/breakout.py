@@ -444,24 +444,34 @@ def gate(B, cons=None, spec=None, res=None):
     and reservation. -> (ok, result, lines)."""
     res = res or solve(B, cons, spec)
     lines = []
-    npins = len(res["pins"]) + len(res["failed"]) + len(res["waived"])
-    lines.append(f"breakout: {'PASS' if not res['failed'] else 'FAIL'} - {len(res['pins'])}/{npins} pins of {len(res['dense'])} dense parts have an escape on the whole board"
-                 + (f", {len(res['waived'])} waived" if res["waived"] else ""))
+    open_ = res.get("unproven") or []
+    npins = len(res["pins"]) + len(res["failed"]) + len(res["waived"]) + len(open_)
+    lines.append(f"breakout: {'FAIL' if res['failed'] else 'NOT PROVEN' if open_ else 'PASS'} - {len(res['pins'])}/{npins} pins of {len(res['dense'])} dense parts have an escape on the whole board"
+                 + (f", {len(res['waived'])} waived" if res["waived"] else "")
+                 + (f"; no part is left to move: {len(open_)} pin(s) no template fits have a free way out, the router decides" if open_ else ""))
     for f in res["waived"]:
         lines.append(f"BREAKOUT_PIN_WAIVED {f['ref']}.{f['pin']} {f['net']} ({f['blocker']}, {f['gap']} mm) - WAIVED by [breakout] waive")
+    for f in open_:
+        lines.append(f"BREAKOUT_PIN_NOT_PROVEN {f['msg']}")
     for f in res["failed"]:
         lines.append(f"BREAKOUT_PIN_BLOCKED {f['msg']}")
     return not res["failed"], res, lines
 
 
-def gate_file(path, cons, spec, report=None, log=print):
+def gate_file(path, cons, spec, report=None, log=print, held=False, cons_path=None):
     """gate on the board at `path`; prints the lines, records the result in the JSON report; -> 1 on FAIL else 0.  Not waived by
-    --allow-incomplete or [floorplan] waive_fail: only a named pin in [breakout] waive is (reported loudly)."""
+    --allow-incomplete or [floorplan] waive_fail: only a named pin in [breakout] waive is (reported loudly).
+    `held`: the board has no part left to move, so a pin no template fits fails only when it is shut in (wayout.py); one with a free
+    way out is `unproven`: named, counted, and left to the router."""
     from . import routediag as RD
     if not conf(cons)["enabled"]:
         return 0
     B = RD.load(path)
-    ok, res, lines = gate(B, cons, spec)
+    res = solve(B, cons, spec)
+    if held:
+        from . import wayout as WO
+        res["unproven"], res["failed"] = WO.split(path, res["failed"], cons_path, params(cons, B)["track"], log=log)
+    ok, res, lines = gate(B, cons, spec, res)
     for l in lines:
         log(l)
     if report:
@@ -471,7 +481,7 @@ def gate_file(path, cons, spec, report=None, log=print):
         except (OSError, ValueError):
             d = {}
         d["breakout"] = {"ok": ok, "dense": res["dense"], "pins": len(res["pins"]), "failed": res["failed"], "waived": res["waived"],
-                         "templates": {r: t["sides"] for r, t in res["templates"].items()}}
+                         "unproven": res.get("unproven") or [], "templates": {r: t["sides"] for r, t in res["templates"].items()}}
         json.dump(d, open(report, "w"), indent=1, default=str)
     return 0 if ok else 1
 
