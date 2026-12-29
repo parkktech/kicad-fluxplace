@@ -162,4 +162,7 @@ the pins of dense parts down, layer by layer. No fab's numbers are built in. Wit
 
 **Deal breakers.** A review ends with every FAIL in one of three groups (`fluxplace/dealbreaker.py`): THE MAKER CANNOT BUILD IT, IT WILL
 NOT WORK AS DRAWN, and NOT SHOWN YET (a part, a paper or a setting without an answer). It names the makers whose limits were used, or
-says that none is named. Matters of degree are not deal breakers; they stand in "Worth a second look".
+says that none is named.
+
+**Worth a second look.** A matter of degree (skew, a stub, an impedance, one layer change too many) is a WARN between its target and its hard limit and
+a FAIL past the limit; no option changes that. The section says for both where it is, by how much, what to watch for on the bench and what to try.

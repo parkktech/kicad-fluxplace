@@ -2555,8 +2555,8 @@ def run(facts, spec=None, cons=None, partdata=None, idx=None, waivers=(),
     order = {FAIL: 0, WARN: 1, INFO: 2}
     out = _escaped(out, facts) if ((cons or {}).get("review") or {}).get("open_gate", True) else out
     out = [f for f in out if not _waived(f, waivers)]
-    from . import secondlook as SL               # what is a matter of degree is said, with what to watch for, and holds nothing back
-    out = SL.grade(out, cons)
+    from . import secondlook as SL               # what is a matter of degree is said, with what to watch for; past its hard limit it stays a FAIL
+    out = SL.grade(out)
     out = ai_waive(out, facts, cons, ds_dir)
     from . import fpcheck as FC
     out += FC.refused_waivers(waivers)

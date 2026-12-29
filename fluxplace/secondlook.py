@@ -1,13 +1,12 @@
-"""What works but is not ideal: graded, said, and never a reason to hold a board back.
+"""What is a matter of degree: graded, said with what to watch for, and a stop only past a hard limit.
 
 A finding of review that is a matter of degree (a pair a little uneven, an impedance off, one layer change too many) gets a grade:
     borderline   past the target, inside what the interface takes
-    outside      past what the interface takes: the board may still run, and the person has to know before they order
-Both are WARN.  What is no matter of degree stays FAIL and stops the board: opens, shorts, what the fab cannot make, a wrong part,
-copper too narrow for its current (it burns), a figure nobody could measure.
+    outside      past the hard limit of the interface or the project: it stays FAIL and stops the board, as opens, shorts and the like do
+The level is the one the check gave: past its hard limit FAIL, between target and limit WARN.  Nothing switches that off.
 
 The section "Worth a second look" of review and of the delivery says for each group where it is, by how much, what to look for when
-the board runs, and what an engineer could try.  `[review] strict_quality = true` keeps the old way: outside = FAIL.
+the board runs, and what an engineer could try.
 """
 import re
 
@@ -46,14 +45,12 @@ def _kind(msg):
     return k if k in SEE else ""
 
 
-def grade(findings, cons=None):
-    """The findings with `second` = borderline / outside on every matter of degree; a FAIL among them becomes a WARN."""
-    if ((cons or {}).get("review") or {}).get("strict_quality"):
-        return findings
+def grade(findings):
+    """The findings with `second` = borderline (WARN) / outside (FAIL) on every matter of degree; no level changes."""
     out = []
     for f in findings:
         if f["code"] in TRY and f["level"] in ("FAIL", "WARN"):
-            f = dict(f, second=OUTSIDE if f["level"] == "FAIL" else BORDERLINE, level="WARN")
+            f = dict(f, second=OUTSIDE if f["level"] == "FAIL" else BORDERLINE)
         out.append(f)
     return out
 
@@ -67,9 +64,9 @@ def section(findings, most=6):
     if not groups:
         return []
     bad = sum(len(v) for k, v in groups.items() if not k[0])
-    out = ["WORTH A SECOND LOOK - the board can be built; these lines are not ideal"]
+    out = ["WORTH A SECOND LOOK - " + ("lines past their limit (OUTSIDE) stop the board; the others are not ideal" if bad else "the board can be built; these lines are not ideal")]
     if bad:
-        out.insert(0, f"NOTICE: {bad} place(s) are outside what their interface is specified for. Read the section below before ordering.")
+        out.insert(0, f"NOTICE: {bad} place(s) are outside what their interface is specified for: FAIL. Read the section below.")
     for (fine, code, kind), fs in sorted(groups.items()):
         out.append(f"  {'borderline' if fine else 'OUTSIDE   '}  {code} x{len(fs)}")
         for f in fs[:most]:

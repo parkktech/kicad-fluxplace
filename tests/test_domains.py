@@ -65,8 +65,7 @@ def test_high_current_rail_width(tmp_path):
 
 
 def test_high_speed_pair_skew(tmp_path):
-    cons = {**STACK, "pairs": {"LINK": {"nets": ["LINK_P", "LINK_N"], "impedance_diff": 100, "skew_mm": 0.5}},
-            "review": {"strict_quality": True}}            # a matter of degree: without this it is a WARN with a notice (test_secondlook)
+    cons = {**STACK, "pairs": {"LINK": {"nets": ["LINK_P", "LINK_N"], "impedance_diff": 100, "skew_mm": 0.5}}}
     nets = {"LINK_P": [("R1", "1"), ("R3", "1")], "LINK_N": [("R2", "1"), ("R4", "1")], "GND": [("R1", "2"), ("R2", "2"), ("R3", "2"), ("R4", "2")]}
     pos = {"R1": (10, 12, 180), "R2": (10, 14, 180), "R3": (40, 12, 0), "R4": (40, 14, 0)}
     res = {}

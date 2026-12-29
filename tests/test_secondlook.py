@@ -1,4 +1,4 @@
-"""Not ideal is said and passes; broken stops."""
+"""Past the target is said and passes; past the hard limit stops."""
 import os
 import sys
 
@@ -13,16 +13,21 @@ def found():
             R._f("FAIL", "PAIR_UNMEASURED", "ETH_P0_P/ETH_P0_N: not measured")]
 
 
-def test_a_matter_of_degree_passes_with_a_notice_and_the_rest_still_stops():
+def test_past_the_hard_limit_stops_the_board_and_short_of_it_is_worth_a_second_look():
     got = SL.grade(found())
-    assert [f["code"] for f in got if f["level"] == "FAIL"] == ["OPEN", "POWER_WIDTH", "PAIR_UNMEASURED"]
+    assert [f["code"] for f in got if f["level"] == "FAIL"] == ["PAIR_SKEW", "OPEN", "POWER_WIDTH", "PAIR_UNMEASURED"]
+    assert [(f["code"], f["second"]) for f in got if f.get("second")] == [("PAIR_SKEW", SL.OUTSIDE), ("PAIR_VIA_MISMATCH", SL.BORDERLINE)]
     text = "\n".join(SL.section(got))
-    assert text.startswith("NOTICE: 1 place") and "2.1 times the limit" in text
+    assert text.startswith("NOTICE: 1 place") and "2.1 times the limit" in text and "can be built" not in text
     assert "lspci" in text and "meander" in text and "USB 2 speed" in text and "GND" not in text
+    for code in ("PAIR_STUB", "PAIR_IMPEDANCE_OFF"):
+        both = SL.grade([R._f(level, code, "PCIE_TX_P/PCIE_TX_N: x") for level in ("FAIL", "WARN")])
+        assert [(f["level"], f["second"]) for f in both] == [("FAIL", SL.OUTSIDE), ("WARN", SL.BORDERLINE)]
 
 
-def test_a_project_can_keep_the_strict_way_and_a_clean_board_has_no_section():
-    assert SL.grade(found(), {"review": {"strict_quality": True}}) == found() and SL.section(found()) == []
+def test_a_board_with_nothing_past_its_limit_can_be_built_and_a_clean_one_has_no_section():
+    text = SL.section(SL.grade(found()[1:2]))
+    assert "can be built" in text[0] and SL.section(found()) == []
 
 
 def test_every_symptom_belongs_to_a_kind_the_net_names_give():
