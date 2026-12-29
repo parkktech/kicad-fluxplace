@@ -21,7 +21,7 @@ struct Open { net: usize, sole: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 struct Trace { net: usize, w: f32, pts: Vec<(usize, P2)> }
 /// What a net carries from where to where, as the constraints say it: groups of pads, each `REF` or `REF.PAD`
 struct Ends { net: usize, amps: f32, from: String, to: String }
-struct Input { /** `INPAD [w]`: how far the hole of a via in a pad of its own net stays inside the edge of the pad; less than 0: it may cross it */ in_pad: Option<f32>, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace>, ends: Vec<Ends> }
+struct Input { /** `INPAD [w]`: how far the hole of a via in a pad of its own net stays inside the edge of the pad; less than 0: it may cross it */ in_pad: Option<f32>, mtol: Vec<f32>, mvia: f32, mz: Vec<(f32, f32)>, matched: Vec<Vec<usize>>, grid: f32, vd: f32, vh: f32, hc: f32, hh: f32, edge: f32, gap: f32, rise: f32, plate: f32, spokes: usize, layers: Vec<Layer>, loops: Vec<Vec<P2>>, nets: Vec<Net>, pads: Vec<Pad>, areas: Vec<Area>, opens: Vec<Open>, bars: Vec<([f32; 4], Vec<P2>)>, traces: Vec<Trace>, ends: Vec<Ends>, /** `MORE net layer`: (net, layer), a further plane layer that gets an area of the net */ more: Vec<(usize, usize)> }
 
 impl Input {
     /// the gap an area keeps from copper of this net on a layer inside the board: the gap of the planes or the net's own clearance
@@ -58,16 +58,18 @@ fn seg_poly(poly: &[P2], a: P2, b: P2) -> f32 { if inside(poly, a) || inside(pol
 
 /// An input the engine cannot work on ends the run with a sentence and exit code 2, never with a crash.
 fn refuse(why: &str) -> ! { eprintln!("autoroute: {why}"); std::process::exit(2) }
+/// Something the user stated that cannot be done: the sentence reaches them as the result of the run.
+fn stated(why: &str) -> ! { println!("refused: {why}"); std::process::exit(2) }
 
 /// A whole number of the input, or the sentence that it is none.
 fn whole<T: std::str::FromStr>(s: &str) -> T { s.parse().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a whole number"))) }
 /// The fewest words a row of this kind has: a shorter one is a broken input.
-fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "ENDS" => 5, "LAYER" | "OPEN" => 4, "LOOP" | "NOHOLE" => 2, _ => 0 } }
+fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "ENDS" => 5, "LAYER" | "OPEN" => 4, "MORE" => 3, "LOOP" | "NOHOLE" => 2, _ => 0 } }
 
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
-    let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![], ends: vec![] };
+    let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![], ends: vec![], more: vec![] };
     let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
     let poly = |w: &[&str]| -> Vec<P2> {
         let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
@@ -85,6 +87,7 @@ fn load(path: &str) -> Input {
         // the narrowest a custom rule lets this net be: no neck and no step down goes below it
         "LEAST" => { if let Some(&n) = id.get(w[1]) { q.nets[n].least = f(w[2]) } }
         // ENDS net amps from to: a stated current path of the net; from and to are lists `REF[.PAD],...`
+        "MORE" => { if let Some(&n) = id.get(w[1]) { q.more.push((n, q.layers.iter().position(|l| l.name == w[2]).unwrap_or_else(|| stated(&format!("[power] area_layers of {}: the board has no copper layer {}", w[1], w[2]))))) } }
         "ENDS" => { if let Some(&n) = id.get(w[1]) { q.ends.push(Ends { net: n, amps: f(w[2]), from: w[3].into(), to: w[4].into() }) } }
         "MATCH" => { let v = |k: &str| w.iter().find_map(|a| a.strip_prefix(k).and_then(|v| v.parse::<f32>().ok())); q.mtol.push(v("tol=").unwrap_or(0.)); if let Some(h) = v("via=") { q.mvia = h } if let Some(z) = w.iter().find_map(|a| a.strip_prefix("zs=")) { q.mz = z.split(',').filter_map(|r| { let mut k = r.split(':').filter_map(|x| x.parse::<f32>().ok()); Some((k.next()?, k.next()?)) }).collect() } q.matched.push(w[1..].iter().filter_map(|n| id.get(*n).copied()).collect()) }
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
@@ -2239,6 +2242,12 @@ fn main() {
     let ground = (0..nn).filter(|&i| q.nets[i].kind == b'G').max_by_key(|&i| q.nets[i].pads.len());
     let role: Vec<u8> = q.nets.iter().enumerate().map(|(i, n)| match n.kind { b'E' => b'E', b'G' if !pl.is_empty() => if Some(i) == ground { b'0' } else { b'G' }, b'P' if n.amps >= 0.3 && pl.len() > 1 => b'P', b'P' if n.amps == 0. => b'O', b'F' => b'F', _ => b'S' }).collect();
     let wide_board = q.pads.len() >= WIDE;
+    // a further layer of a net is a plane that no other group of areas uses, and the net has an area already
+    let free: Vec<&str> = (1..pl.len()).filter(|&j| !supplies_on(&pl, j)).map(|j| q.layers[pl[j]].name.as_str()).collect();
+    for &(i, l) in &q.more {
+        if !matches!(role[i], b'G' | b'P') { stated(&format!("[power] area_layers of {}: the net has no area of its own that a further layer could widen (pour = true)", q.nets[i].name)) }
+        if !free.contains(&q.layers[l].name.as_str()) { stated(&format!("[power] area_layers of {}: {} is not a free plane layer (not a plane, or the areas of the supplies or the grounds lie there); free: {}", q.nets[i].name, q.layers[l].name, if free.is_empty() { "none".into() } else { free.join(", ") })) }
+    }
     // per layer: an inner layer or thin copper needs a wider track, and that is no reason to lay it as wide everywhere
     let need_on = |i: usize, l: usize| -> f32 { let n = &q.nets[i]; let w = track_need(&q, sl[l], n.amps).max(n.w); let w = if role[i] == b'O' { w.max(0.5) } else { w }; if wide_board { w.min(BROAD.max(n.w)) } else { w } };
     let need = |i: usize| -> f32 { (0..sl.len()).map(|l| need_on(i, l)).fold(0., f32::max) };
@@ -2728,6 +2737,8 @@ fn plan(q: &Input, e: &Eng, role: &[u8], pl: &[usize], threads: usize, until: In
     let of = |r: u8| (0..nn).filter(|&i| role[i] == r).collect::<Vec<_>>();
     let mut groups = vec![(vec![pl[0]], of(b'G'))];
     if !inp.is_empty() { groups.push((inp, of(b'P'))) }
+    // [power] area_layers: a layer of its own beside the one the role gives; the nets that share it lie side by side
+    for &l in pl { let ids: Vec<usize> = (0..nn).filter(|&i| q.more.contains(&(i, l))).collect(); if !ids.is_empty() { groups.push((vec![l], ids)) } }
     let mut regions: Vec<(usize, Vec<u16>)> = pl.iter().map(|&l| (l, vec![])).collect();
     let mut spine: Vec<(usize, P2, f32)> = vec![];
     let (mut change, mut grid, mut heavy) = (vec![], None, vec![]);

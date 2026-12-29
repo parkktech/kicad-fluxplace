@@ -28,6 +28,7 @@
   can send it to a part of the board that the router had no trouble with.
 - `stretch`, `via-room` and `move-part` keep the support distance of a part that has only a soft `near` rule, as `route-ready` asks it. Before, such a
   part could leave its limit without a word.
+- `[power."NET"] area_layers`: a supply or ground that is too narrow on its own plane layer gets a further area on a free plane layer.
 - `[flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}`: a board that got more layers can go on from the routing it had with fewer; the table gives
   the layers of the earlier board the names they have now.
 - `route --out`: a large board (over 20,000 tracks and vias) with more than 100 connections open is handed over at once, its areas not filled and

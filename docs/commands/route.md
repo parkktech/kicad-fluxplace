@@ -283,6 +283,12 @@ a check that falls over has not checked, which is `NOT_CHECKED` and never a pass
 placer is run with another seed (`[flow.fastplace]`); exit 1 with what is left when that does not cure it. Pieces and stand-ins: head of
 `fluxplace/looppieces.py`; the loop itself and the interfaces a new piece has to meet: head of `fluxplace/loop.py`.
 
+**A further layer for one supply.** `[power."NET"] area_layers = ["In6.Cu"]` lays an area of the net on a plane layer beside the one its role
+gives, for a supply or ground that stays too narrow. The layer is a plane that holds no supply area and is not the ground's first plane; nets that
+name the same layer share it side by side. Anything else is refused with the free layers named. The layers are joined where the net has vias or
+plated holes (its pads); no vias are added along the way. The ground on that layer is cut where the area lies: check the signals that use it as
+their return path.
+
 ### A board that is routed already
 
 `fluxplace route --board ROUTED.kicad_pcb --constraints C --out O.kicad_pcb` on a board with tracks routes it anew and compares. Its unlocked

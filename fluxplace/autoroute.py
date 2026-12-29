@@ -489,6 +489,8 @@ def export(board, txt, cons, traces=None):
         if skew:
             lines.append(f"MATCH tol={skew:.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     lines += _ends(cons, word, rails)
+    lines += [f"MORE {word[n]} {la}" for n, q in sorted((cons.get("power") or {}).items()) if n in word and isinstance(q, dict)
+              for la in q.get("area_layers") or []]
     big_min, first = 2 * vd, len(lines)
     inpad = (((cons or {}).get("flow") or {}).get("autoroute") or {}).get("via_in_pad") or []
     if inpad and not DB.filled(cons):

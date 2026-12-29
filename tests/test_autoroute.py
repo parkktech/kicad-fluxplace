@@ -872,6 +872,35 @@ def test_a_supply_gets_the_vias_its_current_needs_and_its_width_is_measured(tmp_
 
 
 @needs_rust
+def test_a_further_plane_layer_widens_a_supply_and_an_unfit_layer_is_refused(tmp_path):
+    """A board necked to 8 mm between source and load: the areas on the two supply planes are too narrow for 15 A, the fourth
+    plane carries only ground.  `MORE VP In6.Cu` ([power.VP] area_layers) lays a further area there; the vias at the pads join it."""
+    neck = "12 0 0 18 0 18 6 40 6 40 0 58 0 58 22 40 22 40 14 18 14 18 22 0 22"
+    board = re.sub(r"LOOP .*", "LOOP " + neck, heavy((58, 22), {"VP": 15}, [("Q1", 9, 9, 8, 8, "VP"), ("Q2", 49, 9, 8, 8, "VP")]))
+    r, w, _ = engine(tmp_path, board)
+    need, got, _, _ = w["VP"]
+    assert r["width_short"] == 1 and got < need
+    r, w, _ = engine(tmp_path, board + "MORE VP In6.Cu\n")
+    assert r["width_short"] == 0 and w["VP"][1] >= need - 0.05 and r["conflicts"] == r["rule_errors"] == 0
+    assert any(ln.startswith("ZONE VP In6.Cu ") for ln in open(tmp_path / "h.sol"))
+    for row, why in (("MORE VP In3.Cu", "not a free plane layer"),           # the supplies' own
+                     ("MORE VP In2.Cu", "not a free plane layer"),           # a signal layer
+                     ("MORE VP In9.Cu", "no copper layer"),
+                     ("MORE VP In1.Cu", "not a free plane layer")):           # the ground's
+        with pytest.raises(RuntimeError, match=why):
+            engine(tmp_path, board + row + "\n")
+
+
+def test_the_further_layers_of_a_supply_reach_the_engine(tmp_path):
+    c = cons(("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    c["power"]["VA"]["area_layers"] = ["In6.Cu"]
+    board = supplies(tmp_path, nx=2, ny=1)
+    _, rows = lines(board, tmp_path, c, "MORE")
+    assert [r[2] for r in rows] == ["In6.Cu"] and len(rows[0]) == 3
+    assert not lines(board, tmp_path, cons(("In1.Cu", "In3.Cu")), "MORE")[1]
+
+
+@needs_rust
 def test_thinner_plating_asks_for_more_vias(tmp_path):
     thin = engine(tmp_path, heavy((40, 20), {"VP": 4}, TWO, plating=0.01))[2]["VP"]
     assert thin >= 2 * math.ceil(4 / PW.via_current_a(0.2, 10, 10)) > 2 * math.ceil(4 / PW.via_current_a(0.2, 20, 10))
