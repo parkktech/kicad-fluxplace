@@ -2706,7 +2706,7 @@ def cmd_anchor_check(a):
     res = AN.evaluate(B, cons, spec)
     tol = float((cons.get("preroute") or {}).get("anchor_tolerance_pct", 15.0))
     print(AN.format_text(res, tol))
-    bad = [r for r in res if r["worse_pct"] > tol and r["best"]["delta"] % 360 != 0]
+    bad = [r for r in res if r["worse_pct"] > tol and r["best"]["delta"] % 360 != 0 and not r["held"]]
     print(f"anchor-check: {len(res)} anchor(s), {len(bad)} ANCHOR_MISORIENTED (> {tol:g}% worse than best)")
     env = EN.findings(B, cons)                       # connector envelopes as placed; [] when [enclosure] declares none
     for x in env:

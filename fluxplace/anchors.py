@@ -26,6 +26,7 @@ the courtyard leaves the board outline or lands on another anchor. Side flips
 are not evaluated (the text writer cannot mirror a footprint).
 ANCHOR_MISORIENTED when the current orientation scores more than
 `[preroute] anchor_tolerance_pct` (15) above the best feasible option.
+An orientation somebody set (`held_angle`) is an instruction: scored and shown, never reported and never turned.
 """
 import math
 import re
@@ -37,6 +38,15 @@ from . import netclass as NC
 _CONN = re.compile(r"^(J|P|CN|X)\d")
 _MECH = re.compile(r"^(MH|MK|H|TP|FID)\d")
 ROTATIONS = (0.0, 90.0, 180.0, 270.0)
+
+
+def held_angle(B, cons=None):
+    """Parts whose orientation is given, not chosen: locked in the board, `[placement] fixed`, or a `[lock.at]` row with an angle.
+    A row without an angle holds the position only, so the rotation is still judged."""
+    cons = cons or {}
+    at = (cons.get("lock") or {}).get("at") or {}
+    return ({r for r, p in B["parts"].items() if p.get("locked")} | set((cons.get("placement") or {}).get("fixed") or [])
+            | {r for r, v in at.items() if any(not isinstance(a, str) for a in v[2:])})
 
 
 def detect(B, cons=None):
@@ -184,6 +194,7 @@ def evaluate(B, cons=None, spec=None, cls=None):
     pads = NC.net_pads(B)
     anchors = detect(B, cons)
     anchor_refs = {r for a in anchors for r in a["refs"]}
+    given = held_angle(B, cons)
     pair_nets = {n for n, i in cls.items() if i["class"] == "pair"}
     x0, y0, x1, y1 = B["bbox"]
     out = []
@@ -227,7 +238,7 @@ def evaluate(B, cons=None, spec=None, cls=None):
                 best = only
         worse = 100.0 * (cur["cost"] - best["cost"]) / best["cost"] if best["cost"] > 0 else 0.0
         out.append({"name": a["name"], "refs": a["refs"], "centre": _centre(B, a), "options": opts,
-                    "forced": forced,
+                    "forced": forced, "held": bool(mine & given),      # one held part holds its whole group
                     "current": cur, "best": best, "worse_pct": worse})
     return out
 
@@ -250,10 +261,9 @@ def findings(B, cons=None, spec=None, cls=None):
     from .preroute import _f, FAIL
     tol = float(((cons or {}).get("preroute") or {}).get("anchor_tolerance_pct", 15.0))
     out = []
-    pinned = set(((cons or {}).get("placement") or {}).get("fixed", []))
     for r in evaluate(B, cons, spec, cls):
-        if set(r["refs"]) <= pinned:
-            continue                      # declared fixed: not the placer's to turn
+        if r["held"]:
+            continue                      # not the placer's to turn
         if r["worse_pct"] > tol and r["best"]["delta"] % 360 != 0:
             b, c = r["best"], r["current"]
             out.append(_f(FAIL, "ANCHOR_MISORIENTED",
@@ -268,8 +278,8 @@ def findings(B, cons=None, spec=None, cls=None):
 def moves_for_best(B, results=None, cons=None, spec=None, tol=15.0, limit=20, skip=(), notes=None):
     """{ref: (x, y, angle)}: rotate misoriented anchors one at a time, the most
     improved first, re-scoring after each so two anchors that could each fix the
-    same crossing are not both turned. Anchors whose refs are all in `skip` are
-    never turned. Each anchor turns AT MOST ONCE (rotations are deltas from the
+    same crossing are not both turned. Anchors whose refs are all in `skip`
+    and anchors with a given orientation (`held_angle`) are never turned. Each anchor turns AT MOST ONCE (rotations are deltas from the
     orientation it had on entry; re-scoring a turned anchor would turn it again).
     An anchor whose `rotations` lists exactly one non-zero rotation is an explicit
     instruction: applied when feasible whatever `tol` says. `notes` (list) receives
@@ -278,13 +288,13 @@ def moves_for_best(B, results=None, cons=None, spec=None, tol=15.0, limit=20, sk
     for _ in range(limit):
         res = results if results is not None else evaluate(B, cons, spec)
         results = None
-        bad = [r for r in res if r["name"] not in done and not set(r["refs"]) <= set(skip)
+        bad = [r for r in res if r["name"] not in done and not r["held"] and not set(r["refs"]) <= set(skip)
                and r["best"]["delta"] % 360 != 0 and r["best"]["feasible"]
                and (r["worse_pct"] > tol or r.get("forced"))]
         if not bad:
             if notes is not None:
                 for r in res:
-                    if (r["name"] not in done and not set(r["refs"]) <= set(skip)
+                    if (r["name"] not in done and not r["held"] and not set(r["refs"]) <= set(skip)
                             and r["best"]["delta"] % 360 != 0 and r["best"]["feasible"]):
                         notes.append(f"skipped {r['name']} rotation {r['best']['delta']:g}: gain "
                                      f"{r['worse_pct']:.1f}% is below anchor_tolerance_pct {tol:g}%")
@@ -324,7 +334,8 @@ def verify_written(W, B, moves, tol=0.01):
 def format_text(results, tol=15.0):
     L = []
     for r in results:
-        flag = "  ANCHOR_MISORIENTED" if (r["worse_pct"] > tol and r["best"]["delta"] % 360 != 0) else ""
+        flag = ("" if r["worse_pct"] <= tol or r["best"]["delta"] % 360 == 0 else
+                "  orientation is given: not turned" if r["held"] else "  ANCHOR_MISORIENTED")
         L.append(f"{r['name']}  ({', '.join(r['refs'])}) about ({r['centre'][0]:.1f}, {r['centre'][1]:.1f})"
                  f"  current {r['current']['cost']:.0f}, best {r['best']['cost']:.0f} "
                  f"(rot {r['best']['delta']:g}), {r['worse_pct']:.0f}% worse{flag}")

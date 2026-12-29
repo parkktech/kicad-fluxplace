@@ -158,3 +158,35 @@ def test_moves_for_best_turns_an_anchor_once(tmp_path):
     B = RD.load(p)
     mv = AN.moves_for_best(B, None, {"placement": {"anchor": {"J1": {"rotations": [90]}}}}, None, 0.0)
     assert mv["J1"][2] == 90.0
+
+
+def test_a_given_orientation_is_neither_reported_nor_turned(tmp_path):
+    def board(locked=False):
+        b = conn("J1", 20, 40, list("ABCDEF")) + conn("J2", 40, 40, list("FEDCBA"))
+        return RD.load(g.board(tmp_path, b.replace('(footprint "X" (layer "F.Cu")', '(footprint "X" (layer "F.Cu") (locked yes)') if locked else b))
+
+    def result(cons, locked=False):
+        found = {r for x in AN.findings(board(locked), cons) for r in x["refs"]}
+        return found, set(AN.moves_for_best(board(locked), cons=cons))
+
+    assert result({})[0] == {"J1", "J2"} and len(result({})[1]) == 1
+    both = lambda *tail: {"lock": {"at": {"J1": [20, 40, *tail], "J2": [40, 40, *tail]}}}
+    assert result(both("F", 0)) == (set(), set())                       # the angle is part of the lock
+    assert result(both(0)) == (set(), set())
+    assert result({"placement": {"fixed": ["J1", "J2"]}}) == (set(), set())
+    assert result({}, locked=True) == (set(), set())
+    assert result(both("F"))[0] == {"J1", "J2"}                         # position only: the rotation is still judged
+    one = {"lock": {"at": {"J1": [20, 40, "F", 0]}}}
+    assert result(one) == ({"J2"}, {"J2"})                              # the free one of the two is told and turned
+    text = AN.format_text(AN.evaluate(board(), both("F", 0)))
+    assert "orientation is given" in text and "ANCHOR_MISORIENTED" not in text
+
+
+def test_one_held_part_holds_its_group(tmp_path):
+    b = conn("J1", 20, 20, list("ABCDEF")) + conn("J2", 20, 60, list("GHIJKL"))
+    b += conn("J3", 60, 60, list("ABCDEF")) + conn("J4", 60, 20, list("GHIJKL"))
+    p = g.board(tmp_path, b)
+    cons = {"placement": {"group": {"cm": {"refs": ["J1", "J2"], "centre": [20, 40], "rotations": [0, 180]}}}}
+    assert "J1" in AN.moves_for_best(RD.load(p), cons=cons)
+    cons["lock"] = {"at": {"J1": [20, 20, "F", 0]}}
+    assert not {"J1", "J2"} & set(AN.moves_for_best(RD.load(p), cons=cons))

@@ -264,10 +264,8 @@ class Placer:
     # ---- the passes -------------------------------------------------------
     def turn_anchors(self):
         res = AN.evaluate(self.B, self.cons, self.spec, self.cls)
-        keep = set(((self.cons.get("placement") or {}).get("fixed", [])))
         mv = AN.moves_for_best(self.B, res, self.cons, self.spec,
-                               float(((self.cons.get("preroute") or {}).get("anchor_tolerance_pct", 15.0))),
-                               skip=keep)
+                               float(((self.cons.get("preroute") or {}).get("anchor_tolerance_pct", 15.0))))
         for r, (x, y, a) in mv.items():
             self.moves[r] = (x, y, a)
         if mv:

@@ -21,4 +21,8 @@ feasible one. `--apply` turns them one at a time (re-scoring in between).
     centre = [30, 25]
     rotations = [0, 180]
 
+An orientation somebody set is never reported and never turned: a part locked in the board, in `[placement] fixed`, or
+with an angle in its `[lock.at]` row (one such part holds its whole group). The table still shows its score. A `[lock.at]`
+row without an angle holds the position only.
+
 Side flips are not evaluated (the text writer cannot mirror a footprint).
