@@ -268,3 +268,15 @@ def test_a_pair_that_is_laid_already_crowds_what_is_beside_its_tracks(tmp_path, 
     B = RD.load(G.board(tmp_path, ends + G.two("R1", 50, 40, "S1", "S2") + G.two("R2", 50, 48.8, "S3", "S4") + tr))
     near = {x["ref"] for x in ER.needy(B, {}, None, {"CK": {"class": "clock"}})}
     assert near == ({"R2"} if laid else {"R1"})
+
+
+@pytest.mark.parametrize("filled, stuck", [(False, ["C1"]), (True, [])])
+def test_on_a_board_with_filled_vias_the_own_pad_is_a_site(tmp_path, filled, stuck):
+    """foreign pads all round C1 on both sides, a window on the back only under its supply pad: with `[route] via_in_pad` the via stands in the pad."""
+    from fluxplace import escres as ER
+    ring = [G.pad(str(k), x, y, "S1", w, h) for k, (x, y, w, h) in enumerate([(0, -2.6, 9, 4), (0, 2.6, 9, 4), (-2.6, 0, 4, 1.1), (2.6, 0, 4, 1.1)])]
+    body = G.fp("C1", 50, 40, [G.pad("1", 0, 0, "VX", 0.8, 0.8), G.pad("2", 0, -9, "GND")]) + G.fp("W1", 50, 40, ring) + G.fp("W2", 50, 40, ring, side="B")
+    r = ER.plan(load(tmp_path, body), {"power": {"VX": {}}, "route": {"via_in_pad": filled}, "escape": {"lane_mm": 0.0}}, None)
+    assert [x["ref"] for x in r["unreserved"]] == stuck
+    if filled:
+        assert max(abs(r["reserved"][0]["site"][0] - 50), abs(r["reserved"][0]["site"][1] - 40)) <= 0.4

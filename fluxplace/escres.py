@@ -179,6 +179,8 @@ def plan(B, cons, spec, cls=None, log=lambda m: None, h2h=0.0, snv="hole"):
         gap = F.clr if ep["own_gap"] is None else ep["own_gap"]     # the gap to the net's own pads the fan-out stage uses
         ok = F.via_ok(vd) & ~F.shape_mask(pad, vd / 2 + gap) & ~CL._own_pad_zone(ctx, F, net, vd / 2 + gap)
         ok &= F.shape_mask(pad, ep["radius"]) if half > ep["radius"] / 2 else np.hypot(F.X - pad["x"], F.Y - pad["y"]) <= ep["radius"]
+        if R.get("via_in_pad"):                             # filled and capped holes: the pin's own pad is a site, as in the fan-out and the router
+            ok |= F.via_ok(vd) & F.shape_mask(pad, -(R["drill"] / 2 + R["pad_web"]))
         ok &= ~hole_block
         best = None
         for r in res:                                      # a via already reserved for this net on the same part serves the pin too
