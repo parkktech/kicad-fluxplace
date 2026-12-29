@@ -2,6 +2,7 @@
 
 ```
 fluxplace stretch BOARD --grow L,R,T,B --constraints C --spec S --out O [--split X,Y] [--jams ROUTED.autoroute.txt] [--keep 0.25] [--constraints-out C2]
+                  [--copper] [--step 0.05] [--routed R --routed-out R2]
 ```
 For a placement that is legal but too dense to route: there is no room for vias between the parts.  Growing an edge alone puts
 the new ground into a strip where nobody needs it.  Here every part goes along with the edge in proportion to its distance from
@@ -10,9 +11,17 @@ the line that stays put (`--split`, `[stretch] split`), so all gaps open by a li
 Runs on a placement without tracks and vias (refused otherwise); set the first vias afterwards.  Grow in small steps and route
 each one.
 
+**Late, with a nearly finished route:** `--copper` takes the tracks and vias of the board along, `--routed R --routed-out R2` does the
+same to a routed board of this very placement.  Then `[flow.autoroute] start = R2` goes on from there: what was routed stays routed, and
+the open connections find new room.  Give `--step` the grid of the router (`grid_mm`) and `--grow` whole steps of it.  An end in a pad goes with
+its part; locked copper goes with the part it hangs on; free tracks go with the ground between the parts, step by step on the grid.
+Tracks may have come too close here and there: the board is one to go on from, never a finished one.  Areas are not moved, the
+next route lays them again.  Measure the lengths of laid pairs afterwards.
+
 ```toml
 [stretch]
 hold = ["H1", "J5*"]            # keeps its place: hole patterns and plugs a second board fits on
+hold_x = ["J2"]                 # keeps its place across (hold_y: up and down): a plug whose other half has a fixed place along the edge
 edge = ["J1", "H6"]             # rides with the nearest growing edge (edge connectors do so by themselves)
 split = [140.0, 200.0]          # the lines that stay put; default: by the share of each side
 together = [["NT1", "NT2"]]     # moves as one body

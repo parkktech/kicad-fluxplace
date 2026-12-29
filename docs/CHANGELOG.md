@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `stretch --copper`, `--routed R --routed-out R2`, `--step`: a board grows with its tracks, so a nearly finished route goes on with more room instead of starting again; `[stretch] hold_x`, `hold_y`.
 - `route`: a pin that came with locked copper of its own (a stub with a via, say) goes on from any of it, on every layer that copper is on. Only the pad
   counted, so a pin whose locked via was its way out needed a second way, and was given up as shut in where there was none.
 - `route`: on a large board the first search heads for its goal 1.5 times as hard from the start, not 3 times and 1.5 at the end. Fewer nets cross where

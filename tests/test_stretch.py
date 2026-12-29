@@ -171,3 +171,54 @@ def test_a_wished_near_rule_does_not_lift_the_limit_of_the_pin_a_part_serves(tmp
     for hard, held in ((False, ["C1"]), (True, [])):
         cons = {"intent": {"enabled": True, "near": [{"name": "wish", "refs": ["C1"], "to": "U1", "max_mm": 12.0, "hard": hard}]}}
         assert [s["ref"] for _ic, s in S._owned(B, cons, None)] == held
+
+
+def track(a, b, net, layer="F.Cu", lock=False):
+    return (f'(segment (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (width 0.13) {"(locked yes) " if lock else ""}(layer "{layer}") (net "{net}"))\n')
+
+
+def via(x, y, net, lock=False):
+    return f'(via (at {x} {y}) (size 0.4) (drill 0.2) (layers "F.Cu" "B.Cu") {"(locked yes) " if lock else ""}(net "{net}"))\n'
+
+
+def test_tracks_go_along_with_the_parts_they_end_on_and_the_others_with_the_ground(tmp_path):
+    """The board grows with its copper: ends stay in their pads, what is locked beside a pin goes with the pin, free tracks keep their
+    distance to each other in whole steps, and a routed board of the same placement is stretched in the same way."""
+    step = 0.13334
+    pad = {r: q for r, p in RD.load(grid(tmp_path))["parts"].items() for q in p["pads"] if q["num"] == "1"}
+    q = pad["R37"]
+    lone = [track((x, 2), (x, 38), "A00", "B.Cu") for x in (60.0, 60.26668)]
+    cu = "".join(lone) + track((q["x"], q["y"]), (q["x"], q["y"] + 2.2), q["net"], lock=True) + via(q["x"], q["y"] + 2.2, q["net"], lock=True)
+    b, r = grid(tmp_path, extra=cu), grid(tmp_path, extra=cu + via(40, 20, "A00"), name="r.kicad_pcb")
+    out, out2 = str(tmp_path / "o.kicad_pcb"), str(tmp_path / "o2.kicad_pcb")
+    got = S.run(b, {}, None, (0, 8 * step, 0, 0), out, log=lambda *_: None, step=step, copper=True, routed=r, routed_out=out2)
+    d = got["moves"]["R37"][0]
+    assert d > 3 * step and got["moves"]["R37"][1] == 0
+    for path in (out, out2):
+        B = RD.load(path)
+        p = next(x for x in B["parts"]["R37"]["pads"] if x["num"] == "1")
+        s = next(x for x in B["segs"] if x["locked"])
+        assert s["a"] == pytest.approx((p["x"], p["y"]), abs=1e-4) and s["b"] == pytest.approx((p["x"], p["y"] + 2.2), abs=1e-4)
+        v = next(x for x in B["vias"] if x["locked"])
+        assert (v["x"], v["y"]) == pytest.approx((p["x"], p["y"] + 2.2), abs=1e-4)
+        free = [x for x in B["segs"] if not x["locked"]]
+        for a, z in zip(free[0]["a"] + free[0]["b"], free[1]["a"] + free[1]["b"]):
+            assert abs(z - a) < 1e-6 or z - a > 0.26667
+        move = [(x["a"][0] - x0) / step for x, x0 in zip(free, (60.0, 60.26668))]
+        assert all(m > 1 and m == pytest.approx(round(m), abs=1e-3) for m in move)
+        assert len(B["vias"]) == (1 if path == out else 2)
+
+
+def test_a_plug_a_second_board_fits_on_keeps_its_place_along_one_edge(tmp_path):
+    b = grid(tmp_path)
+    r = S.run(b, {"stretch": {"hold_x": ["R3"]}}, None, (0, 2, 2, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None)
+    assert r["moves"]["R3"][0] == 0 and r["moves"]["R3"][1] < -1 and r["moves"]["R13"][0] > 0.2
+
+
+def test_with_tracks_only_whole_steps_and_only_a_route_of_this_placement(tmp_path):
+    b = grid(tmp_path, extra=track((1, 1), (2, 1), "A00"))
+    with pytest.raises(SystemExit, match="whole steps"):
+        S.run(b, {}, None, (0, 1, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, step=0.13334, copper=True)
+    other = grid(tmp_path, name="r.kicad_pcb", skip=((7, 3),))
+    with pytest.raises(SystemExit, match="not a route of this placement: 1 part"):
+        S.run(b, {}, None, (0, 1, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, copper=True, routed=other, routed_out=str(tmp_path / "o2.kicad_pcb"))
