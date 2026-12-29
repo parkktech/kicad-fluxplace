@@ -435,6 +435,7 @@ def test_a_worker_with_an_inherited_term_handler_still_stops():
 
 
 def test_deadline_shutdown_when_worker_ignores_term():
+    from fluxplace import procs
     import multiprocessing
     import os
     import signal
@@ -455,7 +456,7 @@ def test_deadline_shutdown_when_worker_ignores_term():
         assert ready.wait(5)
         time.sleep(.1)
         started = time.monotonic()
-        PE._stop_pool(pool, grace=.25)
+        procs.stop_pool(pool, grace=.25)
         assert time.monotonic() - started < 5
         assert all(not p.is_alive() for p in pool._pool)
     finally:

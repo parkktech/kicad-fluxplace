@@ -312,3 +312,23 @@ def test_run_logged_child_is_registered_and_forgotten(tmp_path):
     finally:
         procs.popen = old
     assert r.returncode == 0 and seen == [True] and not procs._LIVE
+
+
+def test_a_pool_ends_though_its_workers_do_not_act_on_the_stop_signal():
+    """a worker that got SIGTERM just before it waited for its next task slept on: free-pins hung for ever after its last tile.  Here the
+    signal is lost each time; after a normal end no worker needs it, after an exception it is killed."""
+    done = subprocess.run([sys.executable, "-c", textwrap.dedent("""
+    import signal, time
+    from fluxplace import procs
+    signal.signal(signal.SIGTERM, lambda *a: None)
+    t = time.monotonic()
+    with procs.pool(3) as p:
+        assert p.map(abs, [-1, -2, -3], 1) == [1, 2, 3]
+    assert time.monotonic() - t < 1.9, "the workers had to be killed"
+    try:
+        with procs.pool(3) as p:
+            p.map(int, ["1", "x"], 1)
+    except ValueError:
+        print("both over")
+    """)], timeout=30, capture_output=True, text=True, cwd=ROOT)
+    assert done.stdout.strip() == "both over", done.stderr

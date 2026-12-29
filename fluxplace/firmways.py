@@ -7,9 +7,8 @@ and vias.  Only free tracks give way: no via, no locked copper, no supply, no pa
 import collections
 import heapq
 import math
-import multiprocessing as mp
 
-from . import coplace as CP, scoperoute as SR
+from . import coplace as CP, procs, scoperoute as SR
 
 GRID_MM = 0.05
 REACH_MM = 2.5             # how far from the pin the via may stand
@@ -319,7 +318,7 @@ def _field(k):
 def _fields(ground, shut, reach, threads):
     _JOB["f"] = lambda k: ground.field(shut[k], reach)
     if len(shut) > 20:                                                         # the workers are forked: they see the ground as it stands
-        with mp.get_context("fork").Pool(min(threads or 4, len(shut))) as pool:
+        with procs.pool(min(threads or 4, len(shut))) as pool:
             fields = pool.map(_field, range(len(shut)), chunksize=4)
     else:
         fields = [_field(k) for k in range(len(shut))]

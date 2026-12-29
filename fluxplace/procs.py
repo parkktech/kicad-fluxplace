@@ -13,6 +13,7 @@ SIGTERM first, SIGKILL after GRACE_S.
                                freed) dies with the child; mem_cap_mb / timeout as in run()
   mem_cap_mb(gb)               a tree cap in MB that also fits the memory the host has free now
   reap_all()                   kill every registered group
+  pool(n)                      a fork pool whose workers end with the block (never `with Pool(n)`)
   install()                    atexit reap_all + SIGTERM/SIGHUP -> reap, exit 128+sig; SIGINT -> reap, KeyboardInterrupt
 
 A group kill does not cross sessions, so a fluxplace child (rung job, candidate worker, nested cli) must reap its OWN
@@ -21,6 +22,7 @@ and a signalled process uses SIGNAL_GRACE_S < GRACE_S so it is done before its p
 A disposition somebody else set is kept (nohup's ignored SIGHUP, tune.Budget's handlers).
 """
 import atexit
+import contextlib
 import json
 import os
 import signal
@@ -350,6 +352,65 @@ def reap_all(grace=None):
             pass
     for p in procs:                 # only now: a second handler run in between still sees them
         forget(p)
+
+
+def stop_pool(pool, grace=2.0):
+    """Escalate a stuck fork worker even when terminate() is itself blocked in join.
+
+    A child can hang before its initializer restores SIGTERM. Pin the worker
+    identities while the pool owns them. Never send a delayed signal by PID.
+    Platforms without Linux process descriptors keep the normal pool cleanup.
+    """
+    handles = []
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        for child in list(getattr(pool, "_pool", ())):
+            if child.pid is None or child.exitcode is not None:
+                continue
+            try:
+                fd = os.pidfd_open(child.pid)
+            except OSError:
+                continue
+            # The pool can reap and replace a child while we open its descriptor.
+            if child.exitcode is None:
+                handles.append(fd)
+            else:
+                os.close(fd)
+    if not handles:
+        return pool.terminate()
+
+    def escalate():
+        for fd in handles:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    timer = threading.Timer(grace, escalate)
+    try:
+        timer.start()
+        pool.terminate()
+    finally:
+        timer.cancel()
+        if timer.ident is not None:
+            timer.join()
+        for fd in handles:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def pool(n):
+    """A fork pool of `n` workers that is over when the block is.  `with Pool(n)` stops its workers by SIGTERM also when all work is done;
+    a worker inherits the handler of install(), and a signal that comes just before it waits for its next task is noted and not acted on:
+    it slept on, and the caller with it, for ever.  So the workers are asked to end, and only after an exception are they stopped."""
+    import multiprocessing as mp
+    p = mp.get_context("fork").Pool(n)
+    try:
+        yield p
+        p.close()
+        p.join()
+    except BaseException:
+        stop_pool(p)
+        raise
 
 
 def _on_signal(signum, _frame):

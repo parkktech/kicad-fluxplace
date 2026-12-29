@@ -11,6 +11,7 @@ import numpy as np
 
 from . import pocket as PK
 from . import events as EV
+from . import procs
 
 _G = {}                                                    # shared with forked workers
 
@@ -74,7 +75,7 @@ def run_parallel(fn, ids, workers, **shared):
         return out
     except Exception:                           # noqa: BLE001 - a broken / stuck pool: the serial path gives the same answer
         if pool is not None:
-            pool.terminate()
+            procs.stop_pool(pool)
         return dict(_call(k) for k in ids)
 
 

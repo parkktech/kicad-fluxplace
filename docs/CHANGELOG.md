@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `free-pins` and `pairs` could wait for ever after their last piece of work: a worker that was told to stop just before it waited for its next task slept
+  on. Worker pools now end by themselves (`procs.pool`), and what does not stop is killed.
 - `free-pins --bend N` (on, 4): a pin that is still shut in gets its stub and via on a fine grid where at most N nets pass, and those are laid round it
   at once; where one of them does not come back whole, everything stays as it was. The tiles are smaller (`--tile 12`, was 24): a large tile spent its
   time limit on a few pins.

@@ -12,12 +12,11 @@ import collections
 import functools
 import json
 import math
-import multiprocessing as mp
 import os
 import shutil
 import tempfile
 
-from . import coplace as CP, firmways as FW, scoperoute as SR
+from . import coplace as CP, firmways as FW, procs, scoperoute as SR
 
 TILE_MM = 12.0             # small: a tile asks for a few pins at a time and ends by itself, a large one ran into its time limit
 APART_MM = 1.2             # between two tiles
@@ -146,7 +145,7 @@ def _work(sc, todo, still, work, steps, secs, seed, threads):
     order = sorted(range(len(todo)), key=lambda i: -len(todo[i][1]))
     if n < 2:
         return [_solve(i) for i in order]
-    with mp.get_context("fork").Pool(n) as p:
+    with procs.pool(n) as p:
         return list(p.imap_unordered(_solve, order, 1))
 
 
@@ -208,7 +207,7 @@ def bend(cur, sc, work, most, secs, seed, threads, log):
         if n < 2:
             got = [_bend(i) for i in range(len(todo))]
         else:
-            with mp.get_context("fork").Pool(n) as p:
+            with procs.pool(n) as p:
                 got = p.map(_bend, range(len(todo)), 1)
         got = {r["i"]: r for r in got if r}
         while got:
