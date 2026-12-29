@@ -51,8 +51,37 @@ def _planners(tmp_path_factory):
         return nativeplan.lib() and nativeplan._built()
 
 
+ENGINES = ("autoroute-", "fastplace-", "supplyplan-", "supplymeasure-")
+
+
+def _is_engine(path):
+    """A finished program one of the builders made: named after its source, and no script a fake compiler left."""
+    if not os.path.basename(path).startswith(ENGINES) or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    with open(path, "rb") as f:
+        return f.read(4) == b"\x7fELF"
+
+
+@pytest.fixture(scope="session")
+def _engines(tmp_path_factory):
+    """The compiled engines, one directory for all processes of a run.  The name of an engine holds the hash of its source, so a changed
+    source is built again; what one test has built the next ones find in their cache."""
+    base = tmp_path_factory.getbasetemp()
+    d = (base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base) / "_engines"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def _link(src, dst):
+    if not os.path.exists(dst):
+        try:
+            os.link(src, dst)
+        except FileExistsError:                         # another process was first
+            pass
+
+
 @pytest.fixture(autouse=True)
-def _shared_cache_isolated(monkeypatch, tmp_path, _planners):
+def _shared_cache_isolated(monkeypatch, tmp_path, _planners, _engines):
     """The shared per-user lookup cache (~/.cache/fluxplace) is a tmp dir in tests; no test calls the model (dossier.online).
     A fixture that imports fluxplace asks for this one, so that no import writes to the real cache."""
     cache = tmp_path.parent / (tmp_path.name + ".shared_cache")      # beside the test's own dir: a test may list that one
@@ -60,8 +89,13 @@ def _shared_cache_isolated(monkeypatch, tmp_path, _planners):
     monkeypatch.setenv("FLUXPLACE_AI", "0")
     if _planners:                                       # a cli.py started by a test does not compile them again
         cache.mkdir()
+        for f in os.listdir(_engines):
+            _link(_engines / f, cache / f)
         os.link(_planners, cache / os.path.basename(_planners))
     yield
+    for f in os.listdir(cache) if cache.is_dir() else ():
+        if _is_engine(cache / f):
+            _link(cache / f, _engines / f)
 
 
 @pytest.fixture(autouse=True)
