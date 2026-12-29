@@ -2255,6 +2255,29 @@ def test_the_repair_trades_an_open_net_for_one_that_was_tried_less_often(tmp_pat
 
 
 @needs_rust
+def test_a_pair_is_not_given_up_for_single_nets(tmp_path):
+    """The long lines of a pair cross the most others.  Where a board has no room for all nets they were the first to be taken out, and
+    the short single nets kept the lanes: 22 of the 40 pair lines of these boards stayed open.  Now 3, with as many open in all."""
+    left = {0: [0, 0], 1: [0, 0]}
+    for s in (1, 2, 5):
+        rng, blocks = random.Random(s), [(f"P{k}+", f"P{k}-") for k in range(4)] + [(f"N{i}",) for i in range(42)]
+        t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(10, 7, 20, 14)}"]
+        t += [f"NET {n} S 0.2 0.2 0 {b[1 - i] if len(b) > 1 else '-'} {0.2 if len(b) > 1 else 0}" for b in blocks for i, n in enumerate(b)]
+        for side, x in enumerate((2, 18)):
+            rng.shuffle(blocks)
+            for j, n in enumerate(n for b in blocks for n in b):
+                px, py = x + (j % 2) * 0.9 * (1 - 2 * side), 1.2 + j // 2 * 0.46
+                t.append(f"PAD U{side} {j} {n} 1 0 0 {px:.3f} {py:.3f} {rect(px, py, 0.6, 0.22)}")
+        (tmp_path / "in.txt").write_text("\n".join(t) + "\n")
+        for k in left:
+            p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=12", "seed=1", f"pairs={k}"], capture_output=True, text=True).stdout
+            assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+            left[k][0] += int(re.search(r"result .* open (\d+)", p)[1])
+            left[k][1] += len(set(re.findall(r"^sealed (P\S+)", (tmp_path / "out.report.txt").read_text(), re.M)))
+    assert left[1][1] * 2 < left[0][1] and left[1][0] <= left[0][0] + 4, left
+
+
+@needs_rust
 def test_a_board_with_open_nets_is_gone_on_with_from_what_it_has(tmp_path):
     """An earlier result with open connections was no start: its unfinished nets were searched anew all at once, and what the repair
     had won was lost.  Now each is laid as far as it was, and the repair goes on from the same number of open connections."""
