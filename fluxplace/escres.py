@@ -17,6 +17,7 @@ stub + via copper (the fan-out stage), so no later routing can consume it.  The 
     [escape]
     near_mm = 2.0   lane_mm = 1.5   window_mm = 4.0   radius_mm = 2.5   enabled = true   power_pins = true"""
 import math
+import os
 import uuid
 from collections import defaultdict
 
@@ -25,6 +26,7 @@ import numpy as np
 from . import closure as CL
 from . import escapeplan as EP
 from . import netclass as NC
+from . import pairgeo as G
 from . import pocket as PK
 from . import routerules as RR
 
@@ -40,12 +42,17 @@ def params(cons):
 
 
 def _corridors(B, cls):
-    """[(a, b)] straight lines between the pads of every controlled pair / RF / clock net (its planned corridor)."""
+    """[(a, b, net)] straight lines between the pads of every controlled pair / RF / clock net (its planned corridor).  A net that is laid already
+    (copper at every pad) has its tracks for a corridor: the straight line between its pads crosses parts it never comes near."""
     out = []
     pads = NC.net_pads(B)
+    segs, vias = _by_net(B["segs"]), _by_net(B["vias"])
     for n, info in cls.items():
         if info.get("class") in CONTROLLED:
             ps = pads.get(n, [])
+            if segs[n] and all(_attached(segs[n], vias[n], p) for p in ps):
+                out += [(tuple(s["a"]), tuple(s["b"]), n) for s in segs[n]]
+                continue
             for i in range(len(ps) - 1):
                 out.append(((ps[i]["x"], ps[i]["y"]), (ps[i + 1]["x"], ps[i + 1]["y"]), n))
     return out
@@ -354,11 +361,53 @@ def _backtrack(F, d, j, i, step):
     return [[round(float(x), 3), round(float(y), 3)] for x, y in out[1:]]
 
 
+def _start_board(cons):
+    """the finished board the run goes on from (`[flow.autoroute] start`) | None.  With `start_layers` its layers carry other names: not used."""
+    cfg = ((cons or {}).get("flow") or {}).get("autoroute") or {}
+    if not isinstance(cfg, dict) or not cfg.get("start") or cfg.get("start_layers") or not os.path.isfile(cfg["start"]):
+        return None
+    return CL.RD.load(cfg["start"])
+
+
+def _way_out(B, items, S, part, pad, net, clr):
+    """True when the copper the earlier board `S` has at `pad` still leads out: from the pad along tracks to a via of the net or a pad of
+    another part, every piece clear of the foreign copper of `B` (`items` = the copper of B, of S), or no closer to it than it was on `S`:
+    the gap here is taken to the square corner of a pad with round corners."""
+    def free(gap, *a):
+        g = gap(items[0])(*a, net, clr)[0]
+        return g >= clr - 1e-3 or g >= gap(items[1])(*a, net, clr)[0] - 1e-3
+    segs = [s for s in S["segs"] if s["net"] == net and free(lambda i: i.gap_seg, s["a"], s["b"], s["w"], s["layer"])]
+    vias = [v for v in S["vias"] if v["net"] == net and free(lambda i: i.gap_via, v["x"], v["y"], v["d"])]
+    others = [q for ref, p in B["parts"].items() if p is not part for q in p["pads"] if q["net"] == net]
+    if any(CL.RC._in_pad(pad, v["x"], v["y"], 0.02) for v in vias):
+        return True
+    todo = [(e, s) for s in segs if s["layer"] in pad["layers"] for e, o in ((s["b"], s["a"]), (s["a"], s["b"])) if CL.RC._in_pad(pad, o[0], o[1], 0.02)]
+    seen = set()
+    while todo:
+        e, s = todo.pop()
+        if id(s) in seen:
+            continue
+        seen.add(id(s))
+        if any(math.hypot(e[0] - v["x"], e[1] - v["y"]) <= v["d"] / 2 for v in vias) or any(
+                s["layer"] in q["layers"] and CL.RC._in_pad(q, e[0], e[1], 0.02) for q in others):
+            return True
+        for t in segs:
+            if t["layer"] == s["layer"] and id(t) not in seen:
+                todo += [(o, t) for c, o in ((t["a"], t["b"]), (t["b"], t["a"])) if math.hypot(c[0] - e[0], c[1] - e[1]) < 0.01]
+    return False
+
+
 def findings(B, cons, spec, cls=None):
-    """route-ready findings: PLACE_ESCAPE_UNRESERVED (FAIL) per pin that cannot own an escape."""
+    """route-ready findings: PLACE_ESCAPE_UNRESERVED (FAIL) per pin that cannot own an escape.  A run that goes on from an earlier board takes its
+    ways over: a pin whose way out there is still free needs no second one."""
     if not params(cons)["enabled"]:
         return []
     r = plan(B, cons, spec, cls)
+    S = _start_board(cons) if r["unreserved"] else None
+    if S:
+        items, clr = (G.Items.of_board(B), G.Items.of_board(S)), float(B["clearance"])
+        pad = lambda x: next((q for q in B["parts"][x["ref"]]["pads"] if str(q["num"]) == str(x["pin"]) and q["net"] == x["net"]), None)
+        r["unreserved"] = [x for x in r["unreserved"] if not (pad(x) and _way_out(B, items, S, B["parts"][x["ref"]], pad(x), x["net"], clr))]
     return [{"level": "FAIL", "code": "PLACE_ESCAPE_UNRESERVED", "refs": [x["ref"]], "value": None, "limit": None, "cls": None,
              "msg": f"{x['ref']}.{x['pin']} ({x['net']}, {x['why']}) has no reservable via site + lane; crowded by {x['crowd']}"}
             for x in r["unreserved"]]

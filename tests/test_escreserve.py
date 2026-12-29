@@ -238,3 +238,33 @@ def test_a_capacitor_without_a_via_site_leaves_by_the_pad_beside_it(tmp_path, be
         a = {x["ref"]: x for x in r["reserved"]}
         assert a["C1"]["shared"] == "C2.1" and a["C1"]["site"] == ([50, 36.4] if laid else a["C2"]["site"]) and math.dist(a["C1"]["lane"][-1], (50, 37.4)) < 0.01
         assert ER.claim_text("(kicad_pcb\n)\n", r["reserved"])[0].count("(via") == 1 - laid
+
+
+@pytest.mark.parametrize("way, blocked, stuck", [(None, False, ["C1"]), ("via", False, []), ("via", True, ["C1"]), ("open", False, ["C1"])])
+def test_a_pin_whose_way_out_on_the_earlier_board_is_still_free_needs_no_second_one(tmp_path, way, blocked, stuck):
+    """`[flow.autoroute] start`: the run takes the earlier tracks over. C1 has no via site of its own in reach; the earlier board leads it by a track to a
+    via further off. That counts as long as no new copper lies across it, and only when the track ends on something."""
+    from fluxplace import escres as ER
+    c1 = G.fp("C1", 50, 40, [G.pad("1", 0, 0, "VX", 0.8, 0.8), G.pad("2", 1.8, 0, "GND", 0.8, 0.8)])
+    body = c1 + G.fp("W1", 50, 42.1, [G.pad("1", 0, 0, "GND", 9, 9)], side="B")
+    old = '(segment (start 50 40) (end 50 36.4) (width 0.2) (layer "F.Cu") (net "VX"))'
+    if way == "via":
+        old += '(via (at 50 36.4) (size 0.45) (drill 0.2) (layers "F.Cu" "B.Cu") (net "VX"))'
+    new = '(segment (start 48 37.4) (end 52 37.4) (width 0.2) (layer "F.Cu") (net "GND"))' if blocked else ""
+    cons = {"power": {"VX": {}}, "escape": {"radius_mm": 1.0}}
+    if way:
+        cons["flow"] = {"autoroute": {"start": G.board(tmp_path, body + old, name="old.kicad_pcb")}}
+    B = RD.load(G.board(tmp_path, body + new, name="new.kicad_pcb"))
+    assert [x["refs"] for x in ER.findings(B, cons, None)] == [[r] for r in stuck]
+
+
+@pytest.mark.parametrize("laid", [False, True])
+def test_a_pair_that_is_laid_already_crowds_what_is_beside_its_tracks(tmp_path, laid):
+    """the straight line between the pads of a net crosses a small part; the laid track goes round it by 10 mm."""
+    from fluxplace import escres as ER
+    ends = G.fp("J1", 40, 40, [G.pad("1", 0, 0, "CK", 0.4, 0.4)]) + G.fp("J2", 60, 40, [G.pad("1", 0, 0, "CK", 0.4, 0.4)])
+    pts = [(40, 40), (40, 50), (60, 50), (60, 40)]
+    tr = "".join(f'(segment (start {a[0]} {a[1]}) (end {b[0]} {b[1]}) (width 0.13) (layer "F.Cu") (net "CK"))' for a, b in zip(pts, pts[1:])) if laid else ""
+    B = RD.load(G.board(tmp_path, ends + G.two("R1", 50, 40, "S1", "S2") + G.two("R2", 50, 48.8, "S3", "S4") + tr))
+    near = {x["ref"] for x in ER.needy(B, {}, None, {"CK": {"class": "clock"}})}
+    assert near == ({"R2"} if laid else {"R1"})
