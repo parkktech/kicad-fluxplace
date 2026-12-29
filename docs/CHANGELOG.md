@@ -54,6 +54,7 @@
 - `route` runs KiCad's check of its result once, and does not fill the areas again for it when many connections are open: over an hour less on a board
   of that size.
 - `fluxplace stretch`: a capacitor keeps the limit to the pin it serves as the check of the clusters takes it.
+- `fluxplace stretch`: with `[stretch] dense = N` the new room goes where more pins than N stand on a cm2, and hardly elsewhere.
 - Fanout: the second try for a pin that is shut in keeps the edge clearance the project asks for; it knew 0.3 mm only.
 - Router: on a large board every pin that has to change layer keeps a via place while the others are laid, its own pad included where holes are filled
   and capped; pins move on to their next place for one that would have none. The same board 2144 open, 2310 before (without the pins' own pads).
