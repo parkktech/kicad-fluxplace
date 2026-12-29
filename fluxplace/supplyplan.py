@@ -485,10 +485,42 @@ def _fields(words):
     return {k: v for k, _, v in (w.partition("=") for w in words)}
 
 
+def _cause(d):
+    """The words for a WHY row of the engine: what keeps one branch of a supply from its width."""
+    if d["cause"] == "carry":
+        return f"every branch is wide enough, the places where they join carry {float(d['got']):.1f} of {float(d['need']):.1f} A"
+    got, alone, need = (float(d[k]) for k in ("got", "alone", "need"))
+    others = f"with the others {got:.1f} mm" + (f", its way is taken by {d['takers'].replace(',', ', ')}" if d["takers"] != "-" else "") if got < alone - 0.1 else ""
+    if d["cause"] == "taken":
+        return f"room taken: alone on the board it gets its {need:.1f} mm, " + (others or f"in the order kept {got:.1f} mm")
+    if d["cause"] == "via":
+        said = f"no room for its vias: {d['places']} of {d['vias']} places within {d['within']} mm of {d['part']}"
+    else:
+        x, y, layer = d["at"].split(",")
+        held = " and ".join([w for w in ("the board edge" if d["edge"] == "1" else "", d["by"].replace(",", ", ") if d["by"] != "-" else "") if w])
+        said = "no room: alone on the board it gets" + (f" {alone:.1f} of {need:.1f} mm, narrowest at {float(x):.1f}, {float(y):.1f} on {layer}" + (f", held by {held}" if held else "")
+                                                        if alone > 0 else f" nothing of {need:.1f} mm")
+    return said + (f"; {others}" if others else "")
+
+
+ROLES = {"P": "for supplies", "R": "ground that gives area", "O": "outer, beside the parts", "G": "ground that stays whole", "-": "left to the signals"}
+
+
+def reasons(p):
+    """Why the supplies of the plan are short, one line per branch, and what the layers have to give against what is asked."""
+    lines = [f"short {d['net']}{'' if d['from'] == '-' else ' ' + d['from'] + ' -> ' + d['to']}: {d['text']}" for d in p.get("why") or []]
+    room = p.get("room") or {}
+    if lines and room.get("layers"):
+        lines.append("room for supplies: " + "; ".join(f"{n} {ROLES[d['role']]}" + (f", {d['used_mm2']:.0f} of {d['free_mm2']:.0f} mm2 used" if d["role"] in "PRO" else "")
+                                                       for n, d in room["layers"].items())
+                     + f"; asked: about {room['mm2']:.0f} mm2 of {room['oz']:g} oz inner copper (width times way), spacing not counted")
+    return lines
+
+
 def read(path):
     """The engine's answer as a dict."""
     p = {"areas": [], "rows": [], "vias": [], "edges": [], "nets": {}, "moves": [], "last_resort": [], "missing": [], "walled": [], "ground": [], "secs": 0.0,
-         "roles": {}, "ground_measured": [], "fail": [], "returns": []}
+         "roles": {}, "ground_measured": [], "fail": [], "returns": [], "why": [], "room": {}}
     num = lambda d, keys: {k: (float(v) if k in keys else v) for k, v in d.items()}      # noqa: E731
     with open(path) as f:
         for line in f:
@@ -526,6 +558,14 @@ def read(path):
             elif w[0] == "ROLE":
                 d = _fields(w[1:])
                 p["roles"][d["layer"]] = d["role"]
+            elif w[0] == "WHY":
+                d = _fields(w[1:])
+                p["why"].append({"net": d["net"], "from": d["from"], "to": d["to"], "cause": d["cause"], "text": _cause(d)})
+            elif w[0] == "LAYERROOM":
+                d = _fields(w[1:])
+                p["room"].setdefault("layers", {})[d["layer"]] = {"role": d["role"], "free_mm2": float(d["free_mm2"]), "used_mm2": float(d["used_mm2"])}
+            elif w[0] == "ASKED":
+                p["room"].update({k: float(v) for k, v in _fields(w[1:]).items()})
             elif w[0] == "GROUND":
                 d = _fields(w[1:])
                 p["ground"].append({"layer": d["layer"], "taken_mm2": float(d["taken_mm2"]), "pieces": int(d["pieces"]), "loose": int(d.get("loose", 0))})
@@ -1145,6 +1185,7 @@ def report(p):
         for e in (e for e in p["edges"] if e["net"] == net):
             lines.append(f"  {e['from']} -> {e['to']}: {e['amps']:.1f} A needs {e['need']:.1f} mm for {d['rise_c']:g} K, plan reaches {e['got']:.1f} mm ({e['rise']:.1f} K) on {e['layers']}"
                          + (f" of the {e['asked']:.1f} mm the measurement asks" if e.get("asked", 0) > e["need"] + 0.01 else "") + (" SHORT" if e["short"] else ""))
+    lines += reasons(p)
     for g in p.get("ground_measured") or []:
         lines.append(f"ground {g['layer']}{' (gives area)' if g['gives'] else ''}: {g['pieces_before']} piece(s) {g['mm2_before']:.0f} mm2 before, "
                      f"{g['pieces_after']} piece(s) {g['mm2_after']:.0f} mm2 after"
@@ -1381,4 +1422,6 @@ def fit(txt, board, cons, work, out, log=None, clearance=0.2, **opts):
     p["ground_measured"], p["fail"] = _ground_verdict(p, before, ground(out, judged, clearance))
     p["fail"] += under_pairs(out, cons, p["roles"])
     write_moves(p, os.path.join(work, "supplymoves.txt"))            # of the plan that stays, not of the last one tried
+    for line in reasons(p) if log else ():
+        log("supplies, " + line)
     return p

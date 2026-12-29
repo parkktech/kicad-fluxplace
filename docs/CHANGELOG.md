@@ -86,6 +86,12 @@
 - Supply planner: loose pieces of ground under 2 mm2 that the fill drops no longer fail the plan. The `ground LAYER` line names them ("N loose piece(s) under 2 mm2 dropped by the fill"). Larger ones, and those in an area that keeps its islands, fail as before.
 - Supply plan: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper for the plan and for its judge alike, and a weight that is not used is
   named with its reason.
+- **A short supply says why** — `route` names for each branch of a supply that
+  falls short what keeps it from its width: no room for its vias, no room even
+  alone on the board, or its way taken by other supplies, and by which. The search
+  for a better order ends when no order can help or four in a row gained nothing.
+  `[flow.autoroute] supplies_partial = true` writes the supplies of a failed plan
+  to `NAME.supplies.kicad_pcb`; the route stays failed.
 
 ## 0.33.3 - 2026-12-26
 

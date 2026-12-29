@@ -312,6 +312,7 @@ fn statics(q: &Input, cell: f32, only: Option<usize>) -> Board {
 }
 
 const TRIES: usize = 16;       // orders tried at the same time
+const STILL: usize = 4;        // turns of them in a row that may gain nothing
 const LOCAL_MM: f32 = 4.;     // a net whose pads all stand this near on one layer needs no via
 const SHARE_MM: f32 = 1.6;    // pads of one net this near share a via
 
@@ -1813,6 +1814,59 @@ fn walled(q: &Input, b: &Board, skip: &[bool]) -> Vec<usize> {
     }).collect()
 }
 
+/// The via places open beside the pads of terminal `ti`, and how many its current asks; None where its pads have holes of their own.
+fn places(q: &Input, b: &Board, j: &Job, ti: usize) -> Option<(usize, usize)> {
+    let tm = &j.terms[ti];
+    if tm.pads.iter().any(|&p| q.pads[p].hole > 0.) { return None }
+    let amps = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| e.via_amps(q)).fold(0f32, f32::max);
+    let open = via_sites(q, b, (j.net + 1) as u16, (0, 0, b.g.nx, b.g.ny));
+    Some((open.iter().filter(|s| tm.pads.iter().any(|&p| dist(&q.pads[p].poly, s.0) < tm.reach)).count(), (amps / via_amps(q.vh, q.plate, q.rise)).ceil() as usize))
+}
+
+/// Why each short supply is short, one WHY row per branch: it is laid once more alone on `base`, the board the plan was made on.
+/// `via`: too few places for vias beside its pads; `room`: alone it does not reach its width either, held at `at` by the board
+/// edge or the parts of `by`; `taken`: alone it does; `carry`: every branch is wide enough, their joints are not.  `takers`: the
+/// supplies that lie where it would go alone.  Then what the layers have to give (LAYERROOM) and what all supplies ask (ASKED).
+fn reasons(q: &Input, base: &Board, board: &Board, jobs: &[Job], out: &mut String) {
+    let short: Vec<usize> = (0..jobs.len()).filter(|&i| !jobs[i].terms.is_empty() && jobs[i].short()).collect();
+    if short.is_empty() { return }
+    let alone: Vec<(Board, Job)> = std::thread::scope(|s| {
+        let runs: Vec<_> = short.iter().map(|&i| { let mut js: Vec<Job> = jobs.to_vec(); s.spawn(move || { let b = attempt(q, base, &mut js, &[i]); (b, js.swap_remove(i)) }) }).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for (&i, (own, a)) in short.iter().zip(&alone) {
+        let (j, id, name) = (&jobs[i], (jobs[i].net + 1) as u16, &q.nets[jobs[i].net].name);
+        if !j.edges.iter().any(|e| e.short()) { let _ = writeln!(out, "WHY net={name} from=- to=- cause=carry got={:.2} need={:.2}", j.carried, j.total); }
+        for (e, f) in j.edges.iter().zip(&a.edges).filter(|(e, _)| e.short()) {
+            let mut on = vec![0usize; q.nets.len() + 1];       // cells of its own way that another supply has
+            for (mine, theirs) in own.own.iter().zip(&board.own) { for (&m, &o) in mine.iter().zip(theirs) { if m == id && o != 0 && o != id { on[o as usize] += 1 } } }
+            let mut takers: Vec<usize> = (0..q.nets.len()).filter(|&n| on[n + 1] > 0).collect();
+            takers.sort_by_key(|&n| std::cmp::Reverse(on[n + 1]));
+            let takers = if takers.is_empty() { "-".to_string() } else { takers.iter().take(6).map(|&n| q.nets[n].name.as_str()).collect::<Vec<_>>().join(",") };
+            let head = format!("WHY net={name} from={} to={} got={:.2} alone={:.2} need={:.2} takers={takers}", j.terms[e.a].part, j.terms[e.b].part, e.got, f.got, e.asked());
+            if f.short() {
+                let few = [e.a, e.b].into_iter().filter_map(|t| places(q, base, a, t).filter(|v| v.0 < v.1).map(|v| (t, v))).min_by(|x, y| (x.1.0 * y.1.1).cmp(&(y.1.0 * x.1.1)));
+                if let Some((t, (got, need))) = few { let _ = writeln!(out, "{head} cause=via part={} places={got} vias={need} within={:.1}", j.terms[t].part, j.terms[t].reach); }
+                let mut by: Vec<&str> = f.blockers.iter().map(|&p| q.pads[p].part.as_str()).filter(|p| !p.starts_with('@')).collect();
+                by.sort();
+                by.dedup();
+                by.truncate(6);
+                if few.map_or(true, |(_, (got, need))| f.got / f.asked() < 0.9 * got as f32 / need as f32) { let _ = writeln!(out, "{head} cause=room at={:.2},{:.2},{} edge={} by={}", f.cut[0], f.cut[1], q.layers[f.cut_layer].name, f.at_edge as u8, if by.is_empty() { "-".to_string() } else { by.join(",") }); }
+                continue
+            }
+            let _ = writeln!(out, "{head} cause=taken");
+        }
+    }
+    let g = &base.g;
+    for l in 0..q.layers.len() {
+        let free = base.blk[l].iter().filter(|&&c| c != WALL).count() as f32 * g.h * g.h;
+        let used = board.own[l].iter().filter(|&&o| o != 0).count() as f32 * g.h * g.h;
+        let _ = writeln!(out, "LAYERROOM layer={} role={} free_mm2={free:.0} used_mm2={used:.0}", q.layers[l].name, base.role[l] as char);
+    }
+    let asked: f32 = jobs.iter().flat_map(|j| j.edges.iter().map(move |e| e.asked() * far(j.terms[e.a].c, j.terms[e.b].c))).sum();
+    let _ = writeln!(out, "ASKED mm2={asked:.0} oz={}", plane_oz(q));
+}
+
 /// The ground each supply would take: its copper on `boards[i]`, as one bit per supply in every cell.
 fn wishes(q: &Input, jobs: &[Job], boards: &[&Board]) -> Rc<Vec<Vec<u64>>> {
     let Some(b) = boards.first() else { return Rc::new(vec![]) };
@@ -1825,14 +1879,17 @@ fn wishes(q: &Input, jobs: &[Job], boards: &[&Board]) -> Rc<Vec<Vec<u64>>> {
 }
 
 /// Lays the supplies: heaviest first; while one is short, in other orders, and the best board stays.
+/// An order is worth trying only while it can change something: no order gives a supply more than it gets alone on the same
+/// board, and after STILL turns in a row without gain, or when every order drawn was tried already, the search ends.
 fn solve(q: &Input, base: &Board, jobs: &mut Vec<Job>, rounds: usize, turns: usize) -> Board {
     let t0 = Instant::now();
     let score = |jobs: &[Job]| ((1e3 * jobs.iter().map(lack).sum::<f32>()) as i64, jobs.iter().filter(|j| j.short()).count());
     let mut order: Vec<usize> = (0..jobs.len()).collect();
-    let alone: Vec<Board> = std::thread::scope(|s| {
-        let runs: Vec<_> = (0..jobs.len()).map(|i| { let mut js: Vec<Job> = jobs.clone(); s.spawn(move || attempt(q, base, &mut js, &[i])) }).collect();
-        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    let (alone, lacks): (Vec<Board>, Vec<f32>) = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..jobs.len()).map(|i| { let mut js: Vec<Job> = jobs.clone(); s.spawn(move || { let b = attempt(q, base, &mut js, &[i]); (b, lack(&js[i])) }) }).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).unzip()
     });
+    let floor = (1e3 * lacks.iter().sum::<f32>()) as i64;
     let mut base = base.clone();
     base.wish = wishes(q, jobs, &alone.iter().collect::<Vec<_>>());
     let mut board = attempt(q, &base, jobs, &order);
@@ -1843,7 +1900,7 @@ fn solve(q: &Input, base: &Board, jobs: &mut Vec<Job>, rounds: usize, turns: usi
     let mut best_order: Vec<usize> = vec![];
     let mut first = vec![0f32; jobs.len()];     // a supply that fell short goes before those that took its room, and stays there
     for round in 0..rounds {
-        if best.0.1 == 0 { break }
+        if best.0.1 == 0 || best.0.0 <= floor { break }
         let mut next: Vec<usize> = (0..jobs.len()).collect();
         next.sort_by(|&a, &c| first[c].partial_cmp(&first[a]).unwrap().then(area[a].partial_cmp(&area[c]).unwrap()).then(a.cmp(&c)));
         if next == order { break }
@@ -1859,8 +1916,12 @@ fn solve(q: &Input, base: &Board, jobs: &mut Vec<Job>, rounds: usize, turns: usi
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut dice = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
     let mut lead = if best_order.is_empty() { (0..jobs.len()).collect() } else { best_order };
+    let (mut tried, mut still) = (std::collections::HashSet::new(), 0);
     for turn in 0..turns {
         if best.0.1 == 0 || jobs.len() < 3 { break }
+        if best.0.0 <= floor { println!("supplyplan: no more orders tried: {} short, lacking {:.2}, and each of them lacks as much alone on the board", best.0.1, best.0.0 as f32 / 1e3); break }
+        if still == STILL { println!("supplyplan: no more orders tried: {STILL} turns in a row gained nothing, {} short, lacking {:.2}", best.0.1, best.0.0 as f32 / 1e3); break }
+        still += 1;
         let short: Vec<usize> = best.2.iter().enumerate().filter(|(_, j)| j.short()).map(|(i, _)| i).collect();
         let tries: Vec<Vec<usize>> = (0..TRIES).map(|_| {
             let mut o: Vec<usize> = lead.clone();
@@ -1871,14 +1932,16 @@ fn solve(q: &Input, base: &Board, jobs: &mut Vec<Job>, rounds: usize, turns: usi
                 o.insert(at, who);
             }
             o
-        }).collect();
+        }).filter(|o| tried.insert(o.clone())).collect();
+        if tries.is_empty() { continue }
         base.wish = wishes(q, jobs, &(0..jobs.len()).map(|i| if best.2[i].short() { &alone[i] } else { &best.1 }).collect::<Vec<_>>());
         let base = &base;
         let done: Vec<((i64, usize), Board, Vec<Job>)> = std::thread::scope(|s| {
             let runs: Vec<_> = tries.iter().map(|o| { let mut js: Vec<Job> = jobs.clone(); s.spawn(move || { let b = attempt(q, base, &mut js, o); (score(&js), b, js) }) }).collect();
             runs.into_iter().map(|r| r.join().unwrap()).collect()
         });
-        for (o, d) in tries.into_iter().zip(done) { if d.0 < best.0 { best = d; lead = o } }
+        for (o, d) in tries.into_iter().zip(done) { if d.0 < best.0 { best = d; lead = o; still = 0 } }
+        if still == 0 { tried.clear() }      // the wishes follow the best board: an order may give more now
         println!("supplyplan: turn {turn}, {} short, lacking {:.2}, {:.2} s", best.0.1, best.0.0 as f32 / 1e3, t0.elapsed().as_secs_f32());
     }
     *jobs = best.2;
@@ -1928,13 +1991,8 @@ fn main() {
     println!("supplyplan: {} supplies, grid {}x{} at {cell} mm, {kept} via places kept for small pads, {:.2} s", jobs.len(), base.g.nx, base.g.ny, t0.elapsed().as_secs_f32());
     if opt("alone", 0.) > 0. {
         for j in &jobs {
-            let id = (j.net + 1) as u16;
-            let open = via_sites(&q, &base, id, (0, 0, base.g.nx, base.g.ny));
             for (ti, tm) in j.terms.iter().enumerate() {
-                if tm.pads.iter().any(|&p| q.pads[p].hole > 0.) { continue }
-                let amps = j.edges.iter().filter(|e| e.a == ti || e.b == ti).map(|e| e.via_amps(&q)).fold(0f32, f32::max);
-                let need = (amps / per_via).ceil() as usize;
-                let got = open.iter().filter(|s| tm.pads.iter().any(|&p| dist(&q.pads[p].poly, s.0) < tm.reach)).count();
+                let Some((got, need)) = places(&q, &base, j, ti) else { continue };
                 let bb = tm.pads.iter().fold([1e9f32, 1e9, -1e9, -1e9], |m, &p| { let d = q.pads[p].bb; [m[0].min(d[0]), m[1].min(d[1]), m[2].max(d[2]), m[3].max(d[3])] });
                 if got < need { println!("vias {} {} {got} of {need} within {:.1} mm of ({:.1}, {:.1}, {:.1}, {:.1}) side {}", q.nets[j.net].name, tm.part, tm.reach, bb[0], bb[1], bb[2], bb[3], if q.pads[tm.pads[0]].mask & 1 == 1 { "F" } else { "B" }) }
             }
@@ -1955,17 +2013,21 @@ fn main() {
     // Where that leaves a supply short, only the pads the supplies would wall in keep a place in their way; the router finds the others' ways
     let empty = jobs.clone();
     let mut board = solve(&q, &base, &mut jobs, rounds, 0);
+    let mut on = base;       // the board the plan that stays was made on
     if opt("aside", 1.) > 0. && jobs.iter().any(|j| j.short()) {
         const LAST: usize = 6;
         let mut only = vec![false; q.pads.len()];
+        let mut same = false;       // the pass before asked for no other places: the next would be the same again, but for the last with its turns
         for pass in 0..=LAST {
+            if same && pass < LAST { continue }
             let (b, k, kept) = with(Some(&only));
             let mut js = empty.clone();
             let laid = solve(&q, &b, &mut js, rounds, if pass == LAST { turns } else { 0 });
             let shut = walled(&q, &laid, &skip);
             println!("supplyplan: {kept} via places, {} small pads walled in, {} short, lacking {:.2}, {:.2} s", shut.len(), js.iter().filter(|j| j.short()).count(), js.iter().map(lack).sum::<f32>(), t0.elapsed().as_secs_f32());
             let better = js.iter().map(lack).sum::<f32>() < jobs.iter().map(lack).sum::<f32>();
-            if pass == LAST { if better { (board, jobs, stood) = (laid, js, k); left = shut } break }
+            if pass == LAST { if better { (board, jobs, stood, on) = (laid, js, k, b); left = shut } break }
+            same = shut.iter().all(|&p| only[p]);
             for p in shut { only[p] = true }
         }
     }
@@ -1975,6 +2037,7 @@ fn main() {
     if stray > 0 { println!("supplyplan: {stray} cells of copper without a pad or via of their supply given back") }
     if opt("network", 1.) > 0. { check(&q, &mut board, &mut jobs) }
     report(&q, &board, cell, &jobs, &mut out);
+    reasons(&q, &on, &board, &jobs, &mut out);
     report_returns(&q, &board, &backs, &mut out);
     let _ = writeln!(out, "TIME secs={:.2}", t0.elapsed().as_secs_f32());
     fs::write(&av[2], out).unwrap();

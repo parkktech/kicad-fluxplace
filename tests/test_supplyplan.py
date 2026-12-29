@@ -1486,3 +1486,42 @@ def test_a_load_with_its_own_peak_counts_it_by_the_same_rise(tmp_path):
     rows = [r.split() for r in SP.terminals(board, c)]
     assert [float(r[2]) for r in rows if r[0] == "PEAK"] == [pytest.approx(25 * k, abs=0.001)]
     assert [float(r[4]) for r in rows if r[0] == "LOAD" and len(r) > 4] == [pytest.approx(30 * k, abs=0.001)]
+
+
+def _turns(log):
+    return [ln for ln in log if ln.startswith("supplyplan: turn ")]
+
+
+def test_no_order_is_tried_for_a_supply_that_falls_short_alone(tmp_path):
+    """No copper gets to the load of SUP1, whichever supply is laid first: the search for a better order ends before it starts."""
+    log = []
+    p, _, _ = solve(tmp_path, SB.lanes(tmp_path, shut=True), log=log.append)
+    assert p["short"] == ["SUP1"] and _turns(log) == [], log
+    assert any("no more orders tried: 1 short, lacking 1.00, and each of them lacks as much alone" in ln for ln in log), log
+
+
+def test_turns_that_gain_nothing_end_the_search(tmp_path):
+    """Three supplies through one channel that holds two: alone each has room, so orders are tried, but there are only six."""
+    log = []
+    p, _, _ = solve(tmp_path, SB.lanes(tmp_path, amps=6.0, gap=3.0), log=log.append)
+    assert len(p["short"]) == 1 and 1 <= len(_turns(log)) <= 5, log
+    assert any("no more orders tried: 4 turns in a row gained nothing, 1 short" in ln for ln in log), log
+
+
+def test_a_short_supply_says_what_keeps_it_from_its_width(tmp_path):
+    """Per branch: its way is taken (by whom), no room even alone (how much, where), no room for its vias (how many, at which part)."""
+    def why(name, made):
+        d = tmp_path / name
+        d.mkdir()
+        p, _, _ = solve(d, made(d))
+        assert [r["net"] for r in p["why"]] == p["short"] and all(ln in SP.report(p) for ln in SP.reasons(p))
+        return p["why"][0]["cause"], SP.reasons(p)
+    cause, (said, room) = why("taken", lambda d: SB.lanes(d, amps=6.0, gap=3.0))
+    assert cause == "taken" and "room taken: alone on the board it gets its " in said and "its way is taken by SUP" in said, said
+    assert "In3.Cu for supplies, " in room and "In2.Cu left to the signals" in room and "asked: about " in room, room
+    cause, (said, _) = why("room", SB.neck)
+    assert cause == "room" and "VP U1 -> U2: no room: alone on the board it gets " in said and "held by the board edge" in said, said
+    cause, (said, _) = why("via", SB.no_vias)
+    assert cause == "via" and "SUP1 U1 -> U2: no room for its vias: 0 of " in said and said.endswith(" of U2"), said
+    p, _, _ = solve(tmp_path, SB.two_parts(tmp_path))
+    assert p["why"] == [] and SP.reasons(p) == []

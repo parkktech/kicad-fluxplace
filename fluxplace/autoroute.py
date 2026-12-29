@@ -15,6 +15,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] threads / seconds / grid_mm / rise_c / plane_gap_mm / seed   optional
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
+  [flow.autoroute] supplies_partial = true    when the plan fails ("supplies failed": nothing is routed) the board with the supplies
+                                              as far as they were laid is written beside the result as NAME.supplies.kicad_pcb; off by default
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
@@ -828,6 +830,7 @@ def _supply_verdict(r, out, cons, work, plan):
     from . import supplyplan as SP
     SP.final(out, cons, work, plan)
     r["supplies"], r["supply_fail"] = SP.verdicts(plan), [d["text"] for d in plan["fail"]]
+    r["supply_why"] = [f"{d['net']}: {d['text']}" for d in plan.get("why") or []]
     if r["supply_fail"]:
         r["status"] = "supplies failed"
     elif r["status"] == "ran" and not all(m["met"] for m in plan["measured"].values()):
@@ -850,9 +853,20 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None):
     plan = _supplies(base, txt, cons, work, log)
     if plan and plan.get("refuse"):
         return {"status": "not applicable", "why": plan["refuse"]}
+    part = os.path.splitext(out)[0] + ".supplies.kicad_pcb" if plan and cfg.get("supplies_partial") else ""
+    if part and os.path.exists(part):                                 # an older one must not pass for this run's
+        os.remove(part)
     if plan and plan["fail"]:                                         # copper that harms the ground is not routed around
         from . import supplyplan as SP
-        return {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]]}
+        r = {"status": "supplies failed", "supplies": SP.verdicts(plan), "supply_fail": [d["text"] for d in plan["fail"]],
+             "supply_why": [f"{d['net']}: {d['text']}" for d in plan.get("why") or []]}
+        if part:                                                      # under a name of its own: nobody may take it for a routed board
+            shutil.copyfile(os.path.join(work, "supplies.kicad_pcb"), part)
+            GP._sidecars(base, part)
+            r["supplies_board"] = part
+            if log:
+                log(f"supplies, partial board: {part} holds what was planned of the supplies, no signal is routed and it is not clean")
+        return r
     if plan:
         _supply_input(txt, plan)
     if log:
