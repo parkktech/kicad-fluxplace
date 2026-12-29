@@ -6,6 +6,7 @@
   names those that may stay so. Such a supply is laid anew at the end, with all its vias, while thinner nets make way.
 - `raildrop`: every supply with a source and declared loads is solved on all of its copper with all loads at once. After a clean route it gets the areas
   and vias it lacks; the review and `[[dcdrop]]` judge by the solved currents (`docs/commands/route.md`).
+- A shortened report keeps the lines that say what the command changed (`route-ready --strip-stale: removed ...`).
 - `[flow.pairs] engine = "native"` lays the pairs group by group, keeps the best of several starts and keeps the pins beside them reachable.
 - `fluxplace jam show` / `jam try`: the places where a route is stuck, every way there in a form that can be drawn anew, kept only when better.
 - A route that ends unclean leaves `OUT.best.sol` and its state; `[flow.autoroute] resume = FILE` goes on from exactly that. New settings beside it:

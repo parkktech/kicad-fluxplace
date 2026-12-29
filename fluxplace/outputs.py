@@ -260,6 +260,8 @@ def compact_text(cmd, raw, rc, top=DEFAULT_TOP, paths=()):
             out += [_clip(l, 200) for l in lines[1:keep_h]]
             out.append(f"  ... {len(lines) - keep_h - keep_t} line(s) omitted")
             out += [_clip(l, 200) for l in lines[-keep_t:]]
+    if items or moves or parsed["counts"].get("_table"):          # what the command changed is no part of the report it stands under
+        out += [_clip(l, 200) for l in raw.splitlines() if l.startswith(f"{cmd} --")][:5]
     if items:                                   # knowledge.py lines under the FAIL codes survive the compaction
         out += [_clip(l, 200) for l in raw.splitlines() if l.startswith(KNOW_PREFIX)][:9]
     if paths:

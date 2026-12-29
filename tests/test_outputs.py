@@ -107,3 +107,10 @@ def test_systemexit_message_kept(tmp_path, monkeypatch):
 def test_drc_scope_keeps_its_own_full():
     a = cli.build_parser().parse_args(["drc-scope", "--board", "b", "--full", "--top", "3"])
     assert a.full is True and a.top == 3 and not getattr(a, "full_output", False)
+
+
+def test_what_a_command_changed_is_told_under_a_compact_report():
+    raw = "\n".join(["ROUTE-READY b", "  score : 1"] + [f"  CODE_{'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[i % 26]}{i}  1" for i in range(60)]
+                    + ["route-ready --strip-stale: removed 1 stale track/via item(s) -> c"])
+    txt, _ = O.compact_text("route-ready", raw, 0, paths=["b.txt"])
+    assert "removed 1 stale" in txt and len(txt.splitlines()) <= O.MAX_LINES
