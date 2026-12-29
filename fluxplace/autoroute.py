@@ -1297,6 +1297,8 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         shutil.copyfile(sol + ".report.txt", full)
         s["report"] = full
     s.update({k: r[k] for k in ("kept", "hard_laid", "areas_kept", "layers", "layer_notes") if r[k]})
+    if renamed := {w: n for n, w in r["word"].items() if n != w}:      # the lines of the engine name these nets by another word
+        s["renamed"] = renamed
     if s.get("stopped"):                                               # out of time is not the engine's answer: say it with the result
         s["why"] = next(ln for ln in s["notes"] if ln.startswith("stopped "))
     if only:
@@ -1444,8 +1446,10 @@ def supplies_short(r, cons):
     """The heavy supplies of a result that stay below their need, or could not be measured, and that `supplies_short_ok` does not accept."""
     may = set(((cons.get("flow") or {}).get("autoroute") or {}).get("supplies_short_ok") or [])
     said = [ln for ln in r.get("notes") or [] if ln.startswith("width ") and ("SHORT" in ln or "not measured" in ln)]
-    let_go = sum(any(ln.startswith(f"width {n} ") or ln.startswith(f"width {n}:") for n in may) for ln in said)
-    return max(0, int(r.get("width_short") or 0) - let_go)
+    # one supply may have several lines, one for each part it feeds: nets are counted, not lines
+    real = r.get("renamed") or {}
+    nets = {real.get(m.group(1), m.group(1)) for m in (re.match(r"width (.+?) [\d.]+ A: ", ln) for ln in said) if m}
+    return len(nets - may) if nets else int(r.get("width_short") or 0)
 
 
 def _unchecked(r, out, stem):

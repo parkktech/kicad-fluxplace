@@ -382,6 +382,15 @@ def test_an_area_on_a_signal_layer_stays_and_is_filled_round_the_new_tracks(tmp_
     assert r["status"] == "ran" and r["areas_kept"] == ["A"] and open(out).read().count("(zone") == 1 and violations(out)[1] == 0
 
 
+def test_a_supply_with_several_lines_counts_once():
+    """One line for each part it feeds: accepting VA took two off a count of nets, and VB, just as short, was gone from the result."""
+    line = "width {} 5.0 A: needs 2.40 mm, reaches 0.80 mm as a track: SHORT"
+    r = {"width_short": 2, "notes": [line.format("VA"), line.format("VA"), line.format("VB_X")], "renamed": {"VB_X": "VB X"}}
+    ok = lambda *n: {"flow": {"autoroute": {"supplies_short_ok": list(n)}}}                                         # noqa: E731
+    assert [AR.supplies_short(r, c) for c in ({}, ok("VA"), ok("VB X"), ok("VA", "VB X"), ok("V"))] == [2, 1, 1, 0, 2]
+    assert AR.supplies_short({"width_short": 3, "notes": []}, ok("VA")) == 3
+
+
 @needs_rust
 def test_the_vias_that_stitch_drawn_areas_stay_but_for_those_in_the_way(tmp_path):
     """Ground is drawn on both sides of a two-layer board and stitched. The areas stay, so the stitching stays too; one via stands
