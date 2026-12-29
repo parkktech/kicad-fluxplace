@@ -288,3 +288,23 @@ def test_movable_parts_on_the_new_seat_are_moved_off(tmp_path):
     assert LGL.count(LGL.Legal(B, D1_CONS).issues()) == 0 and not [x for x in LGL.collisions(B, D1_CONS) if x["level"] == "FAIL"]
     far = RD.load(path)["parts"]["R2"]["pos"]
     assert RD.load(out)["parts"]["R2"]["pos"] == far                          # parts that collide with nothing stay where they are
+
+
+def test_the_far_face_of_a_through_hole_part_is_its_leads_not_its_courtyard(tmp_path):
+    """A two-pin header on the front with a body of 20 x 8 mm, pins at the left end; a surface part behind its body, clear of the pins,
+    collides with nothing.  Over a pin, or nearer to one than the margin, it does; so does any part on the front."""
+    lead = lambda n, x: g.pad(n, x, 0, f"N{n}", 1.6, 1.6, typ="thru_hole").replace("(size", "(drill 0.9) (size")           # noqa: E731
+    hdr = g.fp("J1", 40, 40, [lead("1", -9), lead("2", -6)], court=(-10, -4, 10, 4), name="Hdr")
+
+    def kinds(x, side, **pl):
+        path = load(tmp_path, hdr + conn("J2", x, 40, (-3, -2, 3, 2), "A", side=side), name=f"b{x}{side}.kicad_pcb")
+        cons = {"placement": pl, "lock": {"at": {"J1": [40, 40, "F"], "J2": [x, 40, side]}}}
+        _out, _cons, R = run(path, cons, tmp_path)
+        bad = [f for f in LGL.collisions(RD.load(path), cons) if f["level"] == "FAIL"]
+        stuck = R.unresolved if R else []
+        assert bool(stuck) == bool(bad)                                  # the step and the gate say the same
+        return {x["kind"] for u in stuck for x in u["geometry"]}
+    assert kinds(44, "B") == set()
+    assert kinds(44, "F") == {"overlap"}
+    assert "hole" in kinds(34, "B")
+    assert kinds(38.2, "B") == {"overlap"} and kinds(38.2, "B", lead_margin_mm=0.1) == set()     # 0.4 mm from the pad of pin 2

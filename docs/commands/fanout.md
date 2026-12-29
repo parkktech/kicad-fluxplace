@@ -12,6 +12,7 @@ DRC-clean copper (stub, via) that is locked and tagged (group `fanout:<ref>`); r
 | signal pins of fine-pitch parts (`escapeplan.is_fine`: >= 16 pads or pitch <= 0.65 mm, >= 3 pads) | pad-direct out of the courtyard, or dog-bone stub + via; solved per part as one problem (a pin's choice excludes what blocks its neighbour); pair legs: same kind, layer, stub length, via count |
 | every pin of a net that has a plane or declared pour (GND, +5V, `[[plan.pour]]`) | shortest legal stub + via, away from the IC pin the cap decouples; exposed GND pads of `U*`: vias on a 1 mm grid inside the pad (the only vias allowed in a pad) |
 | two-pad passives with both nets local, mounting hardware, through-hole plane pins | nothing |
+| through-hole signal pins | nothing: the barrel is copper on every layer. Reached (`kind: barrel`) when a free run of `[escape] surface_exit_mm` leaves the pad on any signal layer, whatever the size of the housing; blocked (`SEALED`) when none does |
 
 Geometry is exact: pcbnew shapes of the board (pads, tracks, vias, holes, keep-outs incl. footprint-owned, outline + the board's
 copper-edge clearance) against every candidate; candidates against each other by capsule distance; one candidate per pin by a

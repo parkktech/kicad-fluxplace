@@ -27,7 +27,8 @@ lateral pad pitch is under pad width + via + 2 clearance, or when it has more th
 pads, holes, keep-outs, the outline, foreign copper and the lanes already planned; a pin tries its row and +-0.3 mm shifts, then
 deeper rows. A pin with no candidate fails placement: `BREAKOUT_PIN_BLOCKED REF.PIN NET ... BLOCKER short by X mm`.
 `--allow-incomplete` / `[floorplan] waive_fail` do NOT waive it; a named pin in `[breakout] waive = ["U5.1"]` does
-(`BREAKOUT_PIN_WAIVED ... - WAIVED`). Report: `<floorplan>.floorplan.json` key `breakout`.
+(`BREAKOUT_PIN_WAIVED ... - WAIVED`). On a board that holds every part, a pin with a free way out that no template fits is
+`BREAKOUT_PIN_NOT_PROVEN` and left to the router; one that is shut in fails ([commands/floorplan.md](commands/floorplan.md)). Report: `<floorplan>.floorplan.json` key `breakout`.
 
 ## Fan-out
 `fanout` solves the same templates on the input board and lays them FIRST as locked lanes + vias (rows inner to outer, pins sorted),

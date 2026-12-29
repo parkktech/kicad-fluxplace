@@ -186,6 +186,20 @@
   of its own, so two runs do not remove each other's.
 - `fab`: every line of the JLCPCB order must carry the reference and LCSC number of the exported BOM; two codes exchanged between two parts passed before.
 - `session_usage` of the project server counts calls, errors, bytes and time per operation; a call works on the specification of its own revision.
+- Router: where a supply has no area at a pad, the track that joins it carries its current: it is made as wide as that needs, with as many vias as that
+  needs. What stays too thin is measured, named with the width of the track and counted in `width_short`. New log line `joins: ...`.
+- Router: the ends of a heavy supply are the parts with the most pad copper on it, however small the single pads are, or what its `[[dcdrop]]` rows
+  state as `from` and `to` (each load with its own `to_a`). A supply that cannot be measured counts in `width_short` and in the new number
+  `width_unmeasured`; small pads that carry a share of the current together get the vias for it.
+- Router: a ground whose current is declared in `[power]` (from 1.5 A on) is measured like a supply and counts in `width_short`. Its ends are the parts
+  that also carry a heavy supply, or what `[[dcdrop]]` states; pads that hang on spokes count with the width of the spokes, and the line says so.
+- A part may stand behind the body of a through-hole part. On its far face such a part counts with its leads and `[placement] lead_margin_mm`
+  (0.5) around their pads, no longer with its whole courtyard. Mounting holes, stand-offs and footprints with a courtyard on both faces count whole as before.
+- Router: a supply that runs as tracks has a width for each layer, what its current needs in the copper there. The width of the thinnest copper inside was
+  asked on every layer before, and where that had no room the track stayed thin. New log line `track widths by layer, as the current needs them: ...`.
+- Router: a `[[stackup.layers]]` row with a `weight_oz` and no `type` is copper, and a weight that is not used is named in a `CHECK:` line with its reason.
+  The layers there may have the names the board shows, as in `[preroute]`.
+- `floorplan` on a board that holds every part: a pin the fan-out check or the breakout gate plans no escape for, but that has a free way out, is "not proven, the router decides" (named, counted, exit 0); a pin that is shut in still fails. A through-hole signal pin counts as reached by its barrel and gets no fan-out copper (docs/commands/floorplan.md, docs/commands/fanout.md).
 
 ## 0.37.1 - 2026-12-28
 

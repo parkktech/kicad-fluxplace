@@ -995,17 +995,17 @@ class Fan:
                             (min(a[0], b[0]) - r, min(a[1], b[1]) - r, max(a[0], b[0]) + r, max(a[1], b[1]) + r)))
         return out
 
-    def free_run(self, pin, layer, caps, step=0.05, limit=5.0, enough=None):
+    def free_run(self, pin, layer, caps, step=0.05, limit=5.0, enough=None, own=()):
         """longest free same-layer run (mm) from each piece of `pin` outward, against static copper and the copper chosen in this run
-        (`caps`, from chosen_caps). A straight ray first; when none reaches `enough`, a ray that starts after one short step
+        (`caps`, from chosen_caps; `own`: more obstacles that are the pin's). A straight ray first; when none reaches `enough`, a ray that starts after one short step
         sideways (JOGS): a pad between two pads of an outer row leaves that way, though no straight ray from its centre does.
         -> (mm, direction index) of the best one."""
         M = self.M
         w, cl = M.net_rules(pin.net)
-        best = (0.0, None)
+        best, mine = (0.0, None), {*pin.pad_obs, *own}
 
         def free(a, b, near):
-            if not M.inside(b) or M.hit_seg(pin.net, layer, a, b, w, ignore=pin.pad_obs):
+            if not M.inside(b) or M.hit_seg(pin.net, layer, a, b, w, ignore=mine):
                 return False
             x0, y0, x1, y1 = min(a[0], b[0]) - w / 2, min(a[1], b[1]) - w / 2, max(a[0], b[0]) + w / 2, max(a[1], b[1]) + w / 2
             sh = None
@@ -1049,11 +1049,20 @@ class Fan:
 
     def classify_blocked(self, sol, exit_mm):
         """every blocked component: SURFACE_ONLY when a free same-layer run of >= exit_mm leaves its pad (the router can still
-        reach it on the surface), else SEALED (no via site and no free outward path). -> {pin index: (class, free mm)}."""
+        reach it on the surface), else SEALED (no via site and no free outward path). A plated through-hole pin is copper on every
+        layer already: BARREL when such a run leaves its pad on any signal layer. It needs no fan-out copper, whatever the size of the
+        housing round it. -> {pin index: (class, free mm)}."""
         caps = self.chosen_caps([(self.pins[i].net, self.pins[i].cands[k]) for i, k in sol.items()])
         out = {}
         for i, p in enumerate(self.pins):
-            if i in sol or p.tht:
+            if i in sol:
+                continue
+            if p.tht:
+                bb = [self.M.obs[j].bb for j in p.pad_obs]
+                holes = {j for c in (p.piece_c or [p.c]) for j in self.M.near((*c, *c), 0.6) if self.M.obs[j].what == f"{p.ref}.{p.num} hole"}
+                r = max([max(b[2] - b[0], b[3] - b[1]) / 2 for b in bb] or [0.0])        # the run counts from the edge of the pad
+                mm = max([self.free_run(p, L, caps, limit=r + exit_mm + 0.1, own=holes)[0] for L in self.M.sig] or [0.0]) - r
+                out[i] = ("BARREL" if mm >= exit_mm else "SEALED", round(max(mm, 0.0), 2))
                 continue
             layer0 = self.M.cu[0] if p.side == "F" else self.M.cu[-1]
             mm, _ia = self.free_run(p, layer0, caps, enough=exit_mm)
@@ -1257,6 +1266,7 @@ def main_modules(job, board):
                 break
             for i in bad:
                 banned.add((i, sol[i]))
+        F.blocked_class = F.classify_blocked(sol, job["params"].get("surface_exit", 1.0))
         r = F.report(sol, banned, (0, 0, 0, 0, 0))
         ox, oy = m["origin"]
         pins = []
@@ -1352,6 +1362,7 @@ def _report(self, sol, banned, tm):
     M = self.M
     for i, p in enumerate(self.pins):
         k = sol.get(i)
+        cls = getattr(self, "blocked_class", {}).get(i)
         d = {"ref": p.ref, "pin": str(p.num), "net": p.net, "need": p.need, "ok": False, "n": len(p.cands)}
         if k is not None:
             cd = p.cands[k]
@@ -1362,10 +1373,12 @@ def _report(self, sol, banned, tm):
                       "end": [round(cd.end[0], 4), round(cd.end[1], 4)]})
             if lane:
                 d["lane"] = [round(math.degrees(math.atan2(DIRS[lane[0]][1], DIRS[lane[0]][0])), 1), lane[1]]
+        elif cls and cls[0] == "BARREL":         # reached by its own barrel: no stub, no via, no claim
+            d.update({"ok": True, "kind": "barrel", "w": M.net_rules(p.net)[0], "free_mm": cls[1]})
         else:
             d["blocker"], d["dist"] = self.blame_of(i, sol)
-            if i in getattr(self, "blocked_class", {}):
-                d["class"], d["free_mm"] = self.blocked_class[i]
+            if cls:
+                d["class"], d["free_mm"] = cls
             d["blame"] = sorted(p.blame.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
             d["nstatic"] = len(p.cands)
         pins.append(d)

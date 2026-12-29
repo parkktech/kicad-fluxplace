@@ -88,3 +88,9 @@ unchanged by design). Mounting-hardware-only modules stay held at their re-seate
 Each dense part's breakout region is kept free of other modules' pads and holes and of other dense parts' regions; a cost term prefers
 orientations whose breakout faces open board. The run ends with the whole-board breakout gate (`BREAKOUT_PIN_BLOCKED`, exit 1;
 not waived by `--allow-incomplete`). See [../BREAKOUT.md](../BREAKOUT.md).
+
+**A board that holds every part** (all in `[lock.at]`, fixed or locked): there is no part left to move, so the fan-out check and the
+breakout gate no longer fail a pin only because they planned no escape for it. Each such pin is checked against the pads, holes,
+keep-outs, outline and copper that are there: with a free way out (a via place, or 3 mm of free track room) it is `FANOUT_NOT_PROVEN` /
+`BREAKOUT_PIN_NOT_PROVEN`, named, counted, in the report under `unproven`, exit 0, and the router decides; without one it is shut in and
+fails as before. "Not proven" is no promise: copper still to come is not judged. With one part free to move nothing changes.

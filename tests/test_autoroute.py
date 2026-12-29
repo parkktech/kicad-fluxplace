@@ -719,7 +719,18 @@ def test_the_copper_weight_comes_from_the_board_unless_the_constraints_say(tmp_p
     assert oz(cons()) == ["2.0", "0.5"]
     c = cons()
     c["stackup"] = {"layers": [{"name": "F.Cu", "type": "copper", "weight_oz": 3}, {"name": "B.Cu", "type": "copper"}]}
-    assert oz(c) == ["3", "0.5"]
+    assert [float(v) for v in oz(c)] == [3, 0.5]
+
+
+def test_a_copper_weight_needs_no_type_and_one_that_is_not_used_is_named(tmp_path):
+    """A stackup row with a weight and no type is copper.  A weight on a row of another type, or of a layer the board does not have, is named."""
+    b = crossing(tmp_path)
+    c = cons()
+    c["stackup"] = {"layers": [{"name": "F.Cu", "weight_oz": 3}, {"name": "B.Cu", "type": "core", "weight_oz": 2}, {"name": "In9.Cu", "type": "copper", "weight_oz": 4}]}
+    r, rows = lines(b, tmp_path, c, "LAYER")
+    assert [float(w[3]) for w in rows] == [3, 1]
+    said = [n for n in r["layer_notes"] if "is not used" in n]
+    assert len(said) == 2 and "of B.Cu" in said[0] and "core" in said[0] and "of In9.Cu" in said[1] and "no copper layer of this name" in said[1]
 
 
 def test_the_fewest_nets_are_given_up_for_the_conflicts():
@@ -1223,6 +1234,7 @@ def test_a_heavy_supply_whose_width_is_not_measured_says_so(tmp_path):
     r, w, _ = engine(tmp_path, heavy((64, 33), dict(LIGHT, VA=5), field()))
     said = [ln for ln in r["notes"] if ln.startswith("width VA ")]
     assert clean(r) and "VA" not in w and len(said) == 1 and "not measured" in said[0], (r, said)
+    assert r["width_short"] == r["width_unmeasured"] == 1, r             # and the count of the result says it too
 
 
 @needs_rust
@@ -2679,3 +2691,132 @@ def test_a_run_goes_on_from_what_an_earlier_one_reached(tmp_path):
     r = AR.repair(b, str(tmp_path / "p.kicad_pcb"), cons(resume=str(tmp_path / "one" / "autoroute.sol")), str(tmp_path / "two"))
     assert r["status"] == "ran" and any(re.match(r"state: (\d+) of \1 units as they lay", s) for s in r["notes"]), r["notes"]
 
+
+def cross(amps, arm, size=40., more=()):
+    """A board like a plus sign, 1 oz: SUP1 goes from left to right and SUP2 from top to bottom, `amps` each. Both have to pass the
+    middle and one plane carries supplies, so SUP2 gets no area from end to end."""
+    a, b, m, w = (size - arm) / 2, (size + arm) / 2, size / 2, arm - 1.6
+    edge = [(a, 0), (b, 0), (b, a), (size, a), (size, b), (b, b), (b, size), (a, size), (a, b), (0, b), (0, a), (a, a)]
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 12 " + " ".join(f"{x} {y}" for x, y in edge), "NET GND G 0.2 0.2 0 - 0"] + [f"NET {n} P 0.2 0.2 {amps} - 0" for n in ("SUP1", "SUP2")]
+    for ref, x, y, net in (("Q1", 3.5, m, "SUP1"), ("Q2", size - 3.5, m, "SUP1"), ("Q3", m, 3.5, "SUP2"), ("Q4", m, size - 3.5, "SUP2")):
+        gx, gy = (x + (3 if x < m else -3), y) if net == "SUP1" else (x, y + (3 if y < m else -3))
+        t += [f"PAD {ref} 1 {net} 1 0 0 {x} {y} {rect(x, y, *((3, w) if net == 'SUP1' else (w, 3)))}", f"PAD {ref} 2 GND 1 0 0 {gx} {gy} {rect(gx, gy, 0.8, 0.8)}"]
+    return "\n".join([*t, *more]) + "\n"
+
+
+@needs_rust
+def test_a_supply_without_an_area_is_joined_as_wide_as_its_current_needs(tmp_path):
+    """3 A over one plane that another supply crosses: a track joins the two ends, and it was 0.3 mm wide with one via, whatever the
+    current.  It takes the width the current needs on an outer layer and the vias of the current where it goes down."""
+    r, w, vias = engine(tmp_path, cross(3, 14))
+    assert clean(r), r
+    long = [s for s in segs(tmp_path, "SUP2") if abs(s[3] - s[1]) > 6]
+    assert long and min(s[4] for s in long) >= 1.4, segs(tmp_path, "SUP2")
+    assert vias["SUP2"] >= 9 and "SHORT" not in w["SUP2"][3], (vias, w["SUP2"])
+
+
+@needs_rust
+def test_a_supply_joined_by_a_thin_track_is_named_with_the_width_it_has(tmp_path):
+    """No room for a wide track beside the other supply: the thin one stays, and the measure goes through it instead of calling the
+    supply torn. The supply is counted as short, and the line names the track."""
+    r, w, _ = engine(tmp_path, cross(4, 14, more=[f"PAD H{i} 1 - 9 0 0 {x} 20 {rect(x, 20, 0.9, 12)}" for i, x in enumerate((13.9, 15.6, 17.3, 19, 21, 22.7, 24.4, 26.1))]))
+    need, got, _, line = w["SUP2"]
+    assert r["open"] == 0 and 0 < got < need and "SHORT" in line and "a track of" in line and "TORN" not in line, line
+    assert r["width_short"] >= 1
+
+
+def waist(net, kind, amps, neck, source, loads, more=()):
+    """A board like a dumbbell, 1 oz: `source` pads on the left, `loads` on the right, a waist of `neck` mm of board between them."""
+    a, b = 6 - neck / 2, 6 + neck / 2
+    edge = [(0, 0), (14, 0), (14, a), (20, a), (20, 0), (34, 0), (34, 12), (20, 12), (20, b), (14, b), (14, 12), (0, 12)]
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 12 " + " ".join(f"{x} {y}" for x, y in edge)] + (["NET GND G 0.2 0.2 0 - 0"] if net != "GND" else []) + [f"NET {net} {kind} 0.2 0.2 {amps} - 0"]
+    return "\n".join([*t, *source, *loads, *more]) + "\n"
+
+
+SMALL = [f"PAD LOAD {i + 1} SUP1 1 0 0 {25 + i % 4} {4 + i // 4 * 2} {rect(25 + i % 4, 4 + i // 4 * 2, 0.5, 0.6)}" for i in range(12)]
+CONNECTOR = [f"PAD J1 1 SUP1 9 1 0 4 6 {rect(4, 6, 1.7, 1.7)}", f"PAD J1 2 GND 9 1 0 4 10 {rect(4, 10, 1.7, 1.7)}", f"PAD LOAD 13 GND 1 0 0 31 6 {rect(31, 6, 1, 1)}"]
+
+
+@needs_rust
+def test_a_supply_whose_load_has_many_small_pads_is_measured(tmp_path):
+    """5 A from one drilled pin to twelve pads of 0.3 mm2 on one part: no pad of the load is large, all of them together are.  It was
+    'not measured' and counted as clean, whatever the copper between them was."""
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, SMALL))
+    assert "SUP1" in w, r["notes"]
+    need, got, _, line = w["SUP1"]
+    assert 0 < got < 3 < need and "J1" in line and "LOAD" in line and "SHORT" in line and r["width_short"] == 1 and r["width_unmeasured"] == 0, line
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 11, CONNECTOR, SMALL))
+    assert w["SUP1"][1] >= w["SUP1"][0] - 0.05 and r["width_short"] == 0 and clean(r), w
+
+
+@needs_rust
+def test_the_stated_ends_of_a_supply_are_the_ones_measured(tmp_path):
+    """A capacitor beside the pin has more copper than the load: the measure ran between those two.  With `ENDS` it runs where the
+    current flows, with the current of that path."""
+    cap = [f"PAD C1 1 SUP1 1 0 0 8 4 {rect(8, 4, 3, 3)}", f"PAD C1 2 GND 1 0 0 8 9 {rect(8, 9, 3, 3)}"]
+    few = SMALL[:3]                                     # 0.9 mm2: too little to be taken for an end by itself
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, few, cap))
+    assert "LOAD" not in w["SUP1"][3] and "SHORT" not in w["SUP1"][3], w
+    r, w, _ = engine(tmp_path, waist("SUP1", "P", 5, 3, CONNECTOR, few, cap + ["ENDS SUP1 4 J1.1 LOAD"]))
+    assert "width SUP1 4.0 A" in w["SUP1"][3] and "from J1.1 to LOAD" in w["SUP1"][3] and "SHORT" in w["SUP1"][3], w
+
+
+@needs_rust
+@needs_cli
+def test_the_ends_of_a_supply_come_from_its_drop_budget(tmp_path):
+    """[[dcdrop]] says from where to where a supply runs and how much each load takes: one ENDS row per load."""
+    b = make(tmp_path, PG.two("J1", 3, 2, "SUP1", "GND") + PG.two("R2", 3, 8, "SUP1", "GND") + PG.two("R3", 10, 5, "SUP1", "GND"), (14, 10))
+    c = dict(cons(), dcdrop=[{"net": "SUP1", "current_a": 5, "from": "J1.1", "to": ["R2", "R3"], "to_a": {"R3": 1.5}},
+                             {"net": "SUP1", "current_a": 5, "from": "J1"}, {"net": "OTHER", "current_a": 5, "from": "J1", "to": "R2"}])
+    _, rows = lines(b, tmp_path, c, "ENDS")
+    assert rows == [["ENDS", "SUP1", "5.000", "J1.1", "R2"], ["ENDS", "SUP1", "1.500", "J1.1", "R3"]]
+
+
+GROUND = [f"PAD J1 {i + 1} GND 9 1 0 {x} {y} {rect(x, y, 1.7, 1.7)} -1" for i, (x, y) in enumerate([(4, 4), (4, 8), (8, 4), (8, 8)])]
+BACK = [f"PAD LOAD {i + 1} GND 9 1 0 {x} {y} {rect(x, y, 1.7, 1.7)} -1" for i, (x, y) in enumerate([(26, 4), (26, 8), (30, 4), (30, 8)])]
+
+
+@needs_rust
+def test_the_return_current_of_a_ground_is_measured_like_a_supply(tmp_path):
+    """A ground with a declared current ran through a neck of the board; every supply was measured, the ground never."""
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 2, GROUND, BACK))
+    assert "GND" in w, r["notes"]
+    need, got, _, line = w["GND"]
+    assert 0 < got < need and "SHORT" in line and r["width_short"] == 1, line
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 11.8, GROUND, BACK))
+    assert w["GND"][1] >= w["GND"][0] - 0.05 and r["width_short"] == 0 and clean(r), w
+    r, w, _ = engine(tmp_path, waist("GND", "G", 0, 2, GROUND, BACK))
+    assert not w and r["width_short"] == 0                               # no current declared: nothing to hold it against
+
+
+@needs_rust
+def test_the_spokes_of_ground_pads_count_as_what_they_are(tmp_path):
+    """The rim of a pad is no way for the current when four spokes of 0.3 mm join it to the plane."""
+    r, w, _ = engine(tmp_path, waist("GND", "G", 8, 11.8, [ln[:-3] + " 0" for ln in GROUND[:1]], BACK))
+    assert w["GND"][1] < w["GND"][0] and "SHORT" in w["GND"][3] and r["width_short"] == 1, w
+
+
+def strip(amps, blocks):
+    """Net A from one drilled pad to another over a strip of board, 1 oz, tracks on two outer layers and one inner one. `blocks`: (layer
+    mask, y, height) of pads without a net halfway."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER In1.Cu P 1", "LAYER In2.Cu S 1", "LAYER In3.Cu P 1", "LAYER B.Cu S 1"]
+    t += ["LOOP 4 0 0 24 0 24 8 0 8", "NET GND G 0.2 0.2 0 - 0", f"NET A S 0.2 0.2 {amps} - 0"]
+    t += [f"PAD {ref} 1 A 31 1 1 {x} 4 {rect(x, 4, 2, 2)}" for ref, x in (("J1", 3), ("J2", 21))] + [f"PAD R1 1 GND 1 0 0 7 1 {rect(7, 1, 0.6, 0.6)}"]
+    t += [f"PAD H{i} 1 - {m} 0 0 12 {y} {rect(12, y, 6, h)}" for i, (m, y, h) in enumerate(blocks)]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_a_track_is_as_wide_as_its_current_needs_on_the_layer_it_runs_on(tmp_path):
+    """2 A needs 0.78 mm of 1 oz outside and 2.03 mm inside.  The inner layer set the width everywhere: a gap of 1.4 mm on the outer
+    layers was too narrow for the track, and the one that went through was called short.  Where only the inner layer is free the track
+    is as wide as that layer asks for."""
+    gap = [(17, 2.1, 2.4), (17, 5.9, 2.4), (4, 4, 6.9)]
+    r, w, _ = engine(tmp_path, strip(2, gap))
+    long = [s for s in segs(tmp_path, "A") if abs(s[2] - s[0]) > 6 or abs(s[3] - s[1]) > 6]
+    assert clean(r) and r["width_short"] == 0 and long and {s[4] for s in long} == {0.8}, (r, segs(tmp_path, "A"))
+    r, w, _ = engine(tmp_path, strip(2, [(17, 4, 6.9)]))
+    long = [s for s in segs(tmp_path, "A") if abs(s[2] - s[0]) > 6]
+    assert clean(r) and r["width_short"] == 0 and long and {s[4] for s in long} == {2.5}, (r, segs(tmp_path, "A"))

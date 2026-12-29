@@ -36,9 +36,11 @@ Every number comes from the board file and the constraints:
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
-Supplies from 1.5 A on are measured after the last step: the narrowest cut of the copper that really joins their main parts
-(areas on every layer by their weight, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.  `width_short` in the
-result counts the supplies that stay below their need; "not possible at these pads" marks those whose pads cannot take more.
+Supplies and grounds with 1.5 A or more in [power] are measured after the last step: the narrowest cut of the copper that really joins their main parts
+(areas on every layer by their weight, tracks by their width, vias by their barrel), as `width NET: needs X mm, reaches Y mm`.
+The ends are the `from` and `to` of the net's [[dcdrop]] rows, or else the parts with the most pad copper on the net, however many
+pads that is.  `width_short` in the result counts the supplies that stay below their need, and those that could not be measured
+(`width_unmeasured`); "not possible at these pads" marks those whose pads cannot take more.
 
 `[route] via_in_pad = true` (a board whose vias are filled and capped) lets a via stand in a pad of its own net, its hole wholly
 inside the pad; planner and router both use it.  Off by default: an open hole draws the solder off the pad.
@@ -142,6 +144,20 @@ def binary(cache=None):
                 raise RuntimeError("autoroute.rs does not compile: " + r.stderr[-2000:])
             os.replace(tmp, exe)
     return exe
+
+
+def _ends(cons, word, rails):
+    """ENDS rows: from where to where the current of a net flows, one row per load of its [[dcdrop]] rows with `from` and `to`. The
+    engine measures the width between these; without them it takes the parts with the most copper on the net."""
+    many = lambda v: [str(x) for x in ([v] if isinstance(v, str) else v or [])]                  # noqa: E731
+    out = []
+    for d in cons.get("dcdrop") or []:
+        n, per = d.get("net"), d.get("to_a") if isinstance(d.get("to_a"), dict) else {}
+        for to in many(d.get("to")) if n in word and d.get("from") else []:
+            amps = per.get(to) or d.get("current_a") or (rails.get(n) or {}).get("current_a") or 0
+            if amps:
+                out.append(f"ENDS {word[n]} {float(amps):.3f} {','.join(many(d['from'])).replace(' ', '_')} {to.replace(' ', '_')}")
+    return out
 
 
 def _poly(pts):
@@ -256,7 +272,11 @@ def rf_rules(board, cons, nets, outer, home):
 
 
 def own_layers(cons, std):
-    """The constraints with [preroute]'s layers by their standard names; they may be written with the names the board shows."""
+    """The constraints with the layers of [preroute] and [[stackup.layers]] by their standard names; they may be written with the names the board shows."""
+    rows = (cons.get("stackup") or {}).get("layers")
+    if isinstance(rows, list):
+        cons = dict(cons, stackup=dict(cons["stackup"], layers=[dict(r, name=std[r["name"]]) if isinstance(r, dict) and r.get("name") in std and
+                                                                r["name"] not in std.values() else r for r in rows]))
     pre = {k: [v if v in std.values() else std.get(v, v) for v in w] if isinstance(w, list) else w for k, w in (cons.get("preroute") or {}).items()}
     return dict(cons, preroute=pre) if pre else cons
 
@@ -355,8 +375,10 @@ def export(board, txt, cons, traces=None):
         planes = [n for n in names if n in pre["plane_layers"]]
     at = heights(board, names)
     oz = {n: round((b_ - a) / 0.035, 2) or 1 for n, (a, b_) in at.items()}           # the board's own stackup; the constraints' goes first
-    oz.update({r.get("name"): r["weight_oz"] for r in (cons.get("stackup") or {}).get("layers") or [] if r.get("type") == "copper" and r.get("weight_oz")})
+    said, unused = PW.stated_oz(cons, names)
+    oz.update(said)
     table = layer_table(names, signal, planes, oz, at, "constraints" if pre.get("signal_layers") or pre.get("plane_layers") else "")
+    table[1].extend(why for _, why in unused)
     ds = b.GetDesignSettings()
     dc = ds.m_NetSettings.GetDefaultNetclass()
     vd, vh = max(dc.GetViaDiameter(), ds.m_ViasMinSize), max(dc.GetViaDrill(), ds.m_MinThroughDrill)
@@ -461,6 +483,7 @@ def export(board, txt, cons, traces=None):
         skew = own or _uneven_mm(cons, n)
         if skew:
             lines.append(f"MATCH tol={skew:.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
+    lines += _ends(cons, word, rails)
     big_min, first = 2 * vd, len(lines)
     inpad = (((cons or {}).get("flow") or {}).get("autoroute") or {}).get("via_in_pad") or []
     if inpad and not DB.filled(cons):
@@ -1467,7 +1490,8 @@ def command(board, out, cons):
     routed = rec["kicad"] is not None
     todo = AF.request(out if routed else board, AF.path_for(out), d if routed else d_in, engine=r, d_in=d_in, routed=routed)
     if r.get("width_short"):
-        print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs:")
+        blank = r.get("width_unmeasured") or 0
+        print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs" + (f" or not measured ({blank:.0f})" if blank else "") + ":")
         for ln in r.get("notes") or []:
             if ln.startswith("width ") and "SHORT" in ln:
                 print("  " + ln)
