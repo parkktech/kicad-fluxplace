@@ -839,7 +839,7 @@ def _in_the_way(b, vias, laid):
 
 def ways(board):
     """The tracks and vias of a routed board as planned ways (`traces` of export): one per track, and one per via through the layers
-    on which its net has a track end or a pad there (a via in a pad has no track on the pad's own layer)."""
+    on which its net has a track or a pad there (a via in a pad has no track on the pad's own layer)."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
     mm, at, rows, holes = pcbnew.ToMM, collections.defaultdict(set), [], []
@@ -856,10 +856,22 @@ def ways(board):
     pads, stack = collections.defaultdict(list), list(b.GetEnabledLayers().CuStack())
     for p in b.GetPads():
         pads[str(p.GetNetname())].append(p)
+    lines = collections.defaultdict(set)  # the tracks that come through a square of 1 mm or a neighbour of it, per net
+    for n, w, ((la, ax, ay), (_, bx, by)) in rows:
+        steps = int(math.hypot(bx - ax, by - ay)) + 1
+        for k in range(steps + 1):
+            lines[(n, round(ax + (bx - ax) * k / steps), round(ay + (by - ay) * k / steps))].add((w, la, ax, ay, bx, by))
     for n, x, y, w in holes:
         for p in pads[n]:
             if p.GetBoundingBox().Contains(pcbnew.VECTOR2I(x, y)) and p.HitTest(pcbnew.VECTOR2I(x, y)):
                 at[(n, x, y)] |= {str(b.GetStandardLayerName(k)) for k in stack if p.IsOnLayer(k)}
+        X, Y = mm(x), mm(y)
+        near = [lines.get((n, round(X) + i, round(Y) + j), ()) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        for wide, la, ax, ay, bx, by in set().union(*near):  # a straight track that runs on past the via has no end there
+            dx, dy = bx - ax, by - ay
+            k = min(1.0, max(0.0, ((X - ax) * dx + (Y - ay) * dy) / ((dx * dx + dy * dy) or 1.0)))
+            if math.hypot(ax + k * dx - X, ay + k * dy - Y) < wide / 2:
+                at[(n, x, y)].add(la)
         las = sorted(at.get((n, x, y), ()), key=order.get)
         if len(las) > 1:
             rows.append((n, 0.0, [(la, mm(x), mm(y)) for la in las]))
