@@ -625,6 +625,30 @@ def test_a_routed_board_is_checked_once_and_not_filled_again(tmp_path, monkeypat
     assert sorted(seen) == [("one.kicad_pcb", True), ("two.kicad_pcb", False)]
 
 
+@needs_rust
+@needs_cli
+def test_a_large_board_far_from_done_is_handed_over_at_once(tmp_path, monkeypatch, capsys):
+    """KiCad fills and checks a large board for hours; one with hundreds of connections open is routed on anyway, and the next run
+    waited for that. It is handed over unfilled, never as a pass; where an old routing competes the check still decides."""
+    from fluxplace import drcguard as DG
+    b, one, two, three = supplies(tmp_path, nx=3, ny=2), *(str(tmp_path / f"{n}.kicad_pcb") for n in ("one", "two", "three"))
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
+    real, seen = DG.drc_json, []
+    monkeypatch.setattr(DG, "drc_json", lambda x, *a, **k: seen.append(os.path.basename(x)) or real(x, *a, **k))
+    monkeypatch.setattr(AR, "many_open", lambda r: True)
+    monkeypatch.setattr(AR, "far_from_done", lambda r: True)
+    assert AR.command(b, one, c) == 1
+    said, rec = capsys.readouterr().out, json.load(open(tmp_path / "one.route.json"))
+    assert "one.kicad_pcb" not in seen and "filled_polygon" not in open(one).read() and "(zone" in open(one).read()
+    assert "KiCad's check NOT run" in said and "NOT finished" in said and "clean by KiCad" not in said
+    assert rec["kicad"] is None and rec["unchecked"] and rec["engine"]["tracks"]
+    AR.command(one, two, c)                                             # its input is routed already
+    rec = json.load(open(tmp_path / "two.route.json"))
+    assert "two.kicad_pcb" in seen and rec["kicad"] and "filled_polygon" in open(rec.get("routed", two)).read()
+    AR.command(b, three, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), check_unfinished=True))
+    assert "three.kicad_pcb" in seen and "filled_polygon" in open(three).read()
+
+
 def test_what_a_result_costs():
     text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
     m = AR.measure([ln.split() for ln in text.splitlines()])
@@ -1849,6 +1873,33 @@ def test_a_via_in_a_pad_of_an_earlier_result_leads_to_its_pad(tmp_path):
 
 @needs_rust
 @needs_cli
+def test_an_earlier_result_with_fewer_layers_starts_the_board_with_more(tmp_path):
+    """More layers were added, and the inner signal layer has another name: its tracks lay on what is a plane now, so all of them
+    were searched again. start_layers says the name it has here; a name the earlier board does not know, or two layers in one, is refused."""
+    import pcbnew
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, "A", w=0.8, h=0.8)]) for ref, x in (("R1", 5), ("R2", 25)))
+    b = pcbnew.LoadBoard(rules(make(tmp_path, body, (30, 20))))
+    first, net = str(tmp_path / "first.kicad_pcb"), b.FindNet("A")
+    at = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))                          # noqa: E731
+    for la, *pts in (("F.Cu", (5, 10), (5, 4)), ("In2.Cu", (5, 4), (25, 4)), ("F.Cu", (25, 4), (25, 10))):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(at(*pts[0])), t.SetEnd(at(*pts[1])), t.SetWidth(pcbnew.FromMM(0.2)), t.SetLayer(b.GetLayerID(la)), t.SetNet(net), b.Add(t)
+    for x in (5, 25):
+        v = pcbnew.PCB_VIA(b)
+        v.SetPosition(at(x, 4)), v.SetDrill(pcbnew.FromMM(0.2)), v.SetWidth(pcbnew.FromMM(0.45)), v.SetNet(net), b.Add(v)
+    b.Save(first)
+    (tmp_path / "more").mkdir()
+    new, out = rules(make(tmp_path / "more", body, (30, 20))), str(tmp_path / "out.kicad_pcb")
+    r = AR.repair(new, out, cons(start=first, start_layers={"In2.Cu": "In4.Cu"}), str(tmp_path))
+    assert r["status"] == "ran" and clean(r) and "planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used" in r["notes"], r["notes"]
+    assert {t.GetLayerName() for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() != pcbnew.PCB_VIA_T} == {"F.Cu", "In4.Cu"}
+    for names in ({"In9.Cu": "In4.Cu"}, {"In2.Cu": "F.Cu"}):
+        r = AR.repair(new, out, cons(start=first, start_layers=names), str(tmp_path))
+        assert r["status"] == "not applicable" and "start_layers" in r["why"], r
+
+
+@needs_rust
+@needs_cli
 def test_the_rules_file_starts_from_an_earlier_result_and_limits_the_rounds(tmp_path):
     """[flow.autoroute] start and iters: the tracks and vias of an earlier board are planned ways, a layer change among them."""
     body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, net, w=0.8, h=0.8).replace('"F.Cu"', la)]) for ref, net, x, la in
@@ -2400,6 +2451,8 @@ def test_a_grid_that_wastes_room_is_named(tmp_path):
 def test_a_board_with_much_left_open_is_not_fitted_and_its_check_does_not_fill_again():
     """Every full check of a large board fills all its areas again, a quarter of an hour each on one of 5,000 parts."""
     assert AR.many_open({"open": 101}) and not AR.many_open({"open": 100}) and not AR.many_open({})
+    large = {"open": 101, "tracks": 15000, "vias": 6000}
+    assert AR.far_from_done(large) and not AR.far_from_done(dict(large, open=100)) and not AR.far_from_done(dict(large, vias=600))
 
 
 @needs_rust

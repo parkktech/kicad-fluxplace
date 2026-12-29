@@ -18,6 +18,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] guard_places = 0.25           a via place kept for a pin is worth this share of the price of an overlap; its pin gets it back when it is open again
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
+  [flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}   layers of that earlier board that have another name here, as after more layers were added; others keep theirs
+  [flow.autoroute] check_unfinished = true       fill the areas of a large board and run KiCad's check of it also while many connections are open
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
   [flow.autoroute] nice = 19                  how far the engine steps back for other work (0 = not at all): on a busy machine a start
@@ -931,12 +933,12 @@ def _scraps(b):
     return n
 
 
-def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None, filled=False):
+def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None, filled=False, fill=True):
     """Write `board` with the engine's tracks, vias and copper areas to `out`.  All copper is replaced but locked tracks, the nets in
     `keep` and rule areas.  drop: nets (words of the engine's files) whose tracks and vias are left out.  areas: nets whose areas on signal
     layers stay as they are drawn and are filled again round the new tracks, which join these nets without them. The vias that only stitch
     such areas together stay as well, but for those in the way of the new copper.  The board is written before its areas are filled: that can
-    take long on a large one, and the tracks are there to look at.  done: told after each part, for the log."""
+    take long on a large one, and the tracks are there to look at.  done: told after each part, for the log.  fill=False leaves them unfilled."""
     import pcbnew
     V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))             # noqa: E731
     b = pcbnew.LoadBoard(board)
@@ -1002,16 +1004,28 @@ def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None, f
         n["stitches"] = len(stitch) - len(gone)
     b.Save(out)
     done("tracks, vias and areas put on the board, which is written; its areas are not filled yet")
-    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    if fill:
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     n["seated"] = _seat(b, laid)
-    if _scraps(b):
+    if fill and _scraps(b):
         pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     if filled:
         from . import dealbreaker as DB
         n["filled"] = DB.mark_filled(b)
     b.Save(out)
-    done("areas filled")
+    if fill:
+        done("areas filled")
     return n
+
+
+def _fill(out):
+    """Fill the areas of a board that `repair` wrote without: the part of `apply` that was put off."""
+    import pcbnew
+    b = pcbnew.LoadBoard(out)
+    pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    if _scraps(b):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    b.Save(out)
 
 
 def _supplies(base, txt, cons, work, log):
@@ -1162,12 +1176,13 @@ def _resumed(sol, real):
     return out
 
 
-def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=None, caps=None):
+def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=None, caps=None, put_off=False):
     """The method.  `out` is written only when the engine's own check finds no rule error: "ran" = every connection made, "partial" =
     some are left (the numbers say how many) for the rungs that follow.  `traces`: planned ways to start from, as export() takes
     them; without them every net is searched from nothing.  `only`: every net is laid, so that all make room for each other, but
     `out` gets the copper of these nets alone, locked; the others may be in conflict ("part"; the caller judges what was written).
-    `caps`: {net: the most vias it may have}."""
+    `caps`: {net: the most vias it may have}.  put_off: a board that is `far_from_done` is written with its areas not filled, and
+    "unchecked" in the record says why."""
     from . import dealbreaker as DB, gaps as GP
     cfg = config(cons)
     if not cfg.get("enable"):
@@ -1175,7 +1190,11 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     if cfg.get("start") and traces is None:
         if not os.path.exists(cfg["start"]):
             return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}"}
-        traces = ways(cfg["start"])
+        traces, names = ways(cfg["start"]), cfg.get("start_layers") or {}
+        used = {la for _, _, pts in traces for la, _, _ in pts}
+        if set(names) - used or len({names.get(la, la) for la in used}) < len(used):
+            return {"status": "not applicable", "why": f"[flow.autoroute] start_layers {names}: {cfg['start']} has tracks on {', '.join(sorted(used))}, and each needs a name of its own"}
+        traces = [(n, w, [(names.get(la, la), x, y) for la, x, y in pts]) for n, w, pts in traces]
     if float(cfg.get("share_supply_vias") or 0) > 0:
         from . import sharevias as SV
         few = os.path.join(work, "shared.kicad_pcb")
@@ -1238,7 +1257,10 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     _fill_output(txt, sol, cons, r["word"])
     if plan:
         _supply_output(txt, sol, plan)
-    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons)), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    if put_off and not plan and not drop and far_from_done(s) and not cfg.get("check_unfinished"):
+        s["unchecked"] = (f"{s['open']:.0f} connections are open; on a board of this size KiCad needs an hour or more for both, "
+                          "spent when it is nearly done ([flow.autoroute] check_unfinished = true: always)")
+    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons), fill="unchecked" not in s), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
     if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
         from . import drcguard as DG
         s["given_up"] = drop
@@ -1263,6 +1285,14 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
 def many_open(r):
     from . import trackfit as TW
     return (r.get("open") or 0) > TW.MANY_OPEN
+
+
+SLOW_FILL = 20000             # tracks and vias from which KiCad's filling and check of the areas take longer than the next route should wait
+
+
+def far_from_done(r):
+    """A large board that is routed again anyway."""
+    return many_open(r) and (r.get("tracks") or 0) + (r.get("vias") or 0) > SLOW_FILL
 
 
 def _fit(out, cons, work):
@@ -1341,6 +1371,27 @@ def _close(out, cons, work, log):
     return res
 
 
+def _unchecked(r, out, stem):
+    """The end of `command` for a board that is far from done: the next run, or a hand, can take it at once.  Never a pass."""
+    import json
+    with open(stem + ".route.json", "w") as f:
+        json.dump({"engine": r, "kicad": None, "unchecked": r["unchecked"]}, f, indent=1, default=str)
+    if r.get("width_short"):
+        print(f"route: {r['width_short']:.0f} supplies are narrower than their current needs:")
+        for ln in r.get("notes") or []:
+            if ln.startswith("width ") and "SHORT" in ln:
+                print("  " + ln)
+    if r.get("stopped"):
+        print("route: the engine " + r["why"] + ("" if "had settled" in r["why"] else "; raise [flow.autoroute] seconds"))
+    print(f"route: engine {json.dumps(r, default=str)}")
+    if r.get("report"):
+        print(f"route: every shut-in pin, conflict and error, counted per net: {r['report']}")
+    print(f"route: areas NOT filled, KiCad's check NOT run: {r['unchecked']}")
+    print(f"route: to go on from this board: [flow.autoroute] start = \"{out}\"")
+    print(f"route: NOT finished, NOT checked -> {out}")
+    return 1
+
+
 def command(board, out, cons):
     """`route --board B --out O` with the engine switched on: lays the board, then KiCad's own check judges the file written.
     A board that is routed already is routed anew, and the new routing is taken only when it is better.
@@ -1361,7 +1412,7 @@ def command(board, out, cons):
         return 1
     with tempfile.TemporaryDirectory(prefix="autoroute-") as wd, concurrent.futures.ThreadPoolExecutor(1) as ex:
         before = ex.submit(DG.drc_json, board)                         # what the input already had is not the router's doing
-        r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True))
+        r = repair(board, out, cons, wd, log=lambda m: print("  " + m.rstrip(), flush=True), put_off=True)
         if os.path.exists(out) and not many_open(r) and config(cons).get("close", True):
             r["closed"] = _close(out, cons, wd, lambda m: print("  " + m.rstrip()[:400], flush=True))
         best = os.path.join(wd, "autoroute.sol")
@@ -1375,6 +1426,11 @@ def command(board, out, cons):
             shutil.copy(os.path.join(wd, "autoroute.txt"), stem + ".best.txt")      # the pair `jam` works on
             print(f"route: not clean yet; what it reached is in {stem}.best.sol, [flow.autoroute] resume = goes on from there")
         d_in = before.result()
+    if r.get("unchecked"):
+        if not drawn_on(board)["mm"] or 4 * r["open"] < len(d_in.get("unconnected_items") or []):     # nothing to compare with, or better in any
+            return _unchecked(r, out, stem)                                                           # case (`no_better`)
+        _fill(out)                                                     # which of two routings stays is for KiCad's check to say
+        del r["unchecked"]
     rec, d = {"engine": r, "kicad": None}, None
     if os.path.exists(out):                                            # one check serves the comparison and the record: on a large board each takes long
         t0 = time.monotonic()
