@@ -63,11 +63,12 @@ def _near(t, o, box):
 
 
 def hold(base, start, out):
-    """`base` (the board that is routed) with the ways out of single open pins of `start`, locked -> `out`.  A way out is all copper of
-    a piece of an open net that has one pad and a through via.  Left out: pins that lie elsewhere in `base`, and what would come too near to
+    """`base` (the board that is routed) with the ways out of single open pins of `start`, locked -> `out`.  A way out is the
+    shortest way of a pad to a through via, on a piece of an open net that has no other pad; what goes on from there only leads.  Left out: pins that lie elsewhere in `base`, and what would come too near to
     copper that only `base` has (laid before the first run and dropped by it, a part moved since). -> [key of the copper added]"""
     import pcbnew
     from . import gaps as GP
+    from .firmways import outlets
     s, b = pcbnew.LoadBoard(start), pcbnew.LoadBoard(base)
     stand = {_spot(p) for p in b.GetPads()}
     had = {_key(t) for t in b.GetTracks() if t.Type() != pcbnew.PCB_ARC_T}
@@ -77,7 +78,7 @@ def hold(base, start, out):
     stood = {_spot(p) for p in s.GetPads()}
     new = [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_ARC_T or _key(t) not in been] + [p for p in b.GetPads() if _spot(p) not in stood]
     new = [(t, t.GetBoundingBox()) for t in new]
-    keys = []
+    keys, cu = [], list(s.GetEnabledLayers().CuStack())
     for net, (pads, tracks) in sorted(_nets(s).items()) if same else ():
         if len(pads) < 2 or not tracks:
             continue
@@ -85,8 +86,11 @@ def hold(base, start, out):
         if sum(bool(ps) for ps, _ in pieces) < 2:
             continue
         for ps, ts in pieces:
+            if len(ps) != 1:
+                continue
             own = [tracks[i] for i in ts]
-            if len(ps) != 1 or not any(t.Type() == pcbnew.PCB_VIA_T and t.GetViaType() == pcbnew.VIATYPE_THROUGH for t in own):
+            own = [own[k] for k in outlets(pcbnew, cu, [pads[ps[0]]], own).get(0, ())]
+            if not own:
                 continue
             if _spot(pads[ps[0]]) not in stand:
                 continue

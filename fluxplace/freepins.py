@@ -17,10 +17,11 @@ import os
 import shutil
 import tempfile
 
-from . import coplace as CP, scoperoute as SR
+from . import coplace as CP, firmways as FW, scoperoute as SR
 
 TILE_MM = 24.0
 APART_MM = 1.2             # between two tiles
+CUTS = 4                   # passes of `cut`
 SHIFT = ((0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5))          # where a round cuts, in tiles
 _JOB = {}                  # what the workers read: set before they are started
 
@@ -161,24 +162,26 @@ def _join(got, path):
     return win
 
 
-def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True)):
-    """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) without the nets that have areas, "left": [pins]}."""
+def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=functools.partial(print, flush=True), cut=0):
+    """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) without the nets that have areas, "left": [pins],
+    "cut": [nets that lost a piece to `cut`: firmways.py]}."""
     cons, keep = cons or {}, work is not None
     work = work or tempfile.mkdtemp(prefix="free-pins-")
     threads = threads or max(1, (os.cpu_count() or 2) - 4)
-    cur, origins, first, moved, still, idle = board, None, None, {}, set(), 0
+    cur, moved, still, idle = board, {}, set(), 0
     try:
         sc = CP.Scene(cur, cons, work, spec)
+        if sc.refuse:
+            raise SystemExit("free-pins: REFUSED - " + sc.refuse)
+        count, shut = groups(sc)
+        first = (len(shut), sum(c - 1 for c in count.values()))
+        full = any(z.IsFilled() for z in sc.b.Zones())                     # the router writes its areas unfilled: then they stay so
+        origins = {r: (sc.pcb.ToMM(f.GetPosition().x), sc.pcb.ToMM(f.GetPosition().y)) for r, f in sc.parts.items()}
+        log(f"free-pins: {len(shut)} groups of pins cannot leave their side, {first[1]} connections open without the nets that have areas")
         for k in range(rounds):
             if sc.refuse:
                 raise SystemExit("free-pins: REFUSED - " + sc.refuse)
             count, shut = groups(sc)
-            if first is None:
-                first = (len(shut), sum(c - 1 for c in count.values()))
-                full = any(z.IsFilled() for z in sc.b.Zones())             # the router writes its areas unfilled: then they stay so
-                mm = sc.pcb.ToMM
-                origins = {r: (mm(f.GetPosition().x), mm(f.GetPosition().y)) for r, f in sc.parts.items()}
-                log(f"free-pins: {len(shut)} groups of pins cannot leave their side, {first[1]} connections open without the nets that have areas")
             sc.origins = origins
             todo = tiles(sc, shut, tile, k)
             if not todo:
@@ -213,6 +216,23 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
                         moved[r["refs"][m["part"]]] = True
                 cur, sc, idle = nxt, new, 0
         count, shut = groups(sc)
+        best, at, lost = (len(shut), cur, sc, count, shut, set()), cur, set()
+        for k in range(CUTS if cut else 0):                                # a pin that was joined by a cut track alone asks in the next pass
+            if sc.refuse or not shut:
+                break
+            rows, win, got, nets = FW.plan(sc, shut, cut, threads=threads)
+            if not got:
+                break
+            sol, nxt, asked, lost = os.path.join(work, "cut.sol"), os.path.join(work, f"cut{k}.kicad_pcb"), len(shut), lost | nets
+            with open(sol, "w") as f:
+                f.write("\n".join(rows) + "\n")
+            CP.apply(at, sol, nxt, win, False)
+            at, sc = nxt, CP.Scene(nxt, cons, work, spec)
+            count, shut = groups(sc)
+            log(f"free-pins: cut {k + 1}: {asked} groups asked, {len(got)} get a via, {len(nets)} nets are cut; {len(shut)} groups shut in now")
+            if len(shut) < best[0]:
+                best = (len(shut), at, sc, count, shut, lost)
+        _, cur, sc, count, shut, gone = best
         if cur != board:
             from . import gaps as GP
             if full:
@@ -225,7 +245,7 @@ def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60,
         mm = sc.pcb.ToMM
         at = {r: (round(mm(sc.parts[r].GetPosition().x), 3), round(mm(sc.parts[r].GetPosition().y), 3)) for r in moved}
         return {"before": first[0], "after": len(shut), "moved": {r: (origins[r], at[r]) for r in sorted(at)}, "open": (first[1], sum(c - 1 for c in count.values())),
-                "left": sorted(p for g in shut for p in g["pins"]), "written": cur != board}
+                "left": sorted(p for g in shut for p in g["pins"]), "cut": sorted(gone), "written": cur != board}
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
@@ -236,7 +256,7 @@ def cmd_free_pins(a):
     if os.path.abspath(a.out) == os.path.abspath(a.board):
         raise SystemExit("free-pins never overwrites its input: give another --out")
     cons, spec = PC._ctx(a)
-    r = run(a.board, cons, a.out, spec, a.rounds, a.tile, a.steps, a.secs, a.threads, a.seed)
+    r = run(a.board, cons, a.out, spec, a.rounds, a.tile, a.steps, a.secs, a.threads, a.seed, cut=a.cut)
     if not r["written"]:
         print(f"free-pins: NOTHING (exit 1) - none of {r['before']} groups of pins could be freed; nothing written")
         raise SystemExit(1)
@@ -258,4 +278,5 @@ def add_parser(sub):
     p.add_argument("--secs", type=float, default=60, help="time limit per tile (60)")
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--cut", type=int, default=0, metavar="N", help="then cut up to N nets for each pin that is still shut in; the router lays them again (0 = no)")
     p.set_defaults(fn=cmd_free_pins)

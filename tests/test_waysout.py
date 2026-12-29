@@ -56,6 +56,12 @@ def test_the_way_out_of_an_open_pin_is_fixed_copper_and_is_free_again_afterwards
     assert WO.free(out, keys) == 0 and count(out) == (1, 2, [False, False])                        # the net is still open: it stays
 
 
+def test_the_loose_end_of_a_cut_track_behind_the_via_is_not_held(tmp_path):
+    b, was, (x, y) = two(tmp_path)
+    long = lay(was, str(tmp_path / ("long" + X)), [("A", "B.Cu", x, y - 1.2, x + 4, y - 1.2), ("A", x + 4, y - 1.2)])
+    assert len(WO.hold(b, long, str(tmp_path / ("held" + X)))) == 2
+
+
 def test_a_pin_that_moved_or_a_net_that_is_whole_keeps_nothing(tmp_path):
     b, was, (x, y) = two(tmp_path)
     moved = str(tmp_path / ("moved" + X))

@@ -88,3 +88,42 @@ def test_one_seed_gives_one_board(tmp_path):
     board = shut_in(tmp_path)
     r = [FP.run(board, CONS, str(tmp_path / f"o{k}.kicad_pcb"), **Q) for k in range(2)]
     assert r[0] == r[1]
+
+
+def test_with_cut_the_nets_in_the_way_are_cut_and_every_pin_has_its_via(tmp_path):
+    """No round of the engine: only the outlets, and what they take away."""
+    board, out = shut_in(tmp_path), str(tmp_path / "out.kicad_pcb")
+    r = FP.run(board, CONS, out, rounds=0, cut=1, **Q)
+    assert r["written"] and not {p for p in r["left"] if p[0] == "R"} and {"L0", "L1", "L2"} <= set(r["cut"])
+    bad, _ = judge(out, board)
+    assert not set(bad) - {"via_dangling", "track_dangling"}
+
+
+def test_locked_copper_and_the_way_of_another_pin_to_its_via_are_never_cut(tmp_path):
+    assert not FP.run(shut_in(tmp_path, locked=True), CONS, str(tmp_path / "a.kicad_pcb"), rounds=0, cut=9, **Q)["cut"]
+
+
+def test_the_way_of_a_pin_to_its_via_is_the_short_one():
+    import pcbnew
+    from fluxplace import firmways as FW
+    b = pcbnew.BOARD()
+    V = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))                             # noqa: E731
+    f = pcbnew.FOOTPRINT(b)
+    p = pcbnew.PAD(f)
+    p.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    p.SetLayerSet(pcbnew.PAD.SMDMask())
+    p.SetSize(V(0.5, 0.5))
+    f.Add(p)
+    b.Add(f)
+    ts = []
+    for a, c in (((0, 0), (1, 0)), ((1, 0), (9, 0)), ((0, 0), (0, 3))):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(V(*a)), t.SetEnd(V(*c)), t.SetWidth(200000), t.SetLayer(pcbnew.F_Cu)
+        ts.append(t)
+    for at in ((1, 0), (0, 3)):
+        t = pcbnew.PCB_VIA(b)
+        t.SetPosition(V(*at)), t.SetWidth(500000), t.SetDrill(250000), t.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+        ts.append(t)
+    for t in ts:
+        b.Add(t)
+    assert FW.outlets(pcbnew, [pcbnew.F_Cu, pcbnew.B_Cu], [p], ts) == {0: [3, 0]}

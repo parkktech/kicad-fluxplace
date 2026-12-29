@@ -4,6 +4,8 @@
 
 - `route` and every step that reads the lock class of all nets: the pairs and controlled nets of a board are looked for once, not once per net. On a
   board with 3,300 nets that was most of the minute before each run, now under a second; the classes are the same.
+- `[flow.autoroute] keep_ways_out = true` (with `start`): the stub and via of an open pin on the earlier board are fixed copper during the run, so a pin
+  that `free-pins` or a hand got out of a dense place is not shut in again when its net is given up. What no way used is taken out at the end.
 - `free-pins`: new command. On a routed board whose repair gains no more, pins that cannot leave their side get a via; what is in the way is laid
   again and small parts step aside. The router goes on from the result.
 - `pairs`: the two legs of a pair are evened out over the whole path (also through a protection part) and by the length KiCad counts, the run inside the
