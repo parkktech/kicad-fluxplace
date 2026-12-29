@@ -2987,15 +2987,15 @@ def test_pins_that_trade_via_places_find_the_others_again_after_a_try_that_faile
 @needs_rust
 def test_the_last_searches_of_a_round_are_called_off_and_no_net_is_lost_by_it(tmp_path):
     """One long search let all other threads wait for minutes. The slow ones go first, and the last are called off: their nets keep the way
-    they had and are searched again in the next round."""
+    they had and are searched again in the next round. The wall over both layers leaves net L half a board to look through from either pin,
+    round after round, whatever else the computer is doing; the other nets all find their way."""
     rng, rows = random.Random(3), ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(60, 60, 120, 120)}", "NET W P 0.2 0.13 0 - 0", "NET L S 0.13 0.13 0 - 0"]
-    rows += [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(80)]
+    rows += [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(32)]
     for s, x in enumerate((4, 9)):
-        for j, i in enumerate(rng.sample(range(80), 80)):
+        for j, i in enumerate(rng.sample(range(32), 32)):
             rows.append(f"PAD U{s} {j} N{i} 1 0 0 {x + j % 2} {5 + j * 0.5:.3f} {rect(x + j % 2, 5 + j * 0.5, 0.6, 0.25)}")
-    # the net whose other pin is boxed in looks for a way over the whole board, round after round
     rows += [f"PAD {r} 1 L 1 0 0 {x} 100 {rect(x, 100, 0.3, 0.3)}" for r, x in (("R1", 20), ("R2", 100))]
-    rows += [f"PAD F1 {i} W 1 0 0 {a} {b} {rect(a, b, c, d)}" for i, (a, b, c, d) in enumerate(((100, 99.4, 1.7, 0.5), (100, 100.6, 1.7, 0.5), (99.4, 100, 0.5, 1.7), (100.6, 100, 0.5, 1.7)))]
+    rows += [f"PAD F1 {i} W {m} 0 0 60 60 {rect(60, 60, 1, 120)}" for i, m in enumerate((1, 2))]
     (tmp_path / "s.txt").write_text("\n".join(rows) + "\n")
     end = {}
     for slug in (0, 5):
@@ -3003,7 +3003,7 @@ def test_the_last_searches_of_a_round_are_called_off_and_no_net_is_lost_by_it(tm
         off = [int(n) for n in re.findall(r"slow searches, (\d+) called off so far", said)]
         assert bool(off and off[-1]) == (slug > 0), said
         end[slug] = tuple(map(int, re.search(r"result conflicts (\d+) .*rule_errors (\d+) open (\d+) ", said).groups()))
-    assert end[0][:2] == end[5][:2] == (0, 0) and end[5][2] <= end[0][2] + 1, end
+    assert end[0] == end[5] == (0, 0, 1), end
 
 
 @needs_rust
