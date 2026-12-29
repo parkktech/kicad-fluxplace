@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `route`: on a large board the supply pins that vias cut off from their area are joined again one by one, each judged for itself; the search that may
+  push others aside gets only the rest. They were laid all at once and judged as one: a single jam gave everything back.
 - `route`: the pieces of every supply are counted once more at the very end, joined on free ground or named as open. A joint, a polish or a row of
   vias laid after the last count could cut a piece off without a word, and the connections were counted against areas from before those steps.
 - `free-pins --bend` ends when two passes in a row free one pin at most and have a place to try for less than a tenth of the pins shut in.

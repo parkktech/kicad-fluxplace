@@ -1378,6 +1378,25 @@ impl Eng {
         }
         self.hard = hard; laid
     }
+    /// Pins that hang on a cut off piece of their area, on free ground only, each judged for itself: one that finds a way to the land
+    /// that counts takes it, one that finds none keeps the copper it has. No other net is moved, so nothing is lost. Returns those that found none.
+    fn rejoin(&mut self, us: &mut [Unit], mut cut: Vec<usize>, threads: usize, until: Instant) -> Vec<usize> {
+        cut.sort_by(|&a, &b| us[a].len.total_cmp(&us[b].len).then(a.cmp(&b))); let hard = std::mem::replace(&mut self.hard, true); let mut laid = std::collections::HashSet::new();
+        let mut th: Vec<Thr> = (0..threads).map(|_| { let mut t = Thr::new(self); t.most = (LOOK * (0.1 / self.p).powi(2)) as u64; t }).collect();
+        let mut todo: std::collections::VecDeque<(usize, u8)> = cut.iter().copied().map(|i| (i, 0)).collect();
+        while !todo.is_empty() && Instant::now() < until {
+            // searched side by side, taken one after the other: a way that another has just closed is searched once more
+            let now: Vec<(usize, u8)> = todo.drain(..todo.len().min(threads * 4)).collect(); let (me, seen, next) = (&*self, &*us, AtomicUsize::new(0));
+            let mut got: Vec<_> = (0..now.len()).map(|_| None).collect();
+            let all: Vec<Vec<_>> = std::thread::scope(|s| { let h: Vec<_> = th.iter_mut().map(|t| { let (next, now) = (&next, &now); s.spawn(move || { let mut v = vec![]; loop { let k = next.fetch_add(1, Relaxed); if k >= now.len() { break v } t.pops = 0; v.push((k, me.route(t, &seen[now[k].0]))) } }) }).collect(); h.into_iter().map(|h| h.join().unwrap()).collect() });
+            for (k, r) in all.into_iter().flatten() { got[k] = r }
+            for ((i, tries), r) in now.into_iter().zip(got) { let Some((p, v, l)) = r else { continue }; let old = us[i].clone(); if !old.cells.is_empty() { self.count(&old, false) }
+                let u = &mut us[i]; u.paths = p; u.vias = v; u.len = l; u.sealed = 0; u.rows = false; self.stamp(&mut th[0], u);
+                if self.amiss(u) == 0 { laid.insert(i); continue }
+                self.count(u, false); *u = old; if !u.cells.is_empty() { self.count(u, true) } if tries < 3 { todo.push_back((i, tries + 1)) } }
+        }
+        self.hard = hard; cut.retain(|i| !laid.contains(i)); cut
+    }
     /// The connections that lift() left open, each for itself: it may push others aside, those are laid again at once and may push in
     /// their turn, and what comes out stays only if nothing overlaps and fewer connections are open than before. Judged together, the
     /// gains of a few nets are lost with the losses of the rest. The threads work side by side; a net one of them holds is a wall to the others.
@@ -2598,7 +2617,11 @@ fn main() {
             e.land = landing(&e, c, &regions);
             for (l, m) in e.land.iter_mut().enumerate() { for k in 0..n { if m[k] > 0 && !w.2.contains(&pcs[l][k]) { m[k] = 0 } } }
             let woken: Vec<usize> = cutoff.iter().copied().filter(|&i| us[i].rest).collect(); let woken: Vec<(usize, Vec<u32>)> = woken.into_iter().map(|i| { let u = &mut us[i]; u.rest = false; u.fixed = false; (i, std::mem::take(&mut u.vias)) }).collect();
-            left = e.negotiate(&mut us, threads, iters, u64::MAX, if wide { part(until, 0.1) } else { until }, "again", Some(cutoff));
+            // on a large board each pin is judged for itself first: laid all at once, one jam gave back what the others had gained. The
+            // negotiation, which may push others aside, is left with those that found no free ground
+            let mut cutoff = cutoff; if wide { let n = cutoff.len(); cutoff = e.rejoin(&mut us, cutoff, threads, spare(part(until, 0.2)));
+                println!("areas {round}: {} of {n} cut off pins joined to the main piece of their net on free ground, {:.1} s", n - cutoff.len(), t0.elapsed().as_secs_f32()) }
+            left = if cutoff.is_empty() { 0 } else { e.negotiate(&mut us, threads, iters, u64::MAX, if wide { part(until, 0.1) } else { until }, "again", Some(cutoff)) };
             if left > 0 { e.lift(&mut us, threads, spare(until)); left = 0 }
             for (i, v) in woken { let u = &mut us[i]; if u.sealed == 0 && !u.vias.is_empty() { continue } if !u.paths.is_empty() { e.count(u, false) } u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias = v; u.sealed = 0; u.rest = true; u.fixed = true }
         }

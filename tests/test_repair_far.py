@@ -68,12 +68,9 @@ def test_threads_that_repair_side_by_side_leave_no_net_on_another(tmp_path):
     assert set(re.findall(r"(\d+) nets lay on each other", p)) == {"0"}, p[-3000:]
 
 
-@needs_rust
-@pytest.mark.parametrize("seed", [1, 2, 3])
-def test_a_supply_cut_into_pieces_is_joined_by_tracks(tmp_path, seed):
-    """Four supplies on one layer, half of their pins anywhere on the board: their areas cannot all be of one piece. Every pin had its
-    via and looked for the main piece near by, so whole groups stayed apart. The pieces are now joined by tracks from via to via."""
-    rng, nx, ny = random.Random(seed), 6, 5
+def cut_supplies(seed, nx, ny):
+    """Input of nx times ny parts of 28 pins with four supplies on one layer, half of their pins anywhere on the board."""
+    rng = random.Random(seed)
     w, h = nx * 9 + 6, ny * 8.5 + 6
     pins = [(f"U{a}_{b}", s * 14 + j + 1, 4.8 + a * 9 + s * 4.6, 3.9 + b * 8.5 + j * .5, a, b) for a in range(nx) for b in range(ny) for s in (0, 1) for j in range(14)]
     rng.shuffle(pins)
@@ -91,8 +88,16 @@ def test_a_supply_cut_into_pieces_is_joined_by_tracks(tmp_path, seed):
     t = ["RULE 0.13 0.45 0.2 0.25 0.25 0.3 0.2 10 0.02"] + [f"LAYER {a} {b} 1" for a, b in (("F.Cu", "S"), ("In1.Cu", "P"), ("In2.Cu", "S"), ("In3.Cu", "S"), ("In4.Cu", "P"), ("B.Cu", "S"))]
     t += [f"LOOP {rect(w / 2, h / 2, w, h)}", "NET GND G 0.25 0.13 0 - 0"] + [f"NET V{k} P 0.25 0.13 2 - 0" for k in range(4)] + [f"NET N{k} S 0.13 0.13 0 - 0" for k in range(n)]
     t += [f"PAD {pins[q][0]} {pins[q][1]} {at[q]} 1 0 0 {pins[q][2]:.3f} {pins[q][3]:.3f} {rect(pins[q][2], pins[q][3], 1, .25)}" for q in sorted(at)]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_supply_cut_into_pieces_is_joined_by_tracks(tmp_path, seed):
+    """Four supplies on one layer, half of their pins anywhere on the board: their areas cannot all be of one piece. Every pin had its
+    via and looked for the main piece near by, so whole groups stayed apart. The pieces are now joined by tracks from via to via."""
     txt = tmp_path / "in.txt"
-    txt.write_text("\n".join(t) + "\n")
+    txt.write_text(cut_supplies(seed, 6, 5))
     p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=4", "secs=20", "seed=1"], capture_output=True, text=True).stdout
     apart = sum(int(k) - 1 for k in re.findall(r"^open (?:V\d|GND) (\d+) pieces", p, re.M))
     assert apart <= 3 and " rule_errors 0 " in p and " conflicts 0 " in p, p[-3000:]
@@ -207,3 +212,17 @@ def test_a_board_crowded_on_both_sides_uses_the_layers_inside(tmp_path, seed):
     left = int(re.search(r"^result .* open (\d+)", p, re.M)[1])
     print("open", left, "of", sum(len(e) - 1 for e in nets))
     assert left <= 12 and " rule_errors 0 " in p and " conflicts 0 " in p, p[-3000:]
+
+
+@needs_rust
+def test_one_jam_does_not_give_back_the_supply_pins_that_were_joined(tmp_path):
+    """The pins that vias cut off from their area were laid anew all at once on a large board, and the whole result was judged as one: a few in
+    conflict and everything went back, 65 pins cut off before and 64 after. Each pin is judged for itself first now: 64 before and 33 after."""
+    txt = tmp_path / "in.txt"
+    txt.write_text(cut_supplies(1, 9, 9))                                   # more than 2,000 pads
+    p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=2", "secs=60", "seed=1"], capture_output=True, text=True).stdout
+    cut = {}
+    for k, n in re.findall(r"^areas (\d+): \d+ (?:bridges, \d+ )?pieces, (\d+) pins cut off", p, re.M):
+        cut[int(k)] = int(n)                                                # the last count of each round
+    assert cut[0] > 40 and cut[1] < 0.75 * cut[0], (cut, p[-3000:])
+    assert " rule_errors 0 " in p and " conflicts 0 " in p and " open 0 " in p, p[-3000:]
