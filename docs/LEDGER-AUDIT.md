@@ -91,7 +91,7 @@ rank 1 = hits next. Row = ledger row id (section order above).
 | 12 | R096 | NO TEST | floorplan | legal-but-worse placement (wl +21 %): w20wl merged; no gate or test compares wl/crossings with the input | never-worse gate: output wl/crossings vs input as a stage verdict | test_floorplan: legal output with wl +20 % is WARN/refused |
 | 12 | R100 | NO TEST | floorplan | start selection by written cost (w20wl): no test | start selection test | test_floorplan: passing start with lower written cost wins |
 | 12 | R104 | OPEN | floorplan/placetour | support homing misses (decaps 28/79) | support homing on all graded rows | test_placegaps_core: support beyond limit is homed or named |
-| 12 | R108 | OPEN | floorplan | supports beyond limit; w20home not merged | density relief before homing | - |
+| 12 | R108 | OPEN | floorplan | supports beyond limit; w20home not merged: measured 2026-12-29 on 48 synthetic starts (4 ICs, 16 capacitors), 252 supports beyond their limit against 264, 11 % more crossings, 170 times the time; its cost term at its own weight, 24 starts: 125 against 126 after homing | density relief before homing | - |
 | 12 | R113 | NO TEST | placetour | placetour budget_min / stale (w26judge): judge guard tested (test_placetour.py::test_beats_guard_cases), budget_min fit not | budget_min next-round fit test | test_placetour: stage stops within budget |
 | 13 | R079 | OPEN | modules | modules miss with no refusing check (C200) | seat() returns refusing check on every path | test_modules |
 | 13 | R080 | OPEN | modules | modules re-home to a pin without legal seat (C419) | re-home only to pin with legal seat | test_modules |
