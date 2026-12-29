@@ -31,9 +31,70 @@ def pair_rows(B, cls, cons, open_nets, pairs=None):
     """[{pair, p, n, status, causes, why, skew, limit}] for every pair of the board (pairaudit.audit), or for `pairs` only."""
     res = PA.audit(B, PA.pair_list(cls) if pairs is None else pairs, cons, open_nets)
     return [{"pair": f"{p}/{n}", "p": p, "n": n, "status": e["status"], "causes": e.get("causes", []), "why": e["why"],
-             "skew": e.get("skew"), "limit": e.get("limit"), "target": e.get("target"), "over_target": e.get("over_target"),
+             "skew": e.get("skew"), "signed": e.get("skew_signed"), "limit": e.get("limit"), "target": e.get("target"), "over_target": e.get("over_target"),
              "paths": e.get("paths"), "stubs": e.get("stubs"), "unit": e.get("unit", "mm"), "code": e.get("code"),
              "via_stubs": e.get("via_stubs"), "net_mm": ((e.get("p") or {}).get("length"), (e.get("n") or {}).get("length")), "basis": e.get("basis"), "skew_mm": e.get("skew_mm"), "skew_ps": e.get("skew_ps")} for (p, n), e in res.items()]
+
+
+def series_chains(B, rows):
+    """Pairs whose two legs go on through one two-pad series part each -> [[(row, +1 or -1), ...]], the parts of each joint beside it.
+    Leg follows leg through the pads of the part, not by the names: -1 where P goes on as the other pair's N."""
+    pads, at = {}, {}
+    for q in B["pads"]:
+        pads.setdefault(q["ref"], []).append(q["net"])
+    ways = {}
+    for ref, nets in pads.items():
+        if len(nets) == 2 and all(nets) and nets[0] != nets[1]:
+            for a, b in (nets, nets[::-1]):
+                ways.setdefault(a, []).append((re.match(r"[A-Za-z]*", ref)[0], b, ref))
+    for i, r in enumerate(rows):
+        at[r["p"], r["n"]], at[r["n"], r["p"]] = (i, 1), (i, -1)
+    joints = {i: [] for i in range(len(rows))}
+    for i, r in enumerate(rows):
+        seen = set()
+        for kind, x, s in sorted(ways.get(r["p"], [])):
+            for other, y, t in sorted(ways.get(r["n"], [])):
+                j, turn = at.get((x, y), (i, 0))
+                if kind == other and s != t and j != i and j not in seen:
+                    seen.add(j)
+                    joints[i].append((j, turn, f"{s}/{t}"))
+    out, done = [], set()
+    for i in joints:                                                   # from an end of each chain; a pair that branches ends the chain there
+        if i in done or len(joints[i]) != 1:
+            continue
+        chain, parts, sign, k = [(rows[i], 1)], [], 1, i
+        done.add(i)
+        while True:
+            on = [q for q in joints[k] if q[0] not in done]
+            if len(on) != 1:
+                break
+            k, turn, by = on[0]
+            sign *= turn
+            chain.append((rows[k], sign))
+            parts.append(by)
+            done.add(k)
+            if len(joints[k]) != 2:
+                break
+        if len(chain) > 1:
+            out.append((chain, parts))
+    return out
+
+
+def series_sum(chain, parts):
+    """The skew of a whole chain as one row like pair_rows()'s: the signed skews of its sections added up, against the tightest target and
+    limit among them.  status unknown when a section is open or not measured: the sum is never taken for good then."""
+    first = chain[0][0]
+    name = " + ".join(r["pair"] for r, _ in chain)
+    row = {"pair": name, "p": first["p"], "n": first["n"], "unit": "mm", "status": "unknown", "why": ""}
+    over = f"over the series parts {', '.join(parts)}"
+    blank = [r["pair"] for r, _ in chain if r.get("signed") is None or r.get("limit") is None]
+    units = {r.get("unit", "mm") for r, _ in chain}
+    if blank or len(units) > 1:
+        return dict(row, why=f"the sum {over} is not measured: " + (f"{', '.join(blank)} open or not measured" if blank else "one section has its limit in ps, another in mm"))
+    total = sum(sign * r["signed"] for r, sign in chain)
+    each = ", ".join(f"{r['pair']} {sign * r['signed']:+.2f}" for r, sign in chain)
+    return dict(row, unit=units.pop(), status="sum", skew=round(abs(total), 3), limit=min(r["limit"] for r, _ in chain),
+                target=min(r["target"] for r, _ in chain), why=f"sum {over}: {each}")
 
 
 # ---------------------------------------------------------------- RF

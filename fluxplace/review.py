@@ -342,6 +342,20 @@ def _pairs_from_audit(facts, cons):
             out.append(_f(WARN, "PAIR_LAYER_MISMATCH", f"{r['p']}/{r['n']}: {r['why']} — the pair does not share a reference plane"))
         if "vias" in r["causes"]:
             out.append(_f(WARN, "PAIR_VIA_MISMATCH", f"{r['p']}/{r['n']}: {r['why']}"))
+    for chain, parts in QA.series_chains(B, rows):          # each section may be within its limit and the whole way past it
+        master = next((r["p"] for r, _ in chain if gated(r["p"])), None)
+        if master is None:
+            continue
+        r = QA.series_sum(chain, parts)
+        if r["status"] == "unknown":
+            out.append(_f(FAIL, "PAIR_UNMEASURED", f"{r['pair']}: {r['why']}"))
+        elif r["skew"] > r["limit"]:
+            rg = _limit_challenge(dict(r, p=master, n=next(x["n"] for x, _ in chain if x["p"] == master)), r["unit"], facts, cons)
+            text = f"{r['pair']}: skew {r['skew']:.2f} {r['unit']} > {r['limit']:g} {r['unit']} limit"
+            sourced = f"; {rg[1]}" if rg else ""
+            out.append(_f(WARN, "PAIR_SKEW_REGRADED", f"{text}, {r['why']}{sourced}") if rg and rg[0] != "FAIL" else _f(FAIL, "PAIR_SKEW", f"{text}, {r['why']}{sourced}"))
+        elif r["skew"] > r["target"]:
+            out.append(_f(INFO, "PAIR_SKEW_OVER_TARGET", PA_.over_target_line(r["pair"], parts[0], r["skew"], r["target"], r["limit"], r["unit"]) + f", {r['why']}"))
     try:                                                 # connected, but the router laid the legs apart (pairs-stage state c)
         from . import pairuncoupled as PU
         for m in PU.flagged(PU.rows(B, cons or {}, None, path)):

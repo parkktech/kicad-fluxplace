@@ -23,6 +23,8 @@
 - `review` ends with the deal breakers in three groups (cannot be built, will not work as drawn, not shown yet) and explains matters of degree under
   "Worth a second look"; the delivery text says the same. The level stays: `PAIR_SKEW`, `PAIR_STUB` and `PAIR_IMPEDANCE_OFF` past their hard limit
   are a FAIL, between target and limit a WARN. No option changes that.
+- `review`: a pair that goes on through series parts (capacitors, resistors) is also judged as a whole: the signed skews of its sections are added up and
+  held against the same target and limit. The row names the sum and each section; an open or unmeasured section makes it `PAIR_UNMEASURED`.
 - `review`: a via hole that opens into a solder pad is a FAIL (`VIA_IN_PAD`) unless `[fab] filled_vias = true` says that it is filled and capped.
 - `route` asks one question more, `layers`, when the copper layers do not do for the supplies or the tracks: keep, other roles, a larger board or more
   layers, with the cost of each. Only a person answers it; `--assume-defaults` keeps the layers and says so.
