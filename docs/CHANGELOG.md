@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `stretch --jams ROUTED.autoroute.txt` puts the room of a growing board where the last route of this placement left connections open. Pin density alone
+  can send it to a part of the board that the router had no trouble with.
 - `stretch`, `via-room` and `move-part` keep the support distance of a part that has only a soft `near` rule, as `route-ready` asks it. Before, such a
   part could leave its limit without a word.
 - `docs/ROUTE-WITH-AI.md`: a dense board from stackup to the last connection: what to settle before the first track, how router and agent take turns,

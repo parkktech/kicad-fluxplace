@@ -45,6 +45,26 @@ def test_the_room_goes_where_the_pins_stand_closest(tmp_path):
     assert got[40] > 1.8 * got[0] > 1, got
 
 
+def test_the_room_goes_where_the_last_route_got_stuck(tmp_path):
+    """An even board whose last route left its connections open in one place: with `jams` the gaps open there, not by the pins and not all over."""
+    b = grid(tmp_path)
+    (tmp_path / "last.autoroute.txt").write_text("result conflicts 0 open 6\nsealed A33 A33 (no way on its layers) at 33.0,15.0 F.Cu\n"
+                                                 + "".join(f"sealed A{k} A{k} at {31 + k}.5,14.0 B.Cu\n" for k in range(5)) + "pair A B: 1 / 1 mm\n")
+    at = S.jams(str(tmp_path / "last.autoroute.txt"))
+    assert len(at) == 6 and at[0] == (33.0, 15.0)
+    got = {}
+    for name, stuck in (("even", None), ("jams", at)):
+        out = str(tmp_path / f"{name}.kicad_pcb")
+        S.run(b, {"stretch": {"split": [0.0, 0.0]}}, None, (0, 6, 0, 0), out, log=lambda *_: None, stuck=stuck)
+        B = RD.load(out)
+        assert B["bbox"][2] - B["bbox"][0] == pytest.approx(82) and not LGL.Legal(B, {}).issues()["overlap"]
+        got[name] = [n - o for o, n in zip(gaps(RD.load(b), 1), gaps(B, 1))]
+    assert sum(got["jams"][2:4]) > 1.8 * sum(got["even"][2:4]) and sum(got["jams"][2:4]) > 2.4, got
+    with pytest.raises(SystemExit, match="names no open connection"):
+        (tmp_path / "none.txt").write_text("result conflicts 0 open 0\n")
+        S.jams(str(tmp_path / "none.txt"))
+
+
 def test_a_part_that_keeps_its_place_is_never_run_over(tmp_path):
     b = grid(tmp_path)
     out = str(tmp_path / "o.kicad_pcb")
