@@ -2611,7 +2611,8 @@ fn main() {
             let a = e.fresh(&mut us, (from..from + new).collect(), threads, spare(part(until, 0.3))); for u in us[from..].iter_mut() { if u.sealed > 0 { u.cls = pt[u.net] } }
             let slim: Vec<usize> = (from..us.len()).filter(|&i| us[i].sealed > 0 && pt[us[i].net] != pw[us[i].net]).collect(); let b = e.fresh(&mut us, slim, threads, spare(part(until, 0.3)));
             println!("seams {turn}: supplies are {new} connections short of one piece each, {a} joined by a track on free ground and {b} by a narrow one, {:.1} s", t0.elapsed().as_secs_f32());
-            if a + b < new || open(&us) > 0 && wide { e.repair(&mut us, threads, spare(most)) } else { break }
+            // the vias of the joints cut areas too: counted once more, also when every joint was laid
+            if a + b < new || open(&us) > 0 && wide { e.repair(&mut us, threads, spare(most)) }
         }
         // a track that stands in for the area of a supply carries its current: as wide, and with as many vias, as fit on free ground
         for i in again { let u = &us[i]; if role[u.net] == b'P' && !u.fixed && u.sealed == 0 { us[i].amps = pin_amps(&q, &q.nets[u.net], u.pin.unwrap()) } }
@@ -2640,6 +2641,20 @@ fn main() {
     // what the last steps laid again has one via at every layer change until its rows are laid anew
     via_rows(&q, &e, &mut us, &role);
     if left == 0 && opt("whole", 1.) > 0. { whole(&mut e, &mut us, 0.1) }
+    // Whatever was laid after the areas' last count (polish, lift, rows of vias) may have cut a piece off a supply: the pieces are counted at the
+    // very end, joined on free ground, and what finds no way is told as open.
+    if let Some(c) = coarse.as_ref().filter(|_| !regions.is_empty()) {
+        for turn in 0..4 {
+            let w = pieces(&q, &e, c, &regions, &us); let more = left == 0 && turn < 3; if more { us.retain(|u| !(u.seam && u.sealed > 0)) }
+            let from = us.len(); if more { us.extend(seams(&q, &e, &regions, &us, &w, &pw)) } let new = us.len() - from; (pcs, npc, pnet) = (w.0, w.1, w.3);
+            if new == 0 { break }
+            let laid = e.fresh(&mut us, (from..from + new).collect(), threads, spare(until)); for u in us[from..].iter_mut() { if u.sealed > 0 { u.cls = pt[u.net] } }
+            let slim: Vec<usize> = (from..us.len()).filter(|&i| us[i].sealed > 0 && pt[us[i].net] != pw[us[i].net]).collect(); let slim = e.fresh(&mut us, slim, threads, spare(until));
+            println!("last count {turn}: supplies are {new} connections short of one piece each, {laid} joined by a track on free ground and {slim} by a narrow one, {:.1} s", t0.elapsed().as_secs_f32());
+            if laid + slim == 0 { break }
+            via_rows(&q, &e, &mut us, &role);
+        }
+    }
     // the further tracks of the earlier board count as long as they lie free and beside the supply's other copper
     { let bad: Vec<bool> = us.iter().enumerate().map(|(i, u)| u.twin && (u.sealed > 0 || e.amiss(u) > 0 || { let own: Vec<(u32, f32)> = us.iter().enumerate().filter(|(j, v)| *j != i && v.net == u.net && !v.plane && v.sealed == 0 && (!v.twin || *j < i)).flat_map(|(_, v)| v.paths.iter().flatten().map(|&m| (m, e.on[v.cls][m as usize / n])).collect::<Vec<_>>()).collect();
             let bar = off(&e, &own, u.cls, u.net, &u.terms); u.paths.iter().filter(|p| !e.aside(p)).flatten().filter(|&&m| bar[m as usize >> 6] >> (m & 63) & 1 == 1).count() as f32 * e.p > SHARED * 2. })).collect();

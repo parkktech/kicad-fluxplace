@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `route`: the pieces of every supply are counted once more at the very end, joined on free ground or named as open. A joint, a polish or a row of
+  vias laid after the last count could cut a piece off without a word, and the connections were counted against areas from before those steps.
 - `route`: a slanting track keeps the full distance from an inner corner of the board (it was asked at the grid points only, 0.004 mm too near).
 - `free-pins` and `pairs` could wait for ever after their last piece of work: a worker that was told to stop just before it waited for its next task slept
   on. Worker pools now end by themselves (`procs.pool`), and what does not stop is killed.
