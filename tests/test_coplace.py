@@ -482,3 +482,14 @@ def test_the_hard_limit_of_a_supply_capacitor_goes_to_the_engine_as_a_distance(t
     got = of(PB.cons())
     assert {f"C{i}" for i in range(1, 9)} <= set(got) and all(v > 0 for v in got.values())
     assert of(PB.cons(intent={"support": {"decap_hard": False}})) == {}
+
+
+def test_a_net_with_a_filled_area_is_asked_for_at_its_full_width(tmp_path):
+    """Such a net is not laid anew, but it may be asked for: the index of the copper was made for the nets laid anew only, and the
+    engine ended with "a class wider than the index reaches"."""
+    import test_looppieces as TL
+    body = part("J1", 1.5, 4, [("1", 0, 0, "V", 0.8, 0.8)], locked=True) + part("C1", 6, 4, [("1", -0.6, 0, "V", 0.6, 0.6), ("2", 0.6, 0, "GND", 0.6, 0.6)])
+    board = make(tmp_path, body, (12, 8), areas=())
+    TL.edit(board, lambda bd: (TL.track(bd, "V", (1.5, 4), (5.4, 4)), TL.pour(bd, "GND", (1, 1, 11, 7), 0.2, "B.Cu")))
+    rep = CP.run(board, str(tmp_path / "out.kicad_pcb"), {"placement": {"edge_clearance_mm": 0.3}}, ["GND"], want={"GND": 3.0}, check=True)
+    assert rep["status"] in ("cured", "nothing") and "GND" in rep["nets"], rep

@@ -1914,7 +1914,7 @@ impl Core {
     fn set_up(&mut self, loose: Vec<Item>) {
         let copper = || loose.iter().chain(self.parts.iter().flat_map(|p| p.own.iter()));
         let cl = copper().map(|i| i.cl).chain(self.nets.iter().map(|n| n.cl)).fold(self.hc.max(self.hh), f64::max);
-        let half = self.nets.iter().filter(|n| n.free).map(|n| n.want.max(n.vd) / 2.0).fold(0.0, f64::max);
+        let half = self.nets.iter().enumerate().filter(|(i, n)| n.free || n.area || self.ask.contains(i)).map(|(_, n)| n.want.max(n.vd) / 2.0).fold(0.0, f64::max);
         self.slack = self.g / 4.0; // a step of a track comes nearer to a corner than its two ends by less than this
         self.most = (cl + half + self.slack).max(self.pgap) + 0.01;
         self.o = [(self.win[0] / self.g).ceil() * self.g, (self.win[1] / self.g).ceil() * self.g];
