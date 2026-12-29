@@ -236,7 +236,7 @@ def _audit_with(rows, monkeypatch):
     import tempfile
     from fluxplace import review as RV, qualaudit as QA, routediag as RD, routeconn as RC, netclass as NC, pairuncoupled as PU
     f = tempfile.NamedTemporaryFile(suffix=".kicad_pcb", delete=False).name
-    monkeypatch.setattr(RD, "load", lambda p: {})
+    monkeypatch.setattr(RD, "load", lambda p: {"pads": []})
     monkeypatch.setattr(NC, "classify", lambda B, c: {})
     monkeypatch.setattr(RC, "open_by_net", lambda p: [])
     monkeypatch.setattr(QA, "pair_rows", lambda *a, **k: rows)
