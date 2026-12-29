@@ -490,7 +490,7 @@ def export(board, txt, cons, traces=None):
             lines.append(f"MATCH tol={skew:.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     lines += _ends(cons, word, rails)
     lines += [f"MORE {word[n]} {la}" for n, q in sorted((cons.get("power") or {}).items()) if n in word and isinstance(q, dict)
-              for la in q.get("area_layers") or []]
+              for la in ([q["area_layers"]] if isinstance(q.get("area_layers"), str) else q.get("area_layers") or [])]
     big_min, first = 2 * vd, len(lines)
     inpad = (((cons or {}).get("flow") or {}).get("autoroute") or {}).get("via_in_pad") or []
     if inpad and not DB.filled(cons):
@@ -1254,6 +1254,8 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     txt, sol = os.path.join(work, "autoroute.txt"), os.path.join(work, "autoroute.sol")
     if cfg.get("loosen") and traces is None:                           # laid pairs lead, and make room where another net needs it
         base, traces = _loosened(base, cons, work)
+    if cfg.get("resume") and not os.path.exists(cfg["resume"]):
+        return {"status": "not applicable", "why": f"[flow.autoroute] resume: there is no file {cfg['resume']}", "setting": True}
     if cfg.get("resume"):                                              # not finished last time: on from what it reached
         import pcbnew
         real = {w: n for n, w in words(str(k) for k in pcbnew.LoadBoard(base).GetNetsByName().keys() if str(k)).items()}
@@ -1492,6 +1494,11 @@ def command(board, out, cons):
     if os.path.abspath(out) == os.path.abspath(board):
         print("route: --out must be another file than --board")
         return 1
+    for key in ("start", "resume"):                                    # said before the older result goes
+        name = config(cons).get(key)
+        if name and (not os.path.exists(name) or os.path.realpath(name) == os.path.realpath(out)):
+            print(f"route: [flow.autoroute] {key} = {name}: " + ("--out would overwrite it, name another file" if os.path.exists(name) else "there is no such file") + "; nothing was changed")
+            return 1
     if os.path.exists(out):                                            # an older result must not pass for this one
         os.remove(out)
     if not os.path.exists(os.path.splitext(board)[0] + ".kicad_pro"):

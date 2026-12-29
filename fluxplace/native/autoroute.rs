@@ -1842,7 +1842,7 @@ fn save_twins(q: &Input, e: &Eng, us: &[Unit], file: &str) {
     let _ = fs::write(file, o);
 }
 fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
-    let Ok(text) = fs::read_to_string(file) else { return 0 }; let mut rows = text.lines(); if rows.next() != Some(&state_head(e)) { println!("state: made on another grid, not used"); return 0 }
+    let Ok(text) = fs::read_to_string(file) else { println!("state: there is none for this grid, not used"); return 0 }; let mut rows = text.lines(); if rows.next() != Some(&state_head(e)) { println!("state: made on another grid, not used"); return 0 }
     let nums = |s: &str| s.split(',').filter_map(|v| v.parse::<u32>().ok()).collect::<Vec<u32>>(); let mut of: HashMap<String, Vec<Vec<&str>>> = HashMap::new();
     let (more, rows): (Vec<Vec<&str>>, Vec<Vec<&str>>) = rows.map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| w.len() > 5).partition(|w| w[0] == "T");
     for w in rows { of.entry(format!("{} {}", w[1], w[2])).or_default().push(w) }
@@ -1859,7 +1859,7 @@ fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
     // a supply that lies as it did keeps its further tracks, and all of them stay until the supplies are looked at again, as in planned()
     let (mut held, mut kept) = (std::collections::HashSet::new(), 0);
     for w in &more { let Some(i) = us.iter().position(|u| q.nets.get(u.net).map_or(false, |n| n.name == w[1]) && !u.plane && !u.fixed && !u.seam && !u.twin && u.warm == 1 && u.sealed == 0 && u.terms.len() > 1 && (!u.stay || held.contains(&u.net))) else { continue };
-        let (net, half) = (us[i].net, w[4].parse::<f32>().unwrap_or(0.)); let Some(a) = e.asks.get(net) else { continue }; let mut c = a.2; while half + EPS < e.cls[c].0 { let Some(d) = e.down(c, net) else { break }; c = d } if (e.cls[c].0 - half).abs() > EPS { continue }
+        let (net, half) = (us[i].net, w[4].parse::<f32>().unwrap_or(0.)); let Some(a) = e.asks.get(net).filter(|a| !a.0.is_empty()) else { continue }; let mut c = a.2; while half + EPS < e.cls[c].0 { let Some(d) = e.down(c, net) else { break }; c = d } if (e.cls[c].0 - half).abs() > EPS { continue }
         let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && !u.fixed && u.sealed == 0 && !u.paths.is_empty()).collect(); let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum();
         let mut v = Unit { net, cls: c, terms: heavy_ends(q, e, &us[i]), len: us[i].len, twin: true, part: e.cls[c].0 / (e.cls[c].0 + has), mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, g.len() + 1), warm: 1, plan: true, stay: true, vias: nums(&w[5][1..]), paths: w[6..].iter().map(|s| nums(s)).collect(), ..Default::default() };
         if v.paths.iter().flatten().any(|&m| m as usize >= top) || v.vias.iter().any(|&k| k as usize >= e.n) || split(&v.terms, &v.paths) > 1 || e.amiss(&v) > 0 { continue }
@@ -2179,7 +2179,7 @@ fn twins(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], threads: usiz
         // two threads can lay copper on each other at the same moment: a further track gives way before a connection does
         for &(i, _) in &plan { us[i].bar = vec![]; if us[i].sealed == 0 && e.amiss(&us[i]) > 0 { us[i].sealed = 1 } if us[i].sealed > 0 && !us[i].paths.is_empty() { e.count(&us[i], false); let u = &mut us[i]; u.paths.clear(); u.vias.clear() } }
         us.retain(|u| !u.twin || u.sealed == 0);
-        let got: std::collections::HashSet<usize> = us[first..].iter().filter(|u| u.twin).map(|u| u.net).collect(); poor.retain(|&i| { let ok = holds(e, us, i); done += ok as usize; !ok && got.contains(&us[i].net) && every(us, i).len() < 5 });
+        let got: std::collections::HashSet<usize> = us.get(first..).unwrap_or(&[]).iter().filter(|u| u.twin).map(|u| u.net).collect(); poor.retain(|&i| { let ok = holds(e, us, i); done += ok as usize; !ok && got.contains(&us[i].net) && every(us, i).len() < 5 });
     }
     e.kept = Default::default(); (e.pres, e.pairs, e.trade) = (was, pairs, trade); (all, done)
 }
@@ -2483,7 +2483,7 @@ fn main() {
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
     // a run that goes on from its own state has every unit as it lay: where that is most of them the search is left out like for a laid board
     let resume = opt("resume", 0.) > 0.; let back = if resume { restore(&q, &e, &mut us, &format!("{}.state", av[1])) } else { 0 }; let whole = on0 && back * 2 > us.len();
-    let (share, on) = planned(&q, &e, &mut us, &sl, on0 && back == 0); let on = on || whole; if resume { e.pres = GO_ON } else { e.pres += (LET - e.pres) * share }
+    let (share, on) = planned(&q, &e, &mut us, &sl, on0 && back == 0); let on = on || whole; if resume && back == 0 { println!("state: nothing of the earlier run is taken over, the search starts at its usual price") } if back > 0 { e.pres = GO_ON } else { e.pres += (LET - e.pres) * share }
     fitted(&e, &mut us); if whole { for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && (!u.stay || u.warm == 1)) { u.warm = 0; if u.paths.is_empty() && u.terms.len() > 1 { u.sealed = 1 } } }
     // a large board keeps part of its time for what comes after the search: the areas and the supplies they leave in pieces. A board that
     // goes on has no search before its repair, which gains less and less; the supplies then need the larger share

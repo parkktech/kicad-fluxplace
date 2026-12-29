@@ -405,6 +405,17 @@ def test_a_net_given_up_after_the_search_counts_as_open(tmp_path, monkeypatch, c
 
 
 @needs_rust
+def test_a_missing_file_to_go_on_from_is_said_before_the_older_result_goes(tmp_path, capsys):
+    b, out = rules(crossing(tmp_path)), tmp_path / "one.kicad_pcb"
+    out.write_text("the older result")
+    for key in ("resume", "start"):
+        assert AR.command(b, str(out), cons(**{key: str(tmp_path / "gone.sol")})) == 1
+        assert "there is no such file" in capsys.readouterr().out and out.read_text() == "the older result"
+    r = AR.repair(b, str(out), cons(resume=str(tmp_path / "gone.sol")), str(tmp_path))
+    assert r["status"] == "not applicable" and "there is no file" in r["why"]
+
+
+@needs_rust
 def test_the_vias_that_stitch_drawn_areas_stay_but_for_those_in_the_way(tmp_path):
     """Ground is drawn on both sides of a two-layer board and stitched. The areas stay, so the stitching stays too; one via stands
     between the two pads of B and gives way, and a via at the end of a ground track goes with its track."""
@@ -917,6 +928,8 @@ def test_the_further_layers_of_a_supply_reach_the_engine(tmp_path):
     c = cons(("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))
     c["power"]["VA"]["area_layers"] = ["In6.Cu"]
     board = supplies(tmp_path, nx=2, ny=1)
+    one = lines(board, tmp_path, dict(c, power=dict(c["power"], VA=dict(c["power"]["VA"], area_layers="In6.Cu"))), "MORE")[1]
+    assert [r[2] for r in one] == ["In6.Cu"]                           # a name alone is one layer, not six letters
     _, rows = lines(board, tmp_path, c, "MORE")
     assert [r[2] for r in rows] == ["In6.Cu"] and len(rows[0]) == 3
     assert not lines(board, tmp_path, cons(("In1.Cu", "In3.Cu")), "MORE")[1]
@@ -1344,6 +1357,28 @@ def test_the_further_vias_of_a_layer_change_are_found_beside_pins_that_stand_in_
     (tmp_path / "h.txt.state").write_text((tmp_path / "h.sol.state").read_text())
     p = subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=2", "secs=20", "seed=1", "resume=1"], capture_output=True, text=True).stdout
     assert "state: 1 of 1 units as they lay" in p and " vias 5 " in p, p[-2000:]
+
+
+@needs_rust
+def test_going_on_without_an_earlier_state_is_said_and_searches_at_the_usual_price(tmp_path):
+    """Nothing was taken over, and still every overlap cost what it costs at the end of a search: the run got stuck at once."""
+    pads, nets = [("J1", "W", 4, 10, 2, 2, 1.0), ("J2", "W", 26, 10, 2, 2, 1.0)], {"W": (0.2, 0.2, 2.0)}
+    for i in range(9):
+        nets[f"N{i}"] = (0.2, 0.2, 0)
+        pads.append((f"K{i}", f"N{i}", 15, round(0.88 + 2.28 * i, 3), 1.45, 1.45, 0.8))
+    engine(tmp_path, two((30, 20), nets, pads))
+    lay = lambda: subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=1", "secs=60", "seed=1", "resume=1"],      # noqa: E731
+                                 capture_output=True, text=True)
+    p = lay()
+    assert p.returncode == 0 and "state: there is none for this grid, not used" in p.stdout and "starts at its usual price" in p.stdout, p
+    # a net that had a current then and has none now: its supply rows are passed over
+    state = (tmp_path / "h.sol.state").read_text()
+    (tmp_path / "h.txt.state").write_text(state)
+    text = (tmp_path / "h.txt").read_text()
+    assert "\nT W " in state and "NET W S 0.2 0.2 2.0 " in text
+    (tmp_path / "h.txt").write_text(text.replace("NET W S 0.2 0.2 2.0 ", "NET W S 0.2 0.2 0 "))
+    p = lay()
+    assert p.returncode == 0 and "\nresult conflicts 0 " in p.stdout, (p.stdout[-1500:], p.stderr[-800:])
 
 
 def laid_again(tmp_path, text):
