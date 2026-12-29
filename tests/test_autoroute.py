@@ -1870,6 +1870,33 @@ def test_a_via_in_a_pad_of_an_earlier_result_leads_to_its_pad(tmp_path):
 
 @needs_rust
 @needs_cli
+def test_an_earlier_result_with_fewer_layers_starts_the_board_with_more(tmp_path):
+    """More layers were added, and the inner signal layer has another name: its tracks lay on what is a plane now, so all of them
+    were searched again. start_layers says the name it has here; a name the earlier board does not know, or two layers in one, is refused."""
+    import pcbnew
+    body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, "A", w=0.8, h=0.8)]) for ref, x in (("R1", 5), ("R2", 25)))
+    b = pcbnew.LoadBoard(rules(make(tmp_path, body, (30, 20))))
+    first, net = str(tmp_path / "first.kicad_pcb"), b.FindNet("A")
+    at = lambda x, y: pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y))                          # noqa: E731
+    for la, *pts in (("F.Cu", (5, 10), (5, 4)), ("In2.Cu", (5, 4), (25, 4)), ("F.Cu", (25, 4), (25, 10))):
+        t = pcbnew.PCB_TRACK(b)
+        t.SetStart(at(*pts[0])), t.SetEnd(at(*pts[1])), t.SetWidth(pcbnew.FromMM(0.2)), t.SetLayer(b.GetLayerID(la)), t.SetNet(net), b.Add(t)
+    for x in (5, 25):
+        v = pcbnew.PCB_VIA(b)
+        v.SetPosition(at(x, 4)), v.SetDrill(pcbnew.FromMM(0.2)), v.SetWidth(pcbnew.FromMM(0.45)), v.SetNet(net), b.Add(v)
+    b.Save(first)
+    (tmp_path / "more").mkdir()
+    new, out = rules(make(tmp_path / "more", body, (30, 20))), str(tmp_path / "out.kicad_pcb")
+    r = AR.repair(new, out, cons(start=first, start_layers={"In2.Cu": "In4.Cu"}), str(tmp_path))
+    assert r["status"] == "ran" and clean(r) and "planned 1 nets: 1 laid as planned, 0 lead the first search, 0 not used" in r["notes"], r["notes"]
+    assert {t.GetLayerName() for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() != pcbnew.PCB_VIA_T} == {"F.Cu", "In4.Cu"}
+    for names in ({"In9.Cu": "In4.Cu"}, {"In2.Cu": "F.Cu"}):
+        r = AR.repair(new, out, cons(start=first, start_layers=names), str(tmp_path))
+        assert r["status"] == "not applicable" and "start_layers" in r["why"], r
+
+
+@needs_rust
+@needs_cli
 def test_the_rules_file_starts_from_an_earlier_result_and_limits_the_rounds(tmp_path):
     """[flow.autoroute] start and iters: the tracks and vias of an earlier board are planned ways, a layer change among them."""
     body = "".join(PG.fp(ref, x, 10, [PG.pad("1", 0, 0, net, w=0.8, h=0.8).replace('"F.Cu"', la)]) for ref, net, x, la in

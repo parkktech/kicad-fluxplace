@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `[flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}`: a board that got more layers can go on from the routing it had with fewer; the table gives
+  the layers of the earlier board the names they have now.
 - `route --out`: a large board (over 20,000 tracks and vias) with more than 100 connections open is handed over at once, its areas not filled and
   KiCad's check not run; the output says so and the exit code is 1. Where the board was routed before and the check has to choose between the two
   routings it still runs. `[flow.autoroute] check_unfinished = true` fills and checks always.

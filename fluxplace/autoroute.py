@@ -18,6 +18,7 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] guard_places = 0.25           a via place kept for a pin is worth this share of the price of an overlap; its pin gets it back when it is open again
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
+  [flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}   layers of that earlier board that have another name here, as after more layers were added; others keep theirs
   [flow.autoroute] check_unfinished = true       fill the areas of a large board and run KiCad's check of it also while many connections are open
   [flow.autoroute] supplies = true            the heavy supplies are planned, laid and measured first (supplyplan.py); off by default.
                                               Without supplyplan.py in the tree the route is refused ("not applicable"), not laid plainly
@@ -914,7 +915,11 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, put_off=
     if cfg.get("start") and traces is None:
         if not os.path.exists(cfg["start"]):
             return {"status": "not applicable", "why": f"[flow.autoroute] start: there is no file {cfg['start']}"}
-        traces = ways(cfg["start"])
+        traces, names = ways(cfg["start"]), cfg.get("start_layers") or {}
+        used = {la for _, _, pts in traces for la, _, _ in pts}
+        if set(names) - used or len({names.get(la, la) for la in used}) < len(used):
+            return {"status": "not applicable", "why": f"[flow.autoroute] start_layers {names}: {cfg['start']} has tracks on {', '.join(sorted(used))}, and each needs a name of its own"}
+        traces = [(n, w, [(names.get(la, la), x, y) for la, x, y in pts]) for n, w, pts in traces]
     if float(cfg.get("share_supply_vias") or 0) > 0:
         from . import sharevias as SV
         few = os.path.join(work, "shared.kicad_pcb")
