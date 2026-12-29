@@ -416,7 +416,7 @@ def _odd(t, net, cl, sc):
     pcb, mm = sc.pcb, sc.pcb.ToMM
     via, ps = t.Type() == pcb.PCB_VIA_T, pcb.SHAPE_POLY_SET()
     on = [k for k, i in enumerate(sc.ids) if t.IsOnLayer(i)]
-    t.TransformShapeToPolygon(ps, sc.ids[on[0]], 0, pcb.FromMM(0.005), pcb.ERROR_OUTSIDE)
+    t.TransformShapeToPolygon(ps, sc.ids[on[0]], 0, pcb.FromMM(AR.LOCK_ERR), pcb.ERROR_OUTSIDE)
     c = t.GetPosition() if via else t.GetCenter()
     return f"PAD - _ {net} {sum(1 << k for k in on)} {mm(t.GetDrillValue()) if via else 0:.4f} {cl:.4f} {mm(c.x):.4f} {mm(c.y):.4f} 0 " + AR._poly(_ring(ps.Outline(0), mm))
 

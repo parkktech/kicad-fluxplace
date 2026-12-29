@@ -100,3 +100,16 @@ def test_a_route_that_goes_on_from_a_board_with_a_way_out_uses_it_or_removes_it(
                                   "preroute": {"signal_layers": ["F.Cu", "B.Cu"]}})
     assert r["status"] == "ran" and r["open"] == 0 and r["ways_out"]["kept"] == 2 and violations(out) == ({}, 0)
     assert not any(count(out)[2])
+
+
+def test_fixed_round_copper_is_handed_over_in_its_true_size(tmp_path):
+    """Drawn 0.005 mm too large, a kept via shut the grid line beside it that has 0.003 mm to spare: good tracks were laid anew."""
+    from fluxplace import autoroute as AR
+    b, was, (x, y) = two(tmp_path)
+    WO.hold(b, was, str(tmp_path / ("held" + X)))
+    txt = str(tmp_path / "t.txt")
+    AR.export(str(tmp_path / ("held" + X)), txt, {"flow": {"autoroute": {"enable": True}}, "preroute": {"signal_layers": ["F.Cu", "B.Cu"]}})
+    via = next(ln.split() for ln in open(txt) if ln.startswith("PAD @lock") and float(ln.split()[5]) > 0)
+    v = [float(q) for q in via[10:]]
+    far = [((a - x) ** 2 + (c - (y - 1.2)) ** 2) ** 0.5 for a, c in zip(v[0::2], v[1::2])]
+    assert 0.225 - 1e-4 <= min(far) and max(far) < 0.225 + 0.002

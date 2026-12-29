@@ -166,6 +166,9 @@ def _ends(cons, word, rails):
     return out
 
 
+LOCK_ERR = 0.001           # mm a round shape of fixed copper may be drawn too large: the grid may leave a track beside a via 0.003 mm to spare
+
+
 def _poly(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
@@ -529,7 +532,7 @@ def export(board, txt, cons, traces=None):
         if t.IsLocked() or t.GetNetname() in fixed:
             via = t.Type() == pcbnew.PCB_VIA_T
             ps = pcbnew.SHAPE_POLY_SET()
-            t.TransformShapeToPolygon(ps, ids[0] if via else t.GetLayer(), 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+            t.TransformShapeToPolygon(ps, ids[0] if via else t.GetLayer(), 0, pcbnew.FromMM(LOCK_ERR), pcbnew.ERROR_OUTSIDE)
             m = (1 << len(ids)) - 1 if via else 1 << ids.index(t.GetLayer())
             c = t.GetPosition() if via else t.GetCenter()
             lines.append(f"PAD @lock _ {name(t.GetNetname())} {m} {mm(t.GetDrillValue()) if via else 0:.3f} 0 {mm(c.x):.4f} {mm(c.y):.4f} " + _poly(ring(ps.Outline(0))))
