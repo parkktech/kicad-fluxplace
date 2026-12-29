@@ -716,15 +716,20 @@ def _take(a, b):
 
 
 def walled(board, cons, out=(), work=None):
+    """walled_nets() without the nets -> {"NET" or "NET REF.PIN"}."""
+    return set(walled_nets(board, cons, out, work))
+
+
+def walled_nets(board, cons, out=(), work=None):
     """The connections the FIXED copper of `board` (locked tracks and vias, pads, keep-outs) leaves no way at all, however the rest
-    is laid: what no router can make -> {"NET" or "NET REF.PIN"}.  The nets `out` are not asked."""
+    is laid: what no router can make -> {"NET" or "NET REF.PIN": the net} (a name may hold a blank: it is not to be cut out of the text).  The nets `out` are not asked."""
     import tempfile
     exe = binary()
     with tempfile.TemporaryDirectory(prefix="walled-", dir=work) as wd:
         txt = os.path.join(wd, "in.txt")
         r = export(board, txt, cons)
         if r.get("refuse") or not exe:
-            return set()
+            return {}
         off = {r["word"].get(n, n) for n in out}
         with open(txt) as f:
             rows = [ln.split() for ln in f if ln.strip()]
@@ -736,7 +741,7 @@ def walled(board, cons, out=(), work=None):
         s = _run(exe, txt, os.path.join(wd, "out.sol"), dict(config(cons), probe=1, iters=8), 60, None)
     real = {w: n for n, w in r["word"].items()}
     found = [ln.split()[1:3] for ln in s["notes"] if ln.startswith("sealed ")]
-    return {real.get(n, n) if at == n else f"{real.get(n, n)} {at}" for n, at in found}
+    return {real.get(n, n) if at == n else f"{real.get(n, n)} {at}": real.get(n, n) for n, at in found}
 
 
 def _run(exe, txt, sol, cfg, budget_s, log):

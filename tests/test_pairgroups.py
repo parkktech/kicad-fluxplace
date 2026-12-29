@@ -107,6 +107,21 @@ def test_the_next_starts_lay_the_nets_that_were_left_no_way_along(monkeypatch, t
     assert seen == [[], [], ["XTAL"], ["XTAL"]] and best[:2] == ((0, 0, 0, 0.1), 3) and along == {"XTAL"}
 
 
+def test_a_net_with_a_blank_in_its_name_is_carried_whole(monkeypatch, tmp_path):
+    """The net was cut out of "NET REF.PIN" at the first blank: a net "Net A" ended the run with a KeyError."""
+    from fluxplace import autoroute as AR, gaps as GP, pairaudit as PA, routediag as RT
+    jobs = []
+    monkeypatch.setattr(RT, "load", lambda b: {"pads": [{"net": n} for n in ("Net A", "Net A", "GND X")]})
+    monkeypatch.setattr(AR, "walled_nets", lambda b, c, out=(), work=None: {"Net A": "Net A", "GND X U1.7": "GND X"}, raising=False)
+    monkeypatch.setattr(AR, "walled", lambda b, c, out=(), work=None: {"Net A", "GND X U1.7"})
+    monkeypatch.setattr(PA, "audit", lambda *a: {("P", "N"): {"status": "complete", "skew": 0.1, "limit": 1.0}})
+    monkeypatch.setattr(GR, "_without", lambda *a: None)
+    monkeypatch.setattr(GP, "_sidecars", lambda *a: None)
+    monkeypatch.setattr(GR, "_run_jobs", lambda js: jobs.extend(js) or [])
+    GR._room("b", [("P", "N")], {("P", "N"): True}, {"starts_room": 1, "rounds_room": 1}, {}, None, str(tmp_path), set(), lambda m: None)
+    assert jobs and jobs[0]["whole"] == ["GND X", "Net A"]
+
+
 @needs_rust
 def test_pairs_laid_together_with_every_other_net_are_written_alone(tmp_path):
     """The common lay gives the board its pairs only, locked; the other nets keep a way and stay to be laid."""

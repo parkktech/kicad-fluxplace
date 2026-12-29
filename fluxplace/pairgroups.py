@@ -264,7 +264,8 @@ def _room(cur, pairs, state, cfg, cons, cons_path, wd, known, log):
     GP._sidecars(cur, base)
     for turn in range(int(cfg.get("rounds_room", 3))):
         B = RD.load(cur)
-        shut, audit = AR.walled(cur, cons) - set(known), PA.audit(B, pairs, cons, {})
+        at, audit = AR.walled_nets(cur, cons), PA.audit(B, pairs, cons, {})
+        shut = set(at) - set(known)
         now = score(audit, shut)
         over = [p for p in pairs if (audit[p].get("skew") or 0) > (audit[p].get("limit") or float("inf"))]
         if now[:2] == (0, 0):
@@ -272,7 +273,7 @@ def _room(cur, pairs, state, cfg, cons, cons_path, wd, known, log):
         size = {}
         for q in B["pads"]:
             size[q["net"]] = size.get(q["net"], 0) + 1
-        nets = {s.split(" ")[0] for s in shut}
+        nets = {at[s] for s in shut}
         jobs = [{"board": base, "plan": cur, "out": os.path.join(wd, f"r{turn}-s{s}.kicad_pcb"), "rec": os.path.join(wd, f"r{turn}-s{s}.rec"), "pairs": pairs, "seed": s + n * turn,
                  "grid": 0.05, "threads": max(1, (os.cpu_count() or 4) * 3 // (4 * n)), "seconds": float(cfg.get("seconds", 120)), "constraints": cons_path,
                  "cons": None if cons_path else cons, "known": sorted(known), "along": sorted(m for m in nets if size[m] > 12), "whole": sorted(m for m in nets if size[m] <= 12),
