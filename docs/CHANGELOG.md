@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `route`: a supply whose areas were cut apart is joined again, or named as open, wherever it was cut. The vias at large pads and layer changes of a
+  supply passed for joined to each other, so the repair never heard of some of the pieces. Pieces no pin stands on get no track any more.
 - `route` with `start`: the wide supply corridors and the vias that join the areas of a supply keep off the tracks and vias of the earlier board where
   there is other room, and those vias come back where they stood.
 

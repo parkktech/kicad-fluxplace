@@ -99,6 +99,38 @@ def test_a_supply_cut_into_pieces_is_joined_by_tracks(tmp_path, seed):
 
 
 @needs_rust
+@pytest.mark.parametrize("seed", [1, 3, 5])
+def test_every_piece_of_a_supply_is_known_to_the_repair(tmp_path, seed):
+    """Six supplies of 4 A with three large pads each on two planes: their areas cut each other. The vias at the large pads and layer
+    changes of a net counted as joined to each other wherever they stood, so pads whose areas never met passed for one piece: the repair
+    did not hear of them, and only the last count found them open (three or four here, none of them reported before)."""
+    rng, w, h = random.Random(seed), 48, 32
+    t = ["RULE 0.13 0.45 0.2 0.25 0.25 0.3 0.2 10 0.02"]
+    t += [f"LAYER {a} {b} 1" for a, b in (("F.Cu", "S"), ("In1.Cu", "P"), ("In2.Cu", "S"), ("In3.Cu", "P"), ("In4.Cu", "S"), ("B.Cu", "S"))]
+    t += [f"LOOP {rect(w / 2, h / 2, w, h)}", "NET GND G 0.2 0.2 0 - 0"]
+    t += [f"NET V{i} P 0.2 0.2 4 - 0" for i in range(6)] + [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(120)]
+    cells = [(4 + 6 * i, 4 + 6 * j) for i in range(7) for j in range(5)]
+    rng.shuffle(cells)
+    cells = cells[:18]
+    for n, (x, y) in enumerate(cells):
+        t += [f"PAD Q{n} 1 V{n // 3} 1 0 0 {x} {y} {rect(x, y, 3, 2.4)}", f"PAD Q{n} 2 GND 1 0 0 {x} {y + 2.2} {rect(x, y + 2.2, .8, .8)}"]
+    for i in range(120):
+        for r, m in (("A", 1), ("B", 32)):
+            while True:
+                x, y = round(rng.uniform(1.5, w - 1.5), 1), round(rng.uniform(1.5, h - 1.5), 1)
+                if m > 1 or all(abs(x - a) > 2.4 or abs(y - b - .5) > 3 for a, b in cells):
+                    break
+            t.append(f"PAD {r}{i} 1 N{i} {m} 0 0 {x} {y} {rect(x, y, .4, .4)}")
+    txt = tmp_path / "in.txt"
+    txt.write_text("\n".join(t) + "\n")
+    p = subprocess.run([AR.binary(), str(txt), str(tmp_path / "out"), "threads=1", "secs=12", "seed=1"], capture_output=True, text=True).stdout
+    apart = {n: int(k) - 1 for n, k in re.findall(r"^open (V\d) (\d+) pieces", p, re.M)}
+    told = re.findall(r"^sealed (V\d) ", p, re.M)
+    assert all(k <= told.count(n) for n, k in apart.items()), (apart, told)
+    assert " rule_errors 0 " in p and " conflicts 0 " in p, p[-3000:]
+
+
+@needs_rust
 @pytest.mark.parametrize("seed", [1, 2])
 def test_a_walled_in_pin_does_not_keep_the_rest_of_its_net_apart(tmp_path, seed):
     """Nets of 2 to 6 pins, one pin in 25 between two pads that leave it no way out. The repair laid a net whole or not at all, so the

@@ -3216,17 +3216,25 @@ fn seams(q: &Input, e: &Eng, regions: &[(usize, Vec<u16>)], us: &[Unit], w: &Pie
     let mut by: BTreeMap<usize, Vec<usize>> = BTreeMap::new(); for (i, u) in us.iter().enumerate() { if supply.contains(&u.net) && u.sealed == 0 { by.entry(u.net).or_default().push(i) } }
     for (net, list) in by {
         let id = (net + 1) as u16;
-        // every via and plated hole of the net, joined where they share a piece of copper, a unit or a track
+        // every via and plated hole of the net, joined where they share a piece of copper, a pad or a track. The vias of layer changes
+        // and of large pads come in one unit for the whole net: only what they touch joins them, as in check()
         let mut at: Vec<usize> = vec![]; let mut up: Vec<usize> = vec![]; let mut pads: Vec<(usize, usize)> = vec![]; let mut first: HashMap<(u8, usize), usize> = HashMap::new();
         let mut tie = |up: &mut Vec<usize>, key: (u8, usize), i: usize| { let f = *first.entry(key).or_insert(i); let (a, b) = (find(up, f), find(up, i)); up[a] = b };
         let under = |k: usize| (0..regions.len()).filter_map(move |l| { let z = w.0[l][k]; (z > 0 && w.3[z as usize] == id).then_some(z as usize) });
-        for &i in &list { if let (Some(p), false) = (us[i].pin, us[i].vias.is_empty()) { pads.push((at.len(), p)) } for &v in &us[i].vias { let k = v as usize; at.push(k); up.push(at.len() - 1); let n = at.len() - 1; tie(&mut up, (0, i), n); tie(&mut up, (2, k), n); for z in under(k) { tie(&mut up, (1, z), n) } } }
+        for &i in &list { if let (Some(p), false) = (us[i].pin, us[i].vias.is_empty()) { pads.push((at.len(), p)) } for &v in &us[i].vias { let k = v as usize; at.push(k); up.push(at.len() - 1); let n = at.len() - 1; if let Some(p) = us[i].pin { tie(&mut up, (3, q.pads[p].grp), n) } if us[i].pin.is_some() || !us[i].paths.is_empty() { tie(&mut up, (0, i), n) } tie(&mut up, (2, k), n); for z in under(k) { tie(&mut up, (1, z), n) } } }
         for (p, d) in q.pads.iter().enumerate().filter(|(_, d)| d.hole > 0. && d.net == net) { let (x, y) = (((d.c[0] - e.o[0]) / e.p).round(), ((d.c[1] - e.o[1]) / e.p).round()); if x < 0. || y < 0. || x >= e.nx as f32 || y >= e.ny as f32 { continue }
-            let k = y as usize * e.nx + x as usize; pads.push((at.len(), p)); at.push(k); up.push(at.len() - 1); let n = at.len() - 1; tie(&mut up, (2, k), n); for z in under(k) { tie(&mut up, (1, z), n) } }
+            let k = y as usize * e.nx + x as usize; pads.push((at.len(), p)); at.push(k); up.push(at.len() - 1); let n = at.len() - 1; tie(&mut up, (2, k), n); tie(&mut up, (3, d.grp), n); for z in under(k) { tie(&mut up, (1, z), n) } }
+        let rv = q.rv(net); let own: Vec<usize> = (0..q.pads.len()).filter(|&p| q.pads[p].net == net).collect();
+        for n in 0..at.len() { let v = e.xy(at[n]); for &p in &own { let d = &q.pads[p]; if v[0] > d.bb[0] - rv && v[0] < d.bb[2] + rv && v[1] > d.bb[1] - rv && v[1] < d.bb[3] + rv && dist(&d.poly, v) < rv { tie(&mut up, (3, d.grp), n); pads.push((n, p)) } } }
         // tracks of the net touch the vias they pass
         let spot: HashMap<usize, usize> = at.iter().enumerate().map(|(n, &k)| (k, n)).collect();
         for &i in list.iter().filter(|&&i| !us[i].plane || us[i].vias.is_empty()) { for &m in us[i].paths.iter().flatten() { if let Some(&n) = spot.get(&(m as usize % e.n)) { tie(&mut up, (0, i), n) } } }
-        let root: Vec<usize> = (0..at.len()).map(|i| find(&mut up, i)).collect(); let mut names: Vec<usize> = root.clone(); names.sort(); names.dedup(); if names.len() < 2 { continue }
+        let root: Vec<usize> = (0..at.len()).map(|i| find(&mut up, i)).collect();
+        // copper that no pin of the net stands on needs no track
+        let held: std::collections::HashSet<usize> = pads.iter().map(|&(i, _)| root[i]).collect();
+        let stay: Vec<usize> = (0..at.len()).filter(|&i| held.contains(&root[i])).collect(); let mut now = vec![0; at.len()]; for (n, &i) in stay.iter().enumerate() { now[i] = n }
+        pads.iter_mut().for_each(|w| w.0 = now[w.0]); let at: Vec<usize> = stay.iter().map(|&i| at[i]).collect(); let root: Vec<usize> = stay.iter().map(|&i| root[i]).collect();
+        let mut names: Vec<usize> = root.clone(); names.sort(); names.dedup(); if names.len() < 2 { continue }
         let xy: Vec<P2> = at.iter().map(|&a| e.xy(a)).collect(); let far = |a: usize, b: usize| (xy[a][0] - xy[b][0]).hypot(xy[a][1] - xy[b][1]);
         let part: Vec<usize> = root.iter().map(|r| names.binary_search(r).unwrap()).collect(); let mut of: Vec<Vec<usize>> = vec![vec![]; names.len()]; for (i, &p) in part.iter().enumerate() { of[p].push(i) }
         // the tree grows from the largest piece; `near`: distance to the tree, and the via there
