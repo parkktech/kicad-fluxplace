@@ -392,6 +392,19 @@ def test_a_supply_with_several_lines_counts_once():
 
 
 @needs_rust
+@needs_cli
+def test_a_net_given_up_after_the_search_counts_as_open(tmp_path, monkeypatch, capsys):
+    """The engine counts what it could not lay. A net taken off the board afterwards, for a conflict, was in no count: the result read
+    "open 0" on a board with open connections."""
+    monkeypatch.setattr(AR, "give_up", lambda notes: ["A"])
+    b, out = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb")
+    assert AR.command(b, out, cons()) == 1
+    rec, last = json.load(open(tmp_path / "one.route.json"))["engine"], capsys.readouterr().out.strip().splitlines()[-1]
+    n = violations(out)[1]
+    assert n > 0 and rec["given_up"] == ["A"] and rec["open"] == n and rec["status"] == "partial" and f"{n} connections are open" in last, (n, rec, last)
+
+
+@needs_rust
 def test_the_vias_that_stitch_drawn_areas_stay_but_for_those_in_the_way(tmp_path):
     """Ground is drawn on both sides of a two-layer board and stitched. The areas stay, so the stitching stays too; one via stands
     between the two pads of B and gives way, and a via at the end of a ground track goes with its track."""

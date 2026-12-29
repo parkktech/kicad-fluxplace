@@ -1326,10 +1326,12 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         from . import drcguard as DG
         s["given_up"] = drop
         s["notes"] = [f"open {n}: left out, it was in conflict with its neighbours" for n in drop] + s["notes"]
-        had, got = (DG.keys_from_report(DG.drc_json(x), keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for x in (base, out))
+        checked = DG.drc_json(out)
+        had, got = (DG.keys_from_report(x, keep=lambda v: v.get("severity") == "error", unconnected=False)[0] for x in (DG.drc_json(base), checked))
         if not {kind for kind, _ in DG.new_keys(had, got)} <= FITS:
             os.remove(out)
             return dict(s, status="not clean")
+        s["open"] = float(len(checked.get("unconnected_items") or []))     # the engine made these connections: they are open now
     # a board with this much left to do is routed again: what fitting costs, several checks of the whole board, is spent on that
     if many_open(s):
         s["fit"] = {"kept": False, "nets": [], "why": f"{s['open']:.0f} connections are open; the board is fitted when it is nearly done"}
@@ -1589,5 +1591,5 @@ def command(board, out, cons):
     if r.get("report"):
         print(f"route: every shut-in pin, conflict and error, counted per net: {r['report']}")
     print(f"route: last step, the AI finish: {todo}")
-    print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean" + (f", {short} supplies are too narrow or lack vias for their current" if short else "")) + f" -> {out if rec['kicad'] else 'no board written'}")
+    print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean" + (f", {rec['kicad']['unconnected']} connections are open" if (rec["kicad"] or {}).get("unconnected") else "") + (f", {short} supplies are too narrow or lack vias for their current" if short else "")) + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1
