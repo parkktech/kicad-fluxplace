@@ -1173,15 +1173,12 @@ def test_a_result_cut_by_the_time_limit_says_so(tmp_path):
 
 
 @needs_rust
-def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short_or_gets_another_beside_it(tmp_path):
-    fence = [(f"F{i}_{x}", "AB"[i % 2], x, 1.0 + 1.8 * i, 0.8, 0.8, 0.4) for i in range(11) for x in (20, 24)]
-    r, _, _ = engine(tmp_path, two((40, 20), WIDE, ENDS + fence))
+def test_a_track_that_must_stay_narrow_is_laid_and_counted_as_short(tmp_path):
+    """The opening is too small for the width of the current and for a second track: the line names the width that was laid."""
+    r, _, _ = engine(tmp_path, gate(1.4))
     said = [ln for ln in r["notes"] if ln.startswith("width W ")]
-    assert clean(r) and len(said) == 1
-    if not r["width_short"]:                                # a further track through the next gap carries the rest
-        assert "tracks beside each other carry it" in said[0]
-        return
-    assert said[0].endswith("SHORT") and float(re.search(r"reaches ([0-9.]+) mm", said[0]).group(1)) == max(s[4] for s in segs(tmp_path, "W"))
+    assert clean(r) and len(said) == 1 and r["width_short"] == 1 and said[0].endswith("SHORT"), r
+    assert float(re.search(r"reaches ([0-9.]+) mm", said[0]).group(1)) == max(s[4] for s in segs(tmp_path, "W"))
 
 
 @needs_rust
