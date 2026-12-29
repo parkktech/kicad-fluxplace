@@ -222,6 +222,23 @@ def two_supplies(tmp_path):
     return make(tmp_path, body, (60, 41)), cons({"VP": ("U1", {"U2": 14.0}), "VQ": ("U3", {"U4": 9.0})})
 
 
+def lanes(tmp_path, amps=12.0, gap=None, shut=False):
+    """Three supplies one above the other, each from left to right in a way of its own.  `gap`: a wall across the board leaves
+    one channel of that width for all three.  `shut`: copper gets nowhere near the load of the first one."""
+    body = "".join(power(f"U{2 * i + 1}", 10, 8 + 14 * i, f"SUP{i + 1}") + power(f"U{2 * i + 2}", 50, 8 + 14 * i, f"SUP{i + 1}") for i in range(3))
+    if gap:
+        body += keepout(29, 0.2, 31, 22 - gap / 2) + keepout(29, 22 + gap / 2, 31, 43.8)
+    if shut:
+        body += keepout(40, 0.2, 59.8, 14.5)
+    return make(tmp_path, body, (60, 44)), cons({f"SUP{i + 1}": (f"U{2 * i + 1}", {f"U{2 * i + 2}": amps}) for i in range(3)})
+
+
+def no_vias(tmp_path, amps=12.0):
+    """A source and a load on the top with a wall across the top between them, and no via may stand on the side of the load."""
+    body = power("U1", 10, 15, "SUP1") + power("U2", 50, 15, "SUP1") + keepout(29, 0.2, 31, 29.8, layers="F.Cu") + keepout(31, 0.2, 59.8, 29.8, copper="allowed")
+    return make(tmp_path, body, (60, 30)), cons({"SUP1": ("U1", {"U2": amps})})
+
+
 def returning(tmp_path, amps=12.0, pad=(6.0, 2.4), peak=None, walled=False, declared=True, hole=0.0, more="", thermal=0.0):
     """What U2 takes comes back through its one pad on the ground, of the size `pad`; a row on GND declares it (`peak`: amps
     and seconds of its short case).  `walled`: vias may stand nowhere round that pad but in the gap to the supply's pad.

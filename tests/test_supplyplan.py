@@ -4,6 +4,7 @@ carry the current, and a last resort only when no layout can."""
 import filecmp
 import json
 import math
+import re
 import os
 import shutil
 import subprocess
@@ -669,6 +670,21 @@ def test_a_copper_weight_that_is_not_declared_is_not_met(tmp_path):
     assert "NOT MET (copper weight unknown:In3.Cu)" in "\n".join(SP.report(p))
 
 
+def test_a_copper_weight_needs_no_type_and_one_that_is_not_used_is_named(tmp_path):
+    """The plan and the judge read a stackup row with a weight and no type alike, as copper; a weight on a row of another type is named."""
+    board, c = SB.channel(tmp_path)
+    for r in c["stackup"]["layers"]:
+        r.pop("type")
+    rows, blank, _ = SP.judge_rows(board, c)
+    assert blank == {} and any(r.startswith("LAYER ") for r in rows)
+    names = [r["name"] for r in c["stackup"]["layers"]]
+    assert SP.weights(c, names)[1] == []
+    c["stackup"]["layers"][2]["type"] = "core"
+    notes = SP.weights(c, names)[1]
+    assert any(f"of {names[2]} in [[stackup.layers]] is not used" in n and "core" in n for n in notes), notes
+    assert SP.judge_rows(board, c)[1] == {"VP": f"copper_weight_unknown:{names[2]}"}
+
+
 # ---- the ground and the pairs, counted on KiCad's own fill ----
 
 def strip_on(p, layer, x0, x1, net="VP"):
@@ -739,9 +755,9 @@ def test_a_supply_in_a_class_with_a_wide_clearance_leaves_no_ground_closed_in_be
     assert [(g["pieces_after"], g["loose_after"]) for g in p["ground_measured"]] == [(1, 0), (1, 0)] and p["fail"] == []
 
 
-@pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 1.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
+@pytest.mark.parametrize("layer, hole, via, kinds, after", [("In6.Cu", 2.0, False, ["ground_cut"], (2, 1)), ("In6.Cu", 2.0, True, [], (2, 0)),
                                                              ("In1.Cu", 2.0, True, ["ground_cut", "ground_taken"], (2, 0))])
-def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):
+def test_a_piece_of_ground_fails_unless_a_via_holds_it_on_a_plane_that_gives(tmp_path, layer, hole, via, kinds, after):
     board, c = SB.across_pins(tmp_path)
     p, _, _ = solve(tmp_path, (board, c))
     cut = frame_on(p, layer, (42.0, 6.0), hole, via)
@@ -750,9 +766,33 @@ def test_a_piece_of_ground_however_small_fails_unless_a_via_holds_it_on_a_plane_
     row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
     assert [f["kind"] for f in cut["fail"] if f["layer"] == layer] == kinds and (row["pieces_after"], row["loose_after"]) == after
     if not via:
-        assert row["parts_after"][1] < 0.5 and "is in 2 pieces (1645, 0.34 mm2), 1 before; 1 hang on no via (0.34 mm2 at 42.0, 6.0), 0 before" in cut["fail"][0]["text"]
+        assert 2.0 < row["parts_after"][1] < 3.0 and re.search(r"is in 2 pieces \(16\d\d, 2\.\d\d mm2\), 1 before; 1 hang on no via \(2\.\d\d mm2 at 42\.0, 6\.0\), 0 before", cut["fail"][0]["text"])
     said = [r for r in SP.report(cut) if r.startswith("ground " + layer)][0]
     assert ("1 cut off and held by a via or a pad, 0 hanging on nothing" if via else "0 cut off and held by a via or a pad, 1 hanging on nothing") in said
+
+
+@pytest.mark.parametrize("layer, keep, fails", [("In6.Cu", False, 0), ("In1.Cu", False, 0), ("In6.Cu", True, 1)])
+def test_a_crumb_of_ground_the_fill_drops_is_said_and_fails_nothing(tmp_path, layer, keep, fails):
+    """A loose piece under CRUMB_MM2 is no copper of the finished board: KiCad takes it away when it fills.  Where the area of
+    the file keeps its islands it stays there, and stays a FAIL."""
+    board, c = SB.across_pins(tmp_path)
+    if keep:
+        text = open(board).read()
+        assert "(fill yes" in text
+        open(board, "w").write(text.replace("(fill yes", "(fill yes (island_removal_mode 1)"))
+    p, _, _ = solve(tmp_path, (board, c))
+    cut = frame_on(p, layer, (42.0, 6.0), 1.0)
+    out = str(tmp_path / "cut.kicad_pcb")
+    SP.lay(board, cut, out, cons=c)
+    assert kicad_pieces(out, layer) == 2                                                       # counted with every piece kept
+    row = next(g for g in cut["ground_measured"] if g["layer"] == layer)
+    assert [f["kind"] for f in cut["fail"] if f["layer"] == layer].count("ground_cut") == fails
+    said = [r for r in SP.report(cut) if r.startswith("ground " + layer)][0]
+    if keep:
+        assert (row["pieces_after"], row["loose_after"], row["dropped"]) == (2, 1, [])
+    else:
+        assert (row["pieces_after"], row["loose_after"], [d["mm2"] for d in row["dropped"]]) == (1, 0, [pytest.approx(0.34, abs=0.02)])
+        assert "1 loose piece(s) under 2 mm2 dropped by the fill (0.34 mm2 at 42.0, 6.0)" in said
 
 
 def test_a_branch_the_plane_cannot_give_to_reaches_what_the_other_layers_carry(tmp_path):
@@ -1286,6 +1326,33 @@ def test_an_unread_row_on_a_ground_is_a_warning_in_the_report(tmp_path):
     assert "WARN GND: [[dcdrop]] row 3 on GND (-12 A) is not read as a return: current_a is negative; no barrel is sized for it" in SP.report(p)
 
 
+def test_a_return_that_runs_from_one_part_to_another_is_one_current_not_two():
+    loop = {"net": "GND", "from": "J1", "to": "J2", "current_a": 45.0, "peak_a": 60.0, "peak_s": 0.5}
+    p = {"returns": [{"part": ref, "net": "GND", "layer": "F.Cu", "amps": 45.0, "peak_a": 60.0, "peak_s": 0.5, "why": "-"} for ref in ("J1", "J2")]}
+    SP._mark_outlets(p, {"dcdrop": [loop]}, {})
+    groups = SP._return_groups(p)
+    assert {n: [r["part"] for r in rs] for n, rs in groups.items()} == {"GND@return0.5s": ["J1"], "GND@return_out0.5s": ["J2"]}
+    for name, rs in groups.items():
+        head, rows = SP._return_rows(name, rs, [], SB.EIGHT, ["In1.Cu"])
+        assert head == [f"NET {name} 45.0000"] and f"PEAK {name} 60.0000 0.5000" in rows      # the plane between them carries it once
+    both = {"returns": [dict(r) for r in p["returns"]]}
+    SP._mark_outlets(both, {"dcdrop": [loop, {"net": "GND", "from": "J2", "current_a": 1.0}]}, {})
+    assert list(SP._return_groups(both)) == ["GND@return0.5s"]                                # a part that also sends current counts as a sender
+
+
+@needs_cli
+def test_the_width_of_a_return_between_two_parts_is_asked_for_its_current_once(tmp_path):
+    board, c = SB.returning(tmp_path)
+    next(d for d in c["dcdrop"] if d["net"] == "GND")["to"] = "U1"
+    p = fitted(tmp_path, (board, c))[0]
+    assert {r["part"]: r["amps"] for r in p["returns"]} == {"U1": 12.0, "U2": 12.0}             # each part keeps its own barrels
+    sides = {n: m for n, m in p["measured"].items() if "@return" in n}
+    assert {n: [(s["loads"], s["amps"]) for s in m["sets"]] for n, m in sides.items()} == {
+        "GND@return": [(["U2"], 12.0)], "GND@return_out": [(["U1"], 12.0)]}
+    text = SP.report(p)
+    assert "returns to GND:" in text and "returns to GND, where they leave the board:" in text and not any("U1+U2" in t for t in text)
+
+
 def test_the_peak_of_several_returns_is_measured_as_the_sum_of_their_peaks():
     rs = [{"part": "U2", "net": "GND", "layer": "F.Cu", "amps": 3.0, "peak_a": 9.0, "peak_s": 0.5},
           {"part": "U5", "net": "GND", "layer": "F.Cu", "amps": 2.0, "peak_a": 0.0, "peak_s": 0.5}]
@@ -1478,3 +1545,42 @@ def test_a_load_its_own_track_carries_gets_no_branch(tmp_path):
         with open(txt, "w") as f:
             f.write("\n".join(" ".join(r.split()[:3] + [str(track)] + r.split()[4:]) if r.startswith("NET VP ") else r for r in rows) + "\n")
         assert ends() == gets, track
+
+
+def _turns(log):
+    return [ln for ln in log if ln.startswith("supplyplan: turn ")]
+
+
+def test_no_order_is_tried_for_a_supply_that_falls_short_alone(tmp_path):
+    """No copper gets to the load of SUP1, whichever supply is laid first: the search for a better order ends before it starts."""
+    log = []
+    p, _, _ = solve(tmp_path, SB.lanes(tmp_path, shut=True), log=log.append)
+    assert p["short"] == ["SUP1"] and _turns(log) == [], log
+    assert any("no more orders tried: 1 short, lacking 1.00, and each of them lacks as much alone" in ln for ln in log), log
+
+
+def test_turns_that_gain_nothing_end_the_search(tmp_path):
+    """Three supplies through one channel that holds two: alone each has room, so orders are tried, but there are only six."""
+    log = []
+    p, _, _ = solve(tmp_path, SB.lanes(tmp_path, amps=6.0, gap=3.0), log=log.append)
+    assert len(p["short"]) == 1 and 1 <= len(_turns(log)) <= 5, log
+    assert any("no more orders tried: 4 turns in a row gained nothing, 1 short" in ln for ln in log), log
+
+
+def test_a_short_supply_says_what_keeps_it_from_its_width(tmp_path):
+    """Per branch: its way is taken (by whom), no room even alone (how much, where), no room for its vias (how many, at which part)."""
+    def why(name, made):
+        d = tmp_path / name
+        d.mkdir()
+        p, _, _ = solve(d, made(d))
+        assert [r["net"] for r in p["why"]] == p["short"] and all(ln in SP.report(p) for ln in SP.reasons(p))
+        return p["why"][0]["cause"], SP.reasons(p)
+    cause, (said, room) = why("taken", lambda d: SB.lanes(d, amps=6.0, gap=3.0))
+    assert cause == "taken" and "room taken: alone on the board it gets its " in said and "its way is taken by SUP" in said, said
+    assert "In3.Cu for supplies, " in room and "In2.Cu left to the signals" in room and "asked: about " in room, room
+    cause, (said, _) = why("room", SB.neck)
+    assert cause == "room" and "VP U1 -> U2: no room: alone on the board it gets " in said and "held by the board edge" in said, said
+    cause, (said, _) = why("via", SB.no_vias)
+    assert cause == "via" and "SUP1 U1 -> U2: no room for its vias: 0 of " in said and said.endswith(" of U2"), said
+    p, _, _ = solve(tmp_path, SB.two_parts(tmp_path))
+    assert p["why"] == [] and SP.reasons(p) == []

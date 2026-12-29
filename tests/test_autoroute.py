@@ -1617,7 +1617,7 @@ class Planned:
         return {"VP": "met" if plan["measured"]["VP"]["met"] else "SHORT: 9.0 A needs 8.3 mm, 6.0 mm measured"}
 
 
-def planned(tmp_path, monkeypatch, plan):
+def planned(tmp_path, monkeypatch, plan, **kw):
     """The route of a small board with `plan` as the planner: VA has one part beside the place the plan left open and two outside."""
     import fluxplace
     monkeypatch.setitem(sys.modules, "fluxplace.supplyplan", plan)
@@ -1627,7 +1627,7 @@ def planned(tmp_path, monkeypatch, plan):
     parts = [("Q1", 6, 15, 4, 3, "VP"), ("Q2", 34, 15, 4, 3, "VP"), ("C2", 20, 3, 1, 0.8, "VA"), ("C3", 12, 26, 1, 0.8, "VA"),
              ("C4", 28, 3, 1, 0.8, "VB"), ("C5", 28, 26, 1, 0.8, "VB")]
     body = "".join(part(*p) for p in parts) + PG.fp("C1", 20, 15, [PG.pad("1", 0, 0, "VA", 1, 0.8)])
-    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True, carry=False)          # the stand-in solves no voltages
+    c = cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"), supplies=True, carry=False, **kw)          # the stand-in solves no voltages
     c["power"]["VP"] = {"load_a": 9.0}
     return run(rules(make(tmp_path, body, (40, 30))), tmp_path, c)
 
@@ -1998,6 +1998,32 @@ def test_a_fault_the_measurement_finds_on_the_laid_board_fails_the_route(tmp_pat
             plan["fail"] = [{"text": "ground is cut in 2 pieces at 20.0,15.0"}]
     r, out, _ = planned(tmp_path, monkeypatch, Late())
     assert r["status"] == "supplies failed" and r["supply_fail"] == ["ground is cut in 2 pieces at 20.0,15.0"] and r["supplies"] == {"VP": "met"}, r
+
+
+@needs_rust
+def test_a_failed_plan_leaves_its_board_beside_the_result_on_request(tmp_path, monkeypatch):
+    """`supplies_partial`: the supplies as far as they were laid, under a name of their own; the route stays failed and its own
+    file is not written. Without the setting nothing is written. An older partial board does not pass for this run's."""
+    import shutil
+
+    class Laid(Planned):
+        def fit(self, txt, base, cons, work, out, log):
+            shutil.copyfile(base, out)
+            return dict(super().fit(txt, base, cons, work, out, log), why=[{"net": "VP", "text": "Q1 -> Q2: no room"}])
+
+        def final(self, out, cons, work, plan):
+            self.short = False
+    said = ["ground is cut in 2 pieces at 12.0,9.0"]
+    r, out, _ = planned(tmp_path, monkeypatch, Laid(fail=said))
+    part = os.path.splitext(out)[0] + ".supplies.kicad_pcb"
+    assert r["status"] == "supplies failed" and r["supply_why"] == ["VP: Q1 -> Q2: no room"]
+    assert "supplies_board" not in r and not os.path.exists(part) and not os.path.exists(out)
+    r, out, log = planned(tmp_path, monkeypatch, Laid(fail=said), supplies_partial=True)
+    assert r["status"] == "supplies failed" and r["supply_fail"] == said and not os.path.exists(out)
+    assert r["supplies_board"] == part and os.path.exists(part) and os.path.exists(part[:-len("kicad_pcb")] + "kicad_pro")
+    assert any("partial board" in ln and "no signal is routed" in ln for ln in log)
+    r, out, _ = planned(tmp_path, monkeypatch, Laid(), supplies_partial=True)
+    assert r["status"] == "ran" and os.path.exists(out) and not os.path.exists(part)
 
 
 def test_an_rf_net_leaves_out_the_outer_layer_whose_width_is_another(tmp_path, monkeypatch):

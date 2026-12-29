@@ -228,6 +228,10 @@ needed ones, the engine reports what does not fit.
 areas and vias go to the engine as fixed copper, on signal and plane layers alike, and are measured on the finished board. Only that
 measurement says a supply is met: `"supplies"` in the route line carries one verdict per supply with its numbers, `supplies short` as status
 means one of them measures narrower than its current needs, `supplies failed` that the plan would harm the ground and no board was written.
+A supply the plan leaves short has its reason in the log (`supplies, short NET FROM -> TO: ...`) and in `"supply_why"`: no room for its vias, no
+room even alone on the board, or its way taken by other supplies (named); the last line says which layers give area, how much of it is used
+and how much is asked. `[flow.autoroute] supplies_partial = true` (off by default) writes, when the plan fails, the supplies as far as they were
+laid to `NAME.supplies.kicad_pcb` beside the result, to go on by hand: no signal is routed on it, and the status stays `supplies failed`.
 In a FluxPlace without `fluxplace/supplyplan.py` the option is refused (`not applicable`, the reason says so) and nothing is laid: it is
 never dropped silently. With the option on or off, copper without a hole on an inner plane layer (a locked track, a pad or planned
 copper there) is a wall for the areas of every other net on that layer, and on that layer only.
