@@ -407,6 +407,26 @@ def test_areas_on_a_plane_layer_that_would_be_lost_are_refused(tmp_path):
 
 @needs_rust
 @needs_cli
+def test_a_board_with_a_supply_too_thin_for_its_current_is_not_clean(tmp_path, capsys, monkeypatch):
+    """Every connection made and no error in KiCad's check: "clean", with dozens of supplies far below their width further up in the
+    log. Only what `supplies_short_ok` names may stay so."""
+    b, out, lay = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb"), AR.repair
+
+    def short(*a, **k):
+        r = lay(*a, **k)
+        r["notes"] = list(r.get("notes") or []) + ["width VA 5.0 A: needs 2.40 mm, reaches 0.80 mm as a track: SHORT",
+                                                   "width VB 2.0 A: not measured, fewer than two parts carry it: counts as SHORT"]
+        return dict(r, width_short=2, width_unmeasured=1)
+    monkeypatch.setattr(AR, "repair", short)
+    for may, left in ((None, 2), (["VA"], 1), (["V"], 2), (["VA", "VB"], 0)):
+        code = AR.command(b, out, cons(**({"supplies_short_ok": may} if may else {})))
+        last = capsys.readouterr().out.strip().splitlines()[-1]
+        assert code == (1 if left else 0) and json.load(open(tmp_path / "one.route.json"))["supplies_short"] == left, last
+        assert (f"NOT clean, {left} supplies are too narrow" in last) if left else "clean by KiCad's check" in last, last
+
+
+@needs_rust
+@needs_cli
 def test_a_routed_board_is_changed_only_for_the_better(tmp_path, capsys):
     b, one, two = rules(crossing(tmp_path)), str(tmp_path / "one.kicad_pcb"), str(tmp_path / "two.kicad_pcb")
     assert AR.command(b, one, cons()) == 0 and "the board was routed" not in capsys.readouterr().out
@@ -1257,6 +1277,25 @@ def test_locked_copper_of_a_net_joins_its_pads(tmp_path):
 def test_a_track_changes_layer_through_the_vias_its_current_needs(tmp_path):
     r, _, vias = engine(tmp_path, two((40, 20), WIDE, [ENDS[0], ENDS[1] + ("B",), ("R1", "A", 10, 4, 1, 1), ("R2", "A", 30, 4, 1, 1)]))
     assert vias["W"] >= math.ceil(3 / PW.via_current_a(0.2, 20, 10)) > 1 and r["width_short"] == 0 and clean(r)
+
+
+@needs_rust
+def test_the_further_vias_of_a_layer_change_are_found_beside_pins_that_stand_in_their_row(tmp_path):
+    """Pins 2.4 mm apart leave room for five vias, but not for five in one line. Only the eight straight directions were looked at,
+    so the supply kept four of the five its current needs and was reported as short, with free ground beside it."""
+    pads, nets, y = [("J1", "W", 4, 10, 2, 2), ("J2", "W", 36, 10, 2, 2, "B")], {"W": (0.2, 0.2, 2.5)}, 2.7
+    while y < 18.6:
+        for x in (1.5 + 2.4 * i for i in range(16)):
+            if abs(y - 10) >= 2.2 or min(abs(x - 4), abs(x - 36)) >= 2.2:
+                nets[f"N{len(pads)}"] = (0.2, 0.2, 0)
+                pads.append((f"K{len(pads)}", f"N{len(pads)}", round(x, 3), round(y, 3), 0.8, 0.8, 0.3))
+        y += 2.4
+    r, _, vias = engine(tmp_path, two((40, 20), nets, pads))
+    assert vias["W"] >= math.ceil(2.5 / PW.via_current_a(0.2, 20, 10)) == 5 and clean(r) and r["width_short"] == 0, (r, vias)
+    # a run that goes on takes the side ways to these vias as they lay: they are thinner than the supply
+    (tmp_path / "h.txt.state").write_text((tmp_path / "h.sol.state").read_text())
+    p = subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=2", "secs=20", "seed=1", "resume=1"], capture_output=True, text=True).stdout
+    assert "state: 1 of 1 units as they lay" in p and " vias 5 " in p, p[-2000:]
 
 
 @needs_rust

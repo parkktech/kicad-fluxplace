@@ -35,6 +35,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] supply_cell_mm = 0.25      grid of the supply plan; a finer one reaches between the pins of small packages
   [flow.autoroute] supplies_partial = true    when the plan fails ("supplies failed": nothing is routed) the board with the supplies
                                               as far as they were laid is written beside the result as NAME.supplies.kicad_pcb; off by default
+  [flow.autoroute] supplies_short_ok = ["VBAT"]   heavy supplies that may stay below the width or the vias their current needs. Any other
+                                              one that does is an unfinished board: "NOT clean", exit code 1
   plating of the via barrel                   from the fab capabilities, as power.rail() reads it: the current one via carries
   least number of spokes of a pad             from the board's rules: a pad an area cannot give that many is kept out of the area
 
@@ -1408,6 +1410,14 @@ def _close(out, cons, work, log):
     return res
 
 
+def supplies_short(r, cons):
+    """The heavy supplies of a result that stay below their need, or could not be measured, and that `supplies_short_ok` does not accept."""
+    may = set(((cons.get("flow") or {}).get("autoroute") or {}).get("supplies_short_ok") or [])
+    said = [ln for ln in r.get("notes") or [] if ln.startswith("width ") and ("SHORT" in ln or "not measured" in ln)]
+    let_go = sum(any(ln.startswith(f"width {n} ") or ln.startswith(f"width {n}:") for n in may) for ln in said)
+    return max(0, int(r.get("width_short") or 0) - let_go)
+
+
 def _unchecked(r, out, stem):
     """The end of `command` for a board that is far from done: the next run, or a hand, can take it at once.  Never a pass."""
     import json
@@ -1502,6 +1512,9 @@ def command(board, out, cons):
         errs = lambda x: DG.keys_from_report(x, keep=lambda v: v.get("severity") == "error", unconnected=False)[0]      # noqa: E731
         rec["kicad"]["router_errors"] = sum(DG.new_keys(errs(d_in), errs(d)).values())
     ok = bool(rec["kicad"]) and (r["status"] == "ran" or rec.get("taken") == "old") and not rec["kicad"]["unconnected"] and not rec["kicad"]["error"]
+    # every connection made is not enough: a supply too thin for its current burns.  An old routing that stays was not measured here
+    short = supplies_short(r, cons) if rec.get("taken") != "old" else 0
+    rec["supplies_short"], ok = short, ok and not short
     with open(stem + ".route.json", "w") as f:
         json.dump(rec, f, indent=1, default=str)
     if ok:
@@ -1537,5 +1550,5 @@ def command(board, out, cons):
     if r.get("report"):
         print(f"route: every shut-in pin, conflict and error, counted per net: {r['report']}")
     print(f"route: last step, the AI finish: {todo}")
-    print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean") + f" -> {out if rec['kicad'] else 'no board written'}")
+    print("route: " + ("clean by KiCad's check; review request written" if ok else "NOT clean" + (f", {short} supplies are too narrow or lack vias for their current" if short else "")) + f" -> {out if rec['kicad'] else 'no board written'}")
     return 0 if ok else 1

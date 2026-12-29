@@ -236,6 +236,9 @@ In a FluxPlace without `fluxplace/supplyplan.py` the option is refused (`not app
 never dropped silently. With the option on or off, copper without a hole on an inner plane layer (a locked track, a pad or planned
 copper there) is a wall for the areas of every other net on that layer, and on that layer only.
 
+A supply narrower than its current needs, with too few vias at a layer change, or not measured, makes the result "NOT clean" (exit code 1), also when
+every connection is made. `[flow.autoroute] supplies_short_ok = ["VBAT"]` names those that may stay so.
+
 `fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)
 and a clean board gets its review request beside it. A search that ends with many connections open asks how to go on: exit 3, `--answer ID=CHOICE`

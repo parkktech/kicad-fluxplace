@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `route` calls a board with a supply below the width or the vias its current needs "NOT clean" (exit code 1); `[flow.autoroute] supplies_short_ok`
+  names those that may stay so. Such a supply is laid anew at the end, with all its vias, while thinner nets make way.
 - `raildrop`: every supply with a source and declared loads is solved on all of its copper with all loads at once. After a clean route it gets the areas
   and vias it lacks; the review and `[[dcdrop]]` judge by the solved currents (`docs/commands/route.md`).
 - `[flow.pairs] engine = "native"` lays the pairs group by group, keeps the best of several starts and keeps the pins beside them reachable.
