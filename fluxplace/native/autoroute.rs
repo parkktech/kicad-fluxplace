@@ -2083,7 +2083,8 @@ fn still(qr: &Input, er: &Eng, slr: &[usize], (hs, cl): (&[f32], f32), m: &mut [
 /// The same for one half width, on the layers (place in the maps, layer of the board) that have it.
 fn still_on(qr: &Input, er: &Eng, ls: &[(usize, usize)], (h, cl): (f32, f32), m: &mut [u16]) -> u64 {
     let (n, nx, bb, plain, mut count) = (er.n, er.nx, bbox(&qr.loops[0]), upright(qr), 0u64); let diag = qr.grid * qr.grid / 2.; let _ = nx;
-    let each = |b: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2)| every(er, b, r, f); let edge = |p: P2, r: f32| off_board(qr, p, r);
+    let each = |b: [f32; 4], r: f32, f: &mut dyn FnMut(usize, P2)| every(er, b, r, f); // a slanting track passes a corner of the board between two nodes, there it is nearer than at either
+    let edge = |p: P2, r: f32| off_board(qr, p, r) || qr.loops.iter().flatten().any(|c| { let (x, y) = (c[0] - p[0], c[1] - p[1]); x * x + y * y < r * r + diag - EPS });
     for k in 0..n { let p = er.xy(k); let far = plain && p[0] > bb[0] + 3. && p[0] < bb[2] - 3. && p[1] > bb[1] + 3. && p[1] < bb[3] - 3.; if !far && edge(p, qr.edge + h) { for &(l, _) in ls { m[l * n + k] = WALL } } }
     for d in &qr.pads { let id = if d.net == usize::MAX { WALL } else { (d.net + 1) as u16 }; let cl = qr.nets.get(d.net).map_or(cl, |t| t.cl.max(cl));      // the larger clearance of the two nets counts
         // The clearance is exact, as between two tracks of the engine: a node that keeps it is free. Only in the thin shell

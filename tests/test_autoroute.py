@@ -2685,6 +2685,19 @@ def test_the_repair_trades_an_open_net_for_one_that_was_tried_less_often(tmp_pat
 
 
 @needs_rust
+def test_a_slanting_track_keeps_its_distance_from_a_corner_of_the_board(tmp_path):
+    """The distance to the edge was asked at the nodes only: a track that goes slantwise past an inner corner is nearer to it between two
+    nodes, and one stood 0.004 mm too near.  The corner is moved in steps of a tenth of the grid, so that some of them meet the case."""
+    for k in range(10):
+        c = 6 + 0.02 * k
+        t = ["RULE 0.2 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02", "LAYER F.Cu S 1", f"LOOP 6 0 {c} {c} {c} {c} 0 14 0 14 14 0 14", "NET A S 0.2 0.2 0 - 0",
+             f"PAD U1 1 A 1 0 0 0.8 7 {rect(0.8, 7, 0.4, 0.4)}", f"PAD U2 1 A 1 0 0 7 0.8 {rect(7, 0.8, 0.4, 0.4)}"]
+        (tmp_path / "in.txt").write_text("\n".join(t) + "\n")
+        p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=3", "seed=1"], capture_output=True, text=True).stdout
+        assert " rule_errors 0 " in p and re.search(r"result .* open 0 ", p), (k, p[-1500:])
+
+
+@needs_rust
 def test_a_pair_is_not_given_up_for_single_nets(tmp_path):
     """The long lines of a pair cross the most others.  Where a board has no room for all nets they were the first to be taken out, and
     the short single nets kept the lanes: 22 of the 40 pair lines of these boards stayed open.  Now 3, with as many open in all."""
