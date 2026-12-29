@@ -16,6 +16,8 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] iters = N                  at most N rounds of the search; what is open or in conflict then goes to the repair
   [flow.autoroute] keep_ways_out = true      with `start`: an open pin that has a way to another layer keeps it, see waysout.py
   [flow.autoroute] share_supply_vias = 2.0       small parts use a neighbour's supply via over a track of that length at most, see sharevias.py
+  [flow.autoroute] free_supply_vias = true       the router lays supply pins with one via beside the pad itself, instead of round the locked via
+                                              of the fan-out, see sharevias.release
   [flow.autoroute] guard_places = 0.25           a via place kept for a pin is worth this share of the price of an overlap; its pin gets it back when it is open again
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
@@ -1260,6 +1262,12 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
         at = {(n, round(x, 3), round(y, 3)) for n, x, y in gone}
         traces = traces and [t for t in traces if t[1] or (t[0], round(t[2][0][1], 3), round(t[2][0][2], 3)) not in at]
         base = few
+    if cfg.get("free_supply_vias"):
+        from . import sharevias as SV
+        free = os.path.join(work, "free.kicad_pcb")
+        GP._sidecars(base, free)
+        SV.release(base, free, cons, log)
+        base = free
     held = None
     if traces and WO.used(cfg):
         if log:

@@ -69,3 +69,42 @@ def test_a_board_with_shared_vias_comes_out_clean(tmp_path):
                                   "preroute": {"plane_layers": ["In1.Cu", "In6.Cu"], "signal_layers": ["F.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "B.Cu"]}})
     assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
     assert len(spots(b)) == 4 and len([1 for t in pcbnew.LoadBoard(out).GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.IsLocked()]) == 2
+
+
+def with_stub_vias(board, net="GND", dx=1.0, wide=()):
+    """A locked via beside each pad of `net`, joined by a locked stub, as a plain fan-out leaves them; a pad at a height in `wide` gets a wider stub."""
+    b = pcbnew.LoadBoard(board)
+    for p in b.GetPads():
+        if p.GetNetname() == net:
+            at, own = p.GetPosition(), p.GetNet().GetNetClassSlow()
+            end = pcbnew.VECTOR2I(at.x + pcbnew.FromMM(dx), at.y)
+            v, t = pcbnew.PCB_VIA(b), pcbnew.PCB_TRACK(b)
+            v.SetPosition(end); v.SetWidth(own.GetViaDiameter()); v.SetDrill(own.GetViaDrill())                    # noqa: E702
+            t.SetStart(at); t.SetEnd(end); t.SetLayer(pcbnew.F_Cu)                                                 # noqa: E702
+            t.SetWidth(own.GetTrackWidth() * (3 if round(at.y / 1e6, 2) in wide else 1))
+            for i in (v, t):
+                i.SetNet(p.GetNet()); i.SetLocked(True)                                                            # noqa: E702
+                b.Add(i)
+    pcbnew.SaveBoard(board, b)
+    return board
+
+
+def test_a_single_via_beside_its_pad_is_set_free_and_the_others_stay(tmp_path):
+    parts = PG.two("R1", 4, 3, "A", "GND") + PG.two("R2", 4, 6, "B", "GND") + PG.two("R3", 4, 9, "C", "GND") + PG.two("R4", 11, 3, "A", "B")
+    parts += PG.two("R5", 11, 6, "B", "C")
+    b, out = with_stub_vias(rules(make(tmp_path, parts, (16, 12))), wide=(9.0,)), str(tmp_path / ("free" + X))
+    assert SV.release(b, out, {"power": {"VCC": {}}})["free"] == 2 and [y for _, y in spots(out)] == [9]                # the wide stub is there for a reason
+    assert sum(t.Type() != pcbnew.PCB_VIA_T for t in pcbnew.LoadBoard(out).GetTracks()) == 1 and len(spots(b)) == 3
+    inside = with_vias(rules(make(tmp_path, parts, (16, 12))))
+    assert SV.release(inside, out, {"power": {"VCC": {}}})["free"] == 0 and len(spots(out)) == 3                        # a via in its pad takes no room beside it
+
+
+@needs_rust
+@needs_cli
+def test_freed_supply_pins_are_joined_again_by_the_route(tmp_path):
+    parts = "".join(PG.two(f"R{i}", 4, 3 + 1.6 * i, f"S{i}", "GND") + PG.two(f"R{i + 9}", 11, 3 + 1.6 * i, "Q", f"S{i}") for i in range(4))
+    b = with_stub_vias(rules(make(tmp_path, parts, (16, 12))))
+    r, out, _ = run(b, tmp_path, {"flow": {"autoroute": {"enable": True, "threads": 1, "seconds": 900, "seed": 1, "free_supply_vias": True}},
+                                  "preroute": {"plane_layers": ["In1.Cu", "In6.Cu"], "signal_layers": ["F.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "B.Cu"]}})
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0)
+    assert not any(t.IsLocked() for t in pcbnew.LoadBoard(out).GetTracks()) and len(spots(b)) == 4

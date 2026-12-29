@@ -523,7 +523,7 @@ def _apply(board_path, moves, out_path, move_routed):
     text = open(board_path, errors="surrogateescape").read()
     text = BW.carry_copper(text, moves_by_ref, carry)
     if rs or rv:
-        text = BW.strip_indexed(text, rs, rv)[0]
+        text = BW.strip_indexed(text, rs, rv)
     text = BW.apply_moves(text, moves)[0]
     with open(out_path, "w", errors="surrogateescape") as fh:
         fh.write(text)

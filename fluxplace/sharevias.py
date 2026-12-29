@@ -7,7 +7,10 @@ tracks up to that length in mm (0 or absent: off).
 
 Keeps a via of its own: every pad of a part with more than two pads, of a part between two supplies (its capacitor), of anything but a
 resistor or capacitor, of a part whose signal goes to a connector (it takes the surge there) or carries more than `AMPS` or has a wide track, and every pad
-whose via serves another pad.  One via takes at most `GUESTS` more pads.  The work is done on a copy; the board of the user stays."""
+whose via serves another pad.  One via takes at most `GUESTS` more pads.  The work is done on a copy; the board of the user stays.
+
+`[flow.autoroute] free_supply_vias = true` goes on from there: what is left of the single vias beside their pads is no longer locked copper
+but the router's own work, see `release`."""
 import collections
 import math
 import re
@@ -63,6 +66,94 @@ class Ground:
             for y in range(math.floor(min(a[1], b[1])), math.floor(max(a[1], b[1])) + 1):
                 near |= self.at.get((side, x, y), set())
         return all(o[0] == net or gap(a, b, o[1], o[2]) >= o[3] + half + max(own, o[4]) - 1e-4 for o in (self.items[i] for i in near))
+
+
+def served(pads, tracks, supply):
+    """What the locked supply vias stand for -> {piece: [(footprint, pad)]}, {piece: [via]}, {piece: [track]}.  `supply`: is a net one."""
+    import pcbnew
+    # all locked copper of a supply that touches is one piece
+    piece = collections.defaultdict(lambda: ([], [], []))
+    for t in tracks:
+        if not supply(t.GetNetname()):
+            continue
+        if t.Type() == pcbnew.PCB_VIA_T:
+            if t.IsLocked():
+                piece[(t.GetNetname(), t.GetPosition().x, t.GetPosition().y)][0].append(t)
+    up = {}
+
+    def top(k):
+        while up.get(k, k) != k:
+            k = up[k]
+        return k
+    stubs = [t for t in tracks if t.Type() != pcbnew.PCB_VIA_T and supply(t.GetNetname())]
+    spots = {k: v[0][0] for k, v in piece.items()}
+    ends = collections.defaultdict(list)
+    for t in stubs:
+        a, c = ((t.GetNetname(), e.x, e.y) for e in (t.GetStart(), t.GetEnd()))
+        up[top(a)] = top(c)
+    of = collections.defaultdict(list)
+    for f, p in pads:
+        if supply(p.GetNetname()):
+            of[p.GetNetname()].append((f, p))
+    grid = collections.defaultdict(list)
+    for k in set(spots) | {(t.GetNetname(), e.x, e.y) for t in stubs for e in (t.GetStart(), t.GetEnd())}:
+        grid[(k[0], k[1] // 1000000, k[2] // 1000000)].append(k)
+    layer_of = collections.defaultdict(set)
+    for t in stubs:
+        for e in (t.GetStart(), t.GetEnd()):
+            layer_of[(t.GetNetname(), e.x, e.y)].add(t.GetLayer())
+    serves = collections.defaultdict(list)
+    for n, ps in of.items():
+        for f, p in ps:
+            box = p.GetBoundingBox()
+            for x in range(box.GetLeft() // 1000000, box.GetRight() // 1000000 + 1):
+                for y in range(box.GetTop() // 1000000, box.GetBottom() // 1000000 + 1):
+                    for k in grid.get((n, x, y), ()):
+                        if (k in spots or any(p.IsOnLayer(la) for la in layer_of[k])) and p.HitTest(pcbnew.VECTOR2I(k[1], k[2])):
+                            up[top(k)] = top(("pad", id(p), 0))
+    for n, ps in of.items():
+        for f, p in ps:
+            serves[top(("pad", id(p), 0))].append((f, p))
+    vias, lines = collections.defaultdict(list), collections.defaultdict(list)
+    for k, t in spots.items():
+        vias[top(k)].append(t)
+    for t in stubs:
+        lines[top((t.GetNetname(), t.GetStart().x, t.GetStart().y))].append(t)
+    return serves, vias, lines
+
+
+def release(board, out, cons, log=None):
+    """Write `board` to `out` without the locked supply vias that stand beside the one pad they serve, and without their stubs: the
+    router lays these pins itself, and can move their vias when another net needs the place.  -> {"free": n}.  What stays: a via in its
+    pad, a piece with several vias or pads (heat, or a current that needs them), a via larger or a stub wider than the class of the net
+    asks for, and all copper of a net without an area or with a lock of its own."""
+    import pcbnew
+    from . import lockpolicy as LP, power as PW
+    b = pcbnew.LoadBoard(board)
+    cons, ds = cons or {}, b.GetDesignSettings()
+    nets = {str(n) for n in b.GetNetsByName().keys() if str(n)}
+    hard = {n for n, lv in LP.levels(nets, cons, nets).items() if lv == LP.HARD}
+    cu = b.GetCopperLayerCount()
+    pour = {n for n in cons.get("power") or {} if (PW.rail(cons, n, layers=cu) or {}).get("pour")}
+    supply = lambda n: bool(n) and n not in hard and (is_ground(n) or n in pour)                      # noqa: E731
+    serves, vias, lines = served([(f, p) for f in b.GetFootprints() for p in f.Pads()], list(b.GetTracks()), supply)
+    free = 0
+    for k, v in vias.items():
+        ps, ts = serves.get(k, ()), lines.get(k, [])
+        if len(v) != 1 or len(ps) != 1 or not all(t.IsLocked() for t in ts):
+            continue
+        p, c = ps[0][1], v[0].GetNet().GetNetClassSlow()
+        if p.GetDrillSize().x or p.HitTest(v[0].GetPosition()) or v[0].GetWidth(pcbnew.F_Cu) > max(c.GetViaDiameter(), ds.m_ViasMinSize):
+            continue
+        if any(t.GetWidth() > max(c.GetTrackWidth(), ds.m_TrackMinWidth) for t in ts):
+            continue
+        free += 1
+        for t in v + ts:
+            b.Delete(t)
+    pcbnew.SaveBoard(out, b)
+    if log:
+        log(f"autoroute: {free} locked supply vias beside their pad are free, the router lays these pins itself")
+    return {"free": free}
 
 
 def share(board, out, cons, reach, traces=(), log=None):
@@ -131,54 +222,7 @@ def share(board, out, cons, reach, traces=(), log=None):
         for (la, x, y), (_, u, v) in zip(pts, pts[1:] or pts):
             for side in sides if w == 0 else [outer[la]] if la in outer else []:
                 ground.add(side, n, (x, y), (u, v), w / 2 or ring, space.get(n, least))
-    # each locked via, its stubs and the pads it serves: all locked copper of a supply that touches is one piece
-    piece = collections.defaultdict(lambda: ([], [], []))
-    for t in tracks:
-        if not supply(t.GetNetname()):
-            continue
-        if t.Type() == pcbnew.PCB_VIA_T:
-            if t.IsLocked():
-                piece[(t.GetNetname(), t.GetPosition().x, t.GetPosition().y)][0].append(t)
-    up = {}
-
-    def top(k):
-        while up.get(k, k) != k:
-            k = up[k]
-        return k
-    stubs = [t for t in tracks if t.Type() != pcbnew.PCB_VIA_T and supply(t.GetNetname())]
-    spots = {k: v[0][0] for k, v in piece.items()}
-    ends = collections.defaultdict(list)
-    for t in stubs:
-        a, c = ((t.GetNetname(), e.x, e.y) for e in (t.GetStart(), t.GetEnd()))
-        up[top(a)] = top(c)
-    of = collections.defaultdict(list)
-    for f, p in pads:
-        if supply(p.GetNetname()):
-            of[p.GetNetname()].append((f, p))
-    grid = collections.defaultdict(list)
-    for k in set(spots) | {(t.GetNetname(), e.x, e.y) for t in stubs for e in (t.GetStart(), t.GetEnd())}:
-        grid[(k[0], k[1] // 1000000, k[2] // 1000000)].append(k)
-    layer_of = collections.defaultdict(set)
-    for t in stubs:
-        for e in (t.GetStart(), t.GetEnd()):
-            layer_of[(t.GetNetname(), e.x, e.y)].add(t.GetLayer())
-    serves = collections.defaultdict(list)
-    for n, ps in of.items():
-        for f, p in ps:
-            box = p.GetBoundingBox()
-            for x in range(box.GetLeft() // 1000000, box.GetRight() // 1000000 + 1):
-                for y in range(box.GetTop() // 1000000, box.GetBottom() // 1000000 + 1):
-                    for k in grid.get((n, x, y), ()):
-                        if (k in spots or any(p.IsOnLayer(la) for la in layer_of[k])) and p.HitTest(pcbnew.VECTOR2I(k[1], k[2])):
-                            up[top(k)] = top(("pad", id(p), 0))
-    for n, ps in of.items():
-        for f, p in ps:
-            serves[top(("pad", id(p), 0))].append((f, p))
-    vias, lines = collections.defaultdict(list), collections.defaultdict(list)
-    for k, t in spots.items():
-        vias[top(k)].append(t)
-    for t in stubs:
-        lines[top((t.GetNetname(), t.GetStart().x, t.GetStart().y))].append(t)
+    serves, vias, lines = served(pads, tracks, supply)
 
     def side_of(p):
         on = [la for la in sides if p.IsOnLayer(la)]
@@ -234,5 +278,5 @@ def share(board, out, cons, reach, traces=(), log=None):
             b.Delete(t)
     pcbnew.SaveBoard(out, b)
     if log:
-        log(f"autoroute: {len(gone)} of {len(spots)} locked supply vias taken off: their parts use a neighbour's over a track of {reach:g} mm at most")
+        log(f"autoroute: {len(gone)} of {sum(map(len, vias.values()))} locked supply vias taken off: their parts use a neighbour's over a track of {reach:g} mm at most")
     return {"shared": len(gone), "gone": spot}

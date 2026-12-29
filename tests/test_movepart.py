@@ -75,3 +75,28 @@ def test_a_part_goes_to_the_other_side_where_the_front_is_taken(tmp_path):
 def test_a_side_that_is_none_is_refused():
     with pytest.raises(SystemExit, match="SIDE"):
         M._wish("R1=14,10,90,X")
+
+
+def test_the_input_of_a_route_follows_the_board_it_goes_on_from(tmp_path):
+    """The router had moved a locked ground via and the clean-up put a part in its place. The input of the next route still had the via there,
+    and the part was refused although nothing was wrong on the board the route goes on from."""
+    via = '(via (at {}) (size 0.45) (drill 0.2) (layers "F.Cu" "B.Cu") (locked yes) (net "X"))\n'
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    b = G.board(tmp_path / "a", BODY + TRACK + via.format("10.5 15") + via.format("30 30"))
+    moved = _r("R1", 10, 15, "A", "B") + _r("R2", 14, 10, "B", "C") + _r("R3", 20, 10, "C", "A", locked=True)
+    start, out = G.board(tmp_path / "b", moved + TRACK + via.format("12 17") + via.format("30 30")), str(tmp_path / "o.kicad_pcb")
+    wishes = M.places_of(b, start)
+    assert [w[0] for w in wishes] == ["R1"]
+    assert any("copper of X" in x for x in M.move(b, wishes, out, {})[1])
+    _, bad = M.move(b, wishes, out, {}, start=start)
+    N = RD.load(out)
+    assert not bad and tuple(N["parts"]["R1"]["pos"]) == (10, 15)
+    assert [(v["x"], v["y"]) for v in N["vias"]] == [(30, 30)] and len(N["segs"]) == 1      # only what lay under the part is gone
+
+
+def test_a_moved_part_on_foreign_copper_of_the_start_board_is_refused(tmp_path):
+    (tmp_path / "a").mkdir(), (tmp_path / "b").mkdir()
+    b = G.board(tmp_path / "a", BODY)
+    start = G.board(tmp_path / "b", BODY.replace("10 10", "10 20", 1) + TRACK)
+    out = str(tmp_path / "o.kicad_pcb")
+    assert any("copper of X" in x for x in M.move(b, M.places_of(b, start), out, {}, start=start)[1]) and not os.path.exists(out)

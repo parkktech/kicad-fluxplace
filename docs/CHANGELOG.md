@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `route`: a pin that came with locked copper of its own (a stub with a via, say) goes on from any of it, on every layer that copper is on. Only the pad
+  counted, so a pin whose locked via was its way out needed a second way, and was given up as shut in where there was none.
+- `route`: on a large board the first search heads for its goal 1.5 times as hard from the start, not 3 times and 1.5 at the end. Fewer nets cross where
+  a way round was free; the repair starts with less to do and ends with fewer connections open.
+- `[flow.autoroute] free_supply_vias = true`: a supply pin with one locked via beside its pad, on a net with an area, loses that via and its stub before
+  the route; the router lays the pin itself and can move its via when another net needs the place. Vias in pads, shared, larger or doubled ones stay.
+- `move-part --places-of START`: brings the input of the next route to the places of the routed board it goes on from, judged against the copper of that board.
+- `placetour`: a candidate that takes a track between two parts off no longer loses the rest of the board.
 - `route`: on a large board the supply pins that vias cut off from their area are joined again one by one, each judged for itself; the search that may
   push others aside gets only the rest. They were laid all at once and judged as one: a single jam gave everything back.
 - `route`: the pieces of every supply are counted once more at the very end, joined on free ground or named as open. A joint, a polish or a row of

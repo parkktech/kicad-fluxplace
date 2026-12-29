@@ -545,3 +545,14 @@ def test_lean_krt_reverse_order_only_when_forward_leaves_critical_open(monkeypat
     still_open["fwd"] = {"A": 1}                                                      # forward leaves a critical net open: judge both orders
     LAm.lean_krt(a, src, str(tmp_path / "g2"), 3)
     assert "krt-first-fwd" in runs and "krt-first-rev" in runs
+
+
+def test_a_track_between_two_parts_goes_when_one_of_them_moves(tmp_path):
+    """Taking the track off left one character of the board: every candidate with such a part broke instead of being judged."""
+    import pcbgen as G
+    parts = "".join(G.fp(r, x, 10, [G.pad("1", 0, 0, "A")], court=(-1, -0.5, 1, 0.5)) for r, x in (("R1", 10), ("R2", 20)))
+    ways = '(segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net "A"))\n(segment (start 5 30) (end 9 30) (width 0.2) (layer "F.Cu") (net "B"))\n'
+    out = str(tmp_path / "o.kicad_pcb")
+    ok, probs, gone = PT._apply(G.board(tmp_path, parts + ways), {"R1": (10, 14, 0)}, out, True)
+    N = PT.RD.load(out)
+    assert ok and not probs and tuple(N["parts"]["R1"]["pos"]) == (10, 14) and [q["net"] for q in N["segs"]] == ["B"] and len(gone["segs"]) == 1

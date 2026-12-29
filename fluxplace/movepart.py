@@ -2,7 +2,10 @@
 
 The place is asked before anything is written: legality (outline, courtyards, holes, keep-outs), the distance rules of the constraints and the
 copper of other nets under the new pads. What was wrong before may stay so, nothing new may be. Tracks do not follow: take them off first with
-`unlay`, or lay the ends anew after the move."""
+`unlay`, or lay the ends anew after the move.
+
+`--places-of START` brings the input of a route to the places of the board the route goes on from: every part that stands elsewhere there moves,
+and is judged against the copper of START. Copper of the input that START no longer has goes where it lies under a moved pad."""
 import math
 import os
 import re
@@ -17,25 +20,33 @@ def _wish(text):
 
 
 def _hits(B, refs, clr):
-    """{(part.pad, net of the track or via, layer)}: tracks and vias of other nets nearer than `clr` to a pad of `refs`."""
+    """{(part.pad, net of the track or via, layer): {(kind, index in file order)}}: tracks and vias of other nets nearer than `clr` to a pad of `refs`."""
     from . import geom as GM
-    out = set()
-    ways = [(s["net"], [tuple(p) for p in (s["a"], s["mid"], s["b"]) if p], s["w"] / 2, {s["layer"]}) for s in B["segs"]]
-    ways += [(v["net"], [(v["x"], v["y"])], v["d"] / 2, None) for v in B["vias"]]                       # None: all layers
+    out = {}
+    ways = [(s["net"], [tuple(p) for p in (s["a"], s["mid"], s["b"]) if p], s["w"] / 2, {s["layer"]}, ("track", i)) for i, s in enumerate(B["segs"])]
+    ways += [(v["net"], [(v["x"], v["y"])], v["d"] / 2, None, ("via", i)) for i, v in enumerate(B["vias"])]          # None: all layers
     for q in (q for ref in refs for q in B["parts"][ref]["pads"] if not q.get("np")):
         pad = GM.pad_shape(q)
-        for net, pts, r, on in ways:
+        for net, pts, r, on, what in ways:
             f = r + clr
             if net == q["net"] or on and not on & q["layers"] or min(p[0] for p in pts) > q["x"] + q["ex"] + f or max(p[0] for p in pts) < q["x"] - q["ex"] - f \
                     or min(p[1] for p in pts) > q["y"] + q["ey"] + f or max(p[1] for p in pts) < q["y"] - q["ey"] - f:
                 continue
             if GM.shape_gap((pts, r), pad) < clr - 1e-3:
-                out.add((f"{q['ref']}.{q['num']}", net, next(iter(on & q["layers"])) if on else "all layers"))
+                out.setdefault((f"{q['ref']}.{q['num']}", net, next(iter(on & q["layers"])) if on else "all layers"), set()).add(what)
     return out
 
 
-def move(board, wishes, out, cons=None, spec=None):
-    """`wishes`: [(ref, x, y, angle or None, side or None)]. Writes `out`; -> (moves, [what is wrong now and was not before]); with faults nothing is written."""
+def places_of(board, start):
+    """Wishes for every part that is free to move on `board` and stands elsewhere on `start`."""
+    from . import routediag as RD
+    P, W = RD.load(board)["parts"], RD.load(start)["parts"]
+    at = lambda p: (round(p["pos"][0], 3), round(p["pos"][1], 3), round(p["angle"] % 360, 2) % 360, p["side"])
+    return [(r, *W[r]["pos"], W[r]["angle"], W[r]["side"][0]) for r in sorted(P) if r in W and not P[r].get("locked") and at(P[r]) != at(W[r])]
+
+
+def move(board, wishes, out, cons=None, spec=None, start=None):
+    """`wishes`: [(ref, x, y, angle or None, side or None)]. `start`: the routed board whose copper counts instead of the input's. Writes `out`; -> (moves, [what is wrong now and was not before]); with faults nothing is written."""
     from . import boardwrite as BW, flip as FL, legality as LGL, routediag as RD, stretch as ST
     if os.path.abspath(board) == os.path.abspath(out):
         raise SystemExit("move-part never overwrites its input: give another --out")
@@ -71,7 +82,18 @@ def move(board, wishes, out, cons=None, spec=None):
         bad += [f"{k[0]} {k[1]}: {v[0]:.2f} mm" for k, v in sorted(ST._broken(N, cons, spec, owned).items())
                 if (k not in was or v[0] > was[k][0] + 1e-3) and v[1] & set(moves) and not any(k[1] in b for b in bad)]
         clr = float(B.get("clearance") or 0.0)
-        bad += [f"{p} on copper of {n or 'no net'} on {l}" for p, n, l in sorted(_hits(N, moves, clr) - _hits(B, moves, clr))]
+        old, now = _hits(B, moves, clr), _hits(N, moves, clr)
+        new_hits = set(now) - set(old)
+        if start:                                                           # what is under the pads there counts; the rest is an earlier state
+            real = set(_hits(dict(RD.load(start), parts=N["parts"]), moves, clr))
+            stale = [w for k in new_hits - real for w in now[k]]
+            new_hits = real - set(old)
+            if stale and not bad and not new_hits:
+                with open(tmp, errors="surrogateescape") as fh:
+                    text = fh.read()
+                with open(tmp, "w", errors="surrogateescape") as fh:
+                    fh.write(BW.strip_indexed(text, {i for k, i in stale if k == "track"}, {i for k, i in stale if k == "via"}))
+        bad += [f"{p} on copper of {n or 'no net'} on {l}" for p, n, l in sorted(new_hits)]
         if not bad:
             os.replace(tmp, out)
     finally:
@@ -83,7 +105,10 @@ def move(board, wishes, out, cons=None, spec=None):
 def cmd_move_part(a):
     from . import plancli as PC
     cons, spec = PC._ctx(a)
-    r, bad = move(a.board, [_wish(w) for w in a.part], a.out, cons, spec)
+    if bool(a.part) == bool(a.places_of):
+        raise SystemExit("move-part: give --part or --places-of, one of them")
+    wishes = places_of(a.board, a.places_of) if a.places_of else [_wish(w) for w in a.part]
+    r, bad = move(a.board, wishes, a.out, cons, spec, a.places_of)
     if bad:
         print(f"move-part: REFUSED (exit 1) - {len(bad)} new fault(s): " + "; ".join(bad[:12]))
         raise SystemExit(1)
@@ -91,13 +116,14 @@ def cmd_move_part(a):
     for ext in (".kicad_pro", ".kicad_dru"):
         if os.path.exists(s + ext) and s != d:
             shutil.copy(s + ext, d + ext)
-    print("move-part: OK (exit 0) - " + ", ".join(f"{k} {v['mm']:.2f} mm" for k, v in r.items()) + f"; {a.out}")
+    print("move-part: OK (exit 0) - " + (", ".join(f"{k} {v['mm']:.2f} mm" for k, v in r.items()) or "every part stands there already") + f"; {a.out}")
 
 
 def add_parser(sub):
     p = sub.add_parser("move-part", help="move parts by hand")
     p.add_argument("board")
-    p.add_argument("--part", action="append", required=True, metavar="REF=X,Y[,ANGLE[,F|B]]", help="repeat for parts that trade places")
+    p.add_argument("--part", action="append", metavar="REF=X,Y[,ANGLE[,F|B]]", help="repeat for parts that trade places")
+    p.add_argument("--places-of", metavar="START", help="move every part to its place on START, the routed board the next route goes on from")
     p.add_argument("--constraints", default=None)
     p.add_argument("--spec", default=None)
     p.add_argument("--out", required=True)

@@ -59,6 +59,7 @@ Ask the owner before changing the outline, the layers or a size a maker charges 
 | pins shut in by the router's own tracks and vias | `free-pins` counts them; `window` on the pin: no free via site, no corridor | `free-pins`, then `start`; what it leaves by hand: take out the cheapest net in the way, lay the shut-in net **first**, lay the other anew |
 | pins that were freed are shut in again after the next route | `free-pins` on the result finds the same pins | `keep_ways_out = true` beside `start`: their stubs and vias stay fixed during the run |
 | via places used up by supply pins | count vias per group of joined supply pads | `share_supply_vias`; a pin that has a via needs no second one |
+| pins shut in by locked supply vias of the fan-out | take the locked copper near the pin out on a copy: it has a way then | `free_supply_vias = true` |
 | supply pins cut off after the areas are laid | `repair` count lower than `result` count | bridge the area, or give the pin its via back |
 | a pocket sealed by locked copper | `suggest --explore --include-locked` | re-escape, see [ROUTING-PLAYBOOK.md](ROUTING-PLAYBOOK.md) |
 | the whole square is full | tracks and vias fill about 40 % of it and the open nets only pass through | send passing nets round it, or `stretch` a little there; small steps, plugs held |

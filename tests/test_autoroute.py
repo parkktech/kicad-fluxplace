@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -1352,6 +1353,19 @@ def test_locked_copper_of_a_net_joins_its_pads(tmp_path):
 
 
 @needs_rust
+def test_a_pin_goes_on_from_the_locked_via_it_came_with(tmp_path):
+    """The pad is walled in on its side, with a locked stub and via inside the wall and no room for a second via.  The search began at
+    the pad alone and took no notice of the via: the net stayed open."""
+    t = ["RULE 0.1 0.45 0.2 0.25 0.25 0.5 0.2 10", "LAYER F.Cu S 1", "LAYER B.Cu S 1", f"LOOP {rect(15, 10, 30, 20)}"]
+    t += ["NET A S 0.2 0.13 0 - 0", "NET W S 0.2 0.13 0 - 0", f"PAD R1 1 A 1 0 0 8 10 {rect(8, 10, 0.4, 0.4)}", f"PAD R2 1 A 1 0 0 22 10 {rect(22, 10, 1, 1)}"]
+    t += [f"PAD F1 {i} W 1 0 0 {x} {y} {rect(x, y, w, h)}" for i, (x, y, w, h) in enumerate(
+        [(8.4, 9.3, 2.8, 0.5), (8.4, 10.7, 2.8, 0.5), (7.25, 10, 0.5, 1.9), (9.55, 10, 0.5, 1.9)], 1)]
+    own = [f"PAD @lock _ A 1 0 0 8.35 10 {rect(8.35, 10, 0.9, 0.2)}", f"PAD @lock _ A 3 0.2 0 8.8 10 {rect(8.8, 10, 0.45, 0.45)}"]
+    r, _, vias = engine(tmp_path, "\n".join(t + own) + "\n")
+    assert clean(r) and vias["A"] == 1, (r, vias)                       # the one via is at the far pad, or on the way to it
+
+
+@needs_rust
 def test_a_track_changes_layer_through_the_vias_its_current_needs(tmp_path):
     r, _, vias = engine(tmp_path, two((40, 20), WIDE, [ENDS[0], ENDS[1] + ("B",), ("R1", "A", 10, 4, 1, 1), ("R2", "A", 30, 4, 1, 1)]))
     assert vias["W"] >= math.ceil(3 / PW.via_current_a(0.2, 20, 10)) > 1 and r["width_short"] == 0 and clean(r)
@@ -2672,16 +2686,22 @@ def jam(s):
 @needs_rust
 def test_the_repair_trades_an_open_net_for_one_that_was_tried_less_often(tmp_path):
     """The repair kept a try only when fewer nets were open after it: the same nets were tried in vain again and again, each in a place without
-    room. With `trade` the open one moves on to where there may be room. Three crowded boards: 84 left open without, 72 with it."""
-    left = {0: 0, 1: 0}
-    for s in (4, 9, 21):
-        (tmp_path / "in.txt").write_text(jam(s))
-        for k in left:
-            p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=1", "secs=20", "seed=1", f"trade={k}"], capture_output=True, text=True).stdout
-            assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
-            assert (sum(int(x) for x in re.findall(r"(\d+) open nets traded", p)) > 0) == bool(k)
-            left[k] += int(re.search(r"result .* open (\d+)", p)[1])
-    assert left[1] < left[0], left
+    room. With `trade` the open one moves on to where there may be room. Six crowded boards: 159 left open without, 139 with it. A run ends by
+    the clock, so one board alone says nothing (three gave a tie once), and all run at the same time: the load is the same with and without."""
+    boards, left, traded = (4, 9, 21, 2, 7, 13), {0: 0, 1: 0}, {0: 0, 1: 0}
+    for s in boards:
+        (tmp_path / f"{s}.txt").write_text(jam(s))
+
+    def run(a):
+        s, k = a
+        return k, subprocess.run([AR.binary(), str(tmp_path / f"{s}.txt"), str(tmp_path / f"out{s}-{k}"), "threads=1", "secs=20", "seed=1", f"trade={k}"],
+                                 capture_output=True, text=True).stdout
+    AR.binary()
+    for k, p in ThreadPoolExecutor(12).map(run, [(s, k) for s in boards for k in left]):
+        assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+        traded[k] += sum(int(x) for x in re.findall(r"(\d+) open nets traded", p))
+        left[k] += int(re.search(r"result .* open (\d+)", p)[1])
+    assert traded[0] == 0 < traded[1] and left[1] < left[0], (traded, left)
 
 
 @needs_rust
