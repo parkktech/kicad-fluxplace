@@ -1,0 +1,265 @@
+"""`fluxplace free-pins`: on a routed board the pins that cannot leave their side get a via (docs/commands/free-pins.md).
+
+An open connection is often one pin without a via, shut in by tracks and small parts, while its other end is far away.  The router asks
+for the whole way at once and gives the net up.  Here only the first step is asked for: every such pin is a net of its own that has to
+reach another layer.  The engine of coplace.py lays that, takes out and lays again what is in the way, and moves small parts where that
+is not enough.  The board is cut into tiles that are solved side by side; the next round cuts elsewhere.
+
+What makes the tiles fit together: they stand apart, the copper of a net may be taken out in one tile only, and a part may move only
+where its nets may be laid."""
+import collections
+import json
+import math
+import multiprocessing as mp
+import os
+import shutil
+import tempfile
+
+from . import coplace as CP, scoperoute as SR
+
+TILE_MM = 24.0
+APART_MM = 1.2             # between two tiles
+SHIFT = ((0.0, 0.0), (0.5, 0.5), (0.5, 0.0), (0.0, 0.5))          # where a round cuts, in tiles
+_JOB = {}                  # what the workers read: set before they are started
+
+
+def groups(sc):
+    """({net: number of its separate groups}, [group that cannot leave its side]) of the nets that may be laid.  A group is what hangs
+    together by copper; it is shut in when it has copper on one outer layer only and the net has another group."""
+    pcb, mm, conn = sc.pcb, sc.pcb.ToMM, sc.b.GetConnectivity()
+    pads, number = collections.defaultdict(list), {}
+    for f in sc.b.GetFootprints():
+        for p in f.Pads():
+            n = p.GetNetname()
+            if n in sc.word and n not in sc.kept and p.GetLayerSet().CuStack():
+                pads[n].append((f.GetReference(), p))
+    count, shut = {}, []
+    for n, ps in sorted(pads.items()):
+        if len(ps) < 2:
+            continue
+        uid = lambda x: x.m_Uuid.AsString()                                                        # noqa: E731
+        number = {uid(t): i for i, t in sc.tracks.get(n, ())}
+        of, seen, all_ = {uid(p): (r, p) for r, p in ps}, set(), []
+        for _, p in ps:
+            if uid(p) in seen:
+                continue
+            g, todo = [], [p]
+            seen.add(uid(p))
+            while todo:
+                x = todo.pop()
+                g.append(x)
+                for q in conn.GetConnectedItems(x):
+                    if uid(q) not in seen and (uid(q) in of or uid(q) in number):
+                        seen.add(uid(q))
+                        todo.append(q)
+            all_.append(g)
+        count[n] = len(all_)
+        if len(all_) < 2:
+            continue
+        for g in all_:
+            on = {k for x in g for k, i in enumerate(sc.ids) if x.IsOnLayer(i)}
+            if len(on) != 1 or not on & {0, len(sc.ids) - 1}:
+                continue
+            own = [of[uid(x)] for x in g if uid(x) in of]
+            at = [(mm(p.GetPosition().x), mm(p.GetPosition().y)) for _, p in own]
+            shut.append({"net": n, "side": min(on), "pins": sorted(f"{r}.{p.GetNumber()}" for r, p in own), "at": at,
+                         "pads": {(r.replace(" ", "_") or "?", (p.GetNumber() or "_").replace(" ", "_"), f"{x:.4f}", f"{y:.4f}") for (r, p), (x, y) in zip(own, at)},
+                         "items": {number[uid(x)] for x in g if uid(x) in number}})
+    return count, shut
+
+
+def _to(sc, side):
+    """The layer a shut-in group has to reach: an inner plane if there is one (nothing else ends there), else the other side."""
+    kinds = [w[2] for w in sc.rows if w[0] == "LAYER"]
+    plane = [k for k, kind in enumerate(kinds) if kind != "S"]
+    return plane[0] if plane else len(kinds) - 1 - side
+
+
+def tiles(sc, shut, size, k):
+    """[(box, [group])] of round `k`: the tiles that have a group wholly inside."""
+    loops = [[float(v) for v in w[2:]] for w in sc.rows if w[0] == "LOOP"]
+    xs, ys = [v for lp in loops for v in lp[0::2]], [v for lp in loops for v in lp[1::2]]
+    dx, dy = SHIFT[k % len(SHIFT)]
+    x0, y0, got = min(xs) - dx * size, min(ys) - dy * size, collections.defaultdict(list)
+    for g in shut:
+        cell = math.floor((g["at"][0][0] - x0) / size), math.floor((g["at"][0][1] - y0) / size)
+        box = (x0 + cell[0] * size + APART_MM / 2, y0 + cell[1] * size + APART_MM / 2, x0 + (cell[0] + 1) * size - APART_MM / 2, y0 + (cell[1] + 1) * size - APART_MM / 2)
+        if SR.within(box, g["at"]):
+            got[box].append(g)
+    return sorted(got.items())
+
+
+def share(sc, boxes):
+    """[(nets held, parts held)] per box: a net may be laid again in the box that has the most of its copper, a part may move only
+    where all its nets may."""
+    most, some = {}, [set() for _ in boxes]
+    for n, ts in sc.tracks.items():
+        if not n or n in sc.kept:
+            continue
+        have = collections.Counter()
+        for _, t in ts:
+            p = SR._pts(t)
+            for i, b in enumerate(boxes):
+                if SR.within(b, p):
+                    have[i] += 1
+                    some[i].add(n)
+                    break
+        if have:
+            most[n] = min(have, key=lambda i: (-have[i], i))
+    # a net without loose copper anywhere is laid where its first pad is
+    mm, held = sc.pcb.ToMM, [({n for n in s if most[n] != i}, set()) for i, s in enumerate(some)]
+    spots = {}
+    for ref, f in sorted(sc.parts.items()):
+        at = [(mm(f.GetPosition().x), mm(f.GetPosition().y))]
+        i = next((i for i, b in enumerate(boxes) if SR.within(b, at)), None)
+        if i is not None:
+            spots[ref] = i
+            for p in f.Pads():
+                if p.GetNetname() and p.GetNetname() not in sc.kept:
+                    most.setdefault(p.GetNetname(), i)
+    for ref, i in spots.items():
+        if any(most.get(p.GetNetname(), i) != i for p in sc.parts[ref].Pads()):
+            held[i][1].add(ref)
+    return held
+
+
+def _solve(i):
+    j = _JOB
+    sc, (box, gs), (nets, parts) = j["sc"], j["tiles"][i], j["held"][i]
+    leave = [dict(g, word=f"@OUT{k}", to=_to(sc, g["side"])) for k, g in enumerate(gs)]
+    win = CP.window(sc, box, [], None, parts | j["still"], j["steps"] > 0, sc.rule[0], nets, leave)
+    if win.get("refuse"):
+        return {"i": i, "refuse": win["refuse"]}
+    txt, sol = (os.path.join(j["work"], f"tile{i}.{e}") for e in ("txt", "sol"))
+    with open(txt, "w") as f:
+        f.write(win["text"])
+    rep = CP.solve(txt, sol, steps=j["steps"], secs=j["secs"], pops=2_000_000_000, seed=j["seed"], log=txt[:-3] + "log")
+    if "skipped" in rep:
+        return {"i": i, "skipped": rep["skipped"]}
+    with open(sol) as f:
+        rows = f.read()
+    out = [sorted(g["pins"]) for g, w in zip(gs, leave) if rep["nets"].get(w["word"], {"open": (1, 1)})["open"][1] == 0]
+    return {"i": i, "rows": rows, "names": win["names"], "refs": win["refs"], "idx": win["idx"], "moved": rep["moved"], "out": out, "asked": len(gs), "cut": "cut none" not in rep["log"]}
+
+
+def _work(sc, todo, held, still, work, steps, secs, seed, threads):
+    _JOB.update(sc=sc, tiles=todo, held=held, still=still, work=work, steps=steps, secs=secs, seed=seed)
+    sc.placing()                                                       # the model is built once, before the workers part
+    n = min(threads, len(todo))
+    order = sorted(range(len(todo)), key=lambda i: -len(todo[i][1]))
+    if n < 2:
+        return [_solve(i) for i in order]
+    with mp.get_context("fork").Pool(n) as p:
+        return list(p.imap_unordered(_solve, order, 1))
+
+
+def _join(got, path):
+    """One solution of all tiles -> (the `win` of coplace.apply)."""
+    win = {"names": {}, "refs": {}, "idx": {}}
+    with open(path, "w") as f:
+        for r in got:
+            for ln in r["rows"].splitlines():
+                w = ln.split(" ")
+                if w[0] in ("SEG", "VIA") and w[1][:1] == "@":
+                    w[1] = f"{w[1]}.{r['i']}"
+                f.write(" ".join(w) + "\n")
+            win["names"].update({(f"{k}.{r['i']}" if k[:1] == "@" else k): v for k, v in r["names"].items()})
+            win["refs"].update(r["refs"])
+            win["idx"].update(r["idx"])
+    return win
+
+
+def run(board, cons, out, spec=None, rounds=3, tile=TILE_MM, steps=200, secs=60, threads=None, seed=1, work=None, log=print):
+    """-> {"before", "after": shut-in groups, "moved": {part: (from, to)}, "open": (before, after) by KiCad, "left": [pins]}."""
+    cons, keep = cons or {}, work is not None
+    work = work or tempfile.mkdtemp(prefix="free-pins-")
+    threads = threads or max(1, (os.cpu_count() or 2) - 4)
+    cur, origins, first, moved, still, idle = board, None, None, {}, set(), 0
+    try:
+        sc = CP.Scene(cur, cons, work, spec)
+        for k in range(rounds):
+            if sc.refuse:
+                raise SystemExit("free-pins: REFUSED - " + sc.refuse)
+            count, shut = groups(sc)
+            if first is None:
+                first = (len(shut), sc.open)
+                mm = sc.pcb.ToMM
+                origins = {r: (mm(f.GetPosition().x), mm(f.GetPosition().y)) for r, f in sc.parts.items()}
+                log(f"free-pins: {len(shut)} groups of pins cannot leave their side, {sc.open} connections open")
+            sc.origins = origins
+            todo = tiles(sc, shut, tile, k)
+            if not todo:
+                idle += 1
+                if not shut or idle >= len(SHIFT):
+                    break
+                continue
+            held = share(sc, [b for b, _ in todo])
+            got = _work(sc, todo, held, still, work, steps, secs, seed + k, threads)
+            if any("skipped" in r for r in got):
+                raise SystemExit("free-pins: " + next(r["skipped"] for r in got if "skipped" in r))
+            took = sorted((r for r in got if r.get("out")), key=lambda r: r["i"])
+            while took:
+                nxt = os.path.join(work, f"round{k}.kicad_pcb")
+                CP.apply(cur, os.path.join(work, "all.sol"), nxt, _join(took, os.path.join(work, "all.sol")))
+                refs = {r["refs"][m["part"]] for r in took for m in r["moved"]}
+                bad = set().union(*(b for _, b in CP.guard(sc, nxt, refs))) if refs else set()
+                new = CP.Scene(nxt, cons, work, spec)
+                now, _ = groups(new)
+                more = {n for n, c in now.items() if c > count.get(n, c)}
+                # a rule of the placement or a net that lost more than it had: the tiles that did it are left out
+                wrong = [r for r in took if {r["refs"][m["part"]] for m in r["moved"]} & bad or CP._touched_rows(r["rows"], r) & more]
+                if not wrong:
+                    break
+                still |= bad
+                log(f"free-pins: round {k + 1}: {len(wrong)} tiles go back ({len(bad)} parts broke a rule of the placement, {len(more)} nets lost a joint)")
+                took = [r for r in took if r not in wrong]
+            n = sum(len(r["out"]) for r in took)
+            log(f"free-pins: round {k + 1}: {len(todo)} tiles, {sum(len(g) for _, g in todo)} groups asked, {n} freed, "
+                f"{sum(len(r['moved']) for r in took)} parts moved, {sum(bool(r.get('cut')) for r in got)} tiles at the time limit")
+            if took:
+                for r in took:
+                    for m in r["moved"]:
+                        moved[r["refs"][m["part"]]] = True
+                cur, sc, idle = nxt, new, 0
+        count, shut = groups(sc)
+        if cur != board:
+            from . import gaps as GP
+            shutil.copy(cur, out)
+            GP._sidecars(board, out)
+        mm = sc.pcb.ToMM
+        at = {r: (round(mm(sc.parts[r].GetPosition().x), 3), round(mm(sc.parts[r].GetPosition().y), 3)) for r in moved}
+        return {"before": first[0], "after": len(shut), "moved": {r: (origins[r], at[r]) for r in sorted(at)}, "open": (first[1], sc.open),
+                "left": sorted(p for g in shut for p in g["pins"]), "written": cur != board}
+    finally:
+        if not keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_free_pins(a):
+    from . import plancli as PC
+    if os.path.abspath(a.out) == os.path.abspath(a.board):
+        raise SystemExit("free-pins never overwrites its input: give another --out")
+    cons, spec = PC._ctx(a)
+    r = run(a.board, cons, a.out, spec, a.rounds, a.tile, a.steps, a.secs, a.threads, a.seed)
+    if not r["written"]:
+        print(f"free-pins: NOTHING (exit 1) - none of {r['before']} groups of pins could be freed; nothing written")
+        raise SystemExit(1)
+    with open(os.path.splitext(a.out)[0] + ".free-pins.json", "w") as f:
+        json.dump(r, f, indent=1)
+    print(f"free-pins: OK (exit 0) - groups of pins that cannot leave their side {r['before']} -> {r['after']}, {len(r['moved'])} parts moved, "
+          f"open connections {r['open'][0]} -> {r['open'][1]}; go on with the router from {a.out}")
+
+
+def add_parser(sub):
+    p = sub.add_parser("free-pins", help="vias for shut-in pins")
+    p.add_argument("board")
+    p.add_argument("--constraints", default=None)
+    p.add_argument("--spec", default=None)
+    p.add_argument("--out", required=True)
+    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--tile", type=float, default=TILE_MM, help="side of a tile, mm (24)")
+    p.add_argument("--steps", type=int, default=200, help="part moves tried per tile; 0 = no part moves (200)")
+    p.add_argument("--secs", type=float, default=60, help="time limit per tile (60)")
+    p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--seed", type=int, default=1)
+    p.set_defaults(fn=cmd_free_pins)
