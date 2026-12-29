@@ -2060,8 +2060,11 @@ fn main() {
     ruled_first(&mut e, &mut us, threads, iters, until);
     // a board that is laid already starts at the price the search lets a jam down to: what is new goes round what lies
     let on = opt("on", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.; let (share, on) = planned(&q, &e, &mut us, &sl, on); e.pres += (LET - e.pres) * share;
-    // a large board keeps part of its time for what comes after the search
-    let search = if q.pads.len() < WIDE { until } else { until - until.saturating_duration_since(Instant::now()).mul_f32(0.15) };
+    // a large board keeps part of its time for what comes after the search: the areas and the supplies they leave in pieces. A board that
+    // goes on has no search before its repair, which gains less and less; the supplies then need the larger share
+    let after = opt("after", if q.pads.len() < WIDE { 0. } else if on { 0.4 } else { 0.15 }) as f32;
+    if after > 0. { println!("time: the last {:.0} % are kept for the areas and what they leave in pieces", after * 100.) }
+    let search = until - until.saturating_duration_since(Instant::now()).mul_f32(after);
     // on a large or slow board it goes on only while a quarter of its time still brings a tenth of the nets or a fifth of the places in conflict.
     // On every board it leaves nearly half of the time if it does not get there: what does not get untangled is better repaired net by net
     e.turn = Some(search - search.saturating_duration_since(Instant::now()).mul_f32(opt("mend", 0.45) as f32));

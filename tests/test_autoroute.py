@@ -2292,6 +2292,21 @@ def test_going_on_from_an_earlier_board_joins_the_supply_pins_again_first(tmp_pa
 
 
 @needs_rust
+def test_a_large_board_that_goes_on_keeps_more_time_for_its_supplies(tmp_path):
+    """The repair of a board that goes on took 85 % of the time and gained next to nothing in the last third of it, while the supplies
+    the areas had left in pieces were still being joined when the time ran out: the open pieces were a seventh of all that was open."""
+    rows = [(x, y) for x in range(34) for y in range(32)]                   # 1,088 short nets: more than 2,000 pads, laid in seconds
+    pads = [p for i, (x, y) in enumerate(rows) for p in ((f"R{i}", f"N{i}", 1 + 2 * x, 1 + y, 0.3, 0.3), (f"C{i}", f"N{i}", 2 + 2 * x, 1 + y, 0.3, 0.3))]
+    text, said = two((70, 34), {f"N{i}": (0.2, 0.2, 0) for i in range(len(rows))}, pads), []
+    for more in ("", None):
+        (tmp_path / "in.txt").write_text(text + (as_planned(tmp_path / "out") if more is None else more))
+        p = subprocess.run([AR.binary(), str(tmp_path / "in.txt"), str(tmp_path / "out"), "threads=2", "secs=60", "seed=1"], capture_output=True, text=True).stdout
+        assert " conflicts 0 " in p and " open 0 " in p, p[-2000:]
+        said.append(int(re.search(r"time: the last (\d+) % are kept", p)[1]))
+    assert said[0] < said[1], said
+
+
+@needs_rust
 def test_a_repair_that_gains_no_more_lays_a_small_square_anew(tmp_path):
     """Moving one net after the other out of the way came to an end with time left.  Then all copper round an open pin is laid anew
     together, and that finds ways the other could not; the number it prints is the one of the result, and nothing overlaps."""
