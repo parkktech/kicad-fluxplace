@@ -1828,13 +1828,21 @@ fn state_head(e: &Eng) -> String { format!("GRID {:.3} {:.3} {} {} {} {}", e.o[0
 fn state_pads(u: &Unit) -> u64 { u.terms.iter().flatten().fold(u.terms.len() as u64, |h, &m| h.wrapping_mul(0x100000001b3) ^ m as u64) }
 fn save(q: &Input, e: &Eng, us: &[Unit], file: &str) {
     let list = |v: &[u32]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","); let mut o = state_head(e) + "\n";
-    for u in us.iter().filter(|u| !u.fixed && u.net < q.nets.len() && !(u.paths.is_empty() && u.vias.is_empty())) { let _ = writeln!(o, "U {} {} {} {:.4} v{} {}", q.nets[u.net].name, if u.label.is_empty() { "-" } else { &u.label }, state_pads(u), e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
+    for u in us.iter().filter(|u| !u.fixed && !u.twin && u.net < q.nets.len() && !(u.paths.is_empty() && u.vias.is_empty())) { let _ = writeln!(o, "U {} {} {} {:.4} v{} {}", q.nets[u.net].name, if u.label.is_empty() { "-" } else { &u.label }, state_pads(u), e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
+    let _ = fs::write(file, o); save_twins(q, e, us, file);
+}
+/// The further tracks of the supplies as they lie now, in place of those the state had. They are laid after the rest of it is written.
+fn save_twins(q: &Input, e: &Eng, us: &[Unit], file: &str) {
+    let list = |v: &[u32]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","); let Ok(text) = fs::read_to_string(file) else { return };
+    let mut o: String = text.lines().filter(|l| !l.starts_with("T ")).map(|l| format!("{l}\n")).collect();
+    for u in us.iter().filter(|u| u.twin && u.sealed == 0 && !u.paths.is_empty()) { let _ = writeln!(o, "T {} - 0 {:.4} v{} {}", q.nets[u.net].name, e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
     let _ = fs::write(file, o);
 }
-fn restore(q: &Input, e: &Eng, us: &mut [Unit], file: &str) -> usize {
+fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
     let Ok(text) = fs::read_to_string(file) else { return 0 }; let mut rows = text.lines(); if rows.next() != Some(&state_head(e)) { println!("state: made on another grid, not used"); return 0 }
     let nums = |s: &str| s.split(',').filter_map(|v| v.parse::<u32>().ok()).collect::<Vec<u32>>(); let mut of: HashMap<String, Vec<Vec<&str>>> = HashMap::new();
-    for w in rows.map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| w.len() > 5) { of.entry(format!("{} {}", w[1], w[2])).or_default().push(w) }
+    let (more, rows): (Vec<Vec<&str>>, Vec<Vec<&str>>) = rows.map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| w.len() > 5).partition(|w| w[0] == "T");
+    for w in rows { of.entry(format!("{} {}", w[1], w[2])).or_default().push(w) }
     let mut t = Thr::new(e); let (mut got, mut all) = (0, 0); let top = e.n * e.nl;
     for u in us.iter_mut().filter(|u| !u.fixed && u.net < q.nets.len()) { all += 1; let key = state_pads(u).to_string(); let label = if u.label.is_empty() { "-".to_string() } else { u.label.clone() };
         let Some(v) = of.get_mut(&format!("{} {label}", q.nets[u.net].name)) else { continue }; // the same pads, or, after a change of a clearance, a way that still touches every one of them
@@ -1845,9 +1853,29 @@ fn restore(q: &Input, e: &Eng, us: &mut [Unit], file: &str) -> usize {
         let of = |p: &[u32]| if e.aside(p) { e.asks.get(u.net).filter(|a| a.1 > 1).map_or(cls, |a| a.3) } else { cls }; // a side way to a further via is as wide as its share
         if !(paths.iter().all(|p| p.iter().all(|&m| (m as usize) < top && (free(e.st[of(p)][m as usize]) || e.narrow(cls, m as usize, id)))) && vias.iter().all(|&k| (k as usize) < e.n && free(e.sv[vk][k as usize]))) { continue }
         if u.stay { e.count(u, false) } u.cls = cls; u.alt = alt; u.paths = paths; u.vias = vias; u.rows = u.paths.iter().any(|p| e.aside(p)); if u.rows { u.fewest = e.fewest(u) } u.sealed = (!u.plane && split(&u.terms, &u.paths) > 1) as usize; if u.stay { e.stamp(&mut t, u) } else { u.warm = 1 } got += 1 }
-    println!("state: {got} of {all} units as they lay"); got
+    // a supply that lies as it did keeps its further tracks, and all of them stay until the supplies are looked at again, as in planned()
+    let (mut held, mut kept) = (std::collections::HashSet::new(), 0);
+    for w in &more { let Some(i) = us.iter().position(|u| q.nets.get(u.net).map_or(false, |n| n.name == w[1]) && !u.plane && !u.fixed && !u.seam && !u.twin && u.warm == 1 && u.sealed == 0 && u.terms.len() > 1 && (!u.stay || held.contains(&u.net))) else { continue };
+        let (net, half) = (us[i].net, w[4].parse::<f32>().unwrap_or(0.)); let Some(a) = e.asks.get(net) else { continue }; let mut c = a.2; while half + EPS < e.cls[c].0 { let Some(d) = e.down(c, net) else { break }; c = d } if (e.cls[c].0 - half).abs() > EPS { continue }
+        let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && !u.fixed && u.sealed == 0 && !u.paths.is_empty()).collect(); let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum();
+        let mut v = Unit { net, cls: c, terms: heavy_ends(q, e, &us[i]), len: us[i].len, twin: true, part: e.cls[c].0 / (e.cls[c].0 + has), mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, g.len() + 1), warm: 1, plan: true, stay: true, vias: nums(&w[5][1..]), paths: w[6..].iter().map(|s| nums(s)).collect(), ..Default::default() };
+        if v.paths.iter().flatten().any(|&m| m as usize >= top) || v.vias.iter().any(|&k| k as usize >= e.n) || split(&v.terms, &v.paths) > 1 || e.amiss(&v) > 0 { continue }
+        v.rows = v.paths.iter().any(|p| e.aside(p)); if v.rows { v.fewest = e.fewest(&v) } held.insert(net); us[i].stay = true; us[i].plan = true; kept += 1; us.push(v) }
+    println!("state: {got} of {all} units as they lay{}", if kept > 0 { format!(", {kept} further tracks beside them") } else { String::new() }); got
 }
 
+/// The tracks of a supply that an earlier result laid beside each other are taken over by one width each, though a stretch of them was
+/// narrower there. Where one now lies on another net it takes the next narrower width, and a further track that still does so is left out.
+fn fitted(e: &Eng, us: &mut Vec<Unit>) {
+    if !us.iter().any(|u| u.twin) { return } let mut t = Thr::new(e); let off = |u: &mut Unit| { e.count(u, false); u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear() };
+    let on: Vec<usize> = (0..us.len()).filter(|&i| us[i].warm == 1 && !us[i].paths.is_empty()).collect(); for &i in &on { e.stamp(&mut t, &mut us[i]) }
+    let mut out = vec![false; us.len()]; let mut order: Vec<usize> = on.iter().copied().filter(|&i| us[i].stay).collect(); order.sort_by_key(|&i| !us[i].twin);
+    for i in order { while e.clash(&us[i], false) > 0 { let Some(c) = e.down(us[i].cls, us[i].net) else { break }; off(&mut us[i]); us[i].cls = c; e.stamp(&mut t, &mut us[i]) }
+        if us[i].twin && e.clash(&us[i], false) > 0 { off(&mut us[i]); out[i] = true } }
+    // the vias their layer changes lack are laid while the room beside them is still free
+    for &i in &on { if out[i] || !us[i].stay || us[i].rows { continue } let was = us[i].clone(); e.new_rows(&mut t, &mut us[i]); if e.clash(&us[i], false) > 0 { off(&mut us[i]); us[i] = was; e.stamp(&mut t, &mut us[i]) } }
+    for &i in &on { if !out[i] { off(&mut us[i]) } } let mut i = 0; us.retain(|_| { i += 1; !out[i - 1] });
+}
 /// how many grid points around an end of a connection are looked at before it counts as not walled in
 const AROUND: usize = 4000;
 /// mm from a pin within which its via place is looked for, see places()
@@ -1873,8 +1901,8 @@ const LET: f32 = 3.;
 /// With `on` a plan of which more than half of the nets are laid is a board to go on with: then a net whose plan joins some of its pads
 /// is laid that far, the rest of it is open, and the search is left out (the second value is true). Searched anew, all those nets would
 /// push the others apart again.
-fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32, bool) {
-    if q.traces.is_empty() { return (0., false) } let mut parts: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)> = vec![];
+fn planned(q: &Input, e: &Eng, us: &mut Vec<Unit>, sl: &[usize], on: bool) -> (f32, bool) {
+    if q.traces.is_empty() { return (0., false) } let mut parts: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)> = vec![]; let mut more: Vec<(usize, Unit)> = vec![];
     let (n, nx, ny) = (e.n, e.nx as i64, e.ny as i64); let (mut laid, mut led, mut all) = (0, 0, 0); let mut why = [0usize; 5];
     let cell = |p: P2| (((p[0] - e.o[0]) / e.p).round() as i64, ((p[1] - e.o[1]) / e.p).round() as i64);
     let mut of: HashMap<usize, Vec<&Trace>> = HashMap::new(); for t in &q.traces { of.entry(t.net).or_default().push(t) }
@@ -1882,7 +1910,7 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32,
         let Some(rows) = of.get(&u.net) else { continue };
         // every row as a path over the grid points nearest to its line, a change of layer as a via; a row that leaves the track
         // layers or the board is no path, and its net is not laid as planned
-        let mut paths: Vec<Vec<u32>> = vec![]; let mut vias: Vec<u32> = vec![]; let mut whole = true;
+        let mut paths: Vec<Vec<u32>> = vec![]; let mut vias: Vec<u32> = vec![]; let mut whole = true; let mut drawn: HashMap<(u32, u32), f32> = HashMap::new();
         for t in rows {
             let mut path: Vec<u32> = vec![]; let mut from: Option<(usize, i64, i64)> = None; let mut holes = vec![];
             for &(g, p) in &t.pts {
@@ -1893,7 +1921,7 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32,
                 for i in 1..=steps { path.push((l as i64 * n as i64 + (y0 + on(y - y0, i)) * nx + x0 + on(x - x0, i)) as u32) }
                 from = Some((l, x, y));
             }
-            if path.is_empty() { whole = false } else { paths.push(path); vias.extend(holes) }
+            if path.is_empty() { whole = false } else { for w in path.windows(2) { let d = drawn.entry(edge(w)).or_insert(t.w); *d = d.max(t.w) } paths.push(path); vias.extend(holes) }
         }
         if paths.is_empty() { continue }
         vias.sort(); vias.dedup();
@@ -1926,9 +1954,24 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32,
         // a supply was laid with rows of vias, or a further track beside the first: loops on purpose. One way to each pad is taken over
         // from it, and the vias of its rows with it. It was laid as wide as there was room, which is as wide as it goes on
         let mut beside: Vec<Vec<u32>> = vec![]; let heavy = e.asks[u.net].0.iter().any(|&w| w > 0.); if heavy && whole {
-            let wide = |c: usize| rows.iter().any(|t| t.pts.iter().any(|x| t.w + EPS >= sl.iter().position(|&s| s == x.0).map_or(e.cls[c].0, |l| e.on[c][l]) * 2.));
-            while !wide(u.cls) { let Some(c) = e.down(u.cls, u.net) else { break }; u.cls = c }
-            let tree = branches(&u.terms, &paths); beside = row_ways(e, &paths, &tree); paths = tree; vias = paths.iter().flat_map(|p| e.changes(p)).collect(); vias.sort(); vias.dedup();
+            // the class of a way: the widest one it has anywhere, or that of most of its length. The stubs of its vias are wider or narrower
+            let (c0, net) = (u.cls, u.net); let mut all = vec![c0]; while let Some(d) = e.down(all[all.len() - 1], net) { all.push(d) }
+            let fits = |l: usize, w: f32| all.iter().position(|&c| w + EPS >= e.on[c][l] * 2.).unwrap_or(all.len() - 1); let widest = |ways: &[(usize, f32)]| all[ways.iter().map(|&(l, w)| fits(l, w)).min().unwrap_or(0)];
+            let most = |ways: &[(usize, f32)]| { let mut m = vec![0; all.len()]; for &(l, w) in ways { m[fits(l, w)] += 1 } all[(0..all.len()).max_by_key(|&i| (m[i], all.len() - i)).unwrap()] };
+            let laid = |ways: &[Vec<u32>]| ways.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] as usize / n == w[1] as usize / n).filter_map(|w| drawn.get(&edge(w)).map(|&d| (w[0] as usize / n, d))).collect::<Vec<_>>();
+            let top = widest(&laid(&paths)); let own = |m: u32| all.iter().any(|&c| e.st[c][m as usize] == (net + 1) as u16);
+            // the first track is the wide one: a narrow one beside it is a detour for the way that is looked for
+            let thin = |a: u32, b: u32| { let l = a as usize / n; if l == b as usize / n && drawn.get(&edge(&[a, b])).map_or(false, |&d| d + EPS < e.on[top][l] * 2.) { if own(a) && own(b) { 4 } else { 20 } } else { 1 } };
+            let tree = branches_by(&u.terms, &paths, &thin); beside = row_ways(e, &paths, &tree); u.cls = most(&laid(&tree));
+            let mut used: std::collections::HashSet<(u32, u32)> = tree.iter().chain(&beside).flat_map(|p| p.windows(2)).map(|w| edge(w)).collect();
+            // what is left runs from one main part to the other once more: a further track, see twins(). Near its pads it may share the first one's copper, but no via
+            let ends = heavy_ends(q, e, u); let mut has = e.cls[u.cls].0; for _ in 0..3 { if tree.len() + 1 < u.terms.len() { break }
+                let rest: Vec<Vec<u32>> = paths.iter().flat_map(|p| p.windows(2)).map(|w| w.to_vec()).collect();
+                let way = branches_by(&ends, &rest, &|a, b| if used.contains(&edge(&[a, b])) && !(own(a) && own(b)) { 20 } else { 1 }); let shared = way.iter().flat_map(|p| p.windows(2)).filter(|w| used.contains(&edge(w)) && !(own(w[0]) && own(w[1]))).count(); if way.len() + 1 < ends.len() || shared as f32 * e.p > SHARED { break }
+                let rows = row_ways(e, &rest, &way); let c = most(&laid(&way)); used.extend(way.iter().chain(&rows).flat_map(|p| p.windows(2)).map(|w| edge(w)));
+                let mut v = Unit { net: u.net, cls: c, terms: ends.clone(), len: u.len, twin: true, part: e.cls[c].0 / (e.cls[c].0 + has), mate: usize::MAX, label: format!("{} track {}", q.nets[u.net].name, more.iter().filter(|m| m.0 == nr).count() + 2), warm: 1, plan: true, stay: true, ..Default::default() };
+                has += e.cls[c].0; v.vias = way.iter().flat_map(|p| e.changes(p)).collect(); v.vias.sort(); v.vias.dedup(); v.paths = way; if !rows.is_empty() { v.lead_rows(e, rows) } more.push((nr, v)) }
+            paths = tree; vias = paths.iter().flat_map(|p| e.changes(p)).collect(); vias.sort(); vias.dedup();
             rows_at.clear(); for (i, p) in paths.iter().enumerate() { for &m in p { rows_at.entry(m).or_default().push(i) } } }
         // a loop: more joints between pads and grid points than a tree has. Such a plan only leads.
         let key = |m: u32| pad.get(&m).map_or(m as u64, |&i| 1 << 40 | i as u64);
@@ -1960,10 +2003,13 @@ fn planned(q: &Input, e: &Eng, us: &mut [Unit], sl: &[usize], on: bool) -> (f32,
     let mut nets: Vec<usize> = q.traces.iter().map(|t| t.net).collect(); nets.sort(); nets.dedup();
     println!("planned {} nets: {laid} laid as planned, {led} lead the first search, {} not used", nets.len(), nets.len() - laid - led);
     if led > 0 { println!("planned, but not laid: {} with a way that is none on this grid, {} not free, {} not in one piece, {} with a loop, {} narrower than asked for", why[0], why[1], why[2], why[3], why[4]) }
-    let share = laid as f32 / all.max(1) as f32; let many = us.iter().filter(|u| !u.plane && !u.fixed && !u.stay && u.terms.len() > 1).count(); if !on || laid <= led || (laid + led) * 2 <= many { return (share, false) }
+    // a supply that is taken over whole keeps its further tracks, and all of them stay where they are until the supplies are looked at again
+    let hold = |us: &mut Vec<Unit>, more: Vec<(usize, Unit)>| { let mut nets = std::collections::HashSet::new(); for (i, mut u) in more { while e.amiss(&u) > 0 { let Some(c) = e.down(u.cls, u.net) else { break }; u.cls = c } if us[i].paths.is_empty() || us[i].sealed > 0 || us[i].warm == 2 || e.amiss(&u) > 0 { continue } nets.insert(i); us[i].stay = true; us[i].plan = true; us.push(u) }
+        if !nets.is_empty() { println!("planned: {} supplies keep the further tracks beside their first one", nets.len()) } };
+    let share = laid as f32 / all.max(1) as f32; let many = us.iter().filter(|u| !u.plane && !u.fixed && !u.stay && u.terms.len() > 1).count(); if !on || laid <= led || (laid + led) * 2 <= many { hold(us, more); return (share, false) }
     for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { u.warm = 0; u.plan = false; u.pull.clear(); u.paths.clear(); u.vias.clear(); u.sealed = if u.terms.len() > 1 { 1 } else { 0 } }
     for (i, v, beside) in parts { let u = &mut us[i]; u.vias = v.iter().flat_map(|p| e.changes(p)).collect(); u.vias.sort(); u.vias.dedup(); u.sealed = (v.len() + 1 < u.terms.len()) as _; u.paths = v; if !beside.is_empty() { u.lead_rows(e, beside) } }
-    println!("the earlier board goes on: {} connections open in it, the search is left out", us.iter().filter(|u| !u.plane && !u.fixed && !u.stay).map(|u| e.missing(u)).sum::<usize>()); (share, true)
+    println!("the earlier board goes on: {} connections open in it, the search is left out", us.iter().filter(|u| !u.plane && !u.fixed && !u.stay).map(|u| e.missing(u)).sum::<usize>()); hold(us, more); (share, true)
 }
 impl Unit {
     /// Takes over the further vias an earlier result has at the layer changes of this supply.
@@ -1994,16 +2040,20 @@ fn split(terms: &[Vec<u32>], paths: &[Vec<u32>]) -> usize {
 }
 /// Laid ways as one path for each pad that joins the others, which is how the search lays them and how open connections are counted:
 /// from the pads joined so far along the ways to the nearest pad that is not
-fn branches(terms: &[Vec<u32>], paths: &[Vec<u32>]) -> Vec<Vec<u32>> {
+fn branches(terms: &[Vec<u32>], paths: &[Vec<u32>]) -> Vec<Vec<u32>> { branches_by(terms, paths, &|_, _| 1) }
+fn edge(w: &[u32]) -> (u32, u32) { (w[0].min(w[1]), w[0].max(w[1])) }
+/// As branches(), where a step from one node to the next may count as more than one.
+fn branches_by(terms: &[Vec<u32>], paths: &[Vec<u32>], steps: &dyn Fn(u32, u32) -> u32) -> Vec<Vec<u32>> {
     let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
     for w in paths.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] != w[1]) { nb.entry(w[0]).or_default().push(w[1]); nb.entry(w[1]).or_default().push(w[0]) }
     let pad: HashMap<u32, usize> = terms.iter().enumerate().flat_map(|(i, t)| t.iter().map(move |&m| (m, i))).collect();
     let (mut joined, mut out) = (vec![false; terms.len()], vec![]);
     for s in 0..terms.len() { if joined[s] { continue } joined[s] = true; let mut tree: Vec<u32> = terms[s].clone();
-        loop { let mut from: HashMap<u32, u32> = tree.iter().map(|&m| (m, m)).collect(); let mut todo: std::collections::VecDeque<u32> = tree.iter().copied().filter(|m| nb.contains_key(m)).collect(); let mut hit = None;
-            while let Some(m) = todo.pop_front() { if let Some(&i) = pad.get(&m) { if !joined[i] { hit = Some((m, i)); break } }
-                for &b in nb.get(&m).map_or(&[][..], |v| v) { if !from.contains_key(&b) { from.insert(b, m); todo.push_back(b) } } }
-            let Some((mut m, i)) = hit else { break }; let mut way = vec![m]; while from[&m] != m { m = from[&m]; way.push(m) } way.reverse();
+        loop { let mut from: HashMap<u32, (u32, u32)> = tree.iter().map(|&m| (m, (0, m))).collect(); let mut hit = None; let mut nr = 0u32;
+            let mut todo: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32, u32)>> = tree.iter().filter(|m| nb.contains_key(m)).map(|&m| { nr += 1; std::cmp::Reverse((0, nr, m)) }).collect();
+            while let Some(std::cmp::Reverse((d, _, m))) = todo.pop() { if from[&m].0 < d { continue } if let Some(&i) = pad.get(&m) { if !joined[i] { hit = Some((m, i)); break } }
+                for &b in nb.get(&m).map_or(&[][..], |v| v) { let d = d + steps(m, b); if from.get(&b).map_or(true, |f| d < f.0) { from.insert(b, (d, m)); nr += 1; todo.push(std::cmp::Reverse((d, nr, b))) } } }
+            let Some((mut m, i)) = hit else { break }; let mut way = vec![m]; while from[&m].1 != m { m = from[&m].1; way.push(m) } way.reverse();
             joined[i] = true; tree.extend(&way); tree.extend(&terms[i]); out.push(way) } }
     out
 }
@@ -2102,18 +2152,20 @@ fn carried(q: &Input, e: &Eng, sl: &[usize], g: &[&Unit], amps: f32) -> bool {
 /// end beside the first, on other layers or other ground. Each is as wide as is still lacking or as fits, thinner nets make way, and
 /// none costs a connection. What cannot be laid whole is left out. -> (how many supplies lacked something, how many carry their current now)
 fn twins(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], threads: usize, until: Instant) -> (usize, usize) {
-    let mut poor: Vec<usize> = (0..us.len()).filter(|&i| { let u = &us[i]; u.sealed == 0 && !u.stay && !u.seam && !u.twin && u.mate == usize::MAX && u.lay == 0 && u.cap.is_none() && u.terms.len() > 1 && e.lack(u) > 0 }).collect(); let all = poor.len(); if all == 0 { return (0, 0) }
+    let every = |us: &[Unit], i: usize| us[i..=i].iter().chain(us.iter().filter(|u| u.twin && u.net == us[i].net)).cloned().collect::<Vec<Unit>>();
+    let holds = |e: &Eng, us: &[Unit], i: usize| { let g = every(us, i); g.len() > 1 && carried(q, e, sl, &g.iter().collect::<Vec<_>>(), q.nets[us[i].net].amps) };
+    let mut poor: Vec<usize> = (0..us.len()).filter(|&i| { let u = &us[i]; u.sealed == 0 && !u.stay && !u.seam && !u.twin && u.mate == usize::MAX && u.lay == 0 && u.cap.is_none() && u.terms.len() > 1 && e.lack(u) > 0 && !holds(e, us, i) }).collect(); let all = poor.len(); if all == 0 { return (0, 0) }
     // the lightest first: what it lacks fits soonest
     poor.sort_by(|&a, &b| q.nets[us[a].net].amps.total_cmp(&q.nets[us[b].net].amps).then(us[a].len.total_cmp(&us[b].len)));
     let (was, pairs, trade) = (e.pres, std::mem::replace(&mut e.pairs, false), std::mem::replace(&mut e.trade, false)); e.hurry(); e.kept = [&e.occ, &e.ov, &e.oh].map(|m| m.iter().map(|v| atoms(v.len())).collect());
     let mut th: Vec<Thr> = (0..threads.min(8)).map(|k| { let mut t = Thr::new(e); t.who = k as u32 + 1; t.end = Some(until); t }).collect(); let mut done = 0;
-    for more in 0..3 { if Instant::now() > until || poor.is_empty() { break }
+    for _ in 0..3 { if Instant::now() > until || poor.is_empty() { break } let first = us.len();
         // the further track of each: its class if all of them were as long as each other, and the narrower ones after it
         let mut plan: Vec<(usize, Vec<usize>)> = vec![];
         for &i in &poor { let net = us[i].net; let amps = q.nets[net].amps; let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && u.sealed == 0).collect(); let top = e.asks[net].2; let mut all = vec![top]; let mut c = top; while let Some(d) = e.down(c, net) { all.push(d); c = d }
             let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum(); let first = all.iter().rposition(|&c| (0..e.nl).all(|l| (e.on[c][l] + g.iter().map(|u| e.on[u.cls][l]).sum::<f32>()) * 2. > e.asks[net].0[l] - 0.05)).unwrap_or(0);
             let part = (e.cls[all[first]].0 / (e.cls[all[first]].0 + has)).clamp(0.1, 1.); let terms = heavy_ends(q, e, &us[i]); let len = us[i].len; let ways: Vec<usize> = all[first..].iter().copied().take(6).collect();
-            plan.push((us.len(), ways.clone())); us.push(Unit { net, cls: ways[0], terms, len, sealed: 1, twin: true, part, mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, more + 2), ..Default::default() }) }
+            plan.push((us.len(), ways.clone())); us.push(Unit { net, cls: ways[0], terms, len, sealed: 1, twin: true, part, mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, g.len() + 1), ..Default::default() }) }
         // where the supply's own copper lies already it would add nothing: from the middle of one track to the middle of the other it takes half of both
         let own: Vec<Vec<(u32, f32)>> = plan.iter().map(|&(i, _)| us.iter().filter(|u| u.net == us[i].net && u.sealed == 0 && !u.plane).flat_map(|u| u.paths.iter().flatten().map(|&m| (m, e.on[u.cls][m as usize / e.n])).collect::<Vec<_>>()).collect()).collect();
         for pres in [30f32, 10., 3.] { if Instant::now() > until { break } e.pres = pres; let next = AtomicUsize::new(0);
@@ -2124,7 +2176,7 @@ fn twins(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], threads: usiz
         // two threads can lay copper on each other at the same moment: a further track gives way before a connection does
         for &(i, _) in &plan { us[i].bar = vec![]; if us[i].sealed == 0 && e.amiss(&us[i]) > 0 { us[i].sealed = 1 } if us[i].sealed > 0 && !us[i].paths.is_empty() { e.count(&us[i], false); let u = &mut us[i]; u.paths.clear(); u.vias.clear() } }
         us.retain(|u| !u.twin || u.sealed == 0);
-        poor.retain(|&i| { let g: Vec<&Unit> = std::iter::once(&us[i]).chain(us.iter().filter(|u| u.twin && u.net == us[i].net)).collect(); let ok = carried(q, e, sl, &g, q.nets[us[i].net].amps); done += ok as usize; !ok && g.len() == more + 2 });
+        let got: std::collections::HashSet<usize> = us[first..].iter().filter(|u| u.twin).map(|u| u.net).collect(); poor.retain(|&i| { let ok = holds(e, us, i); done += ok as usize; !ok && got.contains(&us[i].net) && every(us, i).len() < 5 });
     }
     e.kept = Default::default(); (e.pres, e.pairs, e.trade) = (was, pairs, trade); (all, done)
 }
@@ -2418,7 +2470,7 @@ fn main() {
     // a run that goes on from its own state has every unit as it lay: where that is most of them the search is left out like for a laid board
     let resume = opt("resume", 0.) > 0.; let back = if resume { restore(&q, &e, &mut us, &format!("{}.state", av[1])) } else { 0 }; let whole = on && back * 2 > us.len();
     let (share, on) = planned(&q, &e, &mut us, &sl, on && back == 0); let on = on || whole; if resume { e.pres = GO_ON } else { e.pres += (LET - e.pres) * share }
-    if whole { for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && !u.stay) { u.warm = 0; if u.paths.is_empty() && u.terms.len() > 1 { u.sealed = 1 } } }
+    fitted(&e, &mut us); if whole { for u in us.iter_mut().filter(|u| !u.plane && !u.fixed && (!u.stay || u.warm == 1)) { u.warm = 0; if u.paths.is_empty() && u.terms.len() > 1 { u.sealed = 1 } } }
     // a large board keeps part of its time for what comes after the search: the areas and the supplies they leave in pieces. A board that
     // goes on has no search before its repair, which gains less and less; the supplies then need the larger share
     let after = opt("after", if q.pads.len() < WIDE { 0. } else if on { 0.4 } else { 0.15 }) as f32;
@@ -2427,7 +2479,7 @@ fn main() {
     // on a large or slow board it goes on only while a quarter of its time still brings a tenth of the nets or a fifth of the places in conflict.
     // On every board it leaves nearly half of the time if it does not get there: what does not get untangled is better repaired net by net
     e.turn = Some(search - search.saturating_duration_since(Instant::now()).mul_f32(opt("mend", 0.45) as f32));
-    let stood: Vec<bool> = us.iter().map(|u| u.stay).collect();
+    let stood: Vec<bool> = us.iter().map(|u| u.stay).collect(); let held: std::collections::HashSet<usize> = us.iter().filter(|u| u.twin).map(|u| u.net).collect();
     if !on && !probe && opt("walled", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0. { let shut = e.walled(&mut us); if shut > 0 { println!("walled in by pads and fixed copper, left out of the search: {shut} pins") } }
     if opt("places", if q.pads.len() >= WIDE && !e.dir.is_empty() && e.nl > 2 { 1. } else { 0. }) > 0. { let t = Instant::now(); e.toll = opt("toll", 2.) as f32; e.guard = opt("guard", 0.) as f32; let (kept, none) = e.places(&us); println!("via places kept for {kept} pins, {none} have none within {REACH} mm, {:.1} s", t.elapsed().as_secs_f32()) }
     e.close = opt("close", 1.5) as f32;
@@ -2453,7 +2505,12 @@ fn main() {
     let spare = |u: Instant| u.max(Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.03));
     // the further vias of a supply that lie on something are given back first: no connection is taken out for them
     if std::mem::take(&mut e.early) { let mut t = Thr::new(&e); for u in us.iter_mut().filter(|u| u.rows && !u.fixed) { if e.amiss(u) > 0 { e.count(u, false); u.paths.retain(|p| !e.aside(p)); u.vias = u.paths.iter().flat_map(|p| e.changes(p)).collect(); u.vias.sort(); u.vias.dedup(); u.rows = false; u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); e.stamp(&mut t, u) } } }
-    if left > 0 || us.iter().any(|u| u.sealed > 0) { let part = Instant::now() + mend.saturating_duration_since(Instant::now()).mul_f32(0.2); let open: Vec<bool> = us.iter().map(|u| u.sealed > 0 || e.clash(u, false) > 0).collect(); if !e.holds.is_empty() { e.draw(|i| open[i]) } e.lift(&mut us, threads, spare(part)); e.repair(&mut us, threads, mend); left = 0 }
+    if left > 0 || us.iter().any(|u| u.sealed > 0) { let part = Instant::now() + mend.saturating_duration_since(Instant::now()).mul_f32(0.2); let open: Vec<bool> = us.iter().map(|u| u.sealed > 0 || e.clash(u, false) > 0).collect(); if !e.holds.is_empty() { e.draw(|i| open[i]) } e.lift(&mut us, threads, spare(part)); e.repair(&mut us, threads, mend); left = 0;
+        // a connection comes before a further track: where one is still open those of the earlier board are taken up, and come back if that was no help
+        let open = |us: &[Unit]| us.iter().filter(|u| u.sealed > 0 && !u.fixed && !u.stay).count(); let was = open(&us);
+        if was > 0 && !held.is_empty() && Instant::now() < mend { let mut up: Vec<(usize, Unit)> = vec![]; for (i, u) in us.iter_mut().enumerate().filter(|(_, u)| held.contains(&u.net)) { if u.twin { if u.paths.is_empty() { continue } e.count(u, false); up.push((i, u.clone())); u.sealed = 1; u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); u.paths.clear(); u.vias.clear() } else { u.stay = false } }
+            e.repair(&mut us, threads, mend); let mut t = Thr::new(&e); let mut back = 0; for (i, mut u) in up.into_iter() { u.cells.clear(); u.vc.clear(); u.hc.clear(); u.sc.clear(); if e.amiss(&u) == 0 { e.stamp(&mut t, &mut u); back += 1; us[i] = u } }
+            println!("supplies: further tracks taken up for {was} open nets, {} are open now, {back} tracks came back", open(&us)) } }
     e.holds.clear(); e.draw(|_| false); save(&q, &e, &us, &format!("{}.state", av[2]));
     // on a large board the areas and the pins they cut off need their share of the time: neatness gets two fifths of what is left
     let neat = if q.pads.len() < WIDE { until } else { until.min(Instant::now() + until.saturating_duration_since(Instant::now()).mul_f32(0.4)) };
@@ -2562,7 +2619,12 @@ fn main() {
     // what the last steps laid again has one via at every layer change until its rows are laid anew
     via_rows(&q, &e, &mut us, &role);
     if left == 0 && opt("whole", 1.) > 0. { whole(&mut e, &mut us, 0.1) }
-    if left == 0 && opt("twins", 1.) > 0. { let (a, b) = twins(&q, &mut e, &mut us, &sl, threads, Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.1)); if a > 0 { println!("supplies: {a} are laid too thin, further tracks beside them carry the current of {b}, {:.1} s", t0.elapsed().as_secs_f32()) } }
+    // the further tracks of the earlier board count as long as they lie free and beside the supply's other copper
+    { let bad: Vec<bool> = us.iter().enumerate().map(|(i, u)| u.twin && (u.sealed > 0 || e.amiss(u) > 0 || { let own: Vec<(u32, f32)> = us.iter().enumerate().filter(|(j, v)| *j != i && v.net == u.net && !v.plane && v.sealed == 0 && (!v.twin || *j < i)).flat_map(|(_, v)| v.paths.iter().flatten().map(|&m| (m, e.on[v.cls][m as usize / n])).collect::<Vec<_>>()).collect();
+            let bar = off(&e, &own, u.cls, u.net, &u.terms); u.paths.iter().filter(|p| !e.aside(p)).flatten().filter(|&&m| bar[m as usize >> 6] >> (m & 63) & 1 == 1).count() as f32 * e.p > SHARED * 2. })).collect();
+        for (u, _) in us.iter().zip(&bad).filter(|w| *w.1 && !w.0.paths.is_empty()) { e.count(u, false) } let mut k = bad.iter(); us.retain(|_| !*k.next().unwrap());
+        let with: std::collections::HashSet<usize> = us.iter().filter(|u| u.twin).map(|u| u.net).collect(); for u in us.iter_mut().filter(|u| u.twin || held.contains(&u.net)) { u.stay = false } if !held.is_empty() { println!("supplies: {} of {} kept the further tracks of the earlier board", with.len(), held.len()) } }
+    if left == 0 && opt("twins", 1.) > 0. { let (a, b) = twins(&q, &mut e, &mut us, &sl, threads, Instant::now() + std::time::Duration::from_secs_f64(secs as f64 * 0.1)); save_twins(&q, &e, &us, &format!("{}.state", av[2])); if a > 0 { println!("supplies: {a} are laid too thin, further tracks beside them carry the current of {b}, {:.1} s", t0.elapsed().as_secs_f32()) } }
     for u in &us { if u.sealed > 0 { let why = match u.cap { Some(c) => format!(" (no way with at most {c} vias on its layers)"), None if u.lay != 0 => " (no way on its layers)".into(), None => String::new() }; let m = u.terms[0].first().copied().unwrap_or(0) as usize; let p = e.xy(m % n); note(true, format!("sealed {} {}{why} at {:.1},{:.1} {}", q.nets[u.net].name, u.label, p[0], p[1], q.layers[sl[m / n]].name)) } } let mut show = 0; for u in &us { if !u.fixed && u.sealed == 0 && e.clash(u, false) > 0 { show += 1; let id = (u.net + 1) as u32; let w = u.paths.iter().flatten().find(|&&m| foreign(e.seen(u.cls, m as usize, id), id) > 0).copied().or(u.vias.first().copied()).unwrap_or(0) as usize; let p = e.xy(w % n); note(show <= 25, format!("conflict {} {} at {:.1},{:.1} {}", q.nets[u.net].name, u.label, p[0], p[1], q.layers[sl[w / n]].name)) } }
     // 5 output, straight runs merged
     let mut segs: Vec<(usize, usize, P2, P2, f32)> = vec![]; let mut vias: Vec<(usize, P2)> = vec![]; let mut at = std::collections::HashSet::new();
@@ -2635,6 +2697,8 @@ const CELL: f32 = 0.25;
 const PLAN_STEPS: u64 = 8_000_000;    // steps of the search the corridors may take to settle at once; then one after the other
 const HEAVY_A: f32 = 1.5;     // a pour supply from this current on gets wide corridors, via groups and a measured width
 const SIDE: f32 = 3.5;        // mm, how far from a layer change its further vias may stand
+/// mm of copper a further track of an earlier result may share with the supply's others, near its ends
+const SHARED: f32 = 3.;
 const TWIN: usize = 25;       // what a further track of a supply is worth: less than any connection, see twins()
 const VIA_PITCH: f32 = 0.7;   // mm between the vias of one group
 const BLOCK: f32 = 6.;

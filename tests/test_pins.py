@@ -308,3 +308,15 @@ def test_the_far_face_of_a_through_hole_part_is_its_leads_not_its_courtyard(tmp_
     assert kinds(44, "F") == {"overlap"}
     assert "hole" in kinds(34, "B")
     assert kinds(38.2, "B") == {"overlap"} and kinds(38.2, "B", lead_margin_mm=0.1) == set()     # 0.4 mm from the pad of pin 2
+
+
+def test_a_via_in_a_footprint_is_no_lead_on_the_far_face(tmp_path):
+    """A net tie joins two areas with a few small vias of its own.  Nothing stands out of the board there: a part on the other face may
+    stand as near as the copper allows.  With a hole a lead fits, the margin counts."""
+    def refused(drill):
+        via = lambda n, x: g.pad(n, x, 0, f"N{n}", 0.7, 0.7, typ="thru_hole").replace("(size", f"(drill {drill}) (size")         # noqa: E731
+        tie = g.fp("NT1", 40, 40, [via("1", -2), via("2", 2)], court=(-2.5, -1, 2.5, 1), name="Tie")
+        path = load(tmp_path, tie + conn("J2", 45.7, 40, (-3, -2, 3, 2), "A", side="B"), name=f"t{drill}.kicad_pcb")
+        return [f for f in LGL.collisions(RD.load(path), {}) if f["level"] == "FAIL"]
+    assert refused(0.3) == []
+    assert refused(0.6)

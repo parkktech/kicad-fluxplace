@@ -239,8 +239,8 @@ copper there) is a wall for the areas of every other net on that layer, and on t
 A supply narrower than its current needs, with too few vias at a layer change, or not measured, makes the result "NOT clean" (exit code 1), also when
 every connection is made. `[flow.autoroute] supplies_short_ok = ["VBAT"]` names those that may stay so.
 Where pins stand too close for the width a supply needs, further tracks are laid beside it through the next gaps; its `width` line then says
-"tracks beside each other carry it". A run that goes on from an earlier result (`start`) keeps the widths and via rows that result has, so
-repeated runs add up.
+"tracks beside each other carry it". A run that goes on from an earlier result (`start`) keeps the widths, via rows and
+further tracks that result has, so repeated runs add up; further tracks are given up only where connections would stay open for them.
 
 `fluxplace route --board B --constraints C --out O` runs it alone: the route-ready gate, the engine, then KiCad's own check on the file
 written. Exit 0 only when every connection is made and KiCad reports no error; the numbers are in `O.route.json` (name without `.kicad_pcb`)

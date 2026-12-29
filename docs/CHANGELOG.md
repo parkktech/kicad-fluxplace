@@ -4,6 +4,8 @@
 
 - `route` calls a board with a supply below the width or the vias its current needs "NOT clean" (exit code 1); `[flow.autoroute] supplies_short_ok`
   names those that may stay so. Such a supply is laid anew at the end, with all its vias, while thinner nets make way.
+- Where pins leave no room for the width a supply needs, `route` lays up to three further tracks beside it. A run that goes on from an earlier result
+  or its own state keeps them, and the rows of vias.
 - `raildrop`: every supply with a source and declared loads is solved on all of its copper with all loads at once. After a clean route it gets the areas
   and vias it lacks; the review and `[[dcdrop]]` judge by the solved currents (`docs/commands/route.md`).
 - A shortened report keeps the lines that say what the command changed (`route-ready --strip-stale: removed ...`).

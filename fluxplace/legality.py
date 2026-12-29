@@ -44,6 +44,7 @@ from . import placerules as PR
 _CONN = re.compile(r"^(J|P|CN|X)\d")
 _MECH = ("MH", "MK", "FID", "TP")
 EDGE_NEAR_MM = 1.5
+LEAD_HOLE_MM = 0.45              # no lead fits a smaller hole: a via in the footprint (net tie, heat pad), nothing stands out of the board there
 LEAD_MARGIN_MM = 0.5             # around a lead on the far face of its part: the solder and the end of the lead
 
 
@@ -258,7 +259,7 @@ class Legal:
     def leads_hit(self, pads, court):
         """Does a lead among `pads` come out of the board in, or within the margin of, a courtyard on its far face?"""
         m = self.lead
-        return any(q["tht"] and not q.get("np") and GM.overlap((q["x"] - q["ex"] - m, q["y"] - q["ey"] - m, q["x"] + q["ex"] + m, q["y"] + q["ey"] + m),
+        return any(q["tht"] and not q.get("np") and not 0 < q.get("drill", 0) < LEAD_HOLE_MM and GM.overlap((q["x"] - q["ex"] - m, q["y"] - q["ey"] - m, q["x"] + q["ex"] + m, q["y"] + q["ey"] + m),
                                                                court, -0.001) for q in pads)
 
     def part_issues(self, ref, court=None, pads=None):

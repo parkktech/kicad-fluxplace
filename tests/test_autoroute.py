@@ -1345,6 +1345,31 @@ def test_further_tracks_beside_it_carry_what_a_supply_lacks_between_pins(tmp_pat
 
 
 @needs_rust
+def test_going_on_from_a_result_keeps_the_further_tracks_of_a_supply(tmp_path):
+    """The way to each pad was taken over once, so every further track beside it was thrown away and had to be found again: with other
+    nets on the board its ground was gone by then and the supply ended too thin."""
+    pads, nets = [("J1", "W", 4, 10, 2, 2, 1.0), ("J2", "W", 26, 10, 2, 2, 1.0)], {"W": (0.2, 0.2, 2.0)}
+    for i in range(9):
+        nets[f"N{i}"] = (0.2, 0.2, 0)
+        pads.append((f"K{i}", f"N{i}", 15, round(0.88 + 2.28 * i, 3), 1.45, 1.45, 0.8))
+    text = two((30, 20), nets, pads)
+    r, _, _ = engine(tmp_path, text, 60)
+    assert clean(r) and r["width_short"] == 0, r
+    said = []
+    r, _, _ = engine(tmp_path, laid_again(tmp_path, text), 60, said.append)
+    said = "\n".join(map(str, said))
+    assert "planned: 1 supplies keep the further tracks beside their first one" in said, said
+    assert "supplies: 1 of 1 kept the further tracks of the earlier board" in said, said
+    assert clean(r) and r["width_short"] == 0, r
+    # and so does a run that goes on from its own state, with the search and without it
+    (tmp_path / "h.txt").write_text(text)
+    (tmp_path / "h.txt.state").write_text((tmp_path / "h.sol.state").read_text())
+    for on in ("on=0", "on=1"):
+        p = subprocess.run([AR.binary(), str(tmp_path / "h.txt"), str(tmp_path / "h.sol"), "threads=2", "secs=20", "seed=1", "resume=1", on], capture_output=True, text=True).stdout
+        assert "1 further tracks beside them" in p and "supplies: 1 of 1 kept the further tracks" in p and " width_short 0 " in p, p[-3000:]
+
+
+@needs_rust
 def test_a_supply_that_is_narrow_between_the_pads_of_a_part_is_taken_over_so(tmp_path):
     """A wide track may be narrow between the pads of a part, where no wider one fits. Going on from such a result the same place
     was measured with the full width and the whole supply was refused as not free."""
