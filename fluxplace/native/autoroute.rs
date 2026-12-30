@@ -2700,6 +2700,10 @@ fn main() {
                 regions = pn.regions;
                 for r in regions.iter_mut() { if r.1.is_empty() { r.1 = vec![0; c.n] } for v in r.1.iter_mut() { if *v == 0 { *v = (g0 + 1) as u16 } } }
                 guard(&q, &mut e, &pn.spine);
+                // the plan went round the vias that stand: the strip beside a corridor keeps new vias out, it is no reason to take one of them away
+                for &v in us.iter().flat_map(|u| &u.vias) { let k = v as usize; for (sv, s0) in e.sv.iter_mut().zip(&sv0) { sv[k] = s0[k] } }
+                let shut = us.iter().filter(|u| !u.fixed && u.vias.iter().any(|&v| { let s = e.sv[e.vk(u.net)][v as usize]; s != FREE && s != (u.net + 1) as u16 })).count();
+                if shut > 0 { println!("areas {round}: {shut} connections with a via where the areas leave no room for it") }
                 e.land = landing(&e, c, &regions);
                 e.land0 = e.land.clone();
                 // where a corridor changes layer: vias that stand on the net's own area on both layers and on no other corridor

@@ -2244,6 +2244,26 @@ def test_going_on_keeps_the_vias_on_the_line_of_a_narrow_corridor(tmp_path):
     assert any(ln.startswith("result ") and " conflicts 0 " in ln and " open 0 " in ln for ln in said), said[-1]
 
 
+@needs_rust
+@pytest.mark.parametrize("line", (15.4, 16.4, 17))
+def test_a_supply_with_a_wide_clearance_does_not_shut_out_the_vias_beside_its_corridor(tmp_path, line):
+    """The corridors planned again through the vias that stand went round them, but by the clearance of the signals. Then the strip
+    beside each corridor was closed to vias by the wider clearance of the supply, the finished ones in it too: on a large board the
+    next step took 238 sound connections out and found no way back for 89 of them."""
+    xs = [5 + 4.4 * i for i in range(13)]
+    text = heavy((63, 32), {"VA": 1.0}, [(f"C{i}", x, 16, 1.0, 0.8, "VA") for i, x in enumerate(xs)])
+    text = text.replace("NET VA P 0.2 0.2", "NET VA P 0.2 0.9", 1)
+    text = text.replace("PAD C0 1", "\n".join(f"NET S{i} S 0.2 0.2 0 - 0" for i in range(12)) + "\nPAD C0 1", 1)
+    for i, x in enumerate(round(x + 2.2, 2) for x in xs[:-1]):
+        for ref, m, y, la in (("A", 1, 13, "F.Cu"), ("B", 128, 19, "B.Cu")):
+            text += f"PAD {ref}{i} 1 S{i} {m} 0 0 {x} {y} {rect(x, y, 0.6, 0.6)}\nTRACE S{i} 0.2 {la} {x} {y} {la} {x} {line}\n"
+        text += f"TRACE S{i} 0 F.Cu {x} {line} B.Cu {x} {line}\n"
+    said = told(tmp_path, text, "on=1", "guard=0.25")
+    assert any(ln.startswith("planned 12 nets: 12 laid as planned, 0 lead") for ln in said), said
+    assert any("planned through the vias" in ln for ln in said) and not [ln for ln in said if "leave no room" in ln], said
+    assert " conflicts 0 " in said[-1] and " open 0 " in said[-1], said[-1]
+
+
 def goes_on(nets, ways):
     """Input of a board that goes on with 9 A from one large pad to another, and light nets with their earlier ways."""
     text = heavy((64, 32), {"VP": 9}, [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")])
