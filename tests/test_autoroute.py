@@ -2215,7 +2215,7 @@ def test_a_via_in_the_middle_of_a_track_is_read_back(tmp_path):
 def told(tmp_path, text, *opts):
     """All the lines the engine prints. With "on=1" the board goes on from the ways in its input, as a large board does."""
     (tmp_path / "g.txt").write_text(text)
-    return subprocess.run([AR.binary(), str(tmp_path / "g.txt"), str(tmp_path / "g.sol"), "threads=1", "secs=60", "seed=1", *opts],
+    return subprocess.run([AR.binary(), str(tmp_path / "g.txt"), str(tmp_path / "g.sol"), *opts, "threads=1", "secs=60", "seed=1"],
                           capture_output=True, text=True, check=True).stdout.splitlines()
 
 
@@ -3497,3 +3497,24 @@ def test_a_via_beside_the_narrow_end_of_a_wide_track_is_not_taken_for_an_overlap
     assert clean(r) and r["width_short"] == 0 and {s[4] for s in segs(tmp_path, "W")} == {0.3, 2.5}, (r, segs(tmp_path, "W"))
     at = [[float(v) for v in ln.split()[2:4]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA N1 ")]
     assert len(at) == 1 and abs(at[0][1] - 11.4) < 0.06, at                # it stays where it was, and is not laid anew further off
+
+
+@needs_rust
+def test_the_tracks_between_the_pieces_of_a_supply_are_handed_on(tmp_path):
+    """The state for the next run was written before the pieces of the supplies were joined: every run laid some 600 joints anew on a
+    large board, and what the repair had moved for them was lost. A run that ends early leaves its areas in pieces, joined by tracks."""
+    parts = [("Q1", 5, 16, 5, 4, "VP"), ("Q2", 59, 16, 5, 4, "VP")] + field()
+    text = heavy((64, 33), dict(LIGHT, VP=9), parts)
+    for secs in (1, 1.5, 2, 3, 4, 6, 9):
+        said = told(tmp_path, text, f"secs={secs}")
+        if any(re.match(r"seams 0: .* ([1-9]\d*) joined by a track", ln) for ln in said) and any(ln.startswith("result ") and " open 0 " in ln for ln in said):
+            break
+    else:
+        pytest.skip("no run ended between its areas and their joints on this machine")
+    state, said = again(tmp_path, text)
+    n = sum(ln.startswith("S ") for ln in state.splitlines())
+    assert n > 0 and f"state: {n} of {n} joints between the pieces of supplies as they lay" in said, said
+    stand = [re.match(r"seams: (\d+) joints of the earlier board stand, (\d+) ended nowhere", ln) for ln in said]
+    assert [int(m[1]) + int(m[2]) for m in stand if m] == [n]
+    last = [ln for ln in said if ln.startswith("result ")][0]
+    assert all(f" {k} 0 " in last for k in ("conflicts", "sealed", "rule_errors", "open")), last

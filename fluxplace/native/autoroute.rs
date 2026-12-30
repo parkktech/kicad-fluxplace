@@ -1935,8 +1935,10 @@ fn state_head(e: &Eng) -> String { format!("GRID {:.3} {:.3} {} {} {} {}", e.o[0
 fn state_pads(u: &Unit) -> u64 { u.terms.iter().flatten().fold(u.terms.len() as u64, |h, &m| h.wrapping_mul(0x100000001b3) ^ m as u64) }
 fn save(q: &Input, e: &Eng, us: &[Unit], file: &str) {
     let list = |v: &[u32]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","); let mut o = state_head(e) + "\n";
-    for u in us.iter().filter(|u| !u.fixed && !u.twin && u.net < q.nets.len() && !(u.paths.is_empty() && u.vias.is_empty())) { let _ = writeln!(o, "U {} {} {} {:.4} v{} {}", q.nets[u.net].name, if u.label.is_empty() { "-" } else { &u.label }, state_pads(u), e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
+    for u in us.iter().filter(|u| !u.fixed && !u.twin && !u.seam && u.net < q.nets.len() && !(u.paths.is_empty() && u.vias.is_empty())) { let _ = writeln!(o, "U {} {} {} {:.4} v{} {}", q.nets[u.net].name, if u.label.is_empty() { "-" } else { &u.label }, state_pads(u), e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
     for u in us.iter().filter(|u| u.fixed && u.paths.is_empty() && !u.vias.is_empty() && u.net < q.nets.len()) { let _ = writeln!(o, "F {} - 0 0 v{}", q.nets[u.net].name, list(&u.vias)); }
+    // a joint between two pieces of a supply has no pads to be known by: its two ends and its current are written with it
+    for u in us.iter().filter(|u| u.seam && u.sealed == 0 && !u.paths.is_empty() && u.net < q.nets.len()) { let _ = writeln!(o, "S {} {} {} {:.4} v{} {}", q.nets[u.net].name, u.terms.iter().map(|t| list(t)).collect::<Vec<_>>().join("/"), u.amps, e.cls[u.cls].0, list(&u.vias), u.paths.iter().map(|p| list(p)).collect::<Vec<_>>().join(" ")); }
     let _ = fs::write(file, o); save_twins(q, e, us, file);
 }
 /// The corridors of the supplies as the first plan laid them, added to the state. The areas of the next run follow them: planned anew they
@@ -1970,6 +1972,7 @@ fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
     let Ok(text) = fs::read_to_string(file) else { println!("state: there is none for this grid, not used"); return 0 }; let mut rows = text.lines(); if rows.next() != Some(&state_head(e)) { println!("state: made on another grid, not used"); return 0 }
     let nums = |s: &str| s.split(',').filter_map(|v| v.parse::<u32>().ok()).collect::<Vec<u32>>(); let mut of: HashMap<String, Vec<Vec<&str>>> = HashMap::new();
     let (more, rows): (Vec<Vec<&str>>, Vec<Vec<&str>>) = rows.map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| w.len() > 5 && w[0] != "F" && w[0] != "C").partition(|w| w[0] == "T");
+    let (joints, rows): (Vec<Vec<&str>>, Vec<Vec<&str>>) = rows.into_iter().partition(|w| w[0] == "S");
     for w in rows { of.entry(format!("{} {}", w[1], w[2])).or_default().push(w) }
     let mut t = Thr::new(e); let (mut got, mut all) = (0, 0); let top = e.n * e.nl;
     for u in us.iter_mut().filter(|u| !u.fixed && u.net < q.nets.len()) { all += 1; let key = state_pads(u).to_string(); let label = if u.label.is_empty() { "-".to_string() } else { u.label.clone() };
@@ -1981,6 +1984,15 @@ fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
         let of = |p: &[u32]| if e.aside(p) { e.asks.get(u.net).filter(|a| a.1 > 1).map_or(cls, |a| a.3) } else { cls }; // a side way to a further via is as wide as its share
         if !(paths.iter().all(|p| p.iter().all(|&m| (m as usize) < top && (free(e.st[of(p)][m as usize]) || e.narrow(cls, m as usize, id)))) && vias.iter().all(|&k| (k as usize) < e.n && free(e.sv[vk][k as usize]))) { continue }
         if u.stay { e.count(u, false) } u.cls = cls; u.alt = alt; u.paths = paths; u.vias = vias; u.rows = u.paths.iter().any(|p| e.aside(p)); if u.rows { u.fewest = e.fewest(u) } u.sealed = (!u.plane && split(&u.terms, &u.paths) > 1) as usize; if u.stay { e.stamp(&mut t, u) } else { u.warm = 1 } got += 1 }
+    // the joints between the pieces of the supplies: the repair had moved others for them, and without them it did so anew in every run
+    let names: HashMap<&str, usize> = q.nets.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect(); let mut joined = 0;
+    for w in &joints { let (Some(&net), Ok(amps), Ok(half)) = (names.get(w[1]), w[3].parse::<f32>(), w[4].parse::<f32>()) else { continue }; let id = (net + 1) as u16; let free = |s: u16| s == FREE || s == id; let vk = e.vk(net);
+        let Some(cls) = (0..e.cls.len()).find(|&c| (e.cls[c].0 - half).abs() <= EPS && (e.cls[c].1 - q.nets[net].cl).abs() < 1e-4) else { continue };
+        let (terms, vias, paths): (Vec<Vec<u32>>, Vec<u32>, Vec<Vec<u32>>) = (w[2].split('/').map(|t| nums(t)).collect(), nums(&w[5][1..]), w[6..].iter().map(|s| nums(s)).collect());
+        if terms.len() != 2 || terms.iter().chain(&paths).flatten().any(|&m| m as usize >= top) || paths.iter().any(|p| e.aside(p)) || split(&terms, &paths) > 1 { continue }
+        if !(paths.iter().flatten().all(|&m| free(e.st[cls][m as usize]) || e.narrow(cls, m as usize, id)) && vias.iter().all(|&k| (k as usize) < e.n && free(e.sv[vk][k as usize]))) { continue }
+        let xy = e.xy(terms[0].first().map_or(0, |&m| m as usize % e.n)); us.push(Unit { net, cls, len: 0., terms, vias, paths, amps, seam: true, warm: 1, mate: usize::MAX, label: format!("{} at {:.1},{:.1}", w[1], xy[0], xy[1]), ..Default::default() }); joined += 1 }
+    if !joints.is_empty() { println!("state: {joined} of {} joints between the pieces of supplies as they lay", joints.len()) }
     // a supply that lies as it did keeps its further tracks, and all of them stay until the supplies are looked at again, as in planned()
     let (mut held, mut kept) = (std::collections::HashSet::new(), 0);
     for w in &more { let Some(i) = us.iter().position(|u| q.nets.get(u.net).map_or(false, |n| n.name == w[1]) && !u.plane && !u.fixed && !u.seam && !u.twin && u.warm == 1 && u.sealed == 0 && u.terms.len() > 1 && (!u.stay || held.contains(&u.net))) else { continue };
@@ -2758,6 +2770,7 @@ fn main() {
         // the pieces are counted anew after it
         for turn in 0..4 {
             if turn > 0 && Instant::now() > until { break }
+            if turn == 0 && us.iter().any(|u| u.seam) { let gone = loose_joints(&q, &e, &mut us); println!("seams: {} joints of the earlier board stand, {gone} ended nowhere", us.iter().filter(|u| u.seam && u.sealed == 0).count()) }
             let w = pieces(&q, &e, c, &regions, &us); us.retain(|u| !(u.seam && u.sealed > 0)); let from = us.len(); us.extend(seams(&q, &e, &regions, &us, &w, &pw)); let new = us.len() - from; if new == 0 { break }
             let most = part(until, if wide { 0.7 } else { 0.5 });
             let a = e.fresh(&mut us, (from..from + new).collect(), threads, spare(part(until, 0.3))); for u in us[from..].iter_mut() { if u.sealed > 0 { u.cls = pt[u.net] } }
@@ -2766,6 +2779,8 @@ fn main() {
             // the vias of the joints cut areas too: counted once more, also when every joint was laid
             if a + b < new || open(&us) > 0 && wide { e.repair(&mut us, threads, spare(most)) }
         }
+        // what the repair moved for the joints is work done: a run that goes on from here starts with the joints and with what gave way
+        if us.iter().any(|u| u.seam && u.sealed == 0) { let file = format!("{}.state", av[2]); save(&q, &e, &us, &file); corridor_rows(&q, &lines, &file) }
         // a track that stands in for the area of a supply carries its current: as wide, and with as many vias, as fit on free ground
         for i in again { let u = &us[i]; if role[u.net] == b'P' && !u.fixed && u.sealed == 0 { us[i].amps = pin_amps(&q, &q.nets[u.net], u.pin.unwrap()) } }
         if us.iter().any(|u| u.amps > 0.) {
@@ -3391,6 +3406,16 @@ fn cut_off(q: &Input, e: &Eng, c: &Eng, regions: &[(usize, Vec<u16>)], us: &[Uni
     ((0..us.len()).filter(|&i| us[i].plane && (us[i].sealed > 0 || !us[i].vias.iter().any(|&v| on(&us[i], v as usize)))).collect(), w)
 }
 
+/// Joints taken over from an earlier run that no longer end on a via or a drilled pad of their net at both ends are given back.
+fn loose_joints(q: &Input, e: &Eng, us: &mut Vec<Unit>) -> usize {
+    let was = us.len();
+    loop {
+        let mut at: std::collections::HashSet<(usize, usize)> = us.iter().filter(|u| u.sealed == 0).flat_map(|u| u.vias.iter().map(move |&v| (u.net, v as usize))).collect();
+        for d in q.pads.iter().filter(|d| d.hole > 0.) { let (x, y) = (((d.c[0] - e.o[0]) / e.p).round(), ((d.c[1] - e.o[1]) / e.p).round()); if x >= 0. && y >= 0. && x < e.nx as f32 && y < e.ny as f32 { at.insert((d.net, y as usize * e.nx + x as usize)); } }
+        let keeps = |u: &Unit| !u.seam || u.sealed > 0 || { let on: std::collections::HashSet<u32> = u.paths.iter().flatten().copied().collect(); u.terms.iter().all(|t| t.iter().any(|m| on.contains(m) && !u.vias.contains(&(*m % e.n as u32)) && at.contains(&(u.net, *m as usize % e.n)))) };
+        let (stay, go): (Vec<Unit>, Vec<Unit>) = std::mem::take(us).into_iter().partition(|u| keeps(u)); *us = stay; if go.is_empty() { return was - us.len() } for u in &go { e.count(u, false) }
+    }
+}
 /// The copper of a supply that vias and tracks cut into pieces, joined by tracks. A single pin that looks for the main piece of its net
 /// finds it only near by, and pieces that lie beside each other far from it never meet. So every net gets the shortest tree over its
 /// pieces, from via to via, and each branch is a connection of its own: it may use every layer and the repair may move others for it.
