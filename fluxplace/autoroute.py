@@ -22,6 +22,7 @@ Every number comes from the board file and the constraints:
   [flow.autoroute] clear_under_balls = 2.0       a net without a pad under a ball package pays this many times the length for its way there; with `start` a
                                               signal that only passes there is laid anew
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
+  [flow.autoroute] open_ends_out = true          the repair also gives a pin that other tracks shut in a way out to a via, as a step of its own
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}   layers of that earlier board that have another name here, as after more layers were added; others keep theirs
   [flow.autoroute] check_unfinished = true       fill the areas of a large board and run KiCad's check of it also while many connections are open
@@ -755,7 +756,7 @@ def walled_nets(board, cons, out=(), work=None):
 
 
 def _run(exe, txt, sol, cfg, budget_s, log):
-    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places")), ("yard", cfg.get("clear_under_balls")), ("trade", int(bool(cfg.get("trade_open_nets"))) or None),
+    args = [f"{k}={v}" for k, v in (("secs", min(float(cfg.get("seconds", 120)), budget_s or 1e9)), ("threads", cfg.get("threads") or max(1, min(8, (os.cpu_count() or 4) // 4))), ("seed", cfg.get("seed")), ("iters", cfg.get("iters")), ("guard", cfg.get("guard_places")), ("yard", cfg.get("clear_under_balls")), ("trade", int(bool(cfg.get("trade_open_nets"))) or None), ("outs", int(bool(cfg.get("open_ends_out"))) or None),
                                     ("probe", cfg.get("probe") or None), ("resume", int(bool(cfg.get("resume"))) or None)) if v is not None]
     p = subprocess.Popen(["nice", "-n", str(int(cfg.get("nice", 19))), exe, txt, sol] + args, stdout=subprocess.PIPE, text=True)
     stop = threading.Timer(1.5 * float(args[0][5:]) + 300, p.kill)         # the engine watches its own time; this is for one that hangs

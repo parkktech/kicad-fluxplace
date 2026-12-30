@@ -119,6 +119,9 @@
   wide take a via too. Router and fan-out. Default as before: the hole stays 0.05 mm inside.
 - `[flow.autoroute] trade_open_nets = true`: the repair also keeps a try that leaves as many nets open, when those were tried in vain less often; the
   open ones move on to where there may be room. Off by default.
+- `route`: a signal keeps no track or via that joins nothing; the log says how many nets had one.
+- `[flow.autoroute] open_ends_out = true`: the repair gives a pin that other tracks shut in a way out to a via, as a step of its own, and keeps it though
+  it joins nothing yet; the next turns go on from there. What still leads nowhere at the end is taken out. No gain on boards far too full to lay. Off by default.
 - `[flow.autoroute] clear_under_balls = 2.0`: a net without a pad under a ball package pays for its way there, and with `start` a signal that only
   passes there is laid anew: the room under the balls is for the ways out of the balls. Off by default.
 - `[flow.autoroute] guard_places = 0.25`: on a large board every pin that has to change layer keeps a via place; the others now pay a share of the price

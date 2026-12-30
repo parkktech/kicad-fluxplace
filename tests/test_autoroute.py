@@ -2704,6 +2704,71 @@ def test_the_repair_trades_an_open_net_for_one_that_was_tried_less_often(tmp_pat
     assert traded[0] == 0 < traded[1] and left[1] < left[0], (traded, left)
 
 
+def away(x, y, ax, ay, bx, by):
+    """The distance of a point from a straight piece of track."""
+    dx, dy = bx - ax, by - ay
+    t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy or 1)))
+    return ((x - ax - t * dx) ** 2 + (y - ay - t * dy) ** 2) ** 0.5
+
+
+def placed(s, n=8, share=0.35, reach=2):
+    """n by n blocks of eight fine pins on eight layers; most nets join neighbours, as on a placed board: nearly all of it can be laid."""
+    rng, net, k = random.Random(s), {}, 0
+    cx, cy = [1.6 + 2.1 * i for i in range(n)], [1.6 + 3.0 * i for i in range(n)]
+    w, h = cx[-1] + 1.6, cy[-1] + 1.6
+    pads = [(i, j, x + a, y + b) for i, x in enumerate(cx) for j, y in enumerate(cy) for a in (-0.6, 0.6) for b in (-0.75, -0.25, 0.25, 0.75)]
+    order = list(range(len(pads)))
+    rng.shuffle(order)
+    left = set(order)
+    for q in order:
+        if q not in left:
+            continue
+        left.discard(q)
+        if rng.random() > share:
+            continue
+        r, p = reach if rng.random() < 0.85 else n, pads[q]
+        near = [o for o in left if abs(pads[o][0] - p[0]) <= r and abs(pads[o][1] - p[1]) <= r and pads[o][:2] != p[:2]]
+        for o in rng.sample(sorted(near), min(rng.choice((1, 1, 1, 1, 2, 3)), len(near))):
+            net[q] = net[o] = k
+            left.discard(o)
+        k += q in net
+    t = ["RULE 0.1 0.45 0.2 0.2 0.25 0.3 0.2 10 0.02"] + [f"LAYER {x} S 1" for x in ["F.Cu"] + [f"In{i}.Cu" for i in range(1, 7)] + ["B.Cu"]]
+    t += [f"LOOP {rect(w / 2, h / 2, w, h)}"] + [f"NET N{i} S 0.13 0.13 0 - 0" for i in range(k)]
+    t += [f"PAD U{j // 8} {j % 8} N{net[j]} 1 0 0 {pads[j][2]:.3f} {pads[j][3]:.3f} {rect(pads[j][2], pads[j][3], 0.6, 0.28)}" for j in sorted(net)]
+    return "\n".join(t) + "\n"
+
+
+@needs_rust
+def test_the_repair_opens_a_shut_in_pin_as_a_step_of_its_own(tmp_path):
+    """A try of the repair counted only when a whole connection was joined. A pin shut in by tracks needs others to move at its own end, on the way
+    and at the far end: too many for one try, so nothing was kept and the same nets stayed open for good. With `outs` its way to a via is kept by
+    itself. Twelve boards, for a run ends by the clock: about a third fewer are left open with it. No track or via that joins nothing may stay in the result, with or without."""
+    boards, left, opened, loose = range(1, 13), {0: 0, 1: 0}, {0: 0, 1: 0}, {0: 0, 1: 0}
+    for s in boards:
+        (tmp_path / f"{s}.txt").write_text(placed(s))
+
+    def run(a):
+        s, k = a
+        out = tmp_path / f"out{s}-{k}"
+        p = subprocess.run([AR.binary(), str(tmp_path / f"{s}.txt"), str(out), "threads=1", "secs=20", "seed=1", "trade=1", f"outs={k}"],
+                           capture_output=True, text=True).stdout
+        return s, k, p, out.read_text()
+    AR.binary()
+    for s, k, p, o in ThreadPoolExecutor(12).map(run, [(s, k) for s in boards for k in left]):
+        assert " conflicts 0 " in p and " rule_errors 0 " in p, p[-3000:]
+        opened[k] += sum(int(x) for x in re.findall(r"(\d+) pins opened", p))
+        left[k] += int(re.search(r"result .* open (\d+)", p)[1])
+        rows = [x.split() for x in o.splitlines()]
+        segs = [(r[1], r[2], *map(float, r[3:7])) for r in rows if r and r[0] == "SEG"]
+        vias = [(r[1], float(r[2]), float(r[3])) for r in rows if r and r[0] == "VIA"]
+        pads = [(r[3], float(r[7]), float(r[8])) for r in map(str.split, placed(s).splitlines()) if r[0] == "PAD"]
+        assert len(vias) == len(set(vias))
+        for n, x, y in vias:        # a via belongs to copper of its net on two layers at least
+            on = {q[1] for q in segs if q[0] == n and away(x, y, *q[2:]) < 0.02}
+            loose[k] += len(on | {"F.Cu" for q in pads if q[0] == n and abs(q[1] - x) < 0.35 and abs(q[2] - y) < 0.19}) < 2
+    assert opened[0] == 0 < opened[1] and left[1] < left[0] and loose == {0: 0, 1: 0}, (opened, left, loose)
+
+
 @needs_rust
 def test_a_slanting_track_keeps_its_distance_from_a_corner_of_the_board(tmp_path):
     """The distance to the edge was asked at the nodes only: a track that goes slantwise past an inner corner is nearer to it between two
