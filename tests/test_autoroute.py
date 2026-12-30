@@ -3243,3 +3243,29 @@ def test_a_track_is_as_wide_as_its_current_needs_on_the_layer_it_runs_on(tmp_pat
     r, w, _ = engine(tmp_path, strip(2, [(17, 4, 6.9)]))
     long = [s for s in segs(tmp_path, "A") if abs(s[2] - s[0]) > 6]
     assert clean(r) and r["width_short"] == 0 and long and {s[4] for s in long} == {2.5}, (r, segs(tmp_path, "A"))
+
+
+@needs_rust
+def test_a_net_without_a_ball_there_goes_round_a_ball_package(tmp_path):
+    """Net X joins two parts on either side of a ball package on the back of the board, where all is free: it runs straight on under the balls.
+    With `yard` that way costs more than the one round the package. The nets of the balls themselves are laid either way, and of an earlier board
+    that led X under the package only X is laid anew."""
+    one = lambda ref, x, y, net, **k: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, 0.4, 0.4)], **k)                            # noqa: E731
+    balls = PG.fp("U1", 11, 11, [PG.pad(f"{i}_{j}", (i - 3.5) * 0.8, (j - 3.5) * 0.8, "A" if (i, j) == (3, 0) else "", 0.4, 0.4) for i in range(8) for j in range(8)])
+    b = make(tmp_path, balls + one("R1", 11, 2, "A") + one("R3", 3, 11, "X", side="B") + one("R4", 19, 11, "X", side="B"), (22, 22), layers=2)
+
+    def way(*opts):
+        said, sol = inner(b, tmp_path, cons(), "tune=0", *opts)
+        assert re.search(r"result conflicts 0 .*open 0 ", said), said
+        return max(abs(float(t.split()[k]) - 11) for t in sol.splitlines() if t.startswith("SEG X ") for k in (4, 6)), said
+    plain, said = way()
+    assert plain < 3 and "ball packages" not in said
+    round_it, said = way("yard=4")
+    assert round_it > 3.4 and "ball packages: 1\n" in said
+    # an earlier board led X straight on and A by a detour: X is laid anew, A stays where it was
+    c = cons()
+    c.setdefault("flow", {}).setdefault("autoroute", {})["clear_under_balls"] = 4
+    old = [("X", 0.2, [("B.Cu", 3, 11), ("B.Cu", 19, 11)]), ("A", 0.2, [("F.Cu", 11, 2), ("F.Cu", 10.6, 2.4), ("F.Cu", 10.6, 8.2)])]
+    r = AR.repair(b, str(tmp_path / "out.kicad_pcb"), c, str(tmp_path), traces=old)
+    ys = [abs(float(t.split()[k]) - 11) for t in open(tmp_path / "autoroute.sol") if t.startswith("SEG X ") for k in (4, 6)]
+    assert r["status"] == "ran" and max(ys) > 3.4 and r["notes"][0].startswith("planned 1 nets: 1 laid as planned")

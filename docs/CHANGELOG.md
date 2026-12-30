@@ -119,6 +119,8 @@
   wide take a via too. Router and fan-out. Default as before: the hole stays 0.05 mm inside.
 - `[flow.autoroute] trade_open_nets = true`: the repair also keeps a try that leaves as many nets open, when those were tried in vain less often; the
   open ones move on to where there may be room. Off by default.
+- `[flow.autoroute] clear_under_balls = 2.0`: a net without a pad under a ball package pays for its way there, and with `start` a signal that only
+  passes there is laid anew: the room under the balls is for the ways out of the balls. Off by default.
 - `[flow.autoroute] guard_places = 0.25`: on a large board every pin that has to change layer keeps a via place; the others now pay a share of the price
   of an overlap for lying on it, and a pin that lost its connection gets its place back. Off by default.
 - `route --out`: a routing that is not taken is kept as `O.routed.kicad_pcb`, and a start that has only its fan-out vias no longer wins against a

@@ -10,6 +10,41 @@ const RELIEF: f32 = 0.2;    // mm, gap of a thermal relief around its pad (autor
 const THIN: f32 = 0.2;      // mm, the narrowest copper an area keeps (autoroute.py writes the same)
 const PAD_WEB: f32 = 0.05;      // `INPAD`, holes filled and capped: a via may stand in a pad of its own net, its hole this far inside the pad's edge
 const FREE: u16 = 0; const WALL: u16 = u16::MAX; const EPS: f32 = 0.0002;
+/// A net without a pad there pays for a via under a ball package what this many steps cost it
+const YARD_VIA: f32 = 4.;
+/// The ball packages: parts with at least BALLS surface pads of which a quarter or more stand further inside than one and a half pitches.
+/// (The pins of the other packages stand along their edges.) -> the room of each, one pitch round its outer balls
+const BALLS: usize = 64;
+fn yards(q: &Input) -> Vec<[f32; 4]> {
+    let mut of: std::collections::BTreeMap<&str, Vec<P2>> = Default::default();
+    for d in q.pads.iter().filter(|d| d.hole == 0. && !d.part.starts_with('@')) { of.entry(&d.part).or_default().push(d.c) }
+    of.values().filter(|v| v.len() >= BALLS).filter_map(|v| {
+        let b = v.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, c| [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[0]), b[3].max(c[1])]);
+        let near = |a: &P2| v.iter().map(|c| (c[0] - a[0]).hypot(c[1] - a[1])).filter(|&d| d > 0.05).fold(f32::MAX, f32::min);
+        let mut p: Vec<f32> = v.iter().map(near).collect(); p.sort_by(f32::total_cmp); let p = p[p.len() / 2];
+        let deep = v.iter().filter(|c| (c[0] - b[0]).min(b[2] - c[0]).min(c[1] - b[1]).min(b[3] - c[1]) > 1.5 * p).count();
+        if deep * 4 >= v.len() { Some([b[0] - p, b[1] - p, b[2] + p, b[3] + p]) } else { None } }).take(64).collect()
+}
+fn within(r: &[f32; 4], c: P2) -> bool { c[0] >= r[0] && c[0] <= r[2] && c[1] >= r[1] && c[1] <= r[3] }
+/// by net: a bit for each of the rooms in which it has a pad
+fn calls(q: &Input, rooms: &[[f32; 4]]) -> Vec<u64> {
+    let mut v = vec![0u64; q.nets.len()];
+    for d in q.pads.iter().filter(|d| d.net != usize::MAX && !d.part.starts_with('@')) { for (i, r) in rooms.iter().enumerate() { if within(r, d.c) { v[d.net] |= 1 << i } } }
+    v
+}
+impl Input {
+    /// Of an earlier board: the ways of a signal that only passes under a ball package are forgotten, it is laid anew. A supply, a pair and a
+    /// matched net keep theirs.
+    fn passing(&mut self) {
+        let rooms = yards(self); if rooms.is_empty() || self.traces.is_empty() { return } let calls = calls(self, &rooms); let mut under = vec![0f32; self.nets.len()];
+        for t in &self.traces { for w in t.pts.windows(2) { let (a, b) = (w[0].1, w[1].1); let len = (b[0] - a[0]).hypot(b[1] - a[1]); let parts = (len / 0.5).ceil().max(1.) as usize;
+            for j in 0..parts { let f = (j as f32 + 0.5) / parts as f32; let c = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+                if rooms.iter().enumerate().any(|(i, r)| within(r, c) && calls[t.net] >> i & 1 == 0) { under[t.net] += len / parts as f32 } } } }
+        let passes: Vec<bool> = self.nets.iter().enumerate().map(|(i, n)| under[i] > 1. && n.kind == b'S' && n.amps == 0. && n.mate == usize::MAX && !self.matched.iter().any(|m| m.contains(&i))).collect();
+        self.traces.retain(|t| !passes[t.net]);
+        println!("under ball packages: {} signals only passed there and are laid anew", passes.iter().filter(|x| **x).count());
+    }
+}
 struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, slot: Option<(P2, P2, f32)>, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4], spoke: f32 }
 struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, vd: f32, vh: f32, cap: Option<usize>, lay: u32, least: f32, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
@@ -257,7 +292,7 @@ impl Places {
         for y in c.1.saturating_sub(r)..=c.1 + r { for x in c.0.saturating_sub(r)..=c.0 + r { for &i in self.tile.get(&(x, y)).into_iter().flatten() { let h = self.held[i].as_ref().unwrap();
             if h.id as usize != id && (h.near.binary_search(&(k as u32)).is_ok() || way.iter().any(|m| h.at.binary_search(m).is_ok())) { v.push(i) } } } } v }
 }
-struct Eng { /** a board with the ways of an earlier one goes on from there */ goes: bool, /** the places where a via would lie on a track or via of the earlier board: net + 1 of that, FREE where none does, empty without such a board */ taken: Vec<u16>, /** net and place of the vias that joined the areas on it */ stood: std::collections::HashSet<(usize, u32)>, /** the search lays a supply with all the vias its layer changes need, so that the others make room for them in time */ early: bool, /** per net laid as a track that carries a current: the width it needs on each layer, the vias at a layer change, and the class of its full width and that of the side way to one more via */ asks: Vec<(Vec<f32>, usize, usize, usize)>, /** the least distance between two vias of one layer change */ pitch: f32, /** a via place for every pin that has to leave its layer, see places() */ holds: Vec<Hold>, spot: Vec<u16>, toll: f32, /** > 0: a kept place is worth this share of the pressure on overlaps, and comes back when its pin is open again */ guard: f32, /** repair(): how often each net was tried in vain; empty: an open net is never traded for another */ vain: Vec<AtomicU64>, trade: bool, /** the two lines of a pair go before single nets, see lift() and push() */ pairs: bool, /** nets search in the corridors of a plan of the whole board, see Coarse */ coarse: bool, calm: usize, /** ms, 0 = off: from here on a search is a slow one, and the last ones of a round are called off */ slug: u32, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
+struct Eng { /** the ball package a place lies under, counted from 1; empty without a price for that, see yards() */ yard: Vec<u8>, /** by net: a bit for every ball package under which it has a pad */ calls: Vec<u64>, /** what a net without a pad there pays for each step under it */ rent: f32, /** a board with the ways of an earlier one goes on from there */ goes: bool, /** the places where a via would lie on a track or via of the earlier board: net + 1 of that, FREE where none does, empty without such a board */ taken: Vec<u16>, /** net and place of the vias that joined the areas on it */ stood: std::collections::HashSet<(usize, u32)>, /** the search lays a supply with all the vias its layer changes need, so that the others make room for them in time */ early: bool, /** per net laid as a track that carries a current: the width it needs on each layer, the vias at a layer change, and the class of its full width and that of the side way to one more via */ asks: Vec<(Vec<f32>, usize, usize, usize)>, /** the least distance between two vias of one layer change */ pitch: f32, /** a via place for every pin that has to leave its layer, see places() */ holds: Vec<Hold>, spot: Vec<u16>, toll: f32, /** > 0: a kept place is worth this share of the pressure on overlaps, and comes back when its pin is open again */ guard: f32, /** repair(): how often each net was tried in vain; empty: an open net is never traded for another */ vain: Vec<AtomicU64>, trade: bool, /** the two lines of a pair go before single nets, see lift() and push() */ pairs: bool, /** nets search in the corridors of a plan of the whole board, see Coarse */ coarse: bool, calm: usize, /** ms, 0 = off: from here on a search is a slow one, and the last ones of a round are called off */ slug: u32, near: f32, hold: std::collections::HashSet<usize>, late: bool, jog: f32, bows: bool, lanes: Vec<[AtomicU16; 4]>, bus: f32, escape: Vec<u16>, demand: Vec<u8>, reserve: f32, bend: f32, hug: f32, hard: bool, seed: u32, nx: usize, ny: usize, nl: usize, n: usize, p: f32, o: P2, cls: Vec<(f32, f32)>, st: Vec<Vec<u16>>, sv: Vec<Vec<u16>>, occ: Vec<Vec<AtomicU64>>, ov: Vec<Vec<AtomicU64>>, oh: Vec<Vec<AtomicU64>>, own: Vec<AtomicU64>,
     hist: Vec<AtomicU16>, hv: Vec<AtomicU16>, soft: Vec<AtomicU64>, bias: Vec<u8>, vbias: Vec<u8>, dir: Vec<[f32; 2]>, via: f32, pres: f32, rounds: usize, dive: f32, land: Vec<Vec<u16>>, neck: Vec<Vec<u16>>, neck_cls: Vec<usize>, shared_neck: std::collections::HashSet<(usize,usize,u16)>, land0: Vec<Vec<u16>>, lower: Vec<usize>, least: Vec<f32>, thin: usize, turn: Option<Instant>, ahead: f32, /** the aim of the whole-board search, see negotiate() */ close: f32, far: f32, names: Vec<String>, gnd: u16,
     /// `on[c][l]` the half width of class c on layer l: `cls` has the widest of them. A current needs more copper inside than outside.
     /// `lg` the layers in groups that have one width in every class; `dt[g][a][b]` and `dtv[g][v][b]` are kept per group
@@ -331,7 +366,7 @@ impl Eng {
         let dt = first.iter().map(|&l| (0..nc).map(|a| (0..nc).map(|b| reach(on[a][l] + on[b][l] + cls[a].1.max(cls[b].1), p)).collect()).collect()).collect();
         let dtv = first.iter().map(|&l| vcl.iter().map(|v| (0..nc).map(|a| reach(on[a][l] + v.0 + cls[a].1.max(v.2), p)).collect()).collect()).collect(); let per = |f: &dyn Fn((f32, f32, f32), (f32, f32, f32)) -> f32| vcl.iter().map(|a| vcl.iter().map(|b| disc(f(*a, *b), p)).collect()).collect();
         let (dvv, dvh) = (per(&|a, b| (a.0 + b.0 + a.2.max(b.2)).max(a.1 + b.1 + hh)), per(&|a, b| a.1 + b.1 + hh)); let nv = vcl.len();
-        Eng { goes: false, early: false, asks: vec![], pitch: VIA_PITCH, holds: vec![], spot: vec![], toll: 0., guard: 0., vain: vec![], trade: false, pairs: false, coarse: false, close: 0., calm: 0, slug: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
+        Eng { yard: vec![], calls: vec![], rent: 0., goes: false, early: false, asks: vec![], pitch: VIA_PITCH, holds: vec![], spot: vec![], toll: 0., guard: 0., vain: vec![], trade: false, pairs: false, coarse: false, close: 0., calm: 0, slug: 0, near: 0., hold: Default::default(), late: false, jog: 0., bows: true, lanes: vec![], bus: 1., escape: vec![], demand: vec![], reserve: 0., bend: 0.15, hug: 1., hard: false, seed: 1, nx, ny, nl, n, p, o, st: vec![vec![FREE; nl * n]; cls.len()], sv: vec![vec![FREE; n]; nv], occ: cls.iter().map(|_| atoms(nl * n)).collect(), ov: (0..nv).map(|_| atoms(n)).collect(), oh: (0..nv).map(|_| atoms(n)).collect(), own: atoms(n), hist: (0..nl * n).map(|_| AtomicU16::new(0)).collect(), hv: (0..n).map(|_| AtomicU16::new(0)).collect(),
             soft: vec![], bias: vec![], taken: vec![], stood: Default::default(), vbias: vec![0; n], dir: vec![[1., 1.]; nl], via, pres: 0.5, rounds: 0, dive: 1., land: vec![], neck: vec![], neck_cls: vec![], shared_neck: Default::default(), land0: vec![], lower: vec![], least: vec![], thin: 0, turn: None, kept: Default::default(), ahead: 1., far: f32::INFINITY, names: vec![], gnd: 0, on, lg, dt, vcl, nvk: vec![], dtv, dvv, dvh, cls }
     }
     /// One track class more on a board that is laid: `st` its static map, `neck` where it leaves a pad as class `escape`. Every class is a
@@ -590,7 +625,7 @@ impl Eng {
     }
     /// `close`: only in the room beside the partner of the pair. `dear`: times the cost of a via; infinite = no via at all
     fn search(&self, t: &mut Thr, u: &Unit, dear: f32, close: bool) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
-        let hard = self.hard || t.hard; let who = if self.kept[0].is_empty() { 0 } else { t.who }; let held = !self.spot.is_empty();
+        let hard = self.hard || t.hard; let who = if self.kept[0].is_empty() { 0 } else { t.who }; let held = !self.spot.is_empty(); let rents = !self.yard.is_empty();
         // a supply pays for every via that its current needs at a layer change
         let many = self.asks.get(u.net).map_or(1., |a| a.1.max(1) as f32); let via = self.via*(1.+u.via_bias)*(many.sqrt()); let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let tidy = !self.lanes.is_empty() && !near2; let hs = (if u.lead { 0.15f32 } else if near2 { 0.52f32 } else if tidy { self.hug.max(0.86) } else if area { 0.5 } else { 1. }) * if hard { 1. } else { self.ahead }; let once = self.ahead > 1. && !hard; let sq = self.square(); let gx = self.nx / sq + 1; let room = &u.room[..]; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u16] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.neck_cls[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
         let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
@@ -627,6 +662,7 @@ impl Eng {
                     if u.crowded == Some(l) { c += self.reserve*1.4 }
                     if !hard && !self.escape.is_empty() && self.escape[m] != FREE && self.escape[m] != ids { c += self.reserve * 1.5 }
                     if held && self.spot[m] != FREE && self.spot[m] != ids { c += toll }
+                    if rents { c += self.rent_at(u.net, m % n) }
                     if near2 { c -= self.pair_discount(u,q,m,d) } if area && f == 0 && o > 0 { c *= 0.3 } let mut ng = g + step * c + if from < 8 { self.turn(from as usize, d) * if u.lead { 0.1 } else { 1. } } else { 0. };
                     if hard && self.jog > 0. && from < 8 && d != from as usize {      // turning again too soon after the last turn or a via
                         let need = if from % 2 == 0 { (0.5 / self.p - 0.01).ceil() as usize } else { (0.5 / (self.p * 1.414214) - 0.01).ceil() as usize };
@@ -640,6 +676,7 @@ impl Eng {
                 let near_own = |k: usize| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); vias.iter().any(|&v| { let v = v as usize; let (a, b) = ((v % self.nx) as i32 - x, (v / self.nx) as i32 - y); (a, b) != (0, 0) && a.abs() < 40 && b.abs() < 40 && hh > 1 && dvh.contains(&(a, b)) }) };
                 let ow = self.own[k].load(Relaxed); let shared = ow > 0 && foreign(ow, id) == 0; let fv = (foreign(ov[k].load(Relaxed), id) as u64).max(oh[k].load(Relaxed).saturating_sub(ow >> 56)); let vc = dear * if shared && fv == 0 { 2. } else if hard { if fv > 0 { continue } via + self.vbias[k] as f32 } else { via * (1. + self.hv[k].load(Relaxed) as f32 * 0.0625 + fv as f32 * pres) + self.vbias[k] as f32 + if self.demand.is_empty() { 0. } else { self.reserve * self.demand[k] as f32 * 1.5 } };
                 let vc = if held && self.spot[total + k] != FREE && self.spot[total + k] != ids { vc + toll * 8. } else { vc };
+                let vc = if rents { vc + self.rent_at(u.net, k) * YARD_VIA } else { vc };
                 if u.plane { if u.any || self.land.iter().enumerate().any(|(j, m)| m[k] == ids || (u.loose >> j & 1 == 1 && m[k] == self.gnd)) { let m = total + k; let ng = g + vc; let old = t.at[m]; if old.tag >> 7 != cur || ng < old.g { t.at[m] = Spot { g: ng, tag: now | 8 + l as u32 }; t.heap.push((std::cmp::Reverse((ng * 256.) as u32), m as u32)) } } }
                 let short = if hard && self.jog > 0. && from < 8 { let need = if from % 2 == 0 { (0.5 / self.p - 0.01).ceil() as usize } else { (0.5 / (self.p * 1.414214) - 0.01).ceil() as usize };
                     let back = DY[from as usize] as i64 * self.nx as i64 + DX[from as usize] as i64; let (mut r, mut c, mut free) = (q as i64 - back, 1, false);
@@ -784,6 +821,7 @@ impl Eng {
             } else if !self.lanes.is_empty() { k -= self.discount(a,b,d) }
             if !self.bias.is_empty() && !(u.net + 1 == self.gnd as usize && self.land.is_empty()) { k += self.bias[b] as f32 * 0.125 }
             if u.crowded == Some(b/self.n) { k += self.reserve*1.4 }
+            if !self.yard.is_empty() { k += self.rent_at(u.net, b % self.n) }
             cost += step*k;
             if prev < 8 { cost += self.turn(prev,d) }
             if prev != d { if prev < 8 && !open && run < 0.5 - 1e-3 { cost += self.jog } if prev < 8 { open = false } run = 0. }
@@ -1042,12 +1080,16 @@ impl Eng {
         }
         (self.bend, self.via, self.hug, self.hard) = was_cost;
     }
+    /// what net `net` pays at place `k` for being under a ball package that has no pad of it
+    #[inline] fn rent_at(&self, net: usize, k: usize) -> f32 {
+        match self.yard.get(k) { Some(&y) if y > 0 && self.calls[net] >> (y - 1) & 1 == 0 => self.rent, _ => 0. }
+    }
     /// the price of a way as it is laid, by the same count route() uses when it is hard
     fn price(&self, u: &Unit) -> f32 {
         let id = (u.net + 1) as u32;
         let c: f32 = u.vias.iter().map(|&v| {
             let own = self.own[v as usize].load(Relaxed);
-            if own != 0 && foreign(own, id) == 0 { 2. } else { self.via*(1.+u.via_bias) + self.vbias[v as usize] as f32 }
+            if own != 0 && foreign(own, id) == 0 { 2. } else { self.via*(1.+u.via_bias) + self.vbias[v as usize] as f32 + self.rent_at(u.net, v as usize) * YARD_VIA }
         }).sum();
         c + u.paths.iter().map(|p| self.run_cost(u,p)).sum::<f32>()
     }
@@ -2256,7 +2298,7 @@ fn widen(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], base: &[usize
 fn main() {
     let av: Vec<String> = env::args().collect(); let opt = |k: &str, d: f64| av.iter().find_map(|a| a.strip_prefix(&format!("{k}=")).and_then(|v| v.parse().ok())).unwrap_or(d);
     if av.len() < 3 { refuse("use: autoroute INPUT OUTPUT [threads=N] [secs=N] [seed=N]") }
-    let t0 = Instant::now(); let q = load(&av[1]);
+    let t0 = Instant::now(); let mut q = load(&av[1]); if opt("yard", 0.) > 0. { q.passing() }
     if q.loops.is_empty() { refuse("the input has no outline") }
     if q.loops[0].len() < 3 { refuse("the outline of the input has fewer than three corners") }
     if !q.layers.iter().any(|l| l.kind == b'S') { refuse("the input has no layer for tracks") }
@@ -2402,6 +2444,14 @@ fn main() {
         println!("track widths by layer, as the current needs them: {}{}", said.iter().take(6).cloned().collect::<Vec<_>>().join("; "), if said.len() > 6 { format!("; and {} more", said.len() - 6) } else { String::new() }) }
     // a supply pin may also drop on free plane of the layers its areas are laid on: the area comes to the via afterwards
     let loose = |i: usize| -> u32 { match role[i] { b'G' if !pl.is_empty() => 1, b'P' => (0..pl.len()).filter(|&l| supplies_on(&pl, l)).fold(0, |m, l| m | 1 << l), _ => 0 } };
+    let rent = opt("yard", 0.) as f32;
+    if rent > 0. {
+        let rooms = yards(&q);
+        if !rooms.is_empty() {
+            e.rent = rent; e.yard = (0..n).map(|k| { let c = e.xy(k); rooms.iter().position(|r| within(r, c)).map_or(0, |i| i as u8 + 1) }).collect();
+            e.calls = calls(&q, &rooms); println!("ball packages: {}", rooms.len());
+        }
+    }
     let on0 = opt("on", if q.pads.len() >= WIDE { 1. } else { 0. }) > 0.;
     // 2 copper areas on the planes: coarse grid, narrow corridors that must not touch, wanted width as a soft distance, then growth
     let cp = 0.25f32; let mut regions: Vec<(usize, Vec<u16>)> = vec![]; let mut coarse: Option<Eng> = None; let mut zones: Vec<(usize, usize, Vec<P2>)> = vec![]; let mut spine: Vec<(usize, P2, f32)> = vec![]; let mut sv0: Vec<Vec<u16>> = vec![]; let mut kept: Vec<Vec<Unit>> = vec![]; let mut outer: Vec<(usize, Vec<u16>)> = vec![];
