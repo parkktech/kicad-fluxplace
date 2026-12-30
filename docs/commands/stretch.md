@@ -2,7 +2,7 @@
 
 ```
 fluxplace stretch BOARD --grow L,R,T,B --constraints C --spec S --out O [--split X,Y] [--jams ROUTED.autoroute.txt] [--keep 0.25] [--constraints-out C2]
-                  [--copper] [--step 0.05] [--routed R --routed-out R2]
+                  [--copper] [--step 0.05] [--routed R --routed-out R2] [--cuts N]
 ```
 For a placement that is legal but too dense to route: there is no room for vias between the parts.  Growing an edge alone puts
 the new ground into a strip where nobody needs it.  Here every part goes along with the edge in proportion to its distance from
@@ -19,6 +19,12 @@ Locked copper that came too close to other copper is put right: a single supply 
 to a free place, a pair comes off whole and is named, to be laid anew with `pairs`; what is left is listed in `O.stretch.json` under `locked_copper`.
 The free tracks of R2 may have come too close here and there: it is a board to go on from, never a finished one.  Areas are not moved, the
 next route lays them again.  Measure the lengths of laid pairs afterwards.
+
+**Along lines: `--cuts N`** (with `--copper` or `--routed`; give `--jams` too). Parts that each move a little of their own accord shear the tracks between
+them: on a full board half the nets no longer fit, and the next route loses more than the new ground gives. With `--cuts N` the board opens along N
+lines on each growing side instead: a line runs from edge to edge past the places of `--jams`, all beyond it moves out as one body by whole steps, and a track
+that crosses it gets a straight piece. A line may pass under a part, which then goes whole to one side; parts that a rule names together are never parted.
+Few wide lines or many narrow ones: `--grow` is shared between them, two steps are room for one track. The log says how many open connections each line passes.
 
 ```toml
 [stretch]

@@ -178,20 +178,22 @@ def _tracks(text):
 _AT = re.compile(r"\((start|mid|end|at)\s+(-?[\d.]+)\s+(-?[\d.]+)")
 
 
-def carry(text, B, by, step):
+def carry(text, B, by, step, cuts=None):
     """The text with every track and via of the board gone along with the parts.  `B`: the board as it was, `by`: {ref: (dx, dy)}.
       * What ends in a pad of its net goes with that part, to the micrometre.
       * Locked copper that hangs on parts which all go the same way goes with them as one piece: a via beside its pin, a laid pair.
       * All else goes with the ground between the parts, their moves weighed by how near they stand, in whole steps.  With the step
         equal to the grid of the router its tracks stay on that grid, and only where the ground opens does one lie apart from the next.
-    The result is a board to go on from, not a finished one: tracks may have come too close to each other or to a pad."""
+    The result is a board to go on from, not a finished one: tracks may have come too close to each other or to a pad.
+    `cuts`: the board opened along lines (`seams`), `by` = {ref: per cut whether it goes}: then the ground goes by the lines, not by the parts, and a
+    track gets a straight piece where a line crosses it."""
     import numpy as np
     x0, y0, x1, y1 = B["bbox"]
     P, cell, reach = B["parts"], 0.5, 12.0
     nx, ny = int((x1 - x0) / cell) + 2, int((y1 - y0) / cell) + 2
     top, low = np.zeros((nx, ny, 2)), np.full((nx, ny), 1e-12)
     X, Y = x0 + np.arange(nx) * cell, y0 + np.arange(ny) * cell
-    for ref in sorted(P):
+    for ref in sorted(P) if not cuts else ():
         a = P[ref]["court"]
         i0, i1 = (min(nx, max(0, int((v - x0) / cell))) for v in (a[0] - reach, a[2] + reach))
         j0, j1 = (min(ny, max(0, int((v - y0) / cell))) for v in (a[1] - reach, a[3] + reach))
@@ -202,7 +204,7 @@ def carry(text, B, by, step):
         w = 1.0 / (np.hypot(dx, dy) + 0.2) ** 3
         top[i0:i1, j0:j1] += w[..., None] * np.array(by.get(ref, (0.0, 0.0)), float)
         low[i0:i1, j0:j1] += w
-    ground = np.round(top / low[..., None] / step) * step
+    ground = np.round(top / low[..., None] / step) * step if not cuts else None
     pads = {}
     for ref in sorted(P):
         for q in P[ref]["pads"]:
@@ -248,6 +250,8 @@ def carry(text, B, by, step):
         if len(w) == 1:
             to[k] = next(iter(w))
     new, last = [], 0
+    if cuts:
+        return _cut_open(text, rows, to, cuts)
     for s, e, pts, _lock in rows:
         it = iter(pts)
 
@@ -428,9 +432,33 @@ def settle(board, cons, step, reach=REACH, was=(), look=False, log=print):
     return {"gone": gone, "slid": slid, "fewer": fewer, "pairs": [list(two) for two in off], "left": left}
 
 
-def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=None, step=STEP, copper=False, routed=None, routed_out=None):
+def _cut_open(text, rows, to, cuts):
+    """`carry` for a board opened along lines."""
+    import uuid
+    from . import seams as SM
+    new, last = [], 0
+    for s, e, pts, _lock in rows:
+        node = text[s:e]
+        if len(pts) == 2:
+            way = SM.along(cuts, pts[0][1:], pts[1][1:], to.get(pts[0]), to.get(pts[1]))
+        else:                                    # a via, or an arc: its three points each for itself
+            way = [SM.spot(cuts, k[1:], to.get(k)) for k in pts]
+        out = []
+        for n, piece in enumerate(zip(way, way[1:]) if len(pts) == 2 else [way]):
+            it = iter(piece)
+            one = _AT.sub(lambda m: "({} {} {}".format(m[1], *map(_num, next(it))), node)
+            if n:
+                one = re.sub(r'(\((?:uuid|tstamp)\s+"?)([0-9a-fA-F-]{36})', lambda m: m[1] + str(uuid.uuid5(uuid.UUID(m[2]), str(n))), one)
+            out.append(one)
+        new += [text[last:s], "\n\t".join(out)]
+        last = e
+    return "".join(new) + text[last:]
+
+
+def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=None, step=STEP, copper=False, routed=None, routed_out=None, cuts=0):
     """Writes `out`; -> {"moves", "held", "grow", "rounds"}.  `copper`: the tracks of the board go along (`carry`).  `routed`: a routed
-    board of the same placement; it is stretched just the same, tracks and all, into `routed_out`."""
+    board of the same placement; it is stretched just the same, tracks and all, into `routed_out`.  `cuts`: open the board along this many lines on each growing side
+    (`seams`) instead of moving each part for itself."""
     import numpy as np
     from . import boardwrite as BW, legality as LGL, planopts as PO, routediag as RD
     B = RD.load(board)
@@ -441,6 +469,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     laid = bool(re.search(r"^\s*\((segment|via|arc)\s", text, re.M))
     if laid and not copper:
         raise SystemExit("stretch: the board has tracks or vias; run it on the placement, before the fanout, or with --copper to take them along")
+    if cuts and not (copper or routed):
+        raise SystemExit("stretch: --cuts is for a board with tracks (--copper, --routed): a bare placement has nothing to keep whole")
     if (copper or routed) and any(abs(v / step - round(v / step)) > 1e-3 for v in grow):
         raise SystemExit(f"stretch: with tracks the board grows by whole steps of {step:g} mm: " + ",".join(f"{round(v / step) * step:g}" for v in grow))
     if routed:
@@ -456,6 +486,7 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     sides = {r: L0.M.sides(r) for r in P}
     refs, grp, c, s = _groups(P, sides, float(cfg.get("big_mm2", BIG)))
     n = len(refs)
+    area = (c[:, 2] - c[:, 0]) * (c[:, 3] - c[:, 1])
     at = {r: i for i, r in enumerate(refs)}
     for names in cfg.get("together", []):        # one body by order
         g = sorted({int(grp[i]) for i, r in enumerate(refs) if any(fnmatch.fnmatch(r, x) for x in names)})
@@ -475,6 +506,9 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     hold |= locked
     rides[hold] = False
     still = np.stack([hold | fit("hold_x"), hold | fit("hold_y")], 1)
+    if cuts:
+        from . import seams as SM
+        T, ties, sore, kept = RD.load(routed or board), set(), set(), still.copy()
     share = np.ones((n, 2))                       # what is left of the wish after a broken rule
     dense = cfg.get("dense")
     far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense or 0), stuck) if dense or stuck else None
@@ -486,8 +520,12 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     pos = {r: (P[r]["pos"][0], P[r]["pos"][1], P[r]["angle"]) for r in refs}
     for turn in range(1, 40):
         cc, mv = c.copy(), np.zeros((n, 2), int)
+        if cuts:
+            opened, goes = SM.lines(T, c, grp, rides, kept, grow, step, cuts, stuck or [], sorted(ties), sore, log=log if turn == 1 else None)
+            for q, on in zip(opened, goes):
+                mv[:, q.ax] += np.where(on, int(round(q.d / step)), 0)
         for ax, (lo, hi) in enumerate(((gl, gr), (gt, gb))):
-            if not (lo or hi):
+            if cuts or not (lo or hi):
                 continue
             a, z = (x0, x1) if ax == 0 else (y0, y1)
             mid = (c[:, ax] + c[:, ax + 2]) / 2
@@ -526,11 +564,28 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
             if to:                               # in the way of a region that goes with a part: it goes with that part too
                 who, tie = who | {to}, True
             g = {int(grp[at[r]]) for r in who}
+            if cuts:                             # no line between them; a part that breaks a rule by itself keeps its place
+                two, had = sorted(at[r] for r in who), (len(ties), len(sore), int(kept.sum()))
+                if len(two) > 1:
+                    ties |= {(two[0], j) for j in two[1:]}
+                    sore |= {i for i in two if area[i] < 25.0}
+                    tied += len(g) > 1
+                    grp[np.isin(grp, sorted(g))] = min(g)          # and they go as one, wherever it runs
+                else:
+                    kept[two] |= (mv[two] != 0) & ~(rides[two].reshape(-1, 2, 2).any(2))
+                tied += had != (len(ties), len(sore), int(kept.sum()))
+                continue
             if tie and len(g) > 1:
                 grp[np.isin(grp, sorted(g))] = min(g)
                 tied += 1
             else:
                 less |= who
+        if cuts:
+            log(f"  turn {turn}: {len(bad)} rule(s) newly broken, {tied} of them new to the lines: " + ", ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:6]))
+            if not tied or turn > 30:
+                os.remove(out)
+                raise SystemExit("stretch: no lines found that break no rule: " + "; ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:12]))
+            continue
         hit = np.isin(grp, grp[[at[r] for r in sorted(less)]]) & (mv != 0).any(1) & ~rides.any(1) if less else np.zeros(n, bool)
         log(f"  turn {turn}: {len(bad)} rule(s) newly broken, {tied} times parts tied together, {int(hit.sum())} parts go less far: " + ", ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:6]))
         if not tied and not hit.any() or turn > 30:
@@ -538,9 +593,11 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
             raise SystemExit("stretch: a rule breaks although the parts it names have not moved: " + "; ".join(f"{k[0]} {k[1]}" for k in sorted(bad)[:12]))
         share[hit] = np.where(share[hit] > 0.3, share[hit] / 2, 0.0)
     by_ref = {r: (mv[i] * step).tolist() for i, r in enumerate(refs) if mv[i].any()}
+    ride = {r: tuple(bool(v) for v in goes[:, i]) for i, r in enumerate(refs)} if cuts else by_ref
+    opened = opened if cuts else None
     if laid:
         with open(out, "w", errors="surrogateescape") as fh:
-            fh.write(carry(new, B, by_ref, step))
+            fh.write(carry(new, B, ride, step, opened))
         pro = [os.path.splitext(v)[0] + ".kicad_pro" for v in (board, out)]          # the clearances of the nets
         if os.path.exists(pro[0]) and not os.path.exists(pro[1]):
             shutil.copy(*pro)
@@ -549,7 +606,7 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
         text = open(routed, errors="surrogateescape").read()
         new, _ = BW.apply_moves(PO.grow_text(text, B, grow, cons, outline=(go(0, x0, x1, gl, gr), go(1, y0, y1, gt, gb))), moves)
         with open(routed_out, "w", errors="surrogateescape") as fh:
-            fh.write(carry(new, B, by_ref, step))
+            fh.write(carry(new, B, ride, step, opened))
     d = np.abs(mv) * step
     return {"grow": list(grow), "turns": turn, "moves": {r: [round(float(v) * step, 3 if step == STEP else 6) for v in mv[i]] for i, r in enumerate(refs) if mv[i].any()},
             "held": int(hold.sum()), "moved": int((mv != 0).any(1).sum()), "mean_mm": [round(float(v), 3) for v in d.mean(0)], "constraints": now_cons,
@@ -617,7 +674,7 @@ def cmd_stretch(a):
     if os.path.abspath(a.out) == os.path.abspath(a.board):
         raise SystemExit("stretch never overwrites its input: give another --out")
     r = run(a.board, cons, spec, grow, a.out, split=[None if v in ("", "-") else float(v) for v in a.split.split(",")] if a.split else None, keep=a.keep,
-            stuck=jams(a.jams) if a.jams else None, step=a.step, copper=a.copper, routed=a.routed, routed_out=a.routed_out)
+            stuck=jams(a.jams) if a.jams else None, step=a.step, copper=a.copper, routed=a.routed, routed_out=a.routed_out, cuts=a.cuts)
     r.pop("constraints")
     cfg = (cons or {}).get("stretch") or {}
     if a.constraints_out:
@@ -643,5 +700,6 @@ def add_parser(sub):
     p.add_argument("--copper", action="store_true", help="the tracks and vias of the board go along with the parts")
     p.add_argument("--routed", default=None, help="a routed board of this very placement, stretched the same way: the `[flow.autoroute] start` of the next route")
     p.add_argument("--routed-out", default=None)
+    p.add_argument("--cuts", type=int, default=0, help="open the board along this many lines on each growing side, past the places of --jams; all beyond a line moves as one, the tracks stay whole")
     p.add_argument("--constraints-out", default=None, help="constraints with the new seats and regions")
     p.set_defaults(fn=cmd_stretch)

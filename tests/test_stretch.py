@@ -274,3 +274,43 @@ def test_with_tracks_only_whole_steps_and_only_a_route_of_this_placement(tmp_pat
     other = grid(tmp_path, name="r.kicad_pcb", skip=((7, 3),))
     with pytest.raises(SystemExit, match="not a route of this placement: 1 part"):
         S.run(b, {}, None, (0, 1, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, copper=True, routed=other, routed_out=str(tmp_path / "o2.kicad_pcb"))
+
+
+def test_a_routed_board_opened_along_lines_keeps_its_tracks_whole(tmp_path):
+    """Moved each for itself, the parts shear the tracks between them.  Along a cut line all beyond it goes as one: every net stays in one piece,
+    no two tracks come closer than they were, and the room opens where the last route got stuck."""
+    step = 0.13334
+    at = lambda i, j: (i * 5 * step, j * 5 * step)                                                # noqa: E731
+    free = [track(at(3 + 2 * k, 3), at(3 + 2 * k, 50), f"A{k}0", "B.Cu") + track(at(60 + 2 * k, 10), at(80 + 2 * k, 30), f"B{k}0", "B.Cu") for k in range(8)]
+    wide = [track(at(4, 12 + 2 * k), at(100, 12 + 2 * k), f"A{k}1", "In1.Cu") for k in range(8)]
+    cu = "".join(free + wide)
+    b, r = grid(tmp_path), grid(tmp_path, extra=cu, name="r.kicad_pcb")
+    stuck = [(28.5, 15.0), (28.5, 24.0)]
+    out, out2 = str(tmp_path / "o.kicad_pcb"), str(tmp_path / "o2.kicad_pcb")
+    got = S.run(b, {}, None, (0, 4 * step, 4 * step, 0), out, log=lambda *_: None, step=step, routed=r, routed_out=out2, stuck=stuck, cuts=1)
+    assert {v for m in got["moves"].values() for v in m} <= {0, round(4 * step, 6), round(-4 * step, 6)}          # all or nothing
+    A, B = RD.load(r), RD.load(out2)
+    assert B["bbox"][2] - B["bbox"][0] == pytest.approx(76 + 4 * step, abs=1e-3)
+
+    def ends(s):
+        return [tuple(round(v, 3) for v in s[k]) for k in ("a", "b")]
+    for net in {s["net"] for s in A["segs"]}:
+        n = [p for s in B["segs"] if s["net"] == net for p in ends(s)]
+        assert sum(n.count(p) == 1 for p in set(n)) == 2 and all(n.count(p) < 3 for p in n), net       # one line without a gap or a branch
+    from fluxplace import pairgeo as G2
+
+    def closest(X):
+        return min(G2.seg_seg(s["a"], s["b"], t["a"], t["b"]) for i, s in enumerate(X["segs"]) for t in X["segs"][:i] if s["net"] != t["net"] and s["layer"] == t["layer"])
+    assert closest(B) >= min(closest(A), 2 * step) - 0.05
+    old, new = gaps(RD.load(b), 1), gaps(RD.load(out), 1)
+    assert max(n - o for o, n in zip(old, new)) == pytest.approx(4 * step, abs=1e-3) and new[2] - old[2] == pytest.approx(4 * step, abs=1e-3)
+
+
+def test_a_line_never_parts_what_must_stay_together_nor_moves_what_is_held(tmp_path):
+    b = grid(tmp_path, extra=track((1, 1), (2, 1), "A00", "B.Cu"))
+    cons = {"stretch": {"hold": ["R13"], "together": [["R14", "R15"]]}}
+    got = S.run(b, cons, None, (0, 0.8, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, step=0.1, copper=True, stuck=[(46.5, 15.0)], cuts=2)
+    m = got["moves"]
+    assert "R13" not in m and m.get("R14", 0) == m.get("R15", 0)
+    with pytest.raises(SystemExit, match="with tracks"):
+        S.run(grid(tmp_path), {}, None, (0, 0.8, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, step=0.1, cuts=1)
