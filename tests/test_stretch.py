@@ -314,3 +314,18 @@ def test_a_line_never_parts_what_must_stay_together_nor_moves_what_is_held(tmp_p
     assert "R13" not in m and m.get("R14", 0) == m.get("R15", 0)
     with pytest.raises(SystemExit, match="with tracks"):
         S.run(grid(tmp_path), {}, None, (0, 0.8, 0, 0), str(tmp_path / "o.kicad_pcb"), log=lambda *_: None, step=0.1, cuts=1)
+
+
+def test_no_part_goes_before_a_fine_pin_that_was_free(tmp_path):
+    """The check before a route refuses a board with a part right before a fine pin: a move that puts one there breaks a rule like any other."""
+    from fluxplace import preroute as PR
+    u = G.ic("U1", 30, 20, [f"N{i}" for i in range(8)], court=(-3.3, -1.2, 3.3, 1.2))
+    x = max(p["x"] + p["ex"] for p in RD.load(kicad(G.board(tmp_path, u, name="u.kicad_pcb", outline=(0, 0, 60, 40))))["parts"]["U1"]["pads"])
+    b = kicad(G.board(tmp_path, G.ic("U1", 30, 20, [f"N{i}" for i in range(8)], court=(30 - x, -1.2, x - 30, 1.2))
+                      + G.fp("X1", x + 1.3, 21.9, [G.pad("1", 0, 0, "Q", 0.5, 0.5)], court=(-1.02, -0.6, 1.02, 0.6)), outline=(0, 0, 60, 40)))
+    assert not PR.pin_escape_blocked(RD.load(b))
+    out = str(tmp_path / "o.kicad_pcb")
+    said = []
+    S.run(b, {"stretch": {"hold": ["U1"], "split": [0.0, 39.0]}}, None, (0, 0, 2.0, 0), out, log=said.append)
+    assert not PR.pin_escape_blocked(RD.load(out)), said
+    assert any("escape X1 before U1." in t for t in said), said

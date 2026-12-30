@@ -169,6 +169,19 @@ def _broken(B, cons, spec, owned):
     return out
 
 
+def _shut(B):
+    """Fine pins with a part before them, as entries of `_broken`: the check before the route would refuse the board.  Copper is not looked at: it goes along later."""
+    from . import preroute as PR
+    out = {}
+    for f in PR.pin_escape_blocked(dict(B, segs=[], vias=[])):
+        for pin, why in f["by"].items():
+            m = re.fullmatch(r"courtyard of (.+)|pad (.+)\.[^.]*", why)
+            who = (m[1] or m[2]) if m else None
+            if who in B["parts"] and who not in f["refs"]:
+                out[("escape", f"{who} before {pin}")] = (0.0, {who, *f["refs"]}, True)
+    return out
+
+
 def _tracks(text):
     """(start, end, kind) of every track, arc and via of the board itself."""
     from . import boardwrite as BW
@@ -513,7 +526,7 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
     dense = cfg.get("dense")
     far = _shares(B, (c[:, :2] + c[:, 2:]) / 2, line, float(dense or 0), stuck) if dense or stuck else None
     owned = _owned(B, cons, spec)
-    was = _broken(B, cons, spec, owned)
+    was = {**_broken(B, cons, spec, owned), **_shut(B)}
     log(f"stretch: {n} parts in {len(np.unique(grp))} groups, {int(hold.sum())} keep their place, lines x {line[0]:.2f} y {line[1]:.2f}; {len(was)} rule(s) broken before"
         + (" (" + ", ".join(f"{k} {sum(1 for x in was if x[0] == k)}" for k in sorted({x[0] for x in was})) + ")" if was else ""))
     corners = _corners(text, B)
@@ -554,7 +567,8 @@ def run(board, cons, spec, grow, out, split=None, keep=KEEP, log=print, stuck=No
         with open(out, "w", errors="surrogateescape") as fh:
             fh.write(new)
         now_cons = follow(cons, cfg, {r: mv[i] * step for i, r in enumerate(refs)})
-        bad = {k: v for k, v in _broken(RD.load(out), now_cons, spec, owned).items() if k not in was or v[0] > was[k][0] + STEP / 2}
+        now = RD.load(out)
+        bad = {k: v for k, v in {**_broken(now, now_cons, spec, owned), **_shut(now)}.items() if k not in was or v[0] > was[k][0] + STEP / 2}
         if not bad:
             break
         tied = 0                                 # parts that belong together move together; what breaks a rule otherwise goes less far

@@ -313,6 +313,7 @@ def pin_escape_blocked(B, only_nets=None, partners=None, skip_escaped=False):
                    + "; ".join(f"{k} (pin {','.join(v[:4])})" for k, v in top),
                    refs=[ref], value=n, limit=0)
             f["pins"] = sorted(f"{ref}.{x}" for v in hits.values() for x in v)     # PHASE3I F6: "REF.pad" of the blocked pins
+            f["by"] = {f"{ref}.{x}": why for why, v in hits.items() for x in v}    # and what stands before each
             out.append(f)
     return out
 
