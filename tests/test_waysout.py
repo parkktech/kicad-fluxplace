@@ -102,6 +102,21 @@ def test_a_route_that_goes_on_from_a_board_with_a_way_out_uses_it_or_removes_it(
     assert not any(count(out)[2])
 
 
+@needs_rust
+@needs_cli
+def test_a_way_out_is_free_again_on_a_board_that_is_handed_over_unfilled(tmp_path, monkeypatch):
+    """That board is written by a process of its own, which gets the ways out that were held by a file."""
+    import json
+    from fluxplace import autoroute as AR
+    b, was, _ = two(tmp_path)
+    monkeypatch.setattr(AR, "far_from_done", lambda r: True)
+    out = str(tmp_path / ("over" + X))
+    AR.command(b, out, {"flow": {"autoroute": {"enable": True, "threads": 1, "seconds": 60, "seed": 1, "start": was, "keep_ways_out": True}},
+                        "preroute": {"signal_layers": ["F.Cu", "B.Cu"]}})
+    r = json.load(open(tmp_path / "over.route.json"))["engine"]
+    assert r["ways_out"]["kept"] == 2 and r["open"] == 0 and count(out)[1] and not any(count(out)[2])
+
+
 def test_fixed_round_copper_is_handed_over_in_its_true_size(tmp_path):
     """Drawn 0.005 mm too large, a kept via shut the grid line beside it that has 0.003 mm to spare: good tracks were laid anew."""
     from fluxplace import autoroute as AR

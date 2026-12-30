@@ -121,3 +121,24 @@ def test_doubles_stay_in_process():
         return {"verdict": "pass", "pid": os.getpid()}
     assert freshproc.run_stage("x", None, 1, "b", {"x": fake})["pid"] == os.getpid()
     assert all(freshproc.isolatable(k, PL.FUNCS) for k in PL.FUNCS)
+
+
+def test_a_step_that_never_returns_is_ended_and_done_once_more(tmp_path, monkeypatch):
+    """Seen once in a hundred routes: KiCad waits for its own threads for good after hours of search, and the result with it."""
+    (tmp_path / "slowstep.py").write_text(textwrap.dedent('''
+        import os, time
+
+        def step(mark, tries):
+            with open(mark, "a") as f:
+                f.write("x")
+            if os.path.getsize(mark) <= tries:
+                time.sleep(600)
+            return {"done": os.path.getsize(mark)}
+    '''))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    said, t = [], time.time()
+    assert freshproc.in_time("slowstep", "step", str(tmp_path / "a"), 0, limit=20, say=said.append) == {"done": 1} and said == []
+    assert freshproc.in_time("slowstep", "step", str(tmp_path / "b"), 1, limit=3, say=said.append) == {"done": 2}
+    assert len(said) == 1 and "done once more" in said[0]
+    assert freshproc.in_time("slowstep", "step", str(tmp_path / "c"), 9, limit=2, say=said.append) is None
+    assert len(said) == 3 and (tmp_path / "c").read_text() == "xx" and time.time() - t < 60

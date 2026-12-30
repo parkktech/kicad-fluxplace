@@ -716,6 +716,28 @@ def test_a_large_board_far_from_done_is_handed_over_at_once(tmp_path, monkeypatc
     assert "three.kicad_pcb" in seen and "filled_polygon" in open(three).read()
 
 
+@needs_rust
+@needs_cli
+def test_a_kicad_that_never_comes_back_does_not_take_the_result_with_it(tmp_path, monkeypatch, capsys):
+    """Its threads waited for each other for good while it wrote the board after an hour of search, and the route never ended. Two tries
+    in a process of their own, then no board: half a one must not pass for the result, and what the engine reached is kept."""
+    from fluxplace import freshproc as FP
+    b, one = supplies(tmp_path, nx=3, ny=2), str(tmp_path / "one.kicad_pcb")
+    monkeypatch.setattr(AR, "many_open", lambda r: True)
+    monkeypatch.setattr(AR, "far_from_done", lambda r: True)
+    tries = []
+
+    def never(module, func, base, sol, out, *a, timeout, **k):
+        tries.append(timeout)
+        open(out, "w").write("(kicad_pcb half")
+        raise subprocess.TimeoutExpired(func, timeout)
+    monkeypatch.setattr(FP, "in_fresh_process", never)
+    assert AR.command(b, one, cons(planes=("In1.Cu", "In3.Cu", "In4.Cu", "In6.Cu"))) == 1
+    said = capsys.readouterr().out
+    assert len(tries) == 2 and min(tries) >= 300 and "done once more" in said and not os.path.exists(one)
+    assert "SEG " in open(tmp_path / "one.best.sol").read() and "one.best.sol" in said
+
+
 def test_what_a_result_costs():
     text = """SEG A F.Cu 0 0 3 0 .15\nSEG A F.Cu 3 0 3.2 0.2 .15\nSEG A F.Cu 3.2 .2 5 .2 .15\nVIA A 5 .2 .4 .2\nSEG B F.Cu 0 5 2 5 .15\nSEG B F.Cu 2 5 4 5 .15"""
     m = AR.measure([ln.split() for ln in text.splitlines()])
@@ -2262,6 +2284,59 @@ def test_the_vias_at_a_large_pad_leave_the_earlier_tracks_and_come_back_where_th
         return sum(any(math.dist(p, v) < 0.08 for v in got) for p in stood)
     stood = [(2.3, 12.9), (4.1, 12.9), (5.9, 12.9)]
     assert kept(stood, vias(())) < 3 == kept(stood, vias(stood))
+
+
+def again(tmp_path, text, *more):
+    """One more run of told() on `text`, from the exact state the run before left. -> what it said"""
+    state = (tmp_path / "g.sol.state").read_text()
+    (tmp_path / "g.txt.state").write_text(state)
+    return state, told(tmp_path, text, "on=1", "guard=0.25", "resume=1", *more)
+
+
+@needs_rust
+def test_going_on_from_the_exact_state_loses_no_way_to_a_corridor_or_to_the_vias_of_a_supply(tmp_path):
+    """The state is kept before the board is made neat, and only the neat ways were looked at when the areas were planned: a corridor
+    came to lie on the vias of the state and shut them out, and the vias between the areas of a supply took new places on its tracks.
+    On a large board 442 of 6,856 finished connections were refused and 274 more were taken out again."""
+    def ways(y):
+        t = ""
+        for i, x in enumerate(range(20, 47, 3)):
+            for ref, m, la in (("A", 1, "F.Cu"), ("B", 128, "B.Cu")):
+                t += f"PAD {ref}{i} 1 S{i} {m} 0 0 {x} 3 {rect(x, 3, 0.5, 0.5)}\nTRACE S{i} 0.2 {la} {x} 3 {la} {x} {y}\n"
+            t += f"TRACE S{i} 0 F.Cu {x} {y} B.Cu {x} {y}\n"
+        return t
+    stood = "".join(f"STOOD VP {x} {y}\n" for x, y in [(2.3, 12.9), (4.1, 12.9), (5.9, 12.9)])
+    told(tmp_path, goes_on(9, ways(18) + stood), "on=1", "guard=0.25")
+    joins = lambda: sorted(w[2:4] for w in map(str.split, open(tmp_path / "g.sol")) if w[:2] == ["VIA", "VP"])             # noqa: E731
+    was = joins()
+    state, said = again(tmp_path, goes_on(9, ways(18.4)))                 # the drawn ways lie a little elsewhere, and name no via of the supply
+    assert "\nF VP - 0 0 v" in state and any(ln.startswith("state: 13 of 13 units as they lay") for ln in said), said
+    assert not [ln for ln in said if ln.startswith("lifted: ")] and " conflicts 0 " in said[-1] and " open 0 " in said[-1], said
+    assert joins() == was
+
+
+@needs_rust
+def test_a_net_laid_after_its_drawn_way_gives_way_to_one_that_lies_as_it_did(tmp_path):
+    """Its way was drawn when the others had moved. Where the two crossed, either was taken out."""
+    text = heavy((30, 20), {}, [])
+    text += "".join(f"NET S{i} S 0.2 0.2 0 - 0\n" for i in range(3))
+    for n, a, b in (("S0", (5, 10), (25, 10)), ("S1", (15, 5), (15, 15)), ("S2", (5, 18), (25, 18))):
+        text += "".join(f"PAD {n}{r} 1 {n} 1 0 0 {x} {y} {rect(x, y, 0.5, 0.5)}\n" for r, (x, y) in (("A", a), ("B", b)))
+    first = "".join(f"TRACE {n} 0.2 F.Cu 5 {y} F.Cu 25 {y}\n" for n, y in (("S0", 10), ("S2", 18)))
+    told(tmp_path, text + first, "on=1")
+    state = "".join(ln + "\n" for ln in (tmp_path / "g.sol.state").read_text().splitlines() if not ln.startswith("U S1 "))
+    assert "\nU S0 " in state
+    (tmp_path / "g.sol.state").write_text(state)
+    _, said = again(tmp_path, text + first + "TRACE S1 0.2 F.Cu 15 5 F.Cu 15 15\n", "polish=0")
+    vias = [w[1] for w in map(str.split, open(tmp_path / "g.sol")) if w[:1] == ["VIA"]]
+    assert any(ln.startswith("lifted: 1 ") for ln in said) and set(vias) == {"S1"} and " open 0 " in said[-1], (vias, said)
+
+
+def test_a_via_of_an_earlier_solution_without_tracks_is_a_place_and_no_way(tmp_path):
+    (tmp_path / "a.sol").write_text("SEG A F.Cu 1 1 2 1 0.2\nSEG A B.Cu 2 1 3 1 0.2\nVIA A 2 1\nVIA VP 5 5\nVIA GND 7 7\nSEG GND F.Cu 7 7 8 7 0.2\n")
+    got = AR._resumed(str(tmp_path / "a.sol"), {})
+    assert [t for t in got if not t[1]] == [("VP", 0.0, [("F.Cu", 5.0, 5.0)]), ("GND", 0.0, [("F.Cu", 7.0, 7.0)])], got
+    assert sorted(t[0] for t in got if t[1]) == ["A", "A", "A"], got
 
 
 @needs_rust

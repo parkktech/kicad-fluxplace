@@ -38,6 +38,19 @@ def in_fresh_process(module, func, *args, timeout=None, **kwargs):
     return out["result"]
 
 
+def in_time(module, func, *args, limit, say=lambda what: None, **kwargs):
+    """in_fresh_process for a step that KiCad may never come back from: now and then its threads wait for each other for good, on a
+    board it reads and writes a hundred times without that.  After `limit` seconds the step is ended and done once more from the
+    start, so `func` must not build on what a first try has left.  -> its result; None when the second try did not end either."""
+    import subprocess
+    for more in ("; it is done once more", ""):
+        try:
+            return in_fresh_process(module, func, *args, timeout=limit, **kwargs)
+        except subprocess.TimeoutExpired:
+            say(f"{func}: KiCad did not come back within {limit:.0f} s and was ended{more}")
+    return None
+
+
 # ---------------------------------------------------------------- B4: one pipeline stage in its own interpreter
 _STAGE = ("import sys\nsys.path.insert(0, sys.argv[1])\nfrom fluxplace import freshproc\nsys.exit(freshproc._stage_job(sys.argv[2]))\n")
 DEFAULT_STAGE_TIMEOUT_MIN = 0          # [flow] stage_timeout_min / stage_timeouts.<stage>; 0 = no limit

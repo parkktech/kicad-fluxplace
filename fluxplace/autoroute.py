@@ -1079,6 +1079,14 @@ def apply(board, sol, out, keep=(), drop=(), areas=(), done=lambda what: None, f
     return n
 
 
+def written(base, sol, out, keep, drop, areas, filled, held):
+    """`apply` without the filling, and the ways out that were held are free again: all that is done to a board with its areas not
+    filled, for a process of its own.  -> (counts, tracks and vias no net used)"""
+    from . import waysout as WO
+    n = apply(base, sol, out, keep, drop, areas, filled=filled, fill=False)
+    return n, WO.free(out, [tuple(k) for k in held]) if held else 0
+
+
 def _fill(out):
     """Fill the areas of a board that `repair` wrote without: the part of `apply` that was put off."""
     import pcbnew
@@ -1219,21 +1227,26 @@ def _loosened(base, cons, work):
 
 
 def _resumed(sol, real):
-    """The ways of an engine solution as planned ways to start from.  Ground is left out: the engine lays it anew."""
+    """The ways of an engine solution as planned ways to start from.  The tracks of ground are left out: the engine lays them anew.  A
+    via that joins less than two layers of tracks has one point only, as in ways()."""
     on, out, vias = {}, [], []
     with open(sol) as f:
         for w in (ln.split() for ln in f):
-            if w and w[0] in ("SEG", "VIA") and not is_ground(real.get(w[1], w[1])):
-                n = real.get(w[1], w[1])
-                if w[0] == "VIA":
-                    vias.append((n, w[2], w[3]))
-                    continue
+            if not w or w[0] not in ("SEG", "VIA"):
+                continue
+            n = real.get(w[1], w[1])
+            if w[0] == "VIA":
+                vias.append((n, w[2], w[3]))
+            elif not is_ground(n):
                 ends = [(w[2], float(w[3]), float(w[4])), (w[2], float(w[5]), float(w[6]))]
                 out.append((n, float(w[7]), ends))
                 for x, y in ((w[3], w[4]), (w[5], w[6])):
                     on.setdefault((n, x, y), {})[w[2]] = float(w[7])
+    some = out[0][2][0][0] if out else None
     for n, x, y in vias:
         la = sorted(on.get((n, x, y), {}).items())
+        if len(la) < 2 and some:
+            out.append((n, 0.0, [(la[0][0] if la else some, float(x), float(y))]))
         out += [(n, wd, [(a, float(x), float(y)), (z, float(x), float(y))]) for (a, wd), (z, _) in zip(la, la[1:])]
     return out
 
@@ -1245,7 +1258,7 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     `out` gets the copper of these nets alone, locked; the others may be in conflict ("part"; the caller judges what was written).
     `caps`: {net: the most vias it may have}.  put_off: a board that is `far_from_done` is written with its areas not filled, and
     "unchecked" in the record says why."""
-    from . import dealbreaker as DB, gaps as GP, waysout as WO
+    from . import dealbreaker as DB, freshproc as FP, gaps as GP, waysout as WO
     cfg = config(cons)
     if not cfg.get("enable"):
         return {"status": "off"}
@@ -1351,9 +1364,23 @@ def repair(base, out, cons, work, budget_s=None, log=None, traces=None, only=Non
     if put_off and not plan and not drop and far_from_done(s) and not cfg.get("check_unfinished"):
         s["unchecked"] = (f"{s['open']:.0f} connections are open; on a board of this size KiCad needs an hour or more for both, "
                           "spent when it is nearly done ([flow.autoroute] check_unfinished = true: always)")
-    s.update(apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons), fill="unchecked" not in s), status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
+    if "unchecked" in s:                                               # hours of search end here: a KiCad that hangs must not keep them
+        with open(sol) as f:
+            limit = 300 + 0.005 * sum(1 for _ in f)
+        got = FP.in_time("fluxplace.autoroute", "written", base, sol, out, sorted(r["kept"]), sorted(drop), sorted(r["areas_kept"]), DB.filled(cons), held or [], limit=limit, say=done)
+        if got is None:
+            if os.path.exists(out):                                    # what a try has left may be half a board
+                os.remove(out)
+            done("no board is written, what the engine reached is kept")
+            return dict(s, status="not clean")
+        n, unused = got
+        done("tracks, vias and areas put on the board, which is written; its areas are not filled")
+    else:
+        n = apply(base, sol, out, r["kept"], drop, r["areas_kept"], done, DB.filled(cons))
+        unused = WO.free(out, held) if held else 0
+    s.update(n, status="partial" if drop or s["sealed"] or s["blind"] or s["open"] else "ran")
     if held:
-        s["ways_out"] = {"kept": len(held), "unused": WO.free(out, held)}
+        s["ways_out"] = {"kept": len(held), "unused": unused}
         done(f"ways out: {s['ways_out']['unused']} of {len(held)} tracks and vias kept for open pins were not used and are gone")
     if drop:                                                           # a few nets short beats no board, when KiCad agrees that it is clean
         from . import drcguard as DG
