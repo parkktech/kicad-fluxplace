@@ -3477,3 +3477,23 @@ def test_two_layer_changes_of_a_corridor_side_by_side_take_no_finished_track_out
     _, said = again(tmp_path, text)
     assert any(f"{rows} of {rows} corridors as the earlier board had them" in ln for ln in said), said
     assert not [ln for ln in said if ln.startswith("lifted: ")] and " conflicts 0 " in said[-1] and " open 0 " in said[-1], said
+
+
+@needs_rust
+def test_a_via_beside_the_narrow_end_of_a_wide_track_is_not_taken_for_an_overlap(tmp_path):
+    """A supply is wide on its way and narrow between the pads of a part. Tracks saw the narrow end, vias saw the full width there: a
+    finished via beside it was called an overlap and taken out as soon as the supply was made wider."""
+    pads, nets = [("J1", "W", 4, 10, 3, 3), ("U1", "W", 26, 10.5, 0.3, 0.5)], {"W": (0.2, 0.2, 4.0)}
+    for k in (-3, -2, -1, 1, 2, 3):
+        nets[f"N{k}"] = (0.2, 0.2, 0)
+        pads.append(("U1", f"N{k}", round(26 + 0.65 * k, 3), 10, 0.3, 1.5))
+    pads.append(("R1", "N1", 26.65, 16, 1, 1, "B"))
+    text = two((32, 20), nets, pads)
+    ways = ["F.Cu 26 10.6 F.Cu 26 10.9", "F.Cu 26 10.9 F.Cu 24.7 12.2", "F.Cu 24.7 12.2 F.Cu 6.2 12.2", "F.Cu 6.2 12.2 F.Cu 5.4 11.4"]
+    text += "".join(f"TRACE W {w} {s}\n" for w, s in zip((0.3, 0.3, 2.5, 2.5), ways))
+    text += "TRACE N1 0.2 F.Cu 26.65 10 F.Cu 26.65 11.4\nTRACE N1 0 F.Cu 26.65 11.4 B.Cu 26.65 11.4\nTRACE N1 0.2 B.Cu 26.65 11.4 B.Cu 26.65 16\n"
+    r, _, _ = engine(tmp_path, text, 60)
+    assert "planned 2 nets: 2 laid as planned, 0 lead the first search, 0 not used" in r["notes"], r["notes"]
+    assert clean(r) and r["width_short"] == 0 and {s[4] for s in segs(tmp_path, "W")} == {0.3, 2.5}, (r, segs(tmp_path, "W"))
+    at = [[float(v) for v in ln.split()[2:4]] for ln in open(tmp_path / "h.sol") if ln.startswith("VIA N1 ")]
+    assert len(at) == 1 and abs(at[0][1] - 11.4) < 0.06, at                # it stays where it was, and is not laid anew further off
