@@ -3429,3 +3429,51 @@ def test_a_net_without_a_ball_there_goes_round_a_ball_package(tmp_path):
     r = AR.repair(b, str(tmp_path / "out.kicad_pcb"), c, str(tmp_path), traces=old)
     ys = [abs(float(t.split()[k]) - 11) for t in open(tmp_path / "autoroute.sol") if t.startswith("SEG X ") for k in (4, 6)]
     assert r["status"] == "ran" and max(ys) > 3.4 and r["notes"][0].startswith("planned 1 nets: 1 laid as planned")
+
+
+@needs_rust
+def test_the_corridors_of_a_board_that_goes_on_lie_as_it_had_them(tmp_path):
+    """Each run planned the corridors of the supplies anew. They came out on another way than the ones the finished tracks had been laid
+    round, and the vias where they change layer fell on those tracks. The state names the corridors, and what still fits is taken over."""
+    far = f"PAD Z1 1 S0 1 0 0 58 3 {rect(58, 3, 0.5, 0.5)}\nPAD Z2 1 S0 1 0 0 62 3 {rect(62, 3, 0.5, 0.5)}\nTRACE S0 0.2 F.Cu 58 3 F.Cu 62 3\n"
+    wall = "".join(f"PAD K{i} 1 S1 255 1.0 0 32 {y} {rect(32, y, 1.4, 1.4)}\n" for i, y in enumerate(range(9, 32, 2)))
+    lines = lambda: [ln for ln in (tmp_path / "g.sol.state").read_text().splitlines() if ln.startswith("C VP ")]              # noqa: E731
+    told(tmp_path, goes_on(2, far + wall), "on=1", "guard=0.25")
+    round_it = lines()
+    _, said = again(tmp_path, goes_on(2, far))                             # the wall is gone: planned anew the corridor runs straight
+    assert round_it and lines() == round_it, (round_it, lines())
+    assert any(f"{len(round_it)} of {len(round_it)} corridors as the earlier board had them" in ln for ln in said) and " conflicts 0 " in said[-1], said
+    told(tmp_path, goes_on(2, far), "on=1", "guard=0.25")
+    assert lines() and lines() != round_it
+    _, said = again(tmp_path, goes_on(2, far + wall))                      # a wall across the earlier corridor: that one is planned anew
+    assert lines() == round_it and " conflicts 0 " in said[-1], said
+
+
+@needs_rust
+def test_two_layer_changes_of_a_corridor_side_by_side_take_no_finished_track_out(tmp_path):
+    """Each layer change of a corridor gets one via at least, on a finished track where nothing is free. Of two changes a few steps apart the
+    first took all the free places, and the second took a track out for a via that the first had put beside it already."""
+    ways = ""
+    for i, y in enumerate(round(14.4 + 0.6 * i, 2) for i in range(13)):
+        for x0, x1 in ((24, 40),) if y != 18 else ((24, 30.4), (33.6, 40)):
+            n = f"S{i + 13 * (x0 > 30)}"
+            ways += "".join(f"PAD {n}{r} 1 {n} 1 0 0 {x} {y} {rect(x, y, 0.3, 0.3)}\n" for r, x in (("A", x0), ("B", x1))) + f"TRACE {n} 0.2 F.Cu {x0} {y} F.Cu {x1} {y}\n"
+    text = goes_on(26, ways)
+    told(tmp_path, text, "on=1", "guard=0.25")
+    state, rows = [], 0
+    for w in map(str.split, (tmp_path / "g.sol.state").read_text().splitlines()):
+        if w[:2] == ["C", "VP"]:                                          # the corridor goes to the other plane for a millimetre
+            path = [int(m) for m in w[6].split(",")]
+            n = 257 * 129
+            assert max(path) < 2 * n, max(path)
+            a, b = [min(range(len(path)), key=lambda j: abs(path[j] % n % 257 * 0.25 - x)) for x in (31.5, 32.5)]
+            a, b = min(a, b), max(a, b)
+            hop = [(m + n) % (2 * n) for m in path[a:b + 1]]
+            path = path[:a + 1] + hop + path[b:]
+            w[5:7], rows = [f"v{path[a] % n},{hop[-1] % n}", ",".join(map(str, path))], rows + 1
+        state.append(" ".join(w))
+    assert rows
+    (tmp_path / "g.sol.state").write_text("\n".join(state) + "\n")
+    _, said = again(tmp_path, text)
+    assert any(f"{rows} of {rows} corridors as the earlier board had them" in ln for ln in said), said
+    assert not [ln for ln in said if ln.startswith("lifted: ")] and " conflicts 0 " in said[-1] and " open 0 " in said[-1], said
