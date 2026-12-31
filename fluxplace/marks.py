@@ -99,9 +99,13 @@ def _taken(b, side, keep):
 
 
 def _regions(B, cons, side):
-    """The boxes of the constraints where no part of this side may stand; one that only limits the height is no obstacle for a flat mark."""
-    from . import legalise as LGL
-    return [r for r, sides, _allow, high, _name in LGL.keepout_rects(B, cons or {}) if side[0] in sides and high is None]
+    """The courtyards of the parts on this side, and the boxes of the constraints where none may stand; one that only limits the height is no
+    obstacle for a flat mark."""
+    from . import legalise as LGL, legality as LY
+    m = LY.Legal(B, cons or {}).M
+    # the placement checks take a courtyard as its box, also the round one of a screw: a mark beside the circle was refused before the route
+    yards = [p["court"] for r, p in B["parts"].items() if p.get("court") and side[0] in m.faces(r)]
+    return yards + [r for r, sides, _allow, high, _name in LGL.keepout_rects(B, cons or {}) if side[0] in sides and high is None]
 
 
 class _Room:
@@ -118,7 +122,7 @@ class _Room:
 
     def free(self, x, y):
         p = self.K.VECTOR2I(self.K.FromMM(x), self.K.FromMM(y))
-        h = self.half
+        h = self.half + 0.05                              # with the line of its courtyard
         return self.land.Contains(p) and not self.bad.Contains(p) and not any(a - h < x < c + h and b - h < y < d + h for a, b, c, d in self.regions)
 
     def nearest(self, x, y, far, clear=()):

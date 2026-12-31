@@ -93,6 +93,17 @@ def test_route_ready_names_a_board_without_marks_and_the_flow_sets_them(tmp_path
     assert M.before_fanout(out, {}, "x") == (out, None)
 
 
+def test_a_mark_passes_the_placement_checks_beside_a_round_courtyard(tmp_path):
+    """A screw has a round courtyard, and the placement checks take the box around it: the mark in its corner stopped the route."""
+    from fluxplace import legality as LY
+    hole = G.fp("H1", 9, 9, [G.pad("", 0, 0)], court=False).rstrip()
+    assert hole.endswith(")")
+    hole = hole[:-1] + """(fp_circle (center 0 0) (end 3.45 0) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+        (fp_circle (center 0 0) (end 3.45 0) (stroke (width 0.05) (type solid)) (fill none) (layer "B.CrtYd")))\n"""
+    r, out = go(tmp_path, hole + chip("R1", 50, 40) + chip("R2", 30, 40, side="B"))
+    assert len(r["added"]) == 6 and LY.Legal(RD.load(out), {}).issues()["overlap"] == []
+
+
 def test_a_wrong_setting_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="does not know size"):
         go(tmp_path, chip("R1", 50, 40), {"marks": {"size": 1}})

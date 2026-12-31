@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `route`: the vias in a large pad keep the hole spacing of the board on every grid and with every drill. 0.7 mm was rounded to whole grid steps.
+- `marks`: a mark keeps clear of the box around a round courtyard, as the placement checks ask; the route stopped at one beside a mounting hole.
 - `marks`: the guard of the command line no longer refuses the board for the marks it adds.
 - `marks BOARD --out O`: three alignment marks for the placing machine on every side with soldered chips, two more at the parts named in `[marks] local`.
   The `pipeline` sets them before the fanout, `route-ready` names a side without them (ALIGNMENT_MARKS_MISSING).
