@@ -675,6 +675,7 @@ def test_tracks_drawn_wider_than_the_class_stay_wide(tmp_path):
     thin = str(tmp_path / "thin.kicad_pcb")
     open(rules(thin), "w").write(t)
     assert "thinner" in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0})
+    assert "thinner" not in AR.no_better(one, thin, {"mm": 1e6, "vias": 0, "corners": 0, "short": 0}, branched=["*"])   # thin branches were asked for
 
 
 @needs_rust
@@ -899,6 +900,91 @@ def engine(tmp_path, text, seconds=900, log=None, threads=1):
         if m:
             w[m.group(1)] = (float(m.group(2)), float(m.group(3)), float(m.group(4)), ln)
     return r, w, collections.Counter(ln.split()[1] for ln in open(sol) if ln.startswith("VIA "))
+
+
+def _wide(tmp_path, **more):
+    """A 1 mm net from a plug pin to a switch, with three small capacitors of it 0.8 mm beside pads of other nets: only a thin
+    track gets in between those."""
+    one = lambda ref, x, y, net, s=0.5: PG.fp(ref, x, y, [PG.pad("1", 0, 0, net, s, s)])                             # noqa: E731
+    body = one("J1", 4, 5, "OUT", 1.5) + one("Q1", 26, 5, "OUT", 1.5)
+    for i, x in enumerate((9, 15, 21)):
+        body += one(f"C{i + 1}", x, 12, "OUT") + one(f"U{i}", x - 0.85, 12, f"X{i}") + one(f"V{i}", x + 0.85, 12, f"Y{i}")
+        body += one(f"W{i}", x - 0.85, 11.2, f"X{i}") + one(f"Z{i}", x + 0.85, 11.2, f"Y{i}")
+    b = rules(make(tmp_path, body, (30, 16), layers=2), others=[{"name": "Load", "pattern": "OUT", "track_width": 1.0, "clearance": 0.15}])
+    return b, cons(**more)
+
+
+def _joined(path, net, width):
+    """The pads of `net` that hang together through its tracks of at least `width` (and its vias) alone, as sorted groups."""
+    b = pcbnew.LoadBoard(path)
+    for t in [t for t in b.GetTracks() if t.GetNetname() == net and t.Type() != pcbnew.PCB_VIA_T and t.GetWidth() < pcbnew.FromMM(width) - 10]:
+        b.Delete(t)
+    b.BuildConnectivity()
+    c, left, groups = b.GetConnectivity(), {}, []
+    for f in b.GetFootprints():
+        for p in f.Pads():
+            if p.GetNetname() == net:
+                left[f.GetReference()] = p
+    while left:
+        ref, p = sorted(left.items())[0]
+        near = {ref} | {q.GetParentFootprint().GetReference() for q in _reach(c, p) if q.Type() == pcbnew.PCB_PAD_T}
+        groups.append(sorted(near))
+        left = {k: v for k, v in left.items() if k not in near}
+    return sorted(groups)
+
+
+def _reach(c, start):
+    seen, todo = {start.m_Uuid.AsString(): start}, [start]
+    while todo:
+        for q in c.GetConnectedItems(todo.pop()):
+            if q.m_Uuid.AsString() not in seen:
+                seen[q.m_Uuid.AsString()] = q
+                todo.append(q)
+    return seen.values()
+
+
+@needs_rust
+def test_small_parts_of_a_wide_net_get_thin_branches_and_the_load_keeps_its_width(tmp_path):
+    """The router knew one width per net: the wide track of a load went on to every small filter capacitor on it, through rows of
+    parts where it has no room. With [flow.autoroute.thin_branches] the plug and the switch are joined at full width, by copper
+    that stays whole when every thin track is taken away, and only a thin branch leads to the small parts."""
+    b, c = _wide(tmp_path)
+    c["flow"]["autoroute"]["thin_branches"] = {"nets": ["OUT"], "width_mm": 0.25}
+    r, out, log = run(b, tmp_path, c)
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), log
+    assert ["J1", "Q1"] in _joined(out, "OUT", 1.0) and _joined(out, "OUT", 0) == [["C1", "C2", "C3", "J1", "Q1"]]
+    wide = [t for t in pcbnew.LoadBoard(out).GetTracks() if t.GetNetname() == "OUT" and t.Type() != pcbnew.PCB_VIA_T]
+    assert min(t.GetWidth() for t in wide) < pcbnew.FromMM(0.5) and max(t.GetWidth() for t in wide) >= pcbnew.FromMM(1.0)
+    assert sum(t.GetLength() for t in wide if t.GetWidth() > pcbnew.FromMM(0.5)) < pcbnew.FromMM(30)      # the wide way is the short one
+    assert any("light pads: 3 on thin branches" in x for x in log)
+
+
+@needs_rust
+def test_thin_branches_stay_when_the_router_goes_on_from_its_own_board(tmp_path):
+    b, c = _wide(tmp_path)
+    c["flow"]["autoroute"]["thin_branches"] = {"nets": ["OUT"]}
+    _, out, _ = run(b, tmp_path, c)
+    first = str(tmp_path / "first.kicad_pcb")
+    shutil.copy(out, first)
+    shutil.copy(out[:-3] + "pro", first[:-3] + "pro")
+    c["flow"]["autoroute"]["start"] = first
+    r, out, log = run(b, tmp_path, c)
+    assert r["status"] == "ran" and r["open"] == 0 and violations(out) == ({}, 0), log
+    assert ["J1", "Q1"] in _joined(out, "OUT", 1.0) and len(_joined(out, "OUT", 0)) == 1
+
+
+def test_thin_branches_are_asked_for_by_net_and_only_reach_small_pads(tmp_path):
+    b, c = _wide(tmp_path)
+    text = lambda: (lines(b, tmp_path, c, "NET"), open(tmp_path / "x.txt").read())[1]                              # noqa: E731
+    before = text()
+    c["flow"]["autoroute"]["thin_branches"] = {"nets": ["OUT", "X*"], "parts": ["C*", "J*", "Q*"]}
+    rows = lines(b, tmp_path, c, "LIGHT")[1]
+    assert rows == [["LIGHT", "OUT", "0.2500", "C1.1", "C2.1", "C3.1"]]                     # J1 and Q1 have pads of 1.5 mm
+    assert [x for x in text().splitlines() if not x.startswith("LIGHT ")] == before.splitlines()      # nothing else changes
+    for bad, why in (({"parts": ["C*"]}, "needs nets"), ({"nets": ["OUT"], "wide": 1}, "does not know wide")):
+        c["flow"]["autoroute"]["thin_branches"] = bad
+        with pytest.raises(ValueError, match=why):
+            lines(b, tmp_path, c, "LIGHT")
 
 
 @needs_rust

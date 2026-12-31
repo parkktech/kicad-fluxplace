@@ -2,7 +2,7 @@
 
 Place, route, review, fab for KiCad 10.
 
-**AI agents: read only [AGENTS.md](AGENTS.md).** Detail: `fluxplace help-brief CMD`.
+**Agents: read only [AGENTS.md](AGENTS.md).** Detail: `fluxplace help-brief CMD`.
 
 ## Install ([INSTALL](docs/INSTALL.md))
 
@@ -11,9 +11,9 @@ Place, route, review, fab for KiCad 10.
 
 ## Pipeline
 
-`fluxplace pipeline BOARD --constraints C --spec S --workdir W` runs staged (`W/state.json`). [Agent briefs](docs/AGENT-PIPELINE.md)
+`fluxplace pipeline BOARD --constraints C --spec S --workdir W` is staged (`W/state.json`). [Briefs](docs/AGENT-PIPELINE.md)
 
-Output: [output.md](docs/commands/output.md).
+[Output](docs/commands/output.md).
 
 ## Commands
 
@@ -85,6 +85,7 @@ put-back          the piece back
 move-part         move parts by hand
 more-layers       more copper layers
 free-pins         free pins
+marks             fiducials
 join-gaps         close copper gaps
 intent            INTENT gate: every...
 intent-draft      propose an [intent] section from...
@@ -140,4 +141,4 @@ versions          board versions
 
 [CLI](docs/commands/cli.md), [INTENT](docs/INTENT.md), [ARCHITECTURE](docs/ARCHITECTURE.md), [CHANGELOG](docs/CHANGELOG.md), [NEXT](NEXT.md).
 
-MIT (c) 2026 Jason Ratzlaff
+MIT 2026 Jason Ratzlaff

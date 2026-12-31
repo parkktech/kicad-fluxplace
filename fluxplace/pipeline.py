@@ -1570,6 +1570,12 @@ def st_fanout(c, n, board):
         board, room = VR.before_fanout(board, c.cons, c.spec, os.path.join(d, "placed.kicad_pcb"))
     except (Exception, SystemExit) as e:                # noqa: BLE001 - the placement stands as it was
         room = f"room for vias: not made ({type(e).__name__}: {str(e)[:120]})"
+    try:
+        from . import marks as MK
+        board, spots = MK.before_fanout(board, c.cons, os.path.join(d, "marked.kicad_pcb"))
+    except (Exception, SystemExit) as e:                # noqa: BLE001 - the board goes on without them and `route-ready` says so
+        spots = f"alignment marks: not set ({type(e).__name__}: {str(e)[:120]})"
+    room = "; ".join(x for x in (room, spots) if x) or None
     pours = bool(((c.cons or {}).get("plan") or {}).get("pour"))          # declared pours become real zones; only their pads are fanned out
     snv = ["--same-net-via-spacing", RR.same_net_via_spacing(c.cons, getattr(c.a, "router_name", None))]     # [route] same_net_via_spacing, else by the router
     # the copper must clear the clearance the router is given (routerules.request_clearance: the floor)

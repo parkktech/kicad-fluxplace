@@ -58,6 +58,7 @@ Ask the owner before changing the outline, the layers or a size a maker charges 
 | pins without any place for a via before a track is laid | `via-room` counts them | `via-room`; via in pad where the holes are filled and capped; it is a fault of the placement, no router can mend it |
 | pins shut in by the router's own tracks and vias | `free-pins` counts them; `window` on the pin: no free via site, no corridor | `free-pins`, then `start`; what it leaves by hand: take out the cheapest net in the way, lay the shut-in net **first**, lay the other anew |
 | pins that were freed are shut in again after the next route | `free-pins` on the result finds the same pins | `keep_ways_out = true` beside `start`: their stubs and vias stay fixed during the run |
+| nets with wide tracks take the room, and their capacitors and resistors stay open | the open pads of such nets are those of small parts | `[flow.autoroute.thin_branches] nets = [...]`: small parts get a thin branch, the wide track joins only the pads with the load |
 | via places used up by supply pins | count vias per group of joined supply pads | `share_supply_vias`; a pin that has a via needs no second one |
 | pins shut in by locked supply vias of the fan-out | take the locked copper near the pin out on a copy: it has a way then | `free_supply_vias = true` |
 | supply pins cut off after the areas are laid | `repair` count lower than `result` count | bridge the area, or give the pin its via back |

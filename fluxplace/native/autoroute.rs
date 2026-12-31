@@ -45,8 +45,8 @@ impl Input {
         println!("under ball packages: {} signals only passed there and are laid anew", passes.iter().filter(|x| **x).count());
     }
 }
-struct Pad { grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, slot: Option<(P2, P2, f32)>, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4], spoke: f32 }
-struct Net { name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, vd: f32, vh: f32, cap: Option<usize>, lay: u32, least: f32, pads: Vec<usize> }
+struct Pad { /** it carries next to no current, see `LIGHT` */ light: bool, grp: usize, part: String, num: String, net: usize, mask: u32, hole: f32, slot: Option<(P2, P2, f32)>, big: bool, c: P2, poly: Vec<P2>, bb: [f32; 4], spoke: f32 }
+struct Net { /** the width of the branches to its light pads; 0: it has none */ side: f32, name: String, kind: u8, w: f32, cl: f32, amps: f32, mate: usize, pg: f32, ret: f32, vd: f32, vh: f32, cap: Option<usize>, lay: u32, least: f32, pads: Vec<usize> }
 struct Layer { name: String, kind: u8, oz: f32 }
 struct Area { novia: bool, notrack: bool, mask: u32, poly: Vec<P2>, bb: [f32; 4] }
 /// A window in the solder mask over an outer layer: what lies bare in one window must be one net. `net`: the net of its pad (none:
@@ -99,13 +99,13 @@ fn stated(why: &str) -> ! { println!("refused: {why}"); std::process::exit(2) }
 /// A whole number of the input, or the sentence that it is none.
 fn whole<T: std::str::FromStr>(s: &str) -> T { s.parse().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a whole number"))) }
 /// The fewest words a row of this kind has: a shorter one is a broken input.
-fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "STOOD" => 4, "ENDS" => 5, "LAYER" | "OPEN" => 4, "MORE" => 3, "LOOP" | "NOHOLE" => 2, _ => 0 } }
+fn fewest(kind: &str) -> usize { match kind { "RULE" => 9, "PAD" => 10, "NET" => 7, "AREA" => 5, "TRACE" => 9, "STOOD" => 4, "ENDS" => 5, "LAYER" | "OPEN" => 4, "MORE" | "LIGHT" => 3, "LOOP" | "NOHOLE" => 2, _ => 0 } }
 
 fn load(path: &str) -> Input {
     let t = fs::read_to_string(path).unwrap_or_else(|e| refuse(&format!("cannot read {path}: {e}")));
     let f = |s: &str| s.parse::<f32>().unwrap_or_else(|_| refuse(&format!("\"{s}\" in the input is not a number")));
     let mut q = Input { in_pad: None, mtol: vec![], mvia: 0., mz: vec![], matched: vec![], grid: 0.1, vd: 0., vh: 0., hc: 0., hh: 0., edge: 0., gap: 0.2, rise: 10., plate: 0.02, spokes: 2, layers: vec![], loops: vec![], nets: vec![], pads: vec![], areas: vec![], opens: vec![], bars: vec![], traces: vec![], stood: vec![], ends: vec![], more: vec![] };
-    let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![];
+    let mut id: HashMap<String, usize> = HashMap::new(); let mut mates = vec![]; let mut light: std::collections::HashSet<(usize, String)> = Default::default();
     let poly = |w: &[&str]| -> Vec<P2> {
         let n: usize = whole(w[0]); if w.len() < 1 + 2 * n { refuse(&format!("a row of the input says {n} points and has fewer: {}", w.join(" "))) }
         (0..n).map(|i| [f(w[1 + 2 * i]), f(w[2 + 2 * i])]).collect() };
@@ -118,7 +118,7 @@ fn load(path: &str) -> Input {
         // NET name kind width clearance amps mate pair-gap [return-via limit [via drill [most-vias layers]]]: via and drill where the net's class has
         // a via of its own (0 0: the board's); most-vias (-1: any number) and layers (a mask, 0: all) for a net that has to keep them.
         // Kind F is a net that is not laid and never counts as open: its pads and fixed copper only stand in the way, with its clearance
-        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { name: w[1].into(), kind: kind(w[2]), w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), vd: w.get(9).map_or(0., |v| f(v)), vh: w.get(10).map_or(0., |v| f(v)), cap: w.get(11).and_then(|v| v.parse().ok()), lay: w.get(12).and_then(|v| v.parse().ok()).unwrap_or(0), least: 0., pads: vec![] }) }
+        "NET" => { id.insert(w[1].into(), q.nets.len()); mates.push(w[6].to_string()); q.nets.push(Net { side: 0., name: w[1].into(), kind: kind(w[2]), w: f(w[3]), cl: f(w[4]), amps: f(w[5]), mate: usize::MAX, pg: w.get(7).map_or(0., |v| f(v)), ret: w.get(8).map_or(0., |v| f(v)), vd: w.get(9).map_or(0., |v| f(v)), vh: w.get(10).map_or(0., |v| f(v)), cap: w.get(11).and_then(|v| v.parse().ok()), lay: w.get(12).and_then(|v| v.parse().ok()).unwrap_or(0), least: 0., pads: vec![] }) }
         // the narrowest a custom rule lets this net be: no neck and no step down goes below it
         "LEAST" => { if let Some(&n) = id.get(w[1]) { q.nets[n].least = f(w[2]) } }
         // ENDS net amps from to: a stated current path of the net; from and to are lists `REF[.PAD],...`
@@ -128,7 +128,7 @@ fn load(path: &str) -> Input {
         "PAD" => { let p = poly(&w[9..]); let n = id.get(w[3]).copied().unwrap_or(usize::MAX); if n != usize::MAX { let k = q.pads.len(); q.nets[n].pads.push(k) }
             let o: Vec<f32> = w[5].split(':').map(|s| f(s)).collect(); let c = [f(w[7]), f(w[8])];
             let slot = if o.len() == 4 { let h = (o[0] - o[1]) / 2.; Some(([c[0] - h * o[2], c[1] - h * o[3]], [c[0] + h * o[2], c[1] + h * o[3]], o[1] / 2.)) } else { None };
-            q.pads.push(Pad { grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: whole(w[4]), hole: f(w[5].split(':').next().unwrap()), slot, big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), spoke: if w[1].starts_with('@') { -1. } else { w.get(10 + 2 * p.len()).map_or_else(|| axis(&p, [f(w[7]), f(w[8])]), |s| f(s)) }, poly: p }) }
+            q.pads.push(Pad { light: false, grp: q.pads.len(), part: w[1].into(), num: w[2].into(), net: n, mask: whole(w[4]), hole: f(w[5].split(':').next().unwrap()), slot, big: w[6] == "1", c: [f(w[7]), f(w[8])], bb: bbox(&p), spoke: if w[1].starts_with('@') { -1. } else { w.get(10 + 2 * p.len()).map_or_else(|| axis(&p, [f(w[7]), f(w[8])]), |s| f(s)) }, poly: p }) }
         // copper that has no net for KiCad's hole check (the bar of a net tie): no drill of any net nearer than the hole clearance
         "NOHOLE" => { let p = poly(&w[1..]); q.bars.push((bbox(&p), p)) }
         "AREA" => { let p = poly(&w[4..]); q.areas.push(Area { novia: w[1] == "1", notrack: w[2] == "1", mask: whole(w[3]), bb: bbox(&p), poly: p }) }
@@ -136,12 +136,16 @@ fn load(path: &str) -> Input {
         "OPEN" => { let p = poly(&w[3..]); q.opens.push(Open { net: id.get(w[1]).copied().unwrap_or(usize::MAX), sole: w[1] != "*", mask: whole(w[2]), bb: bbox(&p), poly: p }) }
         // TRACE net width layer x y [layer x y ...]: a planned way of the net, to start from. A point on another layer than the one
         // before it is a via at the point before. A net without a NET row has nothing to lay: its rows are left out
+        // LIGHT net width REF.PAD ...: pads that take next to no current (a small capacitor, a sense resistor). The others of the net are
+        // joined at the net's own width, and only branches of this width lead from there to these
+        "LIGHT" => { if let Some(&n) = id.get(w[1]) { q.nets[n].side = f(w[2]); light.extend(w[3..].iter().map(|x| (n, x.to_string()))) } }
         "STOOD" => { if let Some(&n) = id.get(w[1]) { q.stood.push((n, [f(w[2]), f(w[3])])) } }
         "TRACE" => { if w.len() % 3 != 0 { refuse(&format!("this row of the input is cut short: {l}")) }
             let layer = |s: &str| q.layers.iter().position(|y| y.name == s).unwrap_or_else(|| refuse(&format!("a planned way lies on {s}, which is no layer of the input")));
             let pts: Vec<(usize, P2)> = w[3..].chunks(3).map(|c| (layer(c[0]), [f(c[1]), f(c[2])])).collect();
             if let Some(&n) = id.get(w[1]) { q.traces.push(Trace { net: n, w: f(w[2]), pts }) } }
         _ => {} } }
+    if !light.is_empty() { for d in q.pads.iter_mut().filter(|d| d.net != usize::MAX) { d.light = light.contains(&(d.net, format!("{}.{}", d.part, d.num))) } }
     // a drawn window belongs to the net whose pad or fixed copper lies under it; under two nets it is shut for all, and so it is
     // for tracks and vias where nothing lies under it: the engine cannot know whom it is meant for
     for o in &mut q.opens { if o.sole { continue }
@@ -304,7 +308,7 @@ struct Eng { /** the repair opens a shut-in pin as a step of its own, see way_ou
     /// is gone when the try comes to nothing. As `occ`, `ov` and `oh`; empty outside repair()
     kept: [Vec<Vec<AtomicU64>>; 3] }
 type Slot<'a> = std::sync::RwLock<&'a mut Unit>;
-#[derive(Default, Clone)] struct Unit { /** a further track of a supply beside its first one, see twins(): not a connection of its own */ twin: bool, /** the share of the current it is laid for; 0: all of it */ part: f32, /** a bit for every node it keeps off, for it is on its own copper there */ bar: Vec<u64>, /** a supply pin that uses the via it came with: `vias` names it, nothing is laid or written for it */ rest: bool, /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, /** a narrow corridor of plan(), laid together with the others */ light: bool, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, /** a pad that asks for nothing but a way out to any place where a via may stand */ any: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, /** the nodes only the side ways to its further vias run over: they carry a share of the current, see beside a layer change in add_rows() */ slim: Vec<u32>, stuck: u16, /** rounds running in which its search was called off */ off: u16, cap: Option<usize>, lay: u32, stay: bool, /** the pad it starts from */ pin: Option<usize>, /** the current it has to carry where it stands in for the area of a supply, see joins() */ amps: f32,
+#[derive(Default, Clone)] struct Unit { /** a further track of a supply beside its first one, see twins(): not a connection of its own */ twin: bool, /** the thin branches of a net to its light pads, beside the unit that joins the others at full width: it has no current to carry. Its first pin is all the copper of the others */ limb: bool, /** the share of the current it is laid for; 0: all of it */ part: f32, /** a bit for every node it keeps off, for it is on its own copper there */ bar: Vec<u64>, /** a supply pin that uses the via it came with: `vias` names it, nothing is laid or written for it */ rest: bool, /** joins two pieces of a supply, see seams() */ seam: bool, room: Vec<bool>, /** pins the search leaves out, see walled() */ shut: Vec<Vec<u32>>, /** a narrow corridor of plan(), laid together with the others */ light: bool, track_only: bool, crowded: Option<usize>, via_bias: f32, net: usize, cls: usize, terms: Vec<Vec<u32>>, plane: bool, /** a pad that asks for nothing but a way out to any place where a via may stand */ any: bool, want: f32, fixed: bool, paths: Vec<Vec<u32>>, vias: Vec<u32>, cells: Vec<Vec<u32>>, vc: Vec<Vec<u32>>, hc: Vec<Vec<u32>>, sc: Vec<u32>, sealed: usize, shove: bool, alt: Option<usize>, mate: usize, pull: std::collections::HashSet<u32>, len: f32, label: String, loose: u32, rows: bool, fewest: usize, /** the nodes only the side ways to its further vias run over: they carry a share of the current, see beside a layer change in add_rows() */ slim: Vec<u32>, stuck: u16, /** rounds running in which its search was called off */ off: u16, cap: Option<usize>, lay: u32, stay: bool, /** the pad it starts from */ pin: Option<usize>, /** the current it has to carry where it stands in for the area of a supply, see joins() */ amps: f32,
     /// 1: laid as planned and not yet searched; 2: its plan leads its first search
     warm: u8,
     /// laid as planned, or led by its plan, and not searched since: no later step draws it another way; and: this search is led by a plan
@@ -522,7 +526,7 @@ impl Eng {
     fn aside(&self, p: &[u32]) -> bool { p.len() > 3 && p[0] as usize % self.n == p[p.len() - 1] as usize % self.n && p[0] != p[p.len() - 1] }
     /// Gives every layer change of the unit the vias its current needs, as far as there is room, before it is stamped.
     fn add_rows(&self, u: &mut Unit, hard: bool) {
-        let want = self.asks.get(u.net).map_or(1, |a| if u.part > 0. { (a.1 as f32 * u.part - 0.01).ceil() as usize } else { a.1 }); if want < 2 || u.plane { return }
+        let want = self.asks.get(u.net).filter(|_| !u.limb).map_or(1, |a| if u.part > 0. { (a.1 as f32 * u.part - 0.01).ceil() as usize } else { a.1 }); if want < 2 || u.plane { return }
         let mut at: Vec<u32> = u.paths.iter().filter(|p| !self.aside(p)).flat_map(|p| self.changes(p)).collect(); at.sort(); at.dedup();
         for v in at { let v = v as usize; let has = self.more_at(u, v); if has + 1 >= want { continue }
             let layers: Vec<usize> = (0..self.nl).filter(|&l| u.paths.iter().filter(|p| !self.aside(p)).flatten().any(|&m| m as usize == l * self.n + v)).collect(); if layers.len() < 2 { continue }
@@ -536,7 +540,7 @@ impl Eng {
     fn fewest(&self, u: &Unit) -> usize { u.paths.iter().filter(|p| !self.aside(p)).flat_map(|p| self.changes(p)).map(|v| 1 + self.more_at(u, v as usize)).min().unwrap_or(usize::MAX) }
     /// What a supply laid as a track lacks of its width and of its vias, each 0 to 30; 0: it carries its current.
     fn lack(&self, u: &Unit) -> usize {
-        let Some((need, vias, ..)) = self.asks.get(u.net).filter(|a| a.1 > 0) else { return 0 }; if u.plane || u.fixed || u.twin || u.paths.is_empty() { return 0 }
+        let Some((need, vias, ..)) = self.asks.get(u.net).filter(|a| a.1 > 0) else { return 0 }; if u.plane || u.fixed || u.twin || u.limb || u.paths.is_empty() { return 0 }
         let mut on: Vec<usize> = u.paths.iter().filter(|p| !self.aside(p)).flat_map(|p| p.windows(2)).filter(|w| w[0] as usize / self.n == w[1] as usize / self.n).map(|w| w[0] as usize / self.n).collect(); on.sort(); on.dedup();
         let thin = on.into_iter().map(|l| if need[l] - self.on[u.cls][l] * 2. > 0.05 { 1. - self.on[u.cls][l] * 2. / need[l] } else { 0. }).fold(0f32, f32::max);
         let few = 1. - self.fewest(u).min(*vias) as f32 / *vias as f32; (thin * 30.).ceil() as usize + (few * 30.).ceil() as usize
@@ -629,7 +633,7 @@ impl Eng {
     fn search(&self, t: &mut Thr, u: &Unit, dear: f32, close: bool) -> Option<(Vec<Vec<u32>>, Vec<u32>, f32)> {
         let hard = self.hard || t.hard; let who = if self.kept[0].is_empty() { 0 } else { t.who }; let held = !self.spot.is_empty(); let rents = !self.yard.is_empty();
         // a supply pays for every via that its current needs at a layer change
-        let many = self.asks.get(u.net).map_or(1., |a| a.1.max(1) as f32); let via = self.via*(1.+u.via_bias)*(many.sqrt()); let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let tidy = !self.lanes.is_empty() && !near2; let hs = (if u.lead { 0.15f32 } else if near2 { 0.52f32 } else if tidy { self.hug.max(0.86) } else if area { 0.5 } else { 1. }) * if hard { 1. } else { self.ahead }; let once = self.ahead > 1. && !hard; let sq = self.square(); let gx = self.nx / sq + 1; let room = &u.room[..]; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u16] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.neck_cls[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
+        let many = self.asks.get(u.net).filter(|_| !u.limb).map_or(1., |a| a.1.max(1) as f32); let via = self.via*(1.+u.via_bias)*(many.sqrt()); let id = (u.net + 1) as u32; let ids = id as u16; let near2 = !u.pull.is_empty(); let area = !self.soft.is_empty(); let tidy = !self.lanes.is_empty() && !near2; let hs = (if u.lead { 0.15f32 } else if near2 { 0.52f32 } else if tidy { self.hug.max(0.86) } else if area { 0.5 } else { 1. }) * if hard { 1. } else { self.ahead }; let once = self.ahead > 1. && !hard; let sq = self.square(); let gx = self.nx / sq + 1; let room = &u.room[..]; let st = &self.st[u.cls]; let occ = &self.occ[u.cls]; let nk: &[u16] = self.neck.get(u.cls).map_or(&[], |v| v); let slim = &self.occ[if nk.is_empty() { u.cls } else { self.neck_cls[u.cls] }]; let n = self.n; let nl = self.nl; let total = nl * n;
         let mut left: Vec<usize> = (1..u.terms.len()).collect(); let mut tree: Vec<u32> = u.terms[0].clone(); let mut paths = vec![]; let mut spot: Vec<u32> = vec![]; let mut vias: Vec<u32> = vec![]; let mut len = 0f32;
         let bb = |v: &Vec<u32>| v.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |b, &q| { let k = q as usize % n; let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)] });
         let tb: Vec<[i32; 4]> = u.terms.iter().map(bb).collect(); let gap = |a: [i32; 4], b: [i32; 4]| { let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0); let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0); dx.max(dy) * 10 + dx.min(dy) * 4 };
@@ -706,7 +710,7 @@ impl Eng {
         let nc = self.cls.len(); let (nv, vk) = (self.vcl.len(), self.vk(u.net)); u.cells = vec![vec![]; nc]; u.vc = vec![vec![]; nv]; u.hc = vec![vec![]; nv]; u.sc.clear(); let n = self.n; let (nx, ny) = (self.nx as i32, self.ny as i32);
         let mut nodes: Vec<u32> = u.paths.iter().flatten().copied().collect(); nodes.sort(); nodes.dedup();
         let fill = |t: &mut Thr, out: &mut Vec<u32>, l: usize, k: usize, d: &Vec<(i32, i32)>| { let (x, y) = ((k % self.nx) as i32, (k / self.nx) as i32); for &(a, b) in d { let (p, q) = (x + a, y + b); if p >= 0 && q >= 0 && p < nx && q < ny { let m = l * n + (q * nx + p) as usize; if t.mark[m] != t.mk { t.mark[m] = t.mk; out.push(m as u32) } } } };
-        let mut slim = vec![]; if self.asks.get(u.net).map_or(false, |a| a.1 > 1) && u.paths.iter().any(|p| self.aside(p)) {
+        let mut slim = vec![]; if !u.limb && self.asks.get(u.net).map_or(false, |a| a.1 > 1) && u.paths.iter().any(|p| self.aside(p)) {
             let full: std::collections::HashSet<u32> = u.paths.iter().filter(|p| !self.aside(p)).flatten().copied().collect(); slim = u.paths.iter().filter(|p| self.aside(p)).flatten().copied().filter(|m| !full.contains(m)).collect(); slim.sort(); slim.dedup() }
         u.slim = slim; let u = &mut *u; let laid: HashMap<u32, usize> = u.slim.iter().map(|&m| (m, self.lc(u, m as usize))).collect(); let (cls, net) = (u.cls, (u.net + 1) as u16);
         let as_laid = |q: u32| laid.get(&q).copied().unwrap_or_else(|| self.laid(cls, q as usize, net));
@@ -1519,7 +1523,7 @@ impl Eng {
         let w = Unit { terms: vec![u.terms[j].clone()], plane: true, any: true, ..u.clone() }; let (mut p, _, _) = self.search(t, &w, 1., false)?; let mut p = p.pop()?;
         let last = *p.last()? as usize; for l in 0..self.nl { if l != last / self.n { p.push((l * self.n + last % self.n) as u32) } } Some(p)
     }
-    fn signal(&self, u: &Unit) -> bool { !u.fixed && !u.stay && !u.plane && !u.track_only && u.mate == usize::MAX && self.asks.get(u.net).map_or(true, |a| a.1 < 2) }
+    fn signal(&self, u: &Unit) -> bool { !u.fixed && !u.stay && !u.plane && !u.track_only && u.mate == usize::MAX && (u.limb || self.asks.get(u.net).map_or(true, |a| a.1 < 2)) }
     /// Has it copper that joins no pins?  What lies in a pad of its own is no loose end.
     fn loose(&self, u: &Unit) -> bool { let pad: HashMap<u32, usize> = u.terms.iter().enumerate().flat_map(|(i, t)| t.iter().map(move |&m| (m, i))).collect();
         let n = |v: &[Vec<u32>]| v.iter().flat_map(|p| p.windows(2)).filter(|w| w[0] != w[1] && (pad.get(&w[0]).is_none() || pad.get(&w[0]) != pad.get(&w[1]))).map(edge).collect::<std::collections::HashSet<_>>().len(); !u.paths.is_empty() && n(&branches(&u.terms, &u.paths)) < n(&u.paths) }
@@ -1981,7 +1985,7 @@ fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
         let Some(k) = v.iter().position(|w| w[3] == key).or_else(|| v.iter().position(|w| meets(w))) else { continue }; let w = v.remove(k);
         let half: f32 = w[4].parse().unwrap_or(0.); let (mut cls, mut alt) = (u.cls, u.alt); while half + EPS < e.cls[cls].0 { let Some(a) = alt.take() else { break }; cls = a; alt = e.down(a, u.net).filter(|_| !u.plane) } if (e.cls[cls].0 - half).abs() > EPS { continue }
         let vias = nums(&w[5][1..]); let paths: Vec<Vec<u32>> = w[6..].iter().map(|s| nums(s)).collect(); let id = (u.net + 1) as u16; let free = |s: u16| s == FREE || s == id; let vk = e.vk(u.net);
-        let of = |p: &[u32]| if e.aside(p) { e.asks.get(u.net).filter(|a| a.1 > 1).map_or(cls, |a| a.3) } else { cls }; // a side way to a further via is as wide as its share
+        let of = |p: &[u32]| if e.aside(p) { e.asks.get(u.net).filter(|a| a.1 > 1 && !u.limb).map_or(cls, |a| a.3) } else { cls }; // a side way to a further via is as wide as its share
         if !(paths.iter().all(|p| p.iter().all(|&m| (m as usize) < top && (free(e.st[of(p)][m as usize]) || e.narrow(cls, m as usize, id)))) && vias.iter().all(|&k| (k as usize) < e.n && free(e.sv[vk][k as usize]))) { continue }
         if u.stay { e.count(u, false) } u.cls = cls; u.alt = alt; u.paths = paths; u.vias = vias; u.rows = u.paths.iter().any(|p| e.aside(p)); if u.rows { u.fewest = e.fewest(u) } u.sealed = (!u.plane && split(&u.terms, &u.paths) > 1) as usize; if u.stay { e.stamp(&mut t, u) } else { u.warm = 1 } got += 1 }
     // the joints between the pieces of the supplies: the repair had moved others for them, and without them it did so anew in every run
@@ -1997,7 +2001,7 @@ fn restore(q: &Input, e: &Eng, us: &mut Vec<Unit>, file: &str) -> usize {
     let (mut held, mut kept) = (std::collections::HashSet::new(), 0);
     for w in &more { let Some(i) = us.iter().position(|u| q.nets.get(u.net).map_or(false, |n| n.name == w[1]) && !u.plane && !u.fixed && !u.seam && !u.twin && u.warm == 1 && u.sealed == 0 && u.terms.len() > 1 && (!u.stay || held.contains(&u.net))) else { continue };
         let (net, half) = (us[i].net, w[4].parse::<f32>().unwrap_or(0.)); let Some(a) = e.asks.get(net).filter(|a| !a.0.is_empty()) else { continue }; let mut c = a.2; while half + EPS < e.cls[c].0 { let Some(d) = e.down(c, net) else { break }; c = d } if (e.cls[c].0 - half).abs() > EPS { continue }
-        let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && !u.fixed && u.sealed == 0 && !u.paths.is_empty()).collect(); let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum();
+        let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && !u.fixed && !u.limb && u.sealed == 0 && !u.paths.is_empty()).collect(); let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum();
         let mut v = Unit { net, cls: c, terms: heavy_ends(q, e, &us[i]), len: us[i].len, twin: true, part: e.cls[c].0 / (e.cls[c].0 + has), mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, g.len() + 1), warm: 1, plan: true, stay: true, vias: nums(&w[5][1..]), paths: w[6..].iter().map(|s| nums(s)).collect(), ..Default::default() };
         if v.paths.iter().flatten().any(|&m| m as usize >= top) || v.vias.iter().any(|&k| k as usize >= e.n) || split(&v.terms, &v.paths) > 1 || e.amiss(&v) > 0 { continue }
         v.rows = v.paths.iter().any(|p| e.aside(p)); if v.rows { v.fewest = e.fewest(&v) } held.insert(net); us[i].stay = true; us[i].plan = true; kept += 1; us.push(v) }
@@ -2093,7 +2097,10 @@ fn planned(q: &Input, e: &Eng, us: &mut Vec<Unit>, sl: &[usize], on: bool) -> (f
         }
         // a supply was laid with rows of vias, or a further track beside the first: loops on purpose. One way to each pad is taken over
         // from it, and the vias of its rows with it. It was laid as wide as there was room, which is as wide as it goes on
-        let mut beside: Vec<Vec<u32>> = vec![]; let heavy = e.asks[u.net].0.iter().any(|&w| w > 0.); if heavy && whole {
+        let mut beside: Vec<Vec<u32>> = vec![]; let heavy = !u.limb && e.asks[u.net].0.iter().any(|&w| w > 0.);
+        // the way between the other pads of the net is no part of its thin branches: one way from there to each light pad
+        if u.limb { paths = branches(&u.terms, &paths); vias = paths.iter().flat_map(|p| e.changes(p)).collect(); vias.sort(); vias.dedup(); rows_at.clear(); for (i, p) in paths.iter().enumerate() { for &m in p { rows_at.entry(m).or_default().push(i) } } }
+        if heavy && whole {
             // the class of a way: the widest one it has anywhere, or that of most of its length. The stubs of its vias are wider or narrower
             let (c0, net) = (u.cls, u.net); let mut all = vec![c0]; while let Some(d) = e.down(all[all.len() - 1], net) { all.push(d) }
             let fits = |l: usize, w: f32| all.iter().position(|&c| w + EPS >= e.on[c][l] * 2.).unwrap_or(all.len() - 1); let widest = |ways: &[(usize, f32)]| all[ways.iter().map(|&(l, w)| fits(l, w)).min().unwrap_or(0)];
@@ -2295,7 +2302,7 @@ fn carried(q: &Input, e: &Eng, sl: &[usize], g: &[&Unit], amps: f32) -> bool {
 fn twins(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], threads: usize, until: Instant) -> (usize, usize) {
     let every = |us: &[Unit], i: usize| us[i..=i].iter().chain(us.iter().filter(|u| u.twin && u.net == us[i].net)).cloned().collect::<Vec<Unit>>();
     let holds = |e: &Eng, us: &[Unit], i: usize| { let g = every(us, i); g.len() > 1 && carried(q, e, sl, &g.iter().collect::<Vec<_>>(), q.nets[us[i].net].amps) };
-    let mut poor: Vec<usize> = (0..us.len()).filter(|&i| { let u = &us[i]; u.sealed == 0 && !u.stay && !u.seam && !u.twin && u.mate == usize::MAX && u.lay == 0 && u.cap.is_none() && u.terms.len() > 1 && e.lack(u) > 0 && !holds(e, us, i) }).collect(); let all = poor.len(); if all == 0 { return (0, 0) }
+    let mut poor: Vec<usize> = (0..us.len()).filter(|&i| { let u = &us[i]; u.sealed == 0 && !u.stay && !u.seam && !u.twin && !u.limb && u.mate == usize::MAX && u.lay == 0 && u.cap.is_none() && u.terms.len() > 1 && e.lack(u) > 0 && !holds(e, us, i) }).collect(); let all = poor.len(); if all == 0 { return (0, 0) }
     // the lightest first: what it lacks fits soonest
     poor.sort_by(|&a, &b| q.nets[us[a].net].amps.total_cmp(&q.nets[us[b].net].amps).then(us[a].len.total_cmp(&us[b].len)));
     let (was, pairs, trade) = (e.pres, std::mem::replace(&mut e.pairs, false), std::mem::replace(&mut e.trade, false)); e.hurry(); e.kept = [&e.occ, &e.ov, &e.oh].map(|m| m.iter().map(|v| atoms(v.len())).collect());
@@ -2303,12 +2310,12 @@ fn twins(q: &Input, e: &mut Eng, us: &mut Vec<Unit>, sl: &[usize], threads: usiz
     for _ in 0..3 { if Instant::now() > until || poor.is_empty() { break } let first = us.len();
         // the further track of each: its class if all of them were as long as each other, and the narrower ones after it
         let mut plan: Vec<(usize, Vec<usize>)> = vec![];
-        for &i in &poor { let net = us[i].net; let amps = q.nets[net].amps; let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && u.sealed == 0).collect(); let top = e.asks[net].2; let mut all = vec![top]; let mut c = top; while let Some(d) = e.down(c, net) { all.push(d); c = d }
+        for &i in &poor { let net = us[i].net; let amps = q.nets[net].amps; let g: Vec<&Unit> = us.iter().filter(|u| u.net == net && !u.plane && !u.limb && u.sealed == 0).collect(); let top = e.asks[net].2; let mut all = vec![top]; let mut c = top; while let Some(d) = e.down(c, net) { all.push(d); c = d }
             let has: f32 = g.iter().map(|u| e.cls[u.cls].0).sum(); let first = all.iter().rposition(|&c| (0..e.nl).all(|l| (e.on[c][l] + g.iter().map(|u| e.on[u.cls][l]).sum::<f32>()) * 2. > e.asks[net].0[l] - 0.05)).unwrap_or(0);
             let part = (e.cls[all[first]].0 / (e.cls[all[first]].0 + has)).clamp(0.1, 1.); let terms = heavy_ends(q, e, &us[i]); let len = us[i].len; let ways: Vec<usize> = all[first..].iter().copied().take(6).collect();
             plan.push((us.len(), ways.clone())); us.push(Unit { net, cls: ways[0], terms, len, sealed: 1, twin: true, part, mate: usize::MAX, label: format!("{} track {}", q.nets[net].name, g.len() + 1), ..Default::default() }) }
         // where the supply's own copper lies already it would add nothing: from the middle of one track to the middle of the other it takes half of both
-        let own: Vec<Vec<(u32, f32)>> = plan.iter().map(|&(i, _)| us.iter().filter(|u| u.net == us[i].net && u.sealed == 0 && !u.plane).flat_map(|u| u.paths.iter().flatten().map(|&m| (m, e.on[u.cls][m as usize / e.n])).collect::<Vec<_>>()).collect()).collect();
+        let own: Vec<Vec<(u32, f32)>> = plan.iter().map(|&(i, _)| us.iter().filter(|u| u.net == us[i].net && u.sealed == 0 && !u.plane && !u.limb).flat_map(|u| u.paths.iter().flatten().map(|&m| (m, e.on[u.cls][m as usize / e.n])).collect::<Vec<_>>()).collect()).collect();
         for pres in [30f32, 10., 3.] { if Instant::now() > until { break } e.pres = pres; let next = AtomicUsize::new(0);
             let slots: Vec<Slot> = us.iter_mut().map(std::sync::RwLock::new).collect(); let (e, slots, plan, own, next) = (&*e, &slots, &plan, &own, &next);
             std::thread::scope(|s| for t in th.iter_mut() { s.spawn(move || while Instant::now() < until { let j = next.fetch_add(1, Relaxed); let Some((i, ways)) = plan.get(j) else { break };
@@ -2394,7 +2401,7 @@ fn main() {
     let mut ws: Vec<(f32, f32)> = vec![]; let mut on: Vec<Vec<f32>> = vec![];
     // track widths come in steps; above the last step every whole mm is one, so no width is cut off
     // A net with layers of its own or a limit of vias has its width for a reason, a resistance or a current: it keeps it to the letter
-    let very: Vec<f32> = q.nets.iter().filter(|n| n.kind != b'F' && (n.cap.is_some() || n.lay != 0)).map(|n| n.w).collect();
+    let very: Vec<f32> = q.nets.iter().filter(|n| n.kind != b'F' && (n.cap.is_some() || n.lay != 0)).map(|n| n.w).chain(q.nets.iter().filter(|n| n.side > 0.).map(|n| n.side.max(n.least))).collect();
     let snap = |w: f32| if very.iter().any(|v| (v - w).abs() < 1e-4) { w } else { snap(w) };
     let base = q.nets.iter().filter(|n| n.kind != b'F').fold((f32::MAX, 0f32), |b, n| (b.0.min(n.w), b.1.max(n.cl)));
     let step = |w: f32| -> f32 { if w <= base.0 + 1e-3 { base.0 } else { snap(w) } };
@@ -2408,6 +2415,7 @@ fn main() {
     // and never thinner than a custom rule lets the net be
     let pt: Vec<usize> = (0..nn).map(|i| if role[i] == b'F' { thin } else { class(base.0.max(q.nets[i].least), q.nets[i].cl) }).collect();
     let pw: Vec<usize> = (0..nn).map(|i| if matches!(role[i], b'0' | b'G' | b'P') { class(0.3f32.max(base.0).max(q.nets[i].least), q.nets[i].cl) } else { pt[i] }).collect();
+    let ps: Vec<usize> = (0..nn).map(|i| if q.nets[i].side > 0. && matches!(role[i], b'S' | b'O') { class(q.nets[i].side.max(q.nets[i].least), q.nets[i].cl) } else { usize::MAX }).collect();
     let wants = |i: usize| -> Vec<f32> { (0..sl.len()).map(|l| step(need_on(i, l))).collect() };
     let ncls: Vec<usize> = (0..nn).map(|i| if matches!(role[i], b'S' | b'O') { shape(wants(i), q.nets[i].cl) } else { pt[i] }).collect();
     // below every wide class the steps down to the thin one, with its clearance: a track that finds no way at its width, or stays in
@@ -2599,7 +2607,7 @@ fn main() {
     // second way out of its pad
     let mut along: HashMap<usize, Vec<usize>> = HashMap::new(); for (p, d) in q.pads.iter().enumerate() { if d.net != usize::MAX && d.grp != p && d.part == "@lock" { along.entry(d.grp).or_default().push(p) } }
     let nodes = |p: usize, c: usize| -> Vec<u32> { let mut v = nodes(p, c); if let Some(w) = along.get(&q.pads[p].grp) { for &m in w { v.extend(nodes(m, c)) } v.sort_unstable(); v.dedup() } v };
-    let mut blind = 0; let mut rests = 0;
+    let mut blind = 0; let mut rests = 0; let (mut limbs, mut stay) = (0, Vec::<&str>::new());
     // the vias a supply pin came with, by the piece of copper it is in
     let mut given: HashMap<usize, Vec<u32>> = HashMap::new(); for d in q.pads.iter().filter(|d| d.hole > 0. && d.net != usize::MAX && d.part.starts_with('@')) { let (x, y) = (((d.c[0] - e.o[0]) / e.p).round(), ((d.c[1] - e.o[1]) / e.p).round()); if x >= 0. && y >= 0. && x < nx as f32 && y < e.ny as f32 { given.entry(d.grp).or_default().push((y as usize * nx + x as usize) as u32) } }
     // a net of kind E asks for nothing but a way out: a short track from each of its pads to any place where a via may stand, so that
@@ -2612,11 +2620,24 @@ fn main() {
                 let m = (d.bb[2] - d.bb[0]).min(d.bb[3] - d.bb[1]); let slim = pt[i]; let mut c = if m >= 0.29 && e.cls[pw[i]].0 > e.cls[slim].0 { pw[i] } else { slim }; let mut v = nodes(p, c); if v.is_empty() { c = slim; v = nodes(p, c) } if v.is_empty() { blind += 1; println!("no grid point on {}.{} {}", d.part, d.num, net.name); continue } // a pin whose own via stands on its area is joined: a second one beside it only takes a place from others
                 let own: Vec<u32> = given.get(&d.grp).map_or(vec![], |g| g.iter().copied().filter(|&k| e.land.iter().any(|m| m[k as usize] == (i + 1) as u16)).collect()); let rest = !own.is_empty(); rests += rest as usize;
                 us.push(Unit { net: i, cls: c, alt: if c != slim { Some(slim) } else { None }, terms: vec![v], plane: true, len: 1., label: format!("{}.{}", d.part, d.num), loose: loose(i), rest, fixed: rest, vias: own, pin: Some(p), ..Default::default() }) } }
-        else { if net.pads.len() < 2 { continue } let mut gone = vec![]; let mut c = ncls[i]; let mut t: Vec<Vec<u32>>;
+        else { if net.pads.len() < 2 { continue }
+            // its light pads are left to thin branches where two others remain to be joined at full width: what the current needs never
+            // hangs on a branch. A piece of locked copper is as light as the pads on it
+            let free = net.cap.is_none() && net.lay == 0 && net.mate == usize::MAX && !q.matched.iter().any(|g| g.contains(&i)) && ps[i] != usize::MAX && e.cls[ps[i]].0 + EPS < e.cls[ncls[i]].0;
+            let slight = |p: usize| { let g = q.pads[p].grp; let mut on = net.pads.iter().map(|&k| &q.pads[k]).filter(|d| d.grp == g && !d.part.starts_with('@')).peekable(); on.peek().is_some() && on.all(|d| d.light) };
+            let (side, main): (Vec<usize>, Vec<usize>) = if free { net.pads.iter().partition(|&&p| slight(p)) } else { (vec![], net.pads.clone()) };
+            let pieces = main.iter().map(|&p| q.pads[p].grp).collect::<std::collections::HashSet<_>>().len(); let (main, side) = if pieces < 2 { if !side.is_empty() { stay.push(net.name.as_str()) } (net.pads.clone(), vec![]) } else { (main, side) };
+            let mut gone = vec![]; let mut c = ncls[i]; let mut t: Vec<Vec<u32>>;
             // a net with layers of its own or a limit of vias has its width for a reason: no narrower class for it
-            let ruled = net.cap.is_some() || net.lay != 0; loop { t = net.pads.iter().map(|&p| nodes(p, c)).collect(); if t.iter().all(|v| !v.is_empty()) || e.lower[c] == c || ruled { break } match e.down(c, i) { Some(b) => c = b, None => break } } for a in (0..t.len()).rev() { let g = q.pads[net.pads[a]].grp; if let Some(b) = net.pads.iter().position(|&p| q.pads[p].grp == g) { if b < a { let v = t.remove(a); t[b].extend(v); gone.push(a) } } } let own: Vec<usize> = net.pads.iter().enumerate().filter(|(a, _)| !gone.contains(a)).map(|(_, &p)| p).collect(); let bad = t.iter().filter(|v| v.is_empty()).count(); blind += bad; for (&p, v) in own.iter().zip(&t) { if v.is_empty() { println!("no grid point on {}.{} {}", q.pads[p].part, q.pads[p].num, net.name) } } t.retain(|v| !v.is_empty()); if t.len() < 2 { continue }
-            let b = net.pads.iter().fold([1e9f32, 1e9, -1e9, -1e9], |b, &p| { let c = q.pads[p].c; [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[0]), b[3].max(c[1])] }); us.push(Unit { net: i, cls: c, alt: e.down(c, i).filter(|_| !ruled), terms: t, cap: net.cap, lay: sl.iter().enumerate().filter(|(_, &g)| net.lay >> g & 1 == 1).fold(0, |m, (l, _)| m | 1 << l), len: 10. * (b[2] - b[0] + b[3] - b[1]), label: net.name.clone(), want: if net.mate != usize::MAX { net.w + net.pg.max(net.cl) } else { 0. }, ..Default::default() }) } }
-    for i in 0..us.len() { us[i].mate = usize::MAX; let m = q.nets[us[i].net].mate; if m != usize::MAX && !us[i].plane && !us[i].fixed { if let Some(j) = us.iter().position(|v| v.net == m && !v.plane && !v.fixed) { us[i].mate = j } } }
+            let ruled = net.cap.is_some() || net.lay != 0; loop { t = main.iter().map(|&p| nodes(p, c)).collect(); if t.iter().all(|v| !v.is_empty()) || e.lower[c] == c || ruled { break } match e.down(c, i) { Some(b) => c = b, None => break } } for a in (0..t.len()).rev() { let g = q.pads[main[a]].grp; if let Some(b) = main.iter().position(|&p| q.pads[p].grp == g) { if b < a { let v = t.remove(a); t[b].extend(v); gone.push(a) } } } let own: Vec<usize> = main.iter().enumerate().filter(|(a, _)| !gone.contains(a)).map(|(_, &p)| p).collect(); let bad = t.iter().filter(|v| v.is_empty()).count(); blind += bad; for (&p, v) in own.iter().zip(&t) { if v.is_empty() { println!("no grid point on {}.{} {}", q.pads[p].part, q.pads[p].num, net.name) } } t.retain(|v| !v.is_empty()); let two = t.len() > 1;
+            if !two && side.is_empty() { continue }
+            let b = net.pads.iter().fold([1e9f32, 1e9, -1e9, -1e9], |b, &p| { let c = q.pads[p].c; [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[0]), b[3].max(c[1])] }); let len = 10. * (b[2] - b[0] + b[3] - b[1]); if two { us.push(Unit { net: i, cls: c, alt: e.down(c, i).filter(|_| !ruled), terms: t, cap: net.cap, lay: sl.iter().enumerate().filter(|(_, &g)| net.lay >> g & 1 == 1).fold(0, |m, (l, _)| m | 1 << l), len, label: net.name.clone(), want: if net.mate != usize::MAX { net.w + net.pg.max(net.cl) } else { 0. }, ..Default::default() }) }
+            if !side.is_empty() { let c = ps[i]; let mut root: Vec<u32> = main.iter().flat_map(|&p| nodes(p, c)).collect(); root.sort_unstable(); root.dedup(); let mut t = vec![root]; let mut seen: Vec<usize> = vec![];
+                for &p in &side { let v = nodes(p, c); if v.is_empty() { blind += 1; println!("no grid point on {}.{} {}", q.pads[p].part, q.pads[p].num, net.name); continue }
+                    if let Some(k) = seen.iter().position(|&g| g == q.pads[p].grp) { t[k + 1].extend(v) } else { seen.push(q.pads[p].grp); t.push(v) } }
+                if t.len() > 1 && !t[0].is_empty() { limbs += t.len() - 1; us.push(Unit { net: i, cls: c, alt: e.down(c, i), terms: t, len, limb: true, mate: usize::MAX, label: format!("{}@light", net.name), ..Default::default() }) } } } }
+    if limbs > 0 || !stay.is_empty() { println!("light pads: {limbs} on thin branches{}", if stay.is_empty() { String::new() } else { format!(", not for {} nets with fewer than two others: {}", stay.len(), stay.join(" ")) }) }
+    for i in 0..us.len() { us[i].mate = usize::MAX; let m = q.nets[us[i].net].mate; if m != usize::MAX && !us[i].plane && !us[i].fixed { if let Some(j) = us.iter().position(|v| v.net == m && !v.plane && !v.fixed && !v.limb) { us[i].mate = j } } }
     println!("units {} blind pads {blind}", us.len()); if rests > 0 { println!("supply pins: {rests} stay on the via they came with") }
     // On a matched bus two short neighbours will need space to tune.
     // Alternate which of them gets first choice of the component side.
@@ -2823,7 +2844,7 @@ fn main() {
         }
     }
     // the further tracks of the earlier board count as long as they lie free and beside the supply's other copper
-    { let bad: Vec<bool> = us.iter().enumerate().map(|(i, u)| u.twin && (u.sealed > 0 || e.amiss(u) > 0 || { let own: Vec<(u32, f32)> = us.iter().enumerate().filter(|(j, v)| *j != i && v.net == u.net && !v.plane && v.sealed == 0 && (!v.twin || *j < i)).flat_map(|(_, v)| v.paths.iter().flatten().map(|&m| (m, e.on[v.cls][m as usize / n])).collect::<Vec<_>>()).collect();
+    { let bad: Vec<bool> = us.iter().enumerate().map(|(i, u)| u.twin && (u.sealed > 0 || e.amiss(u) > 0 || { let own: Vec<(u32, f32)> = us.iter().enumerate().filter(|(j, v)| *j != i && v.net == u.net && !v.plane && !v.limb && v.sealed == 0 && (!v.twin || *j < i)).flat_map(|(_, v)| v.paths.iter().flatten().map(|&m| (m, e.on[v.cls][m as usize / n])).collect::<Vec<_>>()).collect();
             let bar = off(&e, &own, u.cls, u.net, &u.terms); u.paths.iter().filter(|p| !e.aside(p)).flatten().filter(|&&m| bar[m as usize >> 6] >> (m & 63) & 1 == 1).count() as f32 * e.p > SHARED * 2. })).collect();
         for (u, _) in us.iter().zip(&bad).filter(|w| *w.1 && !w.0.paths.is_empty()) { e.count(u, false) } let mut k = bad.iter(); us.retain(|_| !*k.next().unwrap());
         let with: std::collections::HashSet<usize> = us.iter().filter(|u| u.twin).map(|u| u.net).collect(); for u in us.iter_mut().filter(|u| u.twin || held.contains(&u.net)) { u.stay = false } if !held.is_empty() { println!("supplies: {} of {} kept the further tracks of the earlier board", with.len(), held.len()) } }
@@ -2861,7 +2882,7 @@ fn main() {
     for (i, p) in return_vias(&q, &e, &mut us, ground, &sl, &pl, false) {
         println!("return {} at {:.1},{:.1}: no ground via within {:.1} mm of the layer change", q.nets[i].name, p[0], p[1], q.nets[i].ret);
     }
-    for u in us.iter().filter(|u| !u.plane && !u.fixed && !u.twin && !u.paths.is_empty() && matches!(role[u.net], b'S' | b'O')) {
+    for u in us.iter().filter(|u| !u.plane && !u.fixed && !u.twin && !u.limb && !u.paths.is_empty() && matches!(role[u.net], b'S' | b'O')) {
         let amps = q.nets[u.net].amps; let g: Vec<&Unit> = std::iter::once(u).chain(us.iter().filter(|v| v.twin && v.net == u.net && v.sealed == 0)).collect(); let beside = if g.len() > 1 { format!(" beside {} mm", g[1..].iter().map(|v| format!("{:.2}", e.cls[v.cls].0 * 2.)).collect::<Vec<_>>().join(" and ")) } else { String::new() };
         if g.len() > 1 && carried(&q, &e, &sl, &g, amps) { println!("width {} {amps:.1} A: {} tracks beside each other carry it, {:.2} mm{beside}", q.nets[u.net].name, g.len(), e.cls[u.cls].0 * 2.); continue } let (w, laid) = weakest(&e, u, &|l| need_on(u.net, l));
         // the vias the current needs, not the number the rows are laid for; a unit laid again after the last rows has one via per change
@@ -3744,7 +3765,7 @@ fn via_need(amps: f32, per_via: f32) -> usize { via_full(amps, per_via).min(12) 
 /// joined by the track on both layers. A unit laid again loses its rows and gets them anew; `fewest` is the worst layer change.
 fn via_rows(q: &Input, e: &Eng, us: &mut [Unit], role: &[u8]) {
     // a track in place of an area ends on an area: the vias there stand on it too
-    let load = |u: &Unit| if u.amps > 0. { u.amps } else if !u.plane && role[u.net] == b'S' { q.nets[u.net].amps } else { 0. };
+    let load = |u: &Unit| if u.amps > 0. { u.amps } else if !u.plane && !u.limb && role[u.net] == b'S' { q.nets[u.net].amps } else { 0. };
     let todo = |u: &Unit| !u.fixed && !u.rows && (!u.vias.is_empty() || u.seam && !u.paths.is_empty()) && via_need(load(u), q.per_via(u.net)) > 1;
     if !us.iter().any(todo) { return }
     let mut t = Thr::new(e);

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `marks BOARD --out O`: three alignment marks for the placing machine on every side with soldered chips, two more at the parts named in `[marks] local`.
+  The `pipeline` sets them before the fanout, `route-ready` names a side without them (ALIGNMENT_MARKS_MISSING).
+- `[flow.autoroute.thin_branches]`: on the nets named there small parts (filter capacitors, resistors) hang on thin branches; the wide track joins only
+  the pads that carry the load. One width for the whole net led the wide track past every small part and took the room of other nets.
 - `stretch --copper`, `--routed R --routed-out R2`, `--step`: a board grows with its tracks, so a nearly finished route goes on with more room instead of starting again; `[stretch] hold_x`, `hold_y`.
 - `stretch --copper` puts locked copper right that came too close to other copper: single supply vias are left to the router, other vias slide to a free place, a pair comes off whole and is named for `pairs`.
 - `route`: a pin that came with locked copper of its own (a stub with a via, say) goes on from any of it, on every layer that copper is on. Only the pad

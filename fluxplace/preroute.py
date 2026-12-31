@@ -20,6 +20,7 @@ exactly like review findings (same matcher).
   COPPER_AT_EDGE       FAIL  a track or via already laid is nearer to the board edge than the project's rule
   PAD_AT_EDGE          WARN  a pad is nearer to the board edge than the project's rule (a pad on the edge itself belongs to an edge connector)
   VIA_PLACE_MISSING    WARN  pins of a placement without copper that no via fits beside: no router brings them to an inner layer (`via-room`)
+  ALIGNMENT_MARKS_MISSING WARN a side with soldered chips has no three marks for the placing machine, or they stand on one line (`marks`)
   COPPER_IN_MASK_WINDOW FAIL a track or via already laid lies in a solder-mask window of another net (both follow the project's severities)
   RATSNEST_CROSSINGS   WARN  crossings between MST edges of different signal nets
   PLACE_ESCAPE_UNRESERVED FAIL  a power pin / a passive crowded by a controlled pair cannot own a via site + lane (escres.py)
@@ -58,7 +59,7 @@ CODES = ["NET_OVER_BUDGET", "NET_OVER_TARGET", "SUPPORT_PART_FAR", "STAGE_PART_F
          "KEEPOUT_TRAPPED", "CONGESTION", "RATSNEST_CROSSINGS", "ANCHOR_SPACING",
          "CONNECTOR_BLOCKED", "SUPPORT_MAP", "SUPPLY_NO_CAP", "BULK_NO_OWNER", "SUPPLY_NO_SOURCE", "SUPPLY_SOURCE_SMALL", "HEIGHT_REGION", "STALE_COPPER", "SIDE_POLICY",
          "PLACEMENT_ILLEGAL", "PLACE_ESCAPE_UNRESERVED", "COLLISION", "COPPER_AT_EDGE", "PAD_AT_EDGE", "VIA_PLACE_MISSING", "COPPER_IN_MASK_WINDOW",
-         "AREA_NOT_LAID", "PAIR_ORDER_CROSSED"]
+         "AREA_NOT_LAID", "PAIR_ORDER_CROSSED", "ALIGNMENT_MARKS_MISSING"]
 
 
 def _f(level, code, msg, refs=(), value=None, limit=None, cls=None):
@@ -710,6 +711,13 @@ def laid_copper(B):
     return out
 
 
+def alignment_marks(B):
+    """Asked before the route: afterwards there is often no bare round place left for them."""
+    from . import marks as MK
+    return [_f(WARN, "ALIGNMENT_MARKS_MISSING", f"{s}: {why}: the machine that places the parts finds the board by three round marks; run `marks` "
+               "before the route", value=n, limit=MK.NEED) for s, n, why in MK.missing(B)]
+
+
 def via_places(B, cons):
     """Counted before the first track: afterwards the same pins look like jams of the router, and hours go into them."""
     if B["vias"] or B["segs"] or len(B.get("copper") or ()) < 3:
@@ -823,6 +831,7 @@ def run(B, cons=None, spec=None, waivers=(), anchors=True, plan=False, escape=Tr
     if collide:
         f += LGL.collisions(B, cons)
         f += via_places(B, cons)
+        f += alignment_marks(B)
     plan_v = None
     if plan:
         from . import planroute as PL

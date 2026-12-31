@@ -23,6 +23,10 @@ Every number comes from the board file and the constraints:
                                               signal that only passes there is laid anew
   [flow.autoroute] trade_open_nets = true        the repair may join a net and leave another open instead, one that was tried in vain less often
   [flow.autoroute] open_ends_out = true          the repair also gives a pin that other tracks shut in a way out to a via, as a step of its own
+  [flow.autoroute.thin_branches] nets / parts / width_mm / pad_mm      the pads of up to `pad_mm` (1.3) of these `parts` (C*, R*, RN*) on these `nets`
+                                              carry next to no current: only a branch of `width_mm` (0.25) leads to them. The other pads of
+                                              the net are joined at its full width, without any thin piece between them. `nets` has no
+                                              default: a capacitor that a supply or a switch draws its pulses from needs its wide track
   [flow.autoroute] start = "earlier.kicad_pcb"   begin with the tracks and vias of an earlier result of the same board, as planned ways
   [flow.autoroute] start_layers = {"In4.Cu" = "In3.Cu"}   layers of that earlier board that have another name here, as after more layers were added; others keep theirs
   [flow.autoroute] check_unfinished = true       fill the areas of a large board and run KiCad's check of it also while many connections are open
@@ -154,6 +158,30 @@ def binary(cache=None):
                 raise RuntimeError("autoroute.rs does not compile: " + r.stderr[-2000:])
             os.replace(tmp, exe)
     return exe
+
+
+def _thin_nets(cons):
+    v = (((cons.get("flow") or {}).get("autoroute") or {}).get("thin_branches") or {}).get("nets") or []
+    return [v] if isinstance(v, str) else v
+
+
+def _branches(cons, pads, word, least):
+    """`[flow.autoroute.thin_branches]` as LIGHT rows: the pads of a net that only take a thin branch, and its width."""
+    q = ((cons.get("flow") or {}).get("autoroute") or {}).get("thin_branches")
+    if not q:
+        return []
+    odd = sorted(set(q) - {"nets", "parts", "width_mm", "pad_mm"})
+    nets, parts = _thin_nets(cons), q.get("parts") or ["C*", "R*", "RN*"]
+    parts = [parts] if isinstance(parts, str) else parts
+    if odd or not nets:
+        raise ValueError("[flow.autoroute.thin_branches] " + (f"does not know {', '.join(odd)}" if odd else "needs nets = [...]: no net has thin branches unasked"))
+    width, most, of = max(float(q.get("width_mm", 0.25)), least), float(q.get("pad_mm", 1.3)), {}
+    for f, p in pads:
+        n, ref = p.GetNetname(), f.GetReference()
+        if (n in word and p.GetAttribute() == 1 and max(p.GetSize().x, p.GetSize().y) / 1e6 <= most + 1e-6           # 1: a pad on one side only
+                and any(fnmatch.fnmatchcase(n, k) for k in nets) and any(fnmatch.fnmatchcase(ref, k) for k in parts)):
+            of.setdefault(n, set()).add(f"{ref.replace(' ', '_') or '?'}.{(p.GetNumber() or '_').replace(' ', '_')}")
+    return [f"LIGHT {word[n]} {width:.4f} " + " ".join(sorted(v)) for n, v in sorted(of.items())]
 
 
 def _ends(cons, word, rails):
@@ -498,6 +526,7 @@ def export(board, txt, cons, traces=None):
         if skew:
             lines.append(f"MATCH tol={skew:.3f} via={mm(ds.GetBoardThickness()):.4f} {zs}{word[n]} {word[pairs[n]]}")
     lines += _ends(cons, word, rails)
+    lines += _branches(cons, pads, word, mm(ds.m_TrackMinWidth))
     lines += [f"MORE {word[n]} {la}" for n, q in sorted((cons.get("power") or {}).items()) if n in word and isinstance(q, dict)
               for la in ([q["area_layers"]] if isinstance(q.get("area_layers"), str) else q.get("area_layers") or [])]
     big_min, first = 2 * vd, len(lines)
@@ -1468,11 +1497,12 @@ def widths(b):
 THIN = 0.8                    # a net may lose this much of its mean width at new necks and narrow places, no more
 
 
-def no_better(old, new, was, d0=None, d1=None):
+def no_better(old, new, was, d0=None, d1=None, branched=()):
     """Why the routing of `new` is not taken for that of `old` -> text, "" when it is better: no more open connections, no error that was
     not there, no net on thinner tracks, and fewer open or less effort (`effort`; was: `measure` of `old`).  Less than a quarter of the
     connections still open is better in any case.
-    d0, d1: KiCad's checks of the two where they were made already."""
+    d0, d1: KiCad's checks of the two where they were made already.
+    branched: name patterns of the nets that have thin branches now: their mean says nothing, the engine measures their wide way."""
     from . import drcguard as DG
     d0, d1 = d0 or DG.drc_json(old), d1 or DG.drc_json(new)
     n0, n1 = (len(d.get("unconnected_items") or []) for d in (d0, d1))
@@ -1486,7 +1516,8 @@ def no_better(old, new, was, d0=None, d1=None):
         return "it would bring errors that are not there now: " + ", ".join(sorted({k[0] for k in worse}))
     import pcbnew
     w0, w1 = (widths(pcbnew.LoadBoard(x)) for x in (old, new))
-    thin = sorted((w1[n]["mean"] / v["mean"], n) for n, v in w0.items() if n in w1 and w1[n]["mean"] < THIN * v["mean"])
+    thin = sorted((w1[n]["mean"] / v["mean"], n) for n, v in w0.items() if n in w1 and w1[n]["mean"] < THIN * v["mean"]
+                  and not any(fnmatch.fnmatchcase(n, k) for k in branched))
     if thin:
         return f"tracks would get thinner on {len(thin)} nets: " + ", ".join(f"{n} {w0[n]['mean']:.2f} to {w1[n]['mean']:.2f} mm" for _, n in thin[:4])
     a, b = effort(was), effort(drawn_on(new))
@@ -1598,7 +1629,7 @@ def command(board, out, cons):
     if was["mm"]:                                                      # routed already: the new routing has to be the better one
         rec["was"] = dict(was, unconnected=len(d_in.get("unconnected_items") or []))
         if os.path.exists(out):
-            rec["now"], why = drawn_on(out), no_better(board, out, was, d_in, d)
+            rec["now"], why = drawn_on(out), no_better(board, out, was, d_in, d, _thin_nets(cons))
         else:
             why = "the engine wrote no board"
         rec["taken"] = "old" if why else "new"
