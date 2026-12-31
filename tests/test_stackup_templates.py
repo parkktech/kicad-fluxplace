@@ -43,6 +43,17 @@ class TestCatalog(unittest.TestCase):
                 for ref in p.get("reference_layers", []):
                     self.assertIn(ref, copper[1:-1])
 
+    def test_ten_layers_as_the_maker_builds_them(self):
+        p = ST.PROFILES["jlcpcb-10l-1.6-2116"]
+        copper = [l for l in p["layers"] if l["type"] == "copper"]
+        self.assertEqual(len(copper), 10)
+        cores = [l["thickness"] for l in p["layers"] if l["type"] == "core"]
+        self.assertEqual(cores, [0.1] * 4)
+        th = [l["thickness"] for l in p["layers"]]
+        self.assertEqual(th, th[::-1])                                       # a build that is not even bends
+        d = IM.template_report("jlcpcb-10l-1.6-2116")["diff100"]
+        self.assertTrue(0.1 <= d["width_mm"] <= 0.2, d)                      # a pair of 100 ohm can be made on the outer layers
+
     def test_generic_templates_declare_generic_source(self):
         for n in ST.profile_names():
             if ST.PROFILES[n]["kind"] == "generic":

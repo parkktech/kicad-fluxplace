@@ -442,6 +442,49 @@ def test_fab_extent_none_with_no_fab_or_courtyard_graphics():
 
 
 # ----------------------------------------------------- buried_mass_gap
+def test_a_body_turned_round_on_two_equal_rows_of_pins_is_reported():
+    # two rows fit their holes either way round; only the outline tells which way the body faces
+    pads = [(3.0 * i, y) for i in range(6) for y in (0.0, 3.0)]
+    fab = (-3.6, -9.0, 18.6, 1.0)
+    right = [(x, y) for x in (-3.5, 18.5) for y in (-9.0, 3.3)]
+    turned = [(15.0 - x, 3.0 - y) for x, y in right]
+    assert MV.turned_body_gap(right, fab, pads) is None
+    assert "turned round" in MV.turned_body_gap(turned, fab, pads)
+    big = [(x, y) for x in (-12.0, 27.0) for y in (-9.0, 12.0)]          # as much too big either way: another fault, not this one
+    assert MV.turned_body_gap(big, fab, pads) is None
+    assert MV.turned_body_gap(turned, None, pads) is None
+
+
+def test_verify_footprint_reports_a_body_turned_round_with_its_pins_in_the_holes(tmp_path):
+    rows = [(3.0 * i, y) for i in range(6) for y in (0.0, 3.0)]
+    board = pcbnew.BOARD()
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference("J1")
+    for i, (x, y) in enumerate(rows):
+        p = pcbnew.PAD(fp)
+        p.SetNumber(str(i + 1))
+        p.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+        p.SetSize(pcbnew.VECTOR2I(int(1.5e6), int(1.5e6)))
+        p.SetDrillSize(pcbnew.VECTOR2I(int(1.0e6), int(1.0e6)))
+        p.SetPosition(pcbnew.VECTOR2I(int(x * 1e6), int(y * 1e6)))
+        fp.Add(p)
+    g = pcbnew.PCB_SHAPE(fp, pcbnew.SHAPE_T_RECT)
+    g.SetLayer(pcbnew.F_Fab)
+    g.SetStart(pcbnew.VECTOR2I(int(-3.6e6), int(-9.0e6)))
+    g.SetEnd(pcbnew.VECTOR2I(int(18.6e6), int(3.0e6)))
+    fp.Add(g)
+    board.Add(fp)
+    body = [(x, y, z) for x in (-3.5, 18.5) for y in (-9.0, 3.0) for z in (0.5, 8.0)]
+    for name, there, want in (("right", lambda x, y: (x, y), False), ("turned", lambda x, y: (15.0 - x, 3.0 - y), True)):
+        step = tmp_path / f"{name}.step"
+        step.write_bytes(_pts_step([(x, -y, -1.0) for x, y in rows] + [(*(lambda q: (q[0], -q[1]))(there(x, y)), z) for x, y, z in body]))
+        fp.Models().clear()
+        _attach_model(fp, step, offset_z=0.0)
+        found = [m for _l, m in MV.verify_footprint(fp, resolve=lambda p: p, tol=0.6)]
+        assert not [m for m in found if "not in their holes" in m]
+        assert bool([m for m in found if "turned round" in m]) is want, (name, found)
+
+
 def test_buried_mass_gap_flags_majority_buried():
     # T1/T2 (SM-LP-5001 stand-in, 172264a/4719085): 92% of points sit more
     # than 0.5mm below the mount plane after offset, with a thin cap above.

@@ -832,6 +832,149 @@
     "pcbway-6l-1.6-2116"
    ],
    "retrieved": "2026-11-15"
+  },
+  "jlcpcb-10l-1.6-2116": {
+   "description": "JLCPCB JLC101611-2116 10-layer 1.6 mm impedance stackup as published (1 oz outer, 1 oz inner) - Sig/GND/Sig/Sig/PWR/GND/Sig/Sig/GND/Sig",
+   "vendor": "JLCPCB",
+   "reference_layers": [
+    "In1.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In8.Cu"
+   ],
+   "layers": [
+    {
+     "type": "copper",
+     "name": "F.Cu",
+     "thickness": 0.035,
+     "weight_oz": 1
+    },
+    {
+     "type": "prepreg",
+     "material": "2116",
+     "thickness": 0.112,
+     "epsilon_r": 4.29,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In1.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "core",
+     "material": "FR4",
+     "thickness": 0.1,
+     "epsilon_r": 4.11,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In2.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "prepreg",
+     "material": "2116",
+     "thickness": 0.224,
+     "epsilon_r": 4.29,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In3.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "core",
+     "material": "FR4",
+     "thickness": 0.1,
+     "epsilon_r": 4.11,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In4.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "prepreg",
+     "material": "2116",
+     "thickness": 0.224,
+     "epsilon_r": 4.29,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In5.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "core",
+     "material": "FR4",
+     "thickness": 0.1,
+     "epsilon_r": 4.11,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In6.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "prepreg",
+     "material": "2116",
+     "thickness": 0.224,
+     "epsilon_r": 4.29,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In7.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "core",
+     "material": "FR4",
+     "thickness": 0.1,
+     "epsilon_r": 4.11,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "In8.Cu",
+     "thickness": 0.03,
+     "weight_oz": 1
+    },
+    {
+     "type": "prepreg",
+     "material": "2116",
+     "thickness": 0.112,
+     "epsilon_r": 4.29,
+     "loss_tangent": 0.02
+    },
+    {
+     "type": "copper",
+     "name": "B.Cu",
+     "thickness": 0.035,
+     "weight_oz": 1
+    }
+   ],
+   "kind": "fab",
+   "source": "https://jlcpcb.com/pcb-impedance-calculator (10 layers, 1.6 mm, 1 oz inner and outer, build JLC101611-2116: 2116 0.112 / core 0.1 / two sheets 2116 0.224 between the cores; copper 0.035 outer, 0.030 inner); Er 2116 RC57% 4.29 and core 0.10 mm 4.11 from the maker's S1000-2M table; loss tangent and the use of the inner layers are not from the maker; retrieved 2026-12-30",
+   "finished_thickness_mm": 1.6,
+   "matches": {
+    "vendor": "jlcpcb",
+    "standard_stack": "JLC101611-2116"
+   },
+   "retrieved": "2026-12-30"
   }
  }
 }

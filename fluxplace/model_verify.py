@@ -134,9 +134,9 @@ def _smd_pads(fp):
     return out
 
 
-def _fab_extent(fp):
-    """Footprint-local (mm) (width, height) of the footprint's own F.Fab/
-    B.Fab drawing, or its F.CrtYd/B.CrtYd courtyard when it carries no Fab
+def _fab_box(fp):
+    """Footprint-local (mm) box of the footprint's own F.Fab/
+    B.Fab drawing as (x0, y0, x1, y1), or its F.CrtYd/B.CrtYd courtyard when it carries no Fab
     graphics. Ground truth for `posture_gap`: the package outline as drawn,
     independent of whatever a 3D model's own raw geometry happens to be.
     Uses each graphic item's own board-frame bounding box, corner-mapped
@@ -157,8 +157,14 @@ def _fab_extent(fp):
                 lx, ly = _board_to_fp(fp, (cx - orig.x) / 1e6, (cy - orig.y) / 1e6)
                 xs.append(lx); ys.append(ly)
         if len(xs) >= 2:
-            return max(xs) - min(xs), max(ys) - min(ys)
+            return min(xs), min(ys), max(xs), max(ys)
     return None
+
+
+def _fab_extent(fp):
+    """(width, height) of `_fab_box`, or None."""
+    b = _fab_box(fp)
+    return (b[2] - b[0], b[3] - b[1]) if b else None
 
 
 def _fit(tips, holes):
@@ -323,6 +329,26 @@ def posture_gap(rotated_pts, fab_extent, shortfall_frac=0.5, recovery_frac=0.75)
         return (f"body on its side — Y extent collapsed to {w:.2f}mm of a "
                 f"{fw:.2f}mm fab outline while Z runs {d:.2f}mm; rotate "
                 f"90° about Y to lay it flat")
+    return None
+
+
+def turned_body_gap(body_xy, fab_box, pads_xy, over=1.5, better=0.5):
+    """WARN text (or None) when the body reaches out of the drawn outline and turning it by 180 degrees about the middle of its pads puts it back in.
+    Two equal rows of pins fit their holes either way round, so the pin fit cannot tell a connector that faces inwards from one that faces the edge;
+    the outline can. A body that is only bigger than its outline is no better off when turned and says nothing."""
+    if not body_xy or not fab_box or len(pads_xy) < 2:
+        return None
+    xs, ys = [p[0] for p in body_xy], [p[1] for p in body_xy]
+    box = (min(xs), min(ys), max(xs), max(ys))
+    px, py = [p[0] for p in pads_xy], [p[1] for p in pads_xy]
+    cx, cy = min(px) + max(px), min(py) + max(py)
+
+    def reach(b):
+        return max(fab_box[0] - b[0], fab_box[1] - b[1], b[2] - fab_box[2], b[3] - fab_box[3])
+    now, turned = reach(box), reach((cx - box[2], cy - box[3], cx - box[0], cy - box[1]))
+    if now > over and turned < better * now:
+        return (f"body turned round: it reaches {now:.2f}mm out of its drawn outline, and only {max(turned, 0.0):.2f}mm when turned "
+                f"by 180 degrees about its pads")
     return None
 
 
@@ -587,6 +613,9 @@ def verify_footprint(fp, resolve, tol=0.6, project_libs=()):
         if abs(m.m_Rotation.x) > 0.1 or abs(m.m_Rotation.y) > 0.1:
             continue          # 3-axis model rotation — outside the XY pin-fit math
         loc = _model_to_fp(pts, off, m.m_Rotation.z, sc)
+        turned = turned_body_gap([(x, y) for x, y, z in loc if z > 0.25], _fab_box(fp), all_pads)
+        if turned is not None:
+            findings.append(("WARN", f"model {os.path.basename(path)}: {turned}"))
         sub = [(x, y) for x, y, z in loc if z < -0.25]
         tips = _clusters(sub)
         # a model is a CONNECTOR model (strict pins-in-holes contract) only if

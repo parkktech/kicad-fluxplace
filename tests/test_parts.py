@@ -70,6 +70,25 @@ def test_distributor_package_and_pincount():
     assert ("PART_PACKAGE_MISMATCH", "U2") not in c and ("PART_PINCOUNT_MISMATCH", "U2") not in c
 
 
+def test_lfpak56_number_is_the_body_not_the_pin_count():
+    s = spec(comp("Q1", "x", "LFPAK56", mpn="AAA1234"), comp("Q2", "x", "LFPAK56", mpn="BBB1234"), comp("Q3", "x", "SOIC-8_3.9x4.9mm_P1.27mm", mpn="AAA1234"))
+    parts = {r: {"pads_total": n, "pads": n, "footprint": f} for r, n, f in (("Q1", 5, "LFPAK56"), ("Q2", 5, "LFPAK56"), ("Q3", 8, "SOIC-8_3.9x4.9mm_P1.27mm"))}
+    data = {"AAA1234": {"matched": "AAA1234", "package": "LFPAK56, Power-SO8"}, "BBB1234": {"matched": "BBB1234", "package": "LFPAK56D"}}
+    c = codes(P.run(s, {}, facts={"parts": parts}, data=data, stock={}), "FAIL")
+    assert not [x for x in c if x[1] == "Q1" and x[0] in ("PART_PINCOUNT_MISMATCH", "PART_PACKAGE_MISMATCH")]
+    assert ("PART_PACKAGE_MISMATCH", "Q2") in c and ("PART_PACKAGE_MISMATCH", "Q3") in c      # the dual, and a SOIC-8 land, are other lands
+
+
+def test_pads_that_only_hold_the_body_are_no_pins():
+    grid = {f"{r}{i}": "" for r in "ab" for i in range(1, 11)}
+    s = spec(*(comp(r, "x", "Conn_2x10_SMD", mpn=m) for r, m in (("J1", "AAA1234"), ("J2", "BBB1234"), ("J3", "AAA1234"))))
+    short = {k: v for k, v in grid.items() if k != "b10"}
+    parts = {"J1": {"pads": {**grid, "MP": "GND"}}, "J2": {"pads": {**grid, "SH1": "GND"}}, "J3": {"pads": {**short, "MP": "GND"}}}
+    data = {"AAA1234": {"matched": "AAA1234", "pins": 20}, "BBB1234": {"matched": "BBB1234", "pins": 21}}        # J2: the shield counted
+    c = [x[1] for x in codes(P.run(s, {}, facts={"parts": parts}, data=data, stock={}), "FAIL") if x[0] == "PART_PINCOUNT_MISMATCH"]
+    assert c == ["J3"]                                   # 19 contacts and a mounting pad are not 20 contacts
+
+
 def test_powerpak_number_is_the_body_not_the_pin_count():
     s = spec(comp("Q1", "x", "Vishay_PowerPAK-SO-8L_Single", mpn="AAA1234"), comp("Q2", "x", "Vishay_PowerPAK_1212-8_Single", mpn="BBB1234"),
              comp("Q3", "x", "Vishay_PowerPAK_SC70-6L_Single", mpn="CCC1234"), comp("Q4", "x", "SOIC-8_3.9x4.9mm_P1.27mm", mpn="DDD1234"),

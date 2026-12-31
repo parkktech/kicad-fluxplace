@@ -243,13 +243,16 @@ def parse_source(src):
 
 
 # ------------------------------------------------------------------ the check
+_HOLD = re.compile(r"(?:MP|SH|SHIELD)\d*", re.I)      # KiCad's names of the pads that hold the body or its shield: no contact of the part
+
+
 def pin_count(c, facts, spec_pins):
-    """(count, source): the board pad count, else the pads the spec uses/maps, else the footprint name."""
+    """(count, source): the board pad count (without the pads that only hold the body), else the pads the spec uses/maps, else the footprint name."""
     parts = (facts or {}).get("parts") or {}
     p = parts.get(c.get("ref"))
     if p:
         n = p.get("pads_total") or p.get("pads")
-        n = len(n) if isinstance(n, (dict, list)) else n
+        n = len([x for x in n if not _HOLD.fullmatch(str(x))]) if isinstance(n, (dict, list)) else n
         if n:
             return int(n), "board"
     n = max(len(spec_pins.get(c.get("ref"), ())), len({str(v) for v in (c.get("pinmap") or {}).values()}))
@@ -409,9 +412,11 @@ def run(spec, cons=None, facts=None, mpn_map=None, ds_dir=None, data=None, stock
                 n, src = want
                 ep = re.search(r"(?<![A-Za-z])EP(?![a-z])|PAD|THERMAL|EXPOSED|QFN|DFN|SON|LGA|MLP|MLF|LFCSP|PowerPAK|HSOP|HTSSOP|HVSSOP", fp, re.I)
                 pads = ((facts or {}).get("parts") or {}).get(ref, {}).get("pads")
-                names = len(pads) if isinstance(pads, (dict, list)) and pads else None   # a pin drawn as several copper pieces is one pad NAME
+                # a pin drawn as several copper pieces is one pad NAME; a distributor counts a shield as a contact or it does not, a mounting pad never
+                own = [str(x) for x in pads if not re.fullmatch(r"MP\d*", str(x), re.I)] if isinstance(pads, (dict, list)) else []
+                names = {len(own), len([x for x in own if not _HOLD.fullmatch(x)])} - {0}
                 ok_counts = (n, n + 1) if ep else (n,)
-                if npins not in ok_counts and names not in ok_counts:   # an exposed pad is one extra pad on the IC families that have one
+                if npins not in ok_counts and not names & set(ok_counts):   # an exposed pad is one extra pad on the IC families that have one
                     out.append(_f(FAIL, "PART_PINCOUNT_MISMATCH",
                                   f"{ref} {mpn}: {src} says {n} but the footprint {fp} has {npins} pads ({nsrc})", refs=[ref]))
             elif npins and not want and lookup_on:

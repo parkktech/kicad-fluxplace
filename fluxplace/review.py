@@ -793,6 +793,9 @@ _PKG_RULES = [
 # and the land is not the SOIC / SC-70 one
 _POWERPAK = re.compile(r"\bPOWERPAK\W*(SO|1212|SC-?7\d)-?\d+\w*")
 
+# LFPAK56 = SOT-669 = Power-SO8: the 8 names the outline it replaces; a single FET has 4 leads and a tab. The dual LFPAK56D is another land.
+_LFPAK = re.compile(r"\bLFPAK-?56(D?)\w*|\b(?:SOT-?669|POWER[ -]SO-?8)\b")
+
 
 def package_key(text):
     """Every (family, pins) reading of a package string. Distributors list
@@ -804,7 +807,8 @@ def package_key(text):
     u = text.upper().replace("_", " ").replace("−", "-")
     u = u.replace("(", " ").replace(")", " ").replace(",", " ")
     keys = {("POWERPAK-" + m.group(1).replace("-", ""), None) for m in _POWERPAK.finditer(u)}
-    u = _POWERPAK.sub(" ", u)
+    keys |= {("LFPAK56" + (m.group(1) or ""), None) for m in _LFPAK.finditer(u)}
+    u = _LFPAK.sub(" ", _POWERPAK.sub(" ", u))
     m = re.search(r"\b(" + "|".join(_CHIP) + r")\b", u)
     if m and not re.search(r"\b(SOT|SOIC|QFN|DFN|SOD|TO-?\d)", u):
         keys.add(("CHIP", m.group(1)))
