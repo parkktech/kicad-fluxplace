@@ -2076,7 +2076,7 @@ FUNCS = {"pour-tie": st_pour_tie, "pairs": st_pairs, "lookahead": st_lookahead, 
 
 
 # ------------------------------------------------------------------ connectivity invariant + ledger
-STAGE_EXPECT = {}          # stage -> declared connectivity changes (audit.connectivity_diff); no pipeline stage re-nets
+STAGE_EXPECT = {"fanout": ("marks",)}   # stage -> declared connectivity changes (audit.connectivity_diff); no pipeline stage re-nets
 
 
 class _Ledger:

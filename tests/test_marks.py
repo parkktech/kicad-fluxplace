@@ -96,3 +96,14 @@ def test_route_ready_names_a_board_without_marks_and_the_flow_sets_them(tmp_path
 def test_a_wrong_setting_is_refused(tmp_path):
     with pytest.raises(SystemExit, match="does not know size"):
         go(tmp_path, chip("R1", 50, 40), {"marks": {"size": 1}})
+
+
+def test_the_command_line_writes_the_board(tmp_path):
+    """The guard of the command line refused the board for the marks that were added to it."""
+    import cli
+    out = str(tmp_path / "marked.kicad_pcb")
+    try:
+        cli.main(["marks", board(tmp_path, chip("R1", 50, 40)), "--out", out])
+    except SystemExit as e:
+        assert not e.code
+    assert os.path.exists(out) and not os.path.exists(str(tmp_path / "marked.rejected.kicad_pcb"))

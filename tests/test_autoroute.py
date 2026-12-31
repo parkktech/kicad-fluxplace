@@ -1088,6 +1088,21 @@ def test_large_pads_side_by_side_keep_their_copper_under_a_heavier_supply(tmp_pa
     assert r["conflicts"] + r["sealed"] + r["rule_errors"] + r["blind"] + r["open"] == 0
 
 
+@needs_rust
+@pytest.mark.parametrize("grid, drill", ((0.13333, 0.4), (0.1, 0.4), (0.13333, 0.5), (0.15, 0.5)))
+def test_the_vias_in_a_large_pad_keep_the_hole_spacing_on_every_grid(tmp_path, grid, drill):
+    """The steps between two vias of a group were rounded to the nearest: 0.7 mm became 5 steps of 0.13333 = 0.667 mm, too close for
+    two drills of 0.4 mm that must stand 0.28 mm apart. A drill of 0.5 mm needs more than the fixed 0.7 mm on any grid."""
+    text = heavy((40, 20), {"VP": 9}, [("Q1", 6, 10, 6, 6, "VP"), ("Q2", 34, 10, 6, 6, "VP")])
+    rule = text.splitlines()[0].split()
+    rule[1], rule[5] = f"{grid}", "0.28"
+    rows = [ln + f" 0 {2 * drill:g} {drill:g}" if ln.startswith("NET VP ") else ln for ln in text.splitlines()[1:]]
+    said = told(tmp_path, "\n".join([" ".join(rule)] + rows) + "\n")
+    at = [tuple(map(float, w[2:4])) for w in map(str.split, open(tmp_path / "g.sol")) if w[:2] == ["VIA", "VP"]]
+    assert len(at) >= 8 and " rule_errors 0 " in said[-1], said[-1]
+    assert min(math.dist(a, b) for i, a in enumerate(at) for b in at[:i]) >= drill + 0.28 - 0.0005
+
+
 def test_the_plating_goes_to_the_engine(tmp_path):
     """The plating is the tenth word of RULE; the board's least number of spokes follows it as the eleventh and last."""
     board = crossing(tmp_path)

@@ -46,6 +46,18 @@ def test_footprint_identity_moves_and_declared_changes(tmp_path):
     assert line.startswith("x: FAIL connectivity") and rec["checks"]["open"][0] is not None
 
 
+def test_marks_may_add_parts_without_a_net_and_nothing_else(tmp_path):
+    """`marks` was refused by the guard for the very marks it had set."""
+    a = AU.snapshot(G.board(tmp_path, _body(), name="a.kicad_pcb"))
+    mark, part = G.fp("FID1", 5, 5, [G.pad("", 0, 0, "")]), G.two("R9", 50, 20, "SIG", "GND")
+    b = AU.snapshot(G.board(tmp_path, _body(extra=mark), name="b.kicad_pcb"))
+    assert AU.connectivity_diff(a, b, AU.EXPECT["marks"])["ok"] and AU.connectivity_diff(a, b, PL.STAGE_EXPECT["fanout"])["ok"]
+    assert not AU.connectivity_diff(a, b)["ok"]
+    c = AU.snapshot(G.board(tmp_path, _body(extra=mark + part), name="c.kicad_pcb"))
+    assert [v.split(" (")[0] for v in AU.connectivity_diff(a, c, AU.EXPECT["marks"])["violations"]] == ["footprint added: R9"]
+    assert not AU.connectivity_diff(b, a, AU.EXPECT["marks"])["ok"]
+
+
 R1_SIG = '(pad "1" smd rect (at -0.5 0 0.0) (size 0.5 0.5) (layers "F.Cu") (net "SIG"))'
 
 

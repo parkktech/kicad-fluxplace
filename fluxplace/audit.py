@@ -403,7 +403,7 @@ def stackup(board_path):
 # and after, and FAILS on any change it did not declare (sync-nets declares net changes,
 # replace-footprint declares footprint changes).
 
-EXPECT = {"sync-nets": ("nets",), "replace-footprint": ("footprints", "nets")}   # declared, legitimate changes
+EXPECT = {"sync-nets": ("nets",), "replace-footprint": ("footprints", "nets"), "marks": ("marks",)}   # declared, legitimate changes
 
 
 def snapshot(board_path, checks=True, project=None):
@@ -439,7 +439,7 @@ def snapshot(board_path, checks=True, project=None):
 def connectivity_diff(before, after, expect=()):
     """-> {ok, violations [text], expected [text], moved {ref: [dx, dy, dangle]}, nets_touched [..]}.
     `expect` = the changes this step declared: "nets" (pad net assignments), "footprints" (added / removed /
-    changed value or footprint, with their pads)."""
+    changed value or footprint, with their pads), "marks" (added footprints without any net, as alignment marks are)."""
     viol, exp = [], []
     fa, fb = before["fps"], after["fps"]
 
@@ -449,7 +449,8 @@ def connectivity_diff(before, after, expect=()):
     for r in sorted(fa.keys() - fb.keys()):
         put("footprints", f"footprint removed: {r} ({fa[r][0]}, {fa[r][1]})")
     for r in sorted(fb.keys() - fa.keys()):
-        put("footprints", f"footprint added: {r} ({fb[r][0]}, {fb[r][1]})")
+        bare = not any(any(n) for k, n in after["pads"].items() if k.rsplit(".", 1)[0] == r)
+        put("marks" if bare and "marks" in expect else "footprints", f"footprint added: {r} ({fb[r][0]}, {fb[r][1]})")
     for r in sorted(fa.keys() & fb.keys()):
         for i, what in ((0, "value"), (1, "footprint")):
             if fa[r][i] != fb[r][i]:
