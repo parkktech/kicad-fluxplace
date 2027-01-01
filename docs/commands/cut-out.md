@@ -7,6 +7,7 @@ fluxplace put-back BOARD PIECE [--partial] --out O
 `window`, `lay`, `unlay` and `suggest` ask KiCad for a whole check with the areas filled: minutes per edit on a board with thousands of parts.
 `cut-out` writes everything that touches the rectangle (and `--margin` mm round it) plus the outline as a board of its own.  The hand commands run
 there in seconds.  Nets that go on outside the piece count as open in it, before and after an edit alike.
+Copper areas are cut 1 mm outside that margin, so that filling takes as long as the piece is large; the large board keeps its own areas.
 
 `put-back` carries the difference onto the large board: tracks and vias removed or added, parts moved.  It refuses
 

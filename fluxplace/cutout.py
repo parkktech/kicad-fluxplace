@@ -9,9 +9,11 @@ import json
 import math
 import os
 import re
+import uuid
 from . import boardtext as BT
 
 MARGIN = 2.0                                               # mm round the rectangle that comes along
+AREA = 1.0                                                 # mm more that the copper areas keep
 _KIND = re.compile(r"\(([a-z_]+)")
 _XY = re.compile(r"\((?:at|start|mid|end|center|xy) (-?[\d.]+) (-?[\d.]+)")
 COPPER = ("segment", "arc", "via")
@@ -94,6 +96,47 @@ def _unfilled(blk):
         blk = blk[:i].rstrip() + blk[BT.block_end(blk, i) + 1:]
 
 
+def _trimmed(blk, box):
+    """The zone without fill, its outline cut to `box`: one zone for each part that is left, none when nothing is.  Filling a small piece
+    otherwise takes as long as the areas of the whole board.  Keep-outs, teardrops and outlines with arcs stay whole."""
+    blk = _unfilled(blk)
+    if _inside(_box("zone", blk), box) or re.search(r"\((?:keepout|teardrop|arc)\b", blk):
+        return [blk]
+    import pcbnew
+    at, rings = [], []
+    for m in re.finditer(r"\(polygon\b", blk):
+        e = BT.block_end(blk, m.start()) + 1
+        at.append((m.start(), e))
+        rings.append([(float(u.group(1)), float(u.group(2))) for u in _XY.finditer(blk[m.start():e])])
+    if not rings:
+        return [blk]
+
+    def chain(pts):
+        c = pcbnew.SHAPE_LINE_CHAIN()
+        for x, y in pts:
+            c.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+        c.SetClosed(True)
+        return c
+    ps, lim = pcbnew.SHAPE_POLY_SET(), pcbnew.SHAPE_POLY_SET()
+    ps.AddOutline(chain(rings[0]))
+    for r in rings[1:]:                                    # KiCad reads every further polygon of a zone as a hole
+        ps.AddHole(chain(r))
+    lim.AddOutline(chain([(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])]))
+    ps.BooleanIntersection(lim)
+
+    def ring(c):
+        pts = (c.CPoint(i) for i in range(c.PointCount()))
+        return "(polygon (pts " + " ".join(f"(xy {pcbnew.ToMM(p.x):.6f} {pcbnew.ToMM(p.y):.6f})" for p in pts) + "))"
+    out = []
+    for k in range(ps.OutlineCount()):
+        new = [ring(ps.Outline(k))] + [ring(ps.Hole(k, h)) for h in range(ps.HoleCount(k))]
+        z = blk[:at[0][0]] + "\n\t\t".join(new) + blk[at[-1][1]:]
+        if k:                                              # the parts need ids of their own
+            z = re.sub(r'\(uuid "([^"]*)"\)', lambda m: f'(uuid "{uuid.uuid5(uuid.NAMESPACE_OID, m.group(1) + str(k))}")', z, count=1)
+        out.append(z)
+    return out
+
+
 def _place(blk):
     """Where a part is: position, angle, side."""
     m = re.search(r"\(at (-?[\d.]+) (-?[\d.]+)(?: (-?[\d.]+))?\)", blk)
@@ -134,7 +177,11 @@ def cut(board, out, box, margin=MARGIN):
                     raise SystemExit(f"cut-out: two parts are called {_ref(blk)!r}")
                 parts[_ref(blk)] = _place(blk)
             elif kind == "zone":
-                blk = _unfilled(blk)
+                new = _trimmed(blk, tuple(v + d * AREA for v, d in zip(wide, (-1, -1, 1, 1))))
+                if not new:
+                    n[kind] -= 1
+                    continue
+                blk = lead.join(new)
             else:
                 copper.append(BT.key_of(kind, blk))
         keep.append(lead + blk)

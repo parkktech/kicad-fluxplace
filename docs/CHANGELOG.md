@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cut-out`: copper areas are cut to the piece. Every check of a small piece filled the areas of the whole board.
 - `route`: the vias in a large pad keep the hole spacing of the board on every grid and with every drill. 0.7 mm was rounded to whole grid steps.
 - `marks`: a mark keeps clear of the box around a round courtyard, as the placement checks ask; the route stopped at one beside a mounting hole.
 - `marks`: the guard of the command line no longer refuses the board for the marks it adds.

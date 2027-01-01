@@ -69,3 +69,40 @@ def test_the_command_writes_a_piece_with_fewer_parts(tmp_path):
     b, o = big(tmp_path), str(tmp_path / "s.kicad_pcb")
     assert not cli.main(["cut-out", b, "--at", "47.5,30", "--size", "15,30", "--out", o])
     assert open(o).read().count("(footprint") == 2
+
+
+def outlines(text):
+    return [[(float(x), float(y)) for x, y in re.findall(r"\(xy (\S+) ([^)]+)\)", z)] for z in re.findall(r"\(polygon \(pts.*?\)\)\)", text, re.S)]
+
+
+def test_areas_are_cut_to_the_piece_and_come_back_whole(tmp_path):
+    """Every check of a piece filled the areas of the whole board."""
+    b, s, o = big(tmp_path), str(tmp_path / "s.kicad_pcb"), str(tmp_path / "o.kicad_pcb")
+    C.cut(b, s, (40, 15, 55, 45))
+    (z,) = outlines(open(s).read())
+    assert (min(x for x, _ in z), min(y for _, y in z), max(x for x, _ in z), max(y for _, y in z)) == (37, 12, 58, 48)
+    C.back(b, s, o)
+    assert open(o).read() == open(b).read()
+
+
+def zone(pts, uid, more=""):
+    return f'(zone (net "GND") (layer "In1.Cu") (uuid "{uid}") {more} (polygon (pts ' + " ".join(f"(xy {x} {y})" for x, y in pts) + "))"
+
+
+def test_an_area_in_two_arms_an_area_beside_the_piece_a_hole_and_a_keepout(tmp_path):
+    import pcbnew
+    u = [(10, 20), (90, 20), (90, 40), (10, 40), (10, 35), (80, 35), (80, 25), (10, 25)]      # the arms join right of the piece
+    body = "".join(G.two(f"R{i}", 5 + 10 * i, 20, f"A{i}", "GND") for i in range(9)) + zone(u, "00000000-0000-4000-8000-000000000001") + ")\n"
+    body += zone([(0, 0), (100, 0), (100, 80), (59, 80), (59, 10), (0, 10)], "00000000-0000-4000-8000-000000000002") + ")\n"     # its box meets, its copper does not
+    body += zone([(0, 15), (90, 15), (90, 60), (0, 60)], "00000000-0000-4000-8000-000000000003").replace("In1", "In2") + " (polygon (pts (xy 45 25) (xy 50 25) (xy 50 30) (xy 45 30))))\n"
+    body += zone([(0, 15), (90, 15), (90, 60), (0, 60)], "00000000-0000-4000-8000-000000000004", "(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))") + ")\n"
+    b, s = G.board(tmp_path, body, name="big.kicad_pcb"), str(tmp_path / "s.kicad_pcb")
+    t = open(b).read()
+    open(b, "w").write(t.replace('(4 "In1.Cu" signal)', '(4 "In1.Cu" signal) (6 "In2.Cu" signal)', 1))      # KiCad loads an even number of layers only
+    assert C.cut(b, s, (40, 15, 55, 45))["zone"] == 3
+    zs = list(pcbnew.LoadBoard(s).Zones())
+    assert len({z.m_Uuid.AsString() for z in zs}) == len(zs) == 4
+    size = lambda z: sorted(round(v / 1e6, 2) for v in (z.GetBoundingBox().GetWidth(), z.GetBoundingBox().GetHeight()))
+    assert sorted(size(z) for z in zs if not z.GetIsRuleArea()) == [[5, 21], [5, 21], [21, 33]]
+    assert [size(z) for z in zs if z.GetIsRuleArea()] == [[45, 90]]
+    assert [round(z.Outline().Area() / 1e12) for z in zs if size(z) == [21, 33]] == [21 * 33 - 25]
