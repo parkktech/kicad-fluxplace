@@ -151,3 +151,37 @@ def test_groups_that_come_apart():
     was = {"a": 1, "b": 1, "c": 2, "d": 2, "gone": 1}
     assert C.parted(was, {"a": 5, "b": 5, "c": 6, "d": 6, "new": 7}) == 0 == C.parted(was, {k: 1 for k in "abcd"})
     assert C.parted(was, {"a": 5, "b": 6, "c": 7, "d": 8}) == 2
+
+
+def test_hand_commands_stay_inside_the_piece(tmp_path):
+    """A wall ends just before the rectangle does: the way round it is free, and put-back would refuse it."""
+    from fluxplace import handroute as H
+    b = "".join(G.fp(r, x, 30, [G.pad("1", 0, 0, "SIG", 1, 1)]) for r, x in (("J1", 44), ("J2", 52))) + G.two("R1", 44, 36, "Q", "Q") + seg(48, 20.4, 48, 39.6, "Z", "u1")
+    edge = '(gr_rect (start 0 0) (end 100 80) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))\n'
+    b = G.four_layers(G.board(tmp_path, b, name="big.kicad_pcb", edge=edge))
+    s, p1, p2, o, w = (str(tmp_path / f"{n}.kicad_pcb") for n in ("s", "p1", "p2", "o", "w"))
+    C.cut(b, s, (40, 20, 56, 40))
+    ask = dict(layers=["F.Cu"], width=0.2, margin=12.0, pitch=0.1)
+    way = H.suggest(b, "SIG", (44, 30), (52, 30), **ask)
+    assert way["found"]                                     # on the large board it is a good way
+    assert not H.suggest(s, "SIG", (44, 30), (52, 30), **ask)["found"]
+    r = H.lay(s, "SIG", way["path"], out=p1, width=0.2)
+    assert not r["accepted"] and "outside_the_piece" in r["reason"] and not (tmp_path / "p1.kicad_pcb").exists()
+    # the rectangle goes along with the edits and into a session, and the last edit goes back
+    r = H.lay(s, "Q", "F.Cu: 43.5,36 44.5,36", out=p1, width=0.2)
+    assert r["accepted"], r["reason"]
+    assert not H.suggest(p1, "SIG", (44, 30), (52, 30), **ask)["found"]
+    H.session_begin(p1, w)
+    assert C.piece_box(w) == (40, 20, 56, 40)
+    r = H.lay(p1, "SIG", "F.Cu: 44,30 46,32; via 46,32; B.Cu: 46,32 50,32; via 50,32; F.Cu: 50,32 52,30", out=p2, width=0.2)
+    assert r["accepted"], r["reason"]
+    assert C.back(b, p2, o)["added"] == 6 and C.piece_box(o) is None
+
+
+def test_the_note_of_an_older_board_does_not_stay(tmp_path):
+    b, s = big(tmp_path), str(tmp_path / "s.kicad_pcb")
+    C.cut(b, s, (40, 15, 55, 45))
+    C.carry(s, s)
+    assert C.piece_box(s) == (40, 15, 55, 45)
+    C.carry(b, s)
+    assert C.piece_box(s) is None

@@ -195,6 +195,26 @@ def cut(board, out, box, margin=MARGIN):
     return n
 
 
+def piece_box(board):
+    """The rectangle new copper must stay in, when `board` is a cut-out piece or an edit of one; None for any other board."""
+    try:
+        with open(board + ".cutout.json") as fh:
+            return tuple(json.load(fh)["box"])
+    except FileNotFoundError:
+        return None
+
+
+def carry(src, dst):
+    """`dst` was written from `src`: it is the same piece, or none."""
+    a, b = (os.path.abspath(p) + ".cutout.json" for p in (src, dst))
+    if a == b:
+        return
+    if os.path.exists(a):
+        _write(b, _read(a))
+    elif os.path.exists(b):                                # left by an older board of that name
+        os.unlink(b)
+
+
 def _tup(k):
     return tuple(_tup(v) if isinstance(v, (list, tuple)) else v for v in k)
 
@@ -249,6 +269,7 @@ def back(board, piece, out):
     for ext in (".kicad_pro", ".kicad_dru"):
         if os.path.exists(s + ext) and s != d:
             _write(d + ext, _read(s + ext))
+    carry(board, out)
     return {"removed": len(gone), "added": len(new), "moved": sorted(moved)}
 
 

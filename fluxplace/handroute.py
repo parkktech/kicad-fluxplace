@@ -28,7 +28,7 @@ import tempfile
 import time
 from collections import Counter
 
-from . import hrgeom as G, nativeplan as NP
+from . import cutout as CO, hrgeom as G, nativeplan as NP
 
 
 # ======================================================================================================= DRC / state
@@ -190,9 +190,9 @@ FILL_CACHE_KEEP = 3
 def _model(board, constraints=None, refill=True):
     if not os.path.exists(os.path.splitext(board)[0] + ".kicad_pro"):
         print(f"warning: no {os.path.splitext(os.path.basename(board))[0]}.kicad_pro beside the board: default rules apply", file=sys.stderr)
-    if refill and FILL_CACHE_DIR:
-        return _cached_filled_model(board, constraints)
-    return G.Model(board, constraints, refill=refill)
+    M = _cached_filled_model(board, constraints) if refill and FILL_CACHE_DIR else G.Model(board, constraints, refill=refill)
+    M.piece = CO.piece_box(board)
+    return M
 
 
 def _cached_filled_model(board, constraints):
@@ -422,6 +422,10 @@ def _free_fields(M, net, layers, bbox, width, pitch, via=None, skip=None):
         if hole_first:
             slack_h[sl] = np.minimum(slack_h[sl], d - o.clr_hole)
     slack_t = {}
+    box = getattr(M, "piece", None)
+    if box:                                            # a cut-out piece: nothing new outside its rectangle, put-back refuses it
+        rim = np.minimum(np.minimum(X - box[0], box[2] - X), np.minimum(Y - box[1], box[3] - Y))
+        st, sv = ({lay: np.minimum(f[lay], rim) for lay in all_layers} for f in (st, sv))
     for lay in all_layers:
         slack_t[lay] = np.where(inb, st[lay], -9.0)
         slack_v = np.minimum(slack_v, np.where(inb, sv[lay], -9.0))
@@ -644,6 +648,13 @@ def probe_prims(M, net, prims, width=None, via=None, any_angle=False, skip_ids=(
             nxt = next((q for q in prims[i + 1:] if q[0] == "seg"), None)
             if nxt and math.hypot(nxt[2][0] - p[1][0], nxt[2][1] - p[1][1]) > 1e-4:
                 viol.append({"kind": "discontinuity", "at": _fmtp(p[1]), "note": "next segment does not start at the via"})
+    box = getattr(M, "piece", None)
+    for i, p in enumerate(prims if box else ()):
+        r = (w if p[0] == "seg" else vd) / 2
+        for x, y in (p[2:4] if p[0] == "seg" else p[1:2]):
+            if min(x - box[0], box[2] - x, y - box[1], box[3] - y) < r - 1e-6:
+                viol.append({"kind": "outside_the_piece", "i": i, "at": _fmtp((x, y)), "rectangle": [round(v, 4) for v in box],
+                             "fix": "stay inside the rectangle that was cut out, or cut out a larger one"})
     for i, p in enumerate(prims):
         if p[0] == "seg":
             _, lay, a, b = p
@@ -898,6 +909,7 @@ def _copy_board(src, dst):
     for ext in (".kicad_pro", ".kicad_dru"):
         if os.path.exists(s + ext) and os.path.abspath(s + ext) != os.path.abspath(d + ext):
             shutil.copy(s + ext, d + ext)
+    CO.carry(src, dst)
 
 
 def session_begin(board, work, kicad_cli="kicad-cli"):
@@ -1097,6 +1109,7 @@ def _edit(board, out, mutate, op, net, what, constraints=None, partial=False, re
                 s, d = os.path.splitext(src)[0], os.path.splitext(out)[0]
                 if os.path.exists(s + ".kicad_pro") and os.path.abspath(s) != os.path.abspath(d):
                     _procs.atomic_copy(s + ".kicad_pro", d + ".kicad_pro")
+                CO.carry(src, out)
             if op == "shove":
                 prev = {frozenset(i.get("uuid") for i in u["items"]) for u in base["pairs"].get(net, [])}
                 res["opened"] = [{"a": _item_desc(u["items"][0]), "b": _item_desc(u["items"][1])} for u in cand["pairs"].get(net, [])

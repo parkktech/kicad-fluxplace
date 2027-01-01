@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On a cut-out piece `suggest`, `probe` and `lay` keep new copper inside the rectangle, as `put-back` asks. The note of the piece (`.cutout.json`) goes
+  along with every edit and into a session, so `put-back` takes the last edit as it is.
 - `suggest`: the step limit grows with the window. A search that still meets it says `not finished` (`finished`: false) instead of `no grid path`.
 - `put-back`: open connections are counted with the areas filled anew. It refused boards where an area had taken over the work of a removed track, and
   passed a new track that split an area.
