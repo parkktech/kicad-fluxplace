@@ -204,6 +204,17 @@ def _pts(poly):
     return out
 
 
+PAD_ERR = 500       # nm: how far a straight piece may lie inside a round corner; the slack KiCad's own check gives
+
+
+def _pad_polys(pcbnew, pad, layer):
+    """The outline of a pad with its round corners drawn finely: the default pieces lie up to 5 um inside the curve, and copper beside
+    such a corner measured 5 um further away than it is."""
+    ps = pcbnew.SHAPE_POLY_SET()
+    pad.TransformShapeToPolygon(ps, layer, 0, PAD_ERR, pcbnew.ERROR_INSIDE)
+    return _pts(ps)
+
+
 def _fill_polys(poly):
     """SHAPE_POLY_SET fill -> [{'outline': pts, 'holes': [pts], 'bb': box}] (one entry per separate copper piece)."""
     out = []
@@ -284,7 +295,7 @@ class Model:
         if constraints:
             self._apply_constraints(constraints, path)
         self._classes = {}
-        if refill:
+        if refill(b) if callable(refill) else refill:       # may be a question to the loaded board
             pcbnew.ZONE_FILLER(b).Fill(b.Zones())
         self.obs = []
         self.zones = []
@@ -337,7 +348,7 @@ class Model:
                 locked = fp.IsLocked()
                 if lay and not npth:
                     try:
-                        polys = _pts(pad.GetEffectivePolygon(self.lid[lay[0]]))
+                        polys = _pad_polys(pcbnew, pad, self.lid[lay[0]])
                     except Exception:                                # noqa: BLE001
                         polys = []
                     sz = pad.GetSize()

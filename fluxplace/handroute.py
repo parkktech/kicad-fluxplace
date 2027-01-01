@@ -187,10 +187,12 @@ FILL_CACHE_DIR = None                            # k17: set by close's ai rung (
 FILL_CACHE_KEEP = 3
 
 
-def _model(board, constraints=None, refill=True):
+def _model(board, constraints=None, refill=True, net=None):
+    """net: the question is about this net alone; where it has no areas, no area can change the answer and none is filled."""
     if not os.path.exists(os.path.splitext(board)[0] + ".kicad_pro"):
         print(f"warning: no {os.path.splitext(os.path.basename(board))[0]}.kicad_pro beside the board: default rules apply", file=sys.stderr)
-    M = _cached_filled_model(board, constraints) if refill and FILL_CACHE_DIR else G.Model(board, constraints, refill=refill)
+    M = _cached_filled_model(board, constraints) if refill and FILL_CACHE_DIR else G.Model(
+        board, constraints, refill=(lambda b: any(z.GetNetname() == net for z in b.Zones())) if refill and net else refill)
     M.piece = CO.piece_box(board)
     return M
 
@@ -2022,6 +2024,30 @@ def _search(xs, ys, pit, free, start, goal, viaok, via_cost, max_nodes, soft=Non
 STEPS_LEAST = 2500000     # steps of one `suggest` search; a larger window gets one for each of its states
 
 
+def _in_the_way(M, net, prims, w, vd, vdr, pitch, skip_ids=()):
+    """Every unlocked foreign track and via nearer to the path than the rules allow: once all of them are out, the path fits. Looked for
+    as far out as the widest clearance on the board reaches, and measured against the whole path, not at its grid points only."""
+    most = max([M.net_rule(net)["clearance"], M.floors["clr"]] + [o.clr for o in M.obs if o.kind in ("track", "via")])
+    out = {}
+    for p in prims:
+        via = p[0] == "via"
+        a, b = (p[1], p[1]) if via else p[2:4]
+        half = (vd if via else w) / 2
+        r = half + max(most, M.hole_clr) + 0.01
+        box = (min(a[0], b[0]) - r, min(a[1], b[1]) - r, max(a[0], b[0]) + r, max(a[1], b[1]) + r)
+        for o in M.in_box(box, None if via else p[1]):
+            if o.kind not in ("track", "via") or o.locked or o.net == net or o.id in skip_ids:
+                continue
+            gap, _ = G.ob_gap(a, b, half, o)
+            if gap - M.need(net, o) < -G.EPS or (via and gap + (vd - vdr) / 2 - M.hole_clr < -G.EPS):
+                e = out.setdefault(o.id, {"id": _sid(o.id, M), "net": o.net, "kind": o.kind, "layer": next(iter(o.layers)) if o.kind == "track" else "via",
+                                          "at": _fmtp(a), "cells": 0})
+                e["cells"] += 1 if via else max(1, round(math.hypot(b[0] - a[0], b[1] - a[1]) / pitch))
+                if via:
+                    e["blocks"] = "via"
+    return sorted(out.values(), key=lambda e: -e["cells"])
+
+
 def _steps(shape):
     """The step limit for a window of (layers, rows, columns): every state of it, where the compiled search is there to take them."""
     return max(STEPS_LEAST, 10 * math.prod(shape)) if NP.lib() else STEPS_LEAST
@@ -2035,7 +2061,7 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
     copper_only: islands of pads / tracks / vias alone, so two items joined only by a pour of the net can be given a track.
     max_nodes: step limit, None = as many as the window has states. A search that ends there says `finished` false: a path may exist."""
     import numpy as np
-    M = M or _model(board, constraints)
+    M = M or _model(board, constraints, net=net if conn is None and rec is None else None)
     if rec is None and conn is not None:
         # `conn` indexes a fresh kicad-cli listing, whose order is not stable between two calls: a caller that picked the connection
         # from its own listing passes that record as `rec` (W43: critroute solved a connection of ANOTHER net and laid it as its own)
@@ -2174,28 +2200,6 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
                                                       "path": r.get("path"), "length_mm": r.get("length_mm")})
                 res["reason"] = plain["reason"]
                 return res
-        blockers = {}
-        if relax:
-            for (k, iy, ix, d) in seq:
-                if d == 9 and not viaok_strict[iy, ix]:
-                    pt = (float(xs[ix]), float(ys[iy]))
-                    for lay in M.cu:
-                        for o in M.in_box((pt[0] - vd, pt[1] - vd, pt[0] + vd, pt[1] + vd), lay):
-                            if o.kind in ("track", "via") and not o.locked and o.net != net:
-                                gap, _ = G.ob_gap(pt, pt, vd / 2, o)
-                                if gap - M.need(net, o) < -G.EPS or gap + (vd / 2 - vdr / 2) - M.hole_clr < -G.EPS:
-                                    b = blockers.setdefault(o.id, {"id": _sid(o.id, M), "net": o.net, "kind": o.kind, "layer": next(iter(o.layers)) if o.kind == "track" else "via",
-                                                                   "at": _fmtp(pt), "cells": 0, "blocks": "via"})
-                                    b["cells"] += 1
-                if soft[lays[k]][iy, ix]:
-                    pt = (float(xs[ix]), float(ys[iy]))
-                    for o in M.in_box((pt[0] - w - 0.5, pt[1] - w - 0.5, pt[0] + w + 0.5, pt[1] + w + 0.5), lays[k]):
-                        if o.kind in ("track", "via") and not o.locked and o.net != net:
-                            gap, _ = G.ob_gap(pt, pt, w / 2, o)
-                            if gap - M.need(net, o) < -G.EPS:
-                                b = blockers.setdefault(o.id, {"id": _sid(o.id, M), "net": o.net, "kind": o.kind, "layer": next(iter(o.layers)) if o.kind == "track" else "via",
-                                                               "at": _fmtp(pt), "cells": 0})
-                                b["cells"] += 1
         # to path string: chunks per layer, vias between; collapse collinear
         chunks = []
         for n in seq:
@@ -2225,7 +2229,8 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
                 prims_g.append(("seg", l, pts[q], pts[q + 1]))
         pathstr = _render_prims(prims_g)
         if relax:
-            return {"found": True, "needs_shove": bool(blockers), "path": pathstr, "blockers": sorted(blockers.values(), key=lambda b: -b["cells"]),
+            blockers = _in_the_way(M, net, prims_g, w, vd, vdr, pit, skip_ids)
+            return {"found": True, "needs_shove": bool(blockers), "path": pathstr, "blockers": blockers,
                     "note": "relaxed search: unlocked foreign tracks/vias are passable at a cost; shove the blockers, then run suggest again without --relax",
                     "width": w, "pitch": pit}
         variants, seen_c = [], set()
