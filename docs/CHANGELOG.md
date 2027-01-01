@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `suggest`: the step limit grows with the window. A search that still meets it says `not finished` (`finished`: false) instead of `no grid path`.
+- `put-back`: open connections are counted with the areas filled anew. It refused boards where an area had taken over the work of a removed track, and
+  passed a new track that split an area.
 - `cut-out`: copper areas are cut to the piece. Every check of a small piece filled the areas of the whole board.
 - `route`: the vias in a large pad keep the hole spacing of the board on every grid and with every drill. 0.7 mm was rounded to whole grid steps.
 - `marks`: a mark keeps clear of the box around a round courtyard, as the placement checks ask; the route stopped at one beside a mounting hole.

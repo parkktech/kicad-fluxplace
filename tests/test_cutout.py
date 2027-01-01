@@ -106,3 +106,48 @@ def test_an_area_in_two_arms_an_area_beside_the_piece_a_hole_and_a_keepout(tmp_p
     assert sorted(size(z) for z in zs if not z.GetIsRuleArea()) == [[5, 21], [5, 21], [21, 33]]
     assert [size(z) for z in zs if z.GetIsRuleArea()] == [[45, 90]]
     assert [round(z.Outline().Area() / 1e12) for z in zs if size(z) == [21, 33]] == [21 * 33 - 25]
+
+
+def strip(tmp_path, body):
+    """Two pads of GND on a narrow area on F.Cu, and the piece round them."""
+    b = "".join(G.fp(r, x, 30, [G.pad("1", 0, 0, "GND", 1, 1)]) for r, x in (("J1", 44), ("J2", 52))) + G.two("R1", 48, 38, "Z", "GND2")
+    area = zone([(42, 28), (54, 28), (54, 32), (42, 32)], "00000000-0000-4000-8000-000000000001", "(connect_pads yes (clearance 0.2)) (min_thickness 0.2)").replace("In1", "F")
+    edge = '(gr_rect (start 0 0) (end 100 80) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))\n'      # without "fill no" nothing inside is board
+    b = G.board(tmp_path, b + area + body, name="big.kicad_pcb", edge=edge)
+    t = open(b).read()
+    open(b, "w").write(t.replace('(4 "In1.Cu" signal)', '(4 "In1.Cu" signal) (6 "In2.Cu" signal)', 1))
+    s = str(tmp_path / "s.kicad_pcb")
+    C.cut(b, s, (40, 20, 56, 40))
+    return b, s, str(tmp_path / "o.kicad_pcb")
+
+
+def test_a_track_whose_work_the_area_takes_over_is_no_cut(tmp_path, capsys):
+    """The file's fill dates from when the track was there: it was counted as it stood, and the better board was refused."""
+    import cli
+    b, s, o = strip(tmp_path, ")\n" + seg(44, 30, 52, 30, "GND", "u1"))
+    t = open(s).read()
+    open(s, "w").write(BT.remove_blocks(t, [k for k in BT.blocks(t) if k[0] == "s"]))
+    assert not cli.main(["put-back", b, s, "--out", o])
+    assert "still is" in capsys.readouterr().out and "(segment" not in open(o).read()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_a_track_that_cuts_an_area_is_seen(tmp_path, capsys, partial):
+    """The old fill runs on under the new track."""
+    import cli
+    b, s, o = strip(tmp_path, '(filled_polygon (layer "F.Cu") (pts (xy 42 28) (xy 54 28) (xy 54 32) (xy 42 32))))\n')
+    t = open(s).read()
+    open(s, "w").write(BT.append_blocks(t, [seg(47.5, 26, 47.5, 38, "Z", "n1").strip()]))
+    if partial:
+        assert not cli.main(["put-back", b, s, "--partial", "--out", o])
+        assert "apart now: 1 " in capsys.readouterr().out
+        return
+    with pytest.raises(SystemExit):
+        cli.main(["put-back", b, s, "--out", o])
+    assert "1 more open connections" in capsys.readouterr().out and not (tmp_path / "o.kicad_pcb").exists()
+
+
+def test_groups_that_come_apart():
+    was = {"a": 1, "b": 1, "c": 2, "d": 2, "gone": 1}
+    assert C.parted(was, {"a": 5, "b": 5, "c": 6, "d": 6, "new": 7}) == 0 == C.parted(was, {k: 1 for k in "abcd"})
+    assert C.parted(was, {"a": 5, "b": 6, "c": 7, "d": 8}) == 2

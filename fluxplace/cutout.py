@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import uuid
 from . import boardtext as BT
 
@@ -252,11 +253,63 @@ def back(board, piece, out):
 
 
 def opens(board):
-    """Open connections by KiCad's own count, with the areas as they are filled in the file."""
+    """Open connections by KiCad's own count, with the areas filled anew (the file keeps its fill)."""
     import pcbnew
     b = pcbnew.LoadBoard(board)
+    if len(b.Zones()):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
     b.BuildConnectivity()
     return b.GetConnectivity().GetUnconnectedCount(False)
+
+
+def _joined(board):
+    """{pad, track or via: the number of its joined group}, with the areas filled anew.  A pad is named by part and number, a track by its
+    ends: a loaded board can give new ids."""
+    import pcbnew
+    b = pcbnew.LoadBoard(board)
+    if len(b.Zones()):
+        pcbnew.ZONE_FILLER(b).Fill(b.Zones())
+    b.BuildConnectivity()
+    c, name, nth = b.GetConnectivity(), {}, {}
+    at = lambda p: (p.x, p.y)                              # noqa: E731
+    for f in b.GetFootprints():
+        for p in f.Pads():
+            k = (f.GetReference(), p.GetNumber())
+            nth[k] = nth.get(k, 0) + 1
+            name[p.m_Uuid.AsString()] = (p, (*k, nth[k]))
+    for t in b.GetTracks():
+        name[t.m_Uuid.AsString()] = (t, (t.GetNetname(), t.GetClass(), t.GetLayer(), *sorted((at(t.GetStart()), at(t.GetEnd())))))
+    out, n = {}, 0
+    for u, (item, key) in name.items():
+        if key in out or not item.GetNetCode():
+            continue
+        n += 1
+        out[key] = n
+        for q in c.GetConnectedItems(item):
+            k = name.get(q.m_Uuid.AsString())
+            if k:
+                out[k[1]] = n
+    return out
+
+
+def parted(before, after):
+    """How many groups of `before` are in more than one piece in `after`; what was taken out does not count."""
+    at = {}
+    for k, g in before.items():
+        if k in after:
+            at.setdefault(g, set()).add(after[k])
+    return sum(len(v) > 1 for v in at.values())
+
+
+def apart(board, out, piece):
+    """`parted` of the two large boards, looked at in the rectangle of `piece` only: seconds, where filling the whole board takes minutes."""
+    with open(piece + ".cutout.json") as fh:
+        was = json.load(fh)
+    with tempfile.TemporaryDirectory() as d:
+        two = [os.path.join(d, n + ".kicad_pcb") for n in ("before", "after")]
+        for b, t in zip((board, out), two):
+            cut(b, t, was["box"], was["margin"])
+        return parted(*map(_joined, two))
 
 
 def _rect(at, size):
@@ -282,13 +335,21 @@ def cmd_put_back(a):
     except ValueError as e:
         print(f"put-back: REFUSED (exit 1) - {e}")
         raise SystemExit(1)
-    was, now = opens(a.board), opens(a.out)
-    if now > was and not a.partial:
+    n = apart(a.board, a.out, a.piece)
+    if n and a.partial:
+        said = f"groups joined in the piece before and apart now: {n}"
+    elif n:                                                # they may still be joined round the outside: the whole board tells
+        was, now = opens(a.board), opens(a.out)
+        said = f"open connections {was} -> {now}"
+    else:
+        was = now = 0
+        said = "all that was joined in the piece still is"
+    if n and not a.partial and now > was:
         os.remove(a.out)
         print(f"put-back: REFUSED (exit 1) - {now - was} more open connections ({was} -> {now}); --partial writes it all the same")
         raise SystemExit(1)
-    print(f"put-back: OK (exit 0) - {r['added']} tracks and vias added, {r['removed']} removed, {len(r['moved'])} parts moved, open connections {was} -> {now} "
-          f"(areas as filled before); {a.out}")
+    print(f"put-back: OK (exit 0) - {r['added']} tracks and vias added, {r['removed']} removed, {len(r['moved'])} parts moved, {said} "
+          f"(looked at with the areas filled anew; the file keeps the old fill); {a.out}")
 
 
 def add_parser(sub):

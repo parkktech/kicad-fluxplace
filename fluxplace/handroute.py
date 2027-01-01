@@ -2006,12 +2006,21 @@ def _search(xs, ys, pit, free, start, goal, viaok, via_cost, max_nodes, soft=Non
     return pops, seq[::-1], np.array(list(dist), int).reshape(-1, 4)
 
 
+STEPS_LEAST = 2500000     # steps of one `suggest` search; a larger window gets one for each of its states
+
+
+def _steps(shape):
+    """The step limit for a window of (layers, rows, columns): every state of it, where the compiled search is there to take them."""
+    return max(STEPS_LEAST, 10 * math.prod(shape)) if NP.lib() else STEPS_LEAST
+
+
 def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, width=None, via=None, pitch=0.05, margin=2.0,
-            via_cost=2.0, layers=None, max_nodes=2500000, any_angle=False, M=None, raw=None, avoid=None, relax=False, relax_cost=1.5, skip_ids=(), explore=False,
+            via_cost=2.0, layers=None, max_nodes=None, any_angle=False, M=None, raw=None, avoid=None, relax=False, relax_cost=1.5, skip_ids=(), explore=False,
             include_locked=False, rec=None, copper_only=False):
     """Grid A* between two islands of `net`: sources = the island of the item nearest src_pt, targets = the island nearest dst_pt (or the
     connection's two islands). A proposal as a path string, already probed; reports the measured reason when none exists.
-    copper_only: islands of pads / tracks / vias alone, so two items joined only by a pour of the net can be given a track."""
+    copper_only: islands of pads / tracks / vias alone, so two items joined only by a pour of the net can be given a track.
+    max_nodes: step limit, None = as many as the window has states. A search that ends there says `finished` false: a path may exist."""
     import numpy as np
     M = M or _model(board, constraints)
     if rec is None and conn is not None:
@@ -2049,6 +2058,7 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
     if relax:
         _, _, _, st_h, sv_h, sh_h = _free_fields(M, net, lays, bb, w, pitch, skip=lambda o: (o.kind in ("track", "via") and not o.locked and o.net != net) or o.id in skip_ids)
     X, Y = np.meshgrid(xs, ys)
+    most = max_nodes or _steps((len(lays), *X.shape))
 
     def cells_of(index):
         res = {l: np.zeros(X.shape, bool) for l in lays}
@@ -2099,15 +2109,17 @@ def suggest(board, net, src_pt=None, dst_pt=None, conn=None, constraints=None, w
         if not any(S0[l].any() for l in lays) or not any(T0[l].any() for l in lays):
             return {"found": False, "reason": "an endpoint island has no free grid cell at this track width/clearance (pad sealed in at this pitch: try --pitch smaller or --width smaller)",
                     "source_free_cells": {l: int(S0[l].sum()) for l in lays}, "target_free_cells": {l: int(T0[l].sum()) for l in lays}}
-        pops, seq, reached = _search(xs, ys, pit, *(np.stack([m[l] for l in lays]) for m in (free, S0, T0)), viaok, via_cost, max_nodes,
+        pops, seq, reached = _search(xs, ys, pit, *(np.stack([m[l] for l in lays]) for m in (free, S0, T0)), viaok, via_cost, most,
                                      np.stack([soft[l] for l in lays]) if relax else None, ~viaok_strict if relax else None, relax_cost)
         if not seq:
-            plain = {"found": False, "reason": f"no grid path at width {w} (searched {pops} nodes, pitch {pit}, window {[round(v, 2) for v in bb]}, layers {lays})",
+            done = pops <= most
+            said = f"no grid path at width {w}" if done else f"not finished, a path may exist: the step limit ended the search at width {w}"
+            plain = {"found": False, "finished": done, "reason": f"{said} (searched {pops} nodes, pitch {pit}, window {[round(v, 2) for v in bb]}, layers {lays})",
                      "width": w, "pitch": pit, "window": [round(v, 3) for v in bb], "sealed_by": _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok)}
             if not explore:
                 return plain
             if explore:
-                res = {"found": False, "reason": f"no grid path at width {w}", "sealed_by": _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok), "explore": []}
+                res = {"found": False, "finished": done, "reason": said, "sealed_by": _seal_report(M, net, reached, lays, free, xs, ys, w, pit, viaok), "explore": []}
 
                 def removal_item(o):
                     item = {"net": o.net, "id": _sid(o.id), "uuid": o.id, "kind": o.kind, "locked": o.locked}

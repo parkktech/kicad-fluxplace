@@ -15,5 +15,9 @@ Copper areas are cut 1 mm outside that margin, so that filling takes as long as 
 - a large board that has changed there since the cut,
 - a result with more open connections than before (`--partial` writes it all the same).
 
-The areas keep their old fill until the next fill; run the whole check once after the last piece.
+Open connections are counted with the areas filled anew, before and after, so a supply track whose work an area takes over is no cut, and a track
+that splits an area is one.  The rectangle is looked at first (seconds).  Only when something joined there came apart is the whole board filled, twice
+(minutes on a large board): it may still be joined round the outside.  `--partial` leaves that out and prints how many groups came apart.
+
+The file keeps its old fill until the next fill; run the whole check once after the last piece.
 Writes `PIECE.cutout.json` beside the piece: do not lose it, `put-back` needs it.

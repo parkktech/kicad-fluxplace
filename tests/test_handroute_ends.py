@@ -253,3 +253,19 @@ def test_no_via_where_an_existing_own_net_track_would_end_inside_it(tmp_path):
     out = str(tmp_path / "o.kicad_pcb")
     res = H.lay(p, "A", R["path"], out=out)
     assert res["accepted"], res.get("reason")
+
+
+def test_a_large_window_is_searched_to_the_end(tmp_path):
+    """Every search ended at 2.5 million steps and said that there is no path, whatever the window."""
+    p = _end_board(tmp_path, wall=True)
+    R = H.suggest(p, "A", src_pt=(2, 0), dst_pt=(18.02, 0.03), pitch=0.02, margin=7.0)
+    assert not R["found"] and R["finished"] and "no grid path" in R["reason"], R["reason"]
+    assert int(R["reason"].split("searched ")[1].split()[0]) > 2500000
+
+
+@pytest.mark.parametrize("explore", [False, True])
+def test_a_search_that_meets_its_limit_says_so(tmp_path, explore):
+    p = _end_board(tmp_path)
+    R = H.suggest(p, "A", src_pt=(2, 0), dst_pt=(18.02, 0.03), max_nodes=20, explore=explore)
+    assert not R["found"] and R["finished"] is False
+    assert R["reason"].startswith("not finished") and "no grid path" not in R["reason"]
