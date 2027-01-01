@@ -1273,13 +1273,15 @@ def lay(board, net, path, out=None, constraints=None, width=None, via=None, any_
     need = PW.track_width_mm(cons, net)            # PHASE3I B4: a [power] net is laid at its required width, never less
     if need is not None and power_need is not None:    # fable-opens: the caller proved this connection's own width (railbranch.conn_ladder,
         need = min(need, float(power_need))            # D71da: a 0 A capacitor branch of a 5 A rail is not the rail trunk)
+    branch = {}
+
     def mutate(b, M):
         prims = G.parse_path(path, M.cu)
         if net not in {o.net for o in M.obs if o.net}:
             raise ValueError(f"unknown net {net!r}")
         rule = M.net_rule(net)
         w = width or rule["width"]
-        neck = False
+        neck, thin = False, None
         if need is not None:
             if width is None:
                 w = max(w, need)
@@ -1291,14 +1293,18 @@ def lay(board, net, path, out=None, constraints=None, width=None, via=None, any_
                 ends = [seg[0][2], seg[-1][3]] if seg else []
                 centres = _pad_centres(M, net)
                 near = any(math.hypot(e[0] - c[0], e[1] - c[1]) <= reach for e in ends for c in centres)
-                if not (seg and length <= reach and near):
+                if seg and length <= reach and near:
+                    neck = True
+                elif seg:
+                    thin = length                          # a thin branch: accepted below only when its own load proves it
+                else:
                     raise ValueError(f"width {width:g} mm is below the {need:g} mm that [power.{net}] needs")
-                neck = True
         vv = via or (rule["via_dia"], rule["via_drill"])
         pr = probe_prims(M, net, prims, w, vv, any_angle)
         if not pr["ok"]:
-            raise ValueError("probe failed: " + json.dumps(pr["violations"][:4]))
+            raise ValueError((f"width {width:g} mm is below the {need:g} mm that [power.{net}] needs; " if thin else "") + "probe failed: " + json.dumps(pr["violations"][:4]))
         added = _apply_prims(b, M, net, prims, w, vv, lock)
+        branch.update(len=thin, track=rule["width"], box=getattr(M, "piece", None))
         return {"added": [[a[0], *[_fmtp(x) if isinstance(x, tuple) else x for x in a[1:-1]], a[-1][:8]] for a in added], "width": w, "locked": lock,
                 "neck": neck}
     hook = (lambda b, M, nets: _stitch_attempts(b, M, nets, via)) if stitch else None
@@ -1308,9 +1314,20 @@ def lay(board, net, path, out=None, constraints=None, width=None, via=None, any_
     def lock_pins(M, cand, base, cpath):                   # PHASE3I F6: a locked lay may not close the last escape of a pad
         new = RV.pin_escape_blocked(cpath) - pins_before
         return ("lock blocks the last escape of " + ", ".join(sorted(new)[:6])) if new else None
-    lock_pins.wants_path = True
+
+    def check(M, cand, base, cpath):
+        if branch.get("len"):                              # the rail's own width is for its whole current; a branch answers for what hangs on it
+            from . import railbranch as RB
+            ok, why = RB.branch_proof(board, cpath, cons, net, width, branch["len"], branch["track"], branch["box"])
+            if not ok:
+                return f"width {width:g} mm is below the {need:g} mm that [power.{net}] needs, and as a thin branch it is not proven: {why}"
+            branch["proof"] = ok
+        return lock_pins(M, cand, base, cpath) if lock else None
+    check.wants_path = True
     res = _edit(board, out, mutate, "lay", net, path, constraints, partial, True, kicad_cli, stitch=hook, args=args,
-                extra_check=lock_pins if lock else None)
+                extra_check=check if lock or need is not None else None)
+    if res.get("accepted") and branch.get("proof"):
+        res["branch"] = branch["proof"]
     if (res.get("info") or {}).get("neck"):
         res["neck"] = True                                 # PHASE3I F7 (R15)
     return res

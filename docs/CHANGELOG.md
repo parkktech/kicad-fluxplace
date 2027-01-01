@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `lay` takes a branch of a `[power]` net narrower than the net's width when what hangs on it proves it: every load behind it is known (`[[dcdrop]]` with
+  that one part as `to`, a capacitor, a resistor) and the heat over the whole laid length is within the rise. The answer names the proof (`branch`).
 - On a cut-out piece `suggest`, `probe` and `lay` keep new copper inside the rectangle, as `put-back` asks. The note of the piece (`.cutout.json`) goes
   along with every edit and into a session, so `put-back` takes the last edit as it is.
 - `suggest`: the step limit grows with the window. A search that still meets it says `not finished` (`finished`: false) instead of `no grid path`.

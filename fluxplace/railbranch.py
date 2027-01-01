@@ -142,6 +142,46 @@ def plan(board, cons, nets, track_mm, nlayers=None, ctx=None):
     return out
 
 
+def branch_proof(before, after, cons, net, width, length_mm, track_mm, box=None):
+    """Whether the thin branch laid between `before` and `after` (same board, one path of `net` more) carries its load: -> (dict | None, why not).
+    The pad groups that were open and no longer are, are what hangs on it: every load of them must be known, the whole load at once must
+    pass the neck heat test over the whole laid length, and the net's width floor holds where the contract asks it (a net without areas).
+    `box`: the rectangle of a cut-out piece; a group whose copper leaves it may feed parts that are not there."""
+    from . import netclass as NC, power as PWR
+    import pcbnew
+    get = lambda p: {tuple(sorted(c["pads"])): c for c in (got[p].get(net) or {}).get("comps", [])}
+    got = {p: plan(p, cons, [net], track_mm) for p in (before, after)}
+    r = (got[before].get(net) or {}).get("rail")
+    was, now = get(before), get(after)
+    gone = [c for g, c in was.items() if g not in now]
+    if not r or not gone:
+        return None, "it joins no open pads of the net"
+    unk = sorted({u for c in gone for u in c["unknown"]})
+    if unk:
+        return None, f"the load of {', '.join(unk)} is not stated ([[dcdrop]] with that one part as `to`)"
+    if box:
+        b = pcbnew.LoadBoard(before)
+        b.BuildConnectivity()
+        conn, pads = b.GetConnectivity(), {k for c in gone for k in c["pads"]}
+        for p in b.GetPads():
+            if p.GetNetname() == net and (p.GetParentFootprint().GetReference(), p.GetNumber()) in pads:
+                for it in [p, *conn.GetConnectedItems(p)]:
+                    for q in ((it.GetStart(), it.GetEnd()) if it.Type() == pcbnew.PCB_TRACE_T else (it.GetPosition(),)):
+                        x, y = pcbnew.ToMM(q.x), pcbnew.ToMM(q.y)
+                        if not (box[0] <= x <= box[2] and box[1] <= y <= box[3]):
+                            return None, "what hangs on it goes on outside the piece: its load is not known here"
+    if length_mm > NC.NECK_MM and width < rail_floor(cons, net, r) - 1e-9:
+        from . import gaps as GP
+        if ((cons or {}).get("power") or {}).get(net, {}).get("width_mm") or net not in GP._zone_nets(before):
+            return None, f"the net keeps {rail_floor(cons, net, r):g} mm beyond a pad neck"
+    amps = sum(c["amps"] for c in gone)
+    oz = min(float(r["oz_outer"]), float(r.get("oz_inner") or r["oz_outer"]))
+    heat = PWR.neck_heat_c(amps, max(length_mm, 0.01), width, oz)
+    if heat > r["rise_c"] + 1e-9:
+        return None, f"{amps:g} A over {length_mm:.1f} mm heats it by {heat:.1f} C, {r['rise_c']:g} C allowed"
+    return {"amps": round(amps, 5), "len_mm": round(length_mm, 2), "rise_c": round(heat, 2), "pads": sorted(".".join(k) for c in gone for k in c["pads"])}, None
+
+
 def _set_nets(src, dst, renames):
     """Write `dst` = `src` with the pads {(ref, num): net name} moved to those nets (a missing net is created)."""
     import pcbnew
